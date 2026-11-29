@@ -33,6 +33,7 @@ lagfx_sources += files(
   'iosurface.c',
   'display_blit.c',
   'gamma_apply.c',
+  'pixel_convert.c',
   'draw_record.c',
   'surface_writeback.c',
   'planar422.c',

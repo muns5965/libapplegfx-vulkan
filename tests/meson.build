@@ -2656,3 +2656,23 @@ if fs.is_file(meson.current_source_dir() / 'arm64-info-unit.c')
   )
   test('arm64 information segments (unit)', info_a64_test)
 endif
+
+# Pixel conversion (RGhA <-> BGRA8, half <-> u8, exhaustive) + readback sizing: CPU reference, no Vulkan device.
+pixel_convert_test = executable('pixel-convert-unit',
+  'pixel-convert-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep, cc.find_library('m', required : false)],
+  build_by_default : true,
+)
+test('pixel conversion RGhA/BGRA8 + readback sizing (CPU reference)', pixel_convert_test, timeout : 120)
+
+# Real Vulkan render-target readback at 4K / odd sizes vs a CPU reference (lavapipe).
+if vulkan_dep.found()
+  readback_4k_test = executable('readback-4k-unit',
+    'readback-4k-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : pipeline_bundle_deps,
+    build_by_default : true,
+  )
+  test('render target readback 4K / odd extents vs CPU reference (lavapipe)', readback_4k_test, timeout : 300)
+endif

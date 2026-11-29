@@ -63,6 +63,25 @@ static void run(uint32_t w, uint32_t h, uint64_t row, uint32_t first) {
         if (row > w) assert(*sb(np, yo + r * row + w) == 0xEE);
         if (row > 2u * cw) assert(*sb(np, co + r * row + 2u * cw) == 0xEE);
     }
+    /* R8 / RG8 with a PADDED buffer stride (the staging row pitch differs from the payload width): reads land at buffer row * stride, the pad bytes of the buffer are untouched,
+     * and a write-back from the padded buffer reproduces the guest bytes exactly */
+    {
+        const size_t ys = (size_t)w + 13u, cs = 2u * cw + 7u;
+        uint8_t *yp = malloc(ys * h), *cp = malloc(cs * h); assert(yp && cp); memset(yp, 0x77, ys * h); memset(cp, 0x66, cs * h);
+        assert(lagfx_guest_surface_xfer(&sh, &y, yp, w, h, ys, false, &st) == LAGFX_OK && lagfx_guest_surface_xfer(&sh, &c, cp, cw, h, cs, false, &st) == LAGFX_OK);
+        for (uint32_t r = 0; r < h; r++) {
+            for (uint32_t x = 0; x < w; x++) assert(yp[r * ys + x] == (uint8_t)(((x * 7 + r * 3 + 1) ^ 0xff) & 0xff));   /* Y was inverted by the write above */
+            for (size_t x = w; x < ys; x++) assert(yp[r * ys + x] == 0x77);
+            for (uint32_t x = 0; x < cw; x++) { assert(cp[r * cs + 2u * x] == (uint8_t)(x * 5 + r + 100)); assert(cp[r * cs + 2u * x + 1] == (uint8_t)(x + r * 11 + 50)); }
+            for (size_t x = 2u * cw; x < cs; x++) assert(cp[r * cs + x] == 0x66);
+        }
+        for (uint32_t r = 0; r < h; r++) for (uint32_t x = 0; x < cw; x++) cp[r * cs + 2u * x] ^= 0x5a;
+        assert(lagfx_guest_surface_xfer(&sh, &c, cp, cw, h, cs, true, &st) == LAGFX_OK);
+        for (uint32_t r = 0; r < h; r++) for (uint32_t x = 0; x < cw; x++) {
+            assert(*sb(np, co + r * row + 2u * x) == (uint8_t)((x * 5 + r + 100) ^ 0x5a)); assert(*sb(np, co + r * row + 2u * x + 1) == (uint8_t)(x + r * 11 + 50)); }
+        assert(lagfx_guest_surface_xfer(&sh, &c, cp, cw, h, 2u * cw - 1u, false, &st) != LAGFX_OK);   /* stride below the payload width is refused */
+        free(yp); free(cp);
+    }
     printf("ok: 422f %ux%u row %llu first %u (%u pages)\n", w, h, (unsigned long long)row, first, np);
     free(yb); free(cb); free(g_mem);
 }
