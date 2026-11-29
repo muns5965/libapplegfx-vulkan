@@ -62,7 +62,7 @@
 typedef struct {
     uint64_t execs, res, uploads, downloads, stale_skips, unmapped_pages, bad_object;
     uint64_t sync_cmds, sync_objs, sync_skipped, inv_cmds, inv_objs, inv_missing, hint_cmds, res_cmd_bad;   /* ops 0x35/0x3e, 0x34, 0x3f */
-    uint64_t gpu_timeout, gpu_fail, busy_skipped;   /* gpu_timeout: bounded wait ran out (pending, not failed); gpu_fail: a Vulkan call failed or the device was lost; busy_skipped: begin refused while the previous exec was still pending */
+    uint64_t gpu_timeout, gpu_fail, busy_skipped, aborted;   /* gpu_timeout: bounded wait ran out (pending, not failed); gpu_fail: a Vulkan call failed or the device was lost; busy_skipped: begin refused while the previous exec was still pending */
     uint64_t blit_seen, blit_done, blit_rejected, blit_noop, blit_unsupported;   /* per command */
     uint64_t linear_made, linear_unsupported, linear_resync;   /* type 8/9 linear textures mirrored (device image only) / that could not be */
     uint64_t obj_slots, obj_table_full;   /* object table size in slots (holes of released objects are reused) / creations refused because all 4096 slots were live */
@@ -226,6 +226,10 @@ _Static_assert((int)TEXWHY_COUNT == LAGFX_A64_TEXWHY_COUNT, "state.h LAGFX_A64_T
 bool lagfx_a64_res_enabled(void);
 
 lagfx_a64_rexec_t *lagfx_a64_res_begin(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres);
+/* Same, and remembers the mirror flags that recording may change so lagfx_a64_res_abort can put them back. */
+lagfx_a64_rexec_t *lagfx_a64_res_begin_undoable(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres);
+/* Discards an exec that was begun undoable and has not been ended: no submit, command buffer freed, mirror flags restored, x freed. */
+void              lagfx_a64_res_abort(lagfx_a64_rexec_t *x);
 lagfx_a64_obj_t  *lagfx_a64_res_object(lagfx_a64_rexec_t *x, uint32_t ref);
 /* The TEXWHY_* of the newest recorded failed creation of `ref` in this exec's task (TEXWHY_NOT_MIRRORED when none is recorded). Used to tell a refused multisample texture from other missing refs. */
 unsigned          lagfx_a64_res_fail_why(lagfx_a64_rexec_t *x, uint32_t ref);

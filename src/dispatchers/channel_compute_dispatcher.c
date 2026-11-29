@@ -35,6 +35,7 @@
 #include "protocol/arm64_completion.h"
 #include "protocol/arm64_hold.h"
 #include "protocol/arm64_resources.h"
+#include "protocol/arm64_exec_run.h"
 #include "protocol/object_resolver.h"
 #include "protocol/xlate_guard.h"
 #include "handlers/handlers.h"
@@ -588,8 +589,11 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
          * same resources (exec 0x43/0x45, synchronize/invalidate 0x34/0x35/0x3e) stays UNPROCESSED in the ring: the read pointer is not advanced, nothing completes
          * early and nothing fails. Commands behind it on this channel wait too (order). channel_compute_dispatcher_redrain_held() / the next drain retries once
          * the exec finished. Only a FAULTed GPU (device lost / hard timeout) does not hold: the command then completes as failed through the queue. */
-        if (a64 && p->a64cq && (opcode == 0x43 || opcode == 0x45 || opcode == 0x34 || opcode == 0x35 || opcode == 0x3e) && lagfx_a64_res_is_pending(p) &&
-            !lagfx_arm64_gpu_faulted(p) && lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING) {
+        const uint32_t cbit = 1u << (chan_id & 31u);
+        /* Async pipeline compile (LAGFX_PIPE_ASYNC=1): an exec deferred on ANOTHER channel keeps its place (order), and on this channel the deferred command waits while anything still compiles. */
+        const bool pipe_wait = a64 && p->a64_pipe_wait_mask && ((p->a64_pipe_wait_mask & ~cbit) || lagfx_a64_exec_pipe_inflight(p) > 0);
+        if (a64 && p->a64cq && (opcode == 0x43 || opcode == 0x45 || opcode == 0x34 || opcode == 0x35 || opcode == 0x3e) &&
+            (pipe_wait || (lagfx_a64_res_is_pending(p) && !lagfx_arm64_gpu_faulted(p) && lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING))) {
             p->a64_held_chan_mask |= 1u << (chan_id & 31u);
             p->a64_redrive = channel_compute_dispatcher_redrive_held_cb;
             p->diag2.exec.run.held++;
@@ -645,7 +649,17 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
         lagfx_diag_cmd(p, LAGFX_DIAG_COMPUTE, chan_id, rp, cmd_buf, length);   /* diagnostics only */
         /* ARM64 + LAGFX_ARM64_EXEC=1: the stamp is completed by the completion queue (now if no GPU work was attached, else after it finished). */
         lagfx_arm64_submit_ctx_t *sctx = a64 ? lagfx_arm64_submit_begin(p, chan_id, &hdr) : NULL;
+        p->a64_pipe_wait_mask &= ~cbit;   /* re-set below if this run is deferred again */
+        p->a64_exec_deferred = false;
         dispatch_command(p, &hdr);
+        if (a64 && p->a64_exec_deferred) {   /* a draw needs a pipeline that is still compiling: the exec was thrown away, the command stays in the ring (rp not advanced, no stamp, not counted) */
+            p->a64_exec_deferred = false;
+            lagfx_arm64_submit_cancel(p, sctx);
+            p->a64_pipe_wait_mask |= cbit, p->a64_held_chan_mask |= cbit;
+            p->a64_redrive = channel_compute_dispatcher_redrive_held_cb;
+            p->diag2.exec.run.held++;
+            break;
+        }
 
         /* Per-channel stamp slot = chan_id (1..4 → SLOT_COMPUTE_1..4). */
         if (sctx) lagfx_arm64_submit_end(p, sctx);
@@ -699,7 +713,7 @@ size_t channel_compute_dispatcher_redrain_held(lagfx_protocol_t *p) {
     size_t n = 0;
     if (!lagfx_protocol_is_valid(p) || !p->a64_held_chan_mask) return 0;
     if (!lagfx_a64_exec_trylock(p)) return 0;   /* the other thread is draining: it will run them */
-    if (!(lagfx_a64_res_is_pending(p) && !lagfx_arm64_gpu_faulted(p) && lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING)) {
+    if (!(lagfx_a64_res_is_pending(p) && !lagfx_arm64_gpu_faulted(p) && lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING) && !(p->a64_pipe_wait_mask && lagfx_a64_exec_pipe_inflight(p) > 0)) {
         uint32_t mask = p->a64_held_chan_mask;
         for (uint32_t ch = 0; ch < 32u; ch++)
             if (mask & (1u << ch)) { uint8_t save = p->current_chan_id; p->current_chan_id = (uint8_t)ch; n += channel_compute_dispatcher_drain(p, ch); p->current_chan_id = save; }

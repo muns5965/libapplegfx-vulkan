@@ -98,6 +98,8 @@ bool lagfx_arm64_submit_add_vk_timeline(lagfx_arm64_submit_ctx_t *ctx, struct la
  * with nothing done: the caller then completes itself). ctx is consumed. */
 bool lagfx_arm64_submit_end(lagfx_protocol_t *p, lagfx_arm64_submit_ctx_t *ctx);
 /* Convenience for the drain: a command that was dropped before dispatch still completes its stamp (queued behind earlier entries). */
+/* The command was not executed and stays in the ring (re-run later): drops the ctx, completes NO stamp, does not mark the channel submitted. */
+void lagfx_arm64_submit_cancel(lagfx_protocol_t *p, lagfx_arm64_submit_ctx_t *ctx);
 bool lagfx_arm64_submit_dropped(lagfx_protocol_t *p, uint32_t slot, const lagfx_cmd_header_t *hdr);
 
 /* Barriers gate PROCESSING order across channels (Henge pvg_lite.c ~930-960; all work goes through one in-order worker, so everything up to the

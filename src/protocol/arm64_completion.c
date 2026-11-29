@@ -287,6 +287,15 @@ bool lagfx_arm64_submit_end(lagfx_protocol_t *p, lagfx_arm64_submit_ctx_t *c) {
     return immediate;
 }
 
+void lagfx_arm64_submit_cancel(lagfx_protocol_t *p, lagfx_arm64_submit_ctx_t *c) {
+    if (!lagfx_protocol_is_valid(p) || !p->a64cq || !c) return;
+    pthread_mutex_lock(&p->a64cq->lock);
+    if (p->a64cq->cur == c) p->a64cq->cur = NULL;
+    pthread_mutex_unlock(&p->a64cq->lock);
+    for (uint32_t i = 0; i < c->nwork; i++) if (c->work[i].w.release) c->work[i].w.release(c->work[i].w.opaque);
+    free(c);
+}
+
 bool lagfx_arm64_submit_dropped(lagfx_protocol_t *p, uint32_t slot, const lagfx_cmd_header_t *hdr) {
     lagfx_arm64_submit_ctx_t *c = lagfx_arm64_submit_begin(p, slot, hdr);
     if (!c) return false;
@@ -382,6 +391,7 @@ void lagfx_arm64_cq_shutdown(lagfx_protocol_t *p, uint32_t timeout_ms) {
     if (cq->cur) { for (uint32_t i = 0; i < cq->cur->nwork; i++) drain_work(&cq->cur->work[i], deadline); free(cq->cur); cq->cur = NULL; }
     if (dropped) LAGFX_WARN("arm64 cq: shutdown with %zu uncompleted command(s); their stamps are not written", dropped);
     p->a64cq = NULL;
+    p->a64_pipe_wait_mask = 0;
     p->a64_held_chan_mask = 0;   /* the guest is going away: nothing stays held in its ring */
     pthread_mutex_unlock(&cq->lock);
     pthread_mutex_destroy(&cq->lock);

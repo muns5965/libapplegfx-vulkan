@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Asynchronous graphics-pipeline compile (compile worker + in-flight table).
+ *
+ * Why: vkCreateGraphicsPipelines of a fragment shader takes 20-32 s on some mobile drivers (Adreno Turnip). The ARM64 exec ran it synchronously inside the
+ * doorbell -> drain path, so the whole device stalled. The builds now run on worker threads; the exec thread only asks (lagfx_pipe_async_request) and either gets
+ * the finished VkPipeline / failure, or PENDING and defers the command (arm64_exec_run.c holds it in the ring and re-runs it once the build finished).
+ *
+ * Threading: ONE mutex guards the table. The exec thread (the only caller of request / forget_owner / free) never calls into Vulkan or the builder while holding
+ * it; the workers call the builder without it. Nothing here touches guest memory, the shell, the protocol or any other library lock.
+ *
+ * Identity: an entry is (owner, key bytes). owner is the pipeline object that the descriptor points into (shader modules, layout, entry-point names, diag): it must
+ * outlive every entry that names it, so the owner calls lagfx_pipe_async_forget_owner before it releases those. The same (owner, key) is never built twice at the
+ * same time: a second request finds the queued / running entry (counted as dedup_hits).
+ */
+#ifndef LIBAPPLEGFX_VULKAN_PIPELINE_ASYNC_H
+#define LIBAPPLEGFX_VULKAN_PIPELINE_ASYNC_H
+
+#include "pipeline_build.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifdef LAGFX_HAVE_VULKAN
+
+typedef struct lagfx_pipe_async lagfx_pipe_async_t;
+
+/* The builder a worker runs. Default: lagfx_pipeline_build_fallback. *variant as there. */
+typedef lagfx_status_t (*lagfx_pipe_async_build_fn)(VkDevice device, const lagfx_pipeline_desc_t *desc, VkPipeline *out, uint32_t *variant);
+/* TEST HOOK (NULL in production): replaces the builder of every job started after it is set (a fake slow / failing builder). */
+extern lagfx_pipe_async_build_fn lagfx_pipe_async_test_builder;
+
+typedef enum {
+    LAGFX_PA_PENDING = 0,   /* queued or running: ask again later (the exec is deferred) */
+    LAGFX_PA_READY,         /* built: *out is the pipeline, now owned by the caller (the entry is gone) */
+    LAGFX_PA_FAILED,        /* the build failed (entry consumed): cache it as a failure */
+    LAGFX_PA_REFUSED        /* no worker / table full: the caller builds synchronously as before */
+} lagfx_pa_result_t;
+
+typedef struct { uint64_t build_ns; uint32_t variant; } lagfx_pa_info_t;   /* wall time of the builder call, builder's *variant (READY / FAILED only) */
+
+typedef struct {
+    uint64_t requested;      /* distinct builds started */
+    uint64_t dedup_hits;     /* requests that found an entry already queued / running (no second build) */
+    uint64_t built_ok, built_fail;
+    uint64_t consumed;       /* results handed to the caller */
+    uint64_t dropped;        /* queued entries cancelled (owner gone / shutdown) */
+    uint64_t refused;
+} lagfx_pa_stats_t;
+
+#define LAGFX_PA_KEY_MAX 160u
+
+/* Worker count from env LAGFX_PIPE_WORKERS (default 2, 1..4). Async is on only with env LAGFX_PIPE_ASYNC=1 (read at every call). */
+bool lagfx_pipe_async_enabled(void);
+
+/* Threads are started lazily by the first request. workers 0 = lagfx_pipe_async default. */
+lagfx_pipe_async_t *lagfx_pipe_async_new(VkDevice device, uint32_t workers);
+
+lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen, const lagfx_pipeline_desc_t *desc,
+                                           VkPipeline *out, lagfx_pa_info_t *info);
+
+/* queued + running builds (results not yet consumed are NOT in flight). */
+uint32_t lagfx_pipe_async_inflight(lagfx_pipe_async_t *pa);
+/* Waits until nothing is in flight, at most ms. True when idle. */
+bool lagfx_pipe_async_wait_idle(lagfx_pipe_async_t *pa, uint32_t ms);
+/* The owner is going away: queued entries are cancelled, a running one is waited for (at most wait_ms), finished results are destroyed. False = a build of this
+ * owner is still running after wait_ms: the caller must NOT release what the owner's descriptors point to (leak it). */
+bool lagfx_pipe_async_forget_owner(lagfx_pipe_async_t *pa, const void *owner, uint32_t wait_ms);
+void lagfx_pipe_async_stats(lagfx_pipe_async_t *pa, lagfx_pa_stats_t *out);
+
+/* Shutdown: queued builds are cancelled at once, running ones (an uninterruptible driver call) are waited for at most join_ms, threads are joined, unconsumed
+ * results are destroyed. Returns true when everything was joined and freed. False: a build is still running; the workers are detached and `pa` (and the device
+ * objects it needs) are leaked; the caller must not destroy the VkDevice. Bounded: never waits longer than join_ms. */
+bool lagfx_pipe_async_free(lagfx_pipe_async_t *pa, uint32_t join_ms);
+
+#endif /* LAGFX_HAVE_VULKAN */
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -52,6 +52,8 @@ const char *lagfx_a64_texwhy_name(unsigned why) {
 #ifndef LAGFX_HAVE_VULKAN
 /* No Vulkan: nothing can be executed. */
 lagfx_a64_rexec_t *lagfx_a64_res_begin(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres) { (void)p; (void)task; (void)res; (void)nres; return NULL; }
+lagfx_a64_rexec_t *lagfx_a64_res_begin_undoable(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres) { (void)p; (void)task; (void)res; (void)nres; return NULL; }
+void lagfx_a64_res_abort(lagfx_a64_rexec_t *x) { (void)x; }
 lagfx_a64_obj_t *lagfx_a64_res_object(lagfx_a64_rexec_t *x, uint32_t ref) { (void)x; (void)ref; return NULL; }
 void lagfx_a64_res_blit_segment(lagfx_a64_rexec_t *x, const uint8_t *body, uint32_t len) { (void)x; (void)body; (void)len; }
 lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) { (void)x; return LAGFX_A64_FAILED; }
@@ -939,6 +941,7 @@ struct lagfx_a64_rexec {
     VkBuffer tmp_b[MAX_TMP]; VkDeviceMemory tmp_m[MAX_TMP]; uint32_t ntmp;
     struct { VkBuffer b; VkDeviceMemory m; } *snap; uint32_t nsnap, capsnap;   /* capture snapshots (TRANSFER_DST), freed with the exec */
     void (*hook)(void *, bool); void *hook_ctx;
+    struct a64_undo *undo;   /* lagfx_a64_res_begin_undoable: what lagfx_a64_res_abort puts back */
 };
 
 /* A GPU write to buffer b was recorded (or may happen) in this exec: new write generation, the guest pages are stale, and the host mapping is behind until the exec has run. */
@@ -1026,7 +1029,59 @@ unsigned lagfx_a64_res_fail_why(lagfx_a64_rexec_t *x, uint32_t ref) {
     return TEXWHY_NOT_MIRRORED;
 }
 
-lagfx_a64_rexec_t *lagfx_a64_res_begin(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres) {
+/* ---- undo of an exec that is recorded but never submitted (a draw needed a pipeline that is still compiling: the command is re-run later, see arm64_exec_run.c) ----
+ * Recording changes mirror state that says "the GPU / host copy is valid": that state must go back, or the re-run would skip an upload whose copy command was discarded with
+ * the command buffer. Only flags the recording can flip are saved; write generations (wgen) are NOT restored (a higher value only makes a cache re-check, never skips one). */
+typedef struct { lagfx_a64_obj_t *o; bool hv, stale, gpu_dirty, lin_pulled; uint64_t gw_epoch, rd_epoch, lin_seen; } undo_obj_t;
+typedef struct { struct lagfx_a64_msurf *ms; bool host_valid, guest_stale, down_pending, owed; uint8_t wb_retries; uint64_t refused_gen, up_epoch, down_epoch, down_gen; } undo_ms_t;
+struct a64_undo { undo_obj_t *o; uint32_t no; undo_ms_t *ms; uint32_t nms; uint64_t gen_cut; };
+
+static void undo_free(struct a64_undo *u) { if (u) { free(u->o); free(u->ms); free(u); } }
+static struct a64_undo *undo_take(mgr2_t *m) {
+    struct a64_undo *u = calloc(1, sizeof *u);
+    if (!u) return NULL;
+    u->o = m->n ? calloc(m->n, sizeof *u->o) : NULL; u->ms = m->nms ? calloc(m->nms, sizeof *u->ms) : NULL;
+    if ((m->n && !u->o) || (m->nms && !u->ms)) { free(u->o); free(u->ms); free(u); return NULL; }
+    u->gen_cut = m->st.created;
+    for (uint32_t i = 0; i < m->n; i++) {
+        lagfx_a64_obj_t *o = m->objs[i];
+        if (!o) continue;
+        u->o[u->no++] = (undo_obj_t){ o, o->host_valid, o->guest_stale, o->gpu_dirty, o->lin_pulled, o->gw_epoch, o->rd_epoch, o->lin_seen };
+    }
+    for (uint32_t i = 0; i < m->nms; i++) {
+        msurf_t *q = m->ms[i];
+        u->ms[u->nms++] = (undo_ms_t){ q, q->host_valid, q->guest_stale, q->down_pending, q->owed, q->wb_retries, q->refused_gen, q->up_epoch, q->down_epoch, q->down_gen };
+    }
+    return u;
+}
+
+static void undo_apply(mgr2_t *m, struct a64_undo *u) {
+    for (uint32_t i = 0; i < u->no; i++) {
+        lagfx_a64_obj_t *o = u->o[i].o;   /* still valid memory: removed objects are parked while an exec records (BUSY) */
+        o->host_valid = u->o[i].hv, o->guest_stale = u->o[i].stale, o->gpu_dirty = u->o[i].gpu_dirty, o->lin_pulled = u->o[i].lin_pulled;
+        o->gw_epoch = u->o[i].gw_epoch, o->rd_epoch = u->o[i].rd_epoch, o->lin_seen = u->o[i].lin_seen;
+    }
+    for (uint32_t i = 0; i < m->n; i++) {   /* made during the discarded recording: nothing was ever put on the GPU for it */
+        lagfx_a64_obj_t *o = m->objs[i];
+        if (o && o->gen > u->gen_cut) o->host_valid = false, o->guest_stale = false, o->gpu_dirty = false, o->lin_pulled = false;
+    }
+    for (uint32_t i = 0; i < u->nms; i++) {
+        msurf_t *q = u->ms[i].ms;
+        q->host_valid = u->ms[i].host_valid, q->guest_stale = u->ms[i].guest_stale, q->down_pending = u->ms[i].down_pending, q->owed = u->ms[i].owed;
+        q->wb_retries = u->ms[i].wb_retries, q->refused_gen = u->ms[i].refused_gen, q->up_epoch = u->ms[i].up_epoch, q->down_epoch = u->ms[i].down_epoch, q->down_gen = u->ms[i].down_gen;
+    }
+    for (uint32_t i = 0; i < m->nms; i++) {   /* surfaces created meanwhile */
+        bool known = false;
+        for (uint32_t k = 0; k < u->nms; k++) if (u->ms[k].ms == m->ms[i]) { known = true; break; }
+        if (!known) m->ms[i]->host_valid = false, m->ms[i]->guest_stale = false, m->ms[i]->down_pending = false, m->ms[i]->owed = false;
+    }
+}
+
+static lagfx_a64_rexec_t *res_begin_impl(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres, bool undoable);
+lagfx_a64_rexec_t *lagfx_a64_res_begin(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres) { return res_begin_impl(p, task, res, nres, false); }
+lagfx_a64_rexec_t *lagfx_a64_res_begin_undoable(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres) { return res_begin_impl(p, task, res, nres, true); }
+
+static lagfx_a64_rexec_t *res_begin_impl(lagfx_protocol_t *p, uint32_t task, const uint8_t *res, uint32_t nres, bool undoable) {
     if (!lagfx_a64_res_enabled() || !lagfx_proto_arm64(p)) return NULL;
     struct lagfx_vk_state *vk = vk_of(p);
     lagfx_task_entry_t *t = lagfx_protocol_find_task(p, task);
@@ -1039,9 +1094,10 @@ lagfx_a64_rexec_t *lagfx_a64_res_begin(lagfx_protocol_t *p, uint32_t task, const
     lagfx_a64_rexec_t *x = calloc(1, sizeof *x);
     if (!x) return NULL;
     x->p = p, x->m = m, x->vk = vk, x->t = t;
-    if (!cb_begin(vk, &x->cb)) { free(x); return NULL; }
+    if (undoable) { x->undo = undo_take(m); if (!x->undo) { free(x); return NULL; } }
+    if (!cb_begin(vk, &x->cb)) { undo_free(x->undo); free(x); return NULL; }
     x->res = calloc(nres ? nres : 1, sizeof *x->res);
-    if (!x->res) { lagfx_vk_cmdbuf_free(vk, x->cb); free(x); return NULL; }
+    if (!x->res) { lagfx_vk_cmdbuf_free(vk, x->cb); undo_free(x->undo); free(x); return NULL; }
     m->st.execs++;
     m->epoch++;
     x->gen = ++m->down_gen_seq;
@@ -1451,6 +1507,7 @@ static void exec_free(lagfx_a64_rexec_t *x) {
     if (x->fence) vkDestroyFence(x->vk->device, x->fence, NULL);
     if (x->cb) lagfx_vk_cmdbuf_free(x->vk, x->cb);
     free(x->res);
+    undo_free(x->undo);
     free(x);
 }
 
@@ -1541,8 +1598,21 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) {
     exec_clear_down(x);
     x->cb = VK_NULL_HANDLE, x->fence = VK_NULL_HANDLE, x->ntmp = 0;
     exec_hook(x, false); x->nsnap = 0;   /* snapshots leaked with the rest */
-    free(x->res); free(x);
+    undo_free(x->undo); free(x->res); free(x);
     return LAGFX_A64_FAILED;
+}
+
+/* Throws the recording away: nothing is submitted, mirror flags go back to what they were at begin (needs lagfx_a64_res_begin_undoable; without it the flags stay as
+ * recorded, which is only right when the caller re-runs with the same resource list and accepts a re-upload being skipped: never done). */
+void lagfx_a64_res_abort(lagfx_a64_rexec_t *x) {
+    if (!x) return;
+    mgr2_t *m = x->m;
+    if (m->cur == x) m->cur = NULL;
+    vkEndCommandBuffer(x->cb);
+    exec_clear_down(x);
+    if (x->undo) undo_apply(m, x->undo);
+    m->st.aborted++;
+    exec_free(x);
 }
 
 static bool pending_wait(struct lagfx_vk_state *vk, mgr2_t *m) { return lagfx_a64_test_hook != 10 && m->pending->fence && rb_wait(vk, m->pending->fence, 0) == LAGFX_VK_WAIT_OK; }
@@ -1563,7 +1633,7 @@ lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t wait_ms) {
     exec_clear_down(x);
     x->cb = VK_NULL_HANDLE, x->fence = VK_NULL_HANDLE, x->ntmp = 0;   /* leaked */
     exec_hook(x, false); x->nsnap = 0;
-    free(x->res); free(x);
+    undo_free(x->undo); free(x->res); free(x);
     return LAGFX_A64_FAILED;
 }
 

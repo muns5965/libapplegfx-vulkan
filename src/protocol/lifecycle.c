@@ -66,6 +66,7 @@ void lagfx_protocol_reset(lagfx_protocol_t *p) {
     p->unknown_opcode_count = 0;
     p->write_ptr = 0;
     p->read_ptr = 0;
+    p->a64_pipe_wait_mask = 0, p->a64_exec_deferred = false;
     p->a64_held_chan_mask = 0;   /* nothing is held across a reset */
     /* Atomic stores are required because cross-thread readers may
      * already be observing the field. memory_order_relaxed is fine

@@ -294,7 +294,11 @@ void lagfx_arm64_exec_decode(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
         (void)inner_before;
     }
     free(scratch);
-    if (run && lagfx_a64_exec_end(p) == LAGFX_A64_EXEC_FAILED) failed = true;   /* PENDING is not a failure: the stamp waits for the GPU (completion queue), see arm64_exec_run.c */
+    if (run) {
+        const lagfx_a64_exec_status_t es = lagfx_a64_exec_end(p);
+        if (es == LAGFX_A64_EXEC_DEFERRED) { p->a64_exec_deferred = true; return; }   /* not executed, not complete: the drain keeps the command in the ring */
+        if (es == LAGFX_A64_EXEC_FAILED) failed = true;
+    }   /* PENDING is not a failure: the stamp waits for the GPU (completion queue), see arm64_exec_run.c */
     if (logit) {
         sb_add(&sb, " tags[");
         for (uint32_t i = 0; i < ctx.nd; i++) sb_add(&sb, "%st%u:%u x%u", i ? " " : "", ctx.d[i].type, ctx.d[i].tag, ctx.d[i].n);

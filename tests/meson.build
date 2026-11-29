@@ -2750,3 +2750,26 @@ mapdesc_shapes_test = executable('mapdesc-shapes-unit',
   build_by_default : true,
 )
 test('mapped descriptor shapes: accepted / refused table (CPU)', mapdesc_shapes_test)
+
+# Asynchronous pipeline compile: worker + in-flight table with a fake slow builder (no GPU): non-blocking request, one build per key, failure reported, bounded teardown.
+if fs.is_file(meson.current_source_dir() / 'pipeline-async-unit.c') and vulkan_dep.found()
+  pa_test = executable('pipeline-async-unit',
+    'pipeline-async-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('async pipeline compile worker, fake builder (unit)', pa_test, timeout : 120)
+endif
+
+# ARM64 exec with LAGFX_PIPE_ASYNC=1: a draw that needs a still-compiling pipeline defers the command (stays in the ring); VM side not blocked, order kept, one build per key, failure reported, bounded shutdown. Harness: arm64-exec-run-unit.c, slow builder = test hook.
+if fs.is_file(meson.current_source_dir() / 'arm64-pipe-async-unit.c') and vulkan_dep.found()
+  pae_test = executable('arm64-pipe-async-unit',
+    'arm64-pipe-async-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('arm64 exec async pipeline compile: defer, order, failure, shutdown (unit, lavapipe)', pae_test, timeout : 180)
+endif

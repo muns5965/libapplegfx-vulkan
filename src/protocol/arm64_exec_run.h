@@ -83,7 +83,8 @@ typedef enum {
     LAGFX_A64_EXEC_NONE = 0,   /* nothing was recorded (no Render pass with a target) */
     LAGFX_A64_EXEC_DONE,       /* submitted and the fence signalled within LAGFX_GPU_WAIT_MS */
     LAGFX_A64_EXEC_PENDING,    /* submitted, fence NOT yet signalled: still running, not failed. Everything it uses stays alive until the fence signalled (lagfx_a64_exec_poll / the completion queue) */
-    LAGFX_A64_EXEC_FAILED      /* failed before the work reached the queue (record / submit error) */
+    LAGFX_A64_EXEC_FAILED,     /* failed before the work reached the queue (record / submit error) */
+    LAGFX_A64_EXEC_DEFERRED    /* a draw needs a pipeline that is still compiling: the recording was thrown away (nothing submitted, mirror flags restored); the caller keeps the command and re-runs it later */
 } lagfx_a64_exec_status_t;
 lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p);
 /* Reaps pending submissions whose fence has signalled; returns how many are still outstanding. Never blocks. */
@@ -96,6 +97,8 @@ bool lagfx_a64_exec_render_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *
 /* Lifetime: task teardown (CmdDeleteTask), protocol reset / free. All safe when nothing was ever created. */
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id);
 void lagfx_a64_exec_free(lagfx_protocol_t *p);
+/* Builds of this protocol still running or queued on the pipeline compile workers (0 when async compile is off). */
+uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p);
 
 /* Number of objects the table holds / has created / has destroyed (for tests and diagnostics). */
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed);

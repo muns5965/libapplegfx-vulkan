@@ -41,6 +41,7 @@ bool lagfx_a64_exec_render_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) { (void)p; (void)task_id; }
 void lagfx_a64_exec_free(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { (void)p; return 0; }
+uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed) {
     (void)p; if (live) *live = 0; if (created) *created = 0; if (destroyed) *destroyed = 0;
 }
@@ -55,6 +56,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 
 #include "../vulkan/instance.h"
 #include "../vulkan/pipeline_bundle.h"
+#include "../vulkan/pipeline_async.h"
 #include "../vulkan/command.h"
 #include "../vulkan/draw_record.h"
 #include "../vulkan/format_caps.h"
@@ -158,6 +160,10 @@ typedef struct {
     lagfx_a64_tile_t *tile;          /* tile shader stage (arm64_tile.c), created by the first tile record */
     lagfx_a64_msaa_pass_t ms;        /* multisample state of the open pass (arm64_msaa.c): sample count, deferred store tags, resolve targets */
     struct { VkRenderingAttachmentInfo ca[4], dai, sai; bool has_d, has_s; VkImage img; } rsnap;   /* how the open pass began: a tile dispatch ends and resumes it (LOAD ops) */
+    /* Asynchronous pipeline compile (LAGFX_PIPE_ASYNC=1, src/vulkan/pipeline_async.h). async_ok: THIS exec may be thrown away and re-run (inside a compute drain with the completion queue, no capture,
+     * begun undoable). defer_exec: a draw met a pipeline that is still compiling. committed: something with an effect outside the mirror ran (an Info segment wrote the guest's reply, compute):
+     * from then on a missing pipeline is built synchronously as before. defer_streak: consecutive deferrals (a cap makes the next run synchronous, so a command can never starve). */
+    lagfx_pipe_async_t *pa; bool async_ok, defer_exec, committed, leak_pipes; uint32_t defer_streak;
 } a64_run_t;
 
 #define RUN(p) ((a64_run_t *)(p)->a64_exec)
@@ -190,6 +196,11 @@ static void destroy_obj_now(a64_run_t *r, void *obj) {
     objhdr_t *h = obj;
     if (h->kind == K_PIPE) {
         a64_pipe_t *pp = obj;
+        if (r->leak_pipes) return;   /* a compile worker may still be inside a driver call that uses this object's shader modules: leaked at shutdown */
+        if (r->pa) {
+            const char *e = getenv("LAGFX_PIPE_JOIN_MS");
+            if (!lagfx_pipe_async_forget_owner(r->pa, pp, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) { LAGFX_WARN("pipeline-async: pipeline object %u still compiling: leaked, not released", pp->ref); return; }
+        }
         for (uint32_t i = 0; i < pp->ncache; i++) destroy_pipeline_vk(r->vk, pp->cache[i].pl);
         for (uint32_t i = 0; r->vk && i < pp->nfv; i++) { if (pp->fv[i].vm) vkDestroyShaderModule(r->vk->device, pp->fv[i].vm, NULL); if (pp->fv[i].fm) vkDestroyShaderModule(r->vk->device, pp->fv[i].fm, NULL); }
         if (pp->src.release) pp->src.release(pp->src.user);
@@ -371,10 +382,15 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
         r->vk = get_vk(p);
         pass_end(r);                          /* an exec abandoned half-way (nothing submitted) */
     }
+    if (r && r->pa) {   /* queued builds are cancelled, a running driver call is waited for (bounded): before anything it uses is destroyed */
+        const char *e = getenv("LAGFX_PIPE_JOIN_MS");
+        lagfx_pipe_async_t *pa = r->pa; r->pa = NULL;
+        if (!lagfx_pipe_async_free(pa, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) r->leak_pipes = true, r->vk = NULL;
+    }
     bool gpu_busy = lagfx_a64_res_is_pending(p) && lagfx_a64_res_poll(p, 2000) == LAGFX_A64_PENDING;   /* one bounded wait; what is not done is leaked, never freed under the GPU */
     lagfx_a64_res_destroy(p);                 /* mirror: abandons an open exec, frees every object (needs the Vulkan device alive) */
     if (!r) { lagfx_a64_exec_unlock(p); return; }
-    if (gpu_busy) r->vk = NULL;               /* the Vulkan pipelines may still be in use: leak them */
+    if (gpu_busy || r->leak_pipes) r->vk = NULL;               /* the Vulkan pipelines may still be in use: leak them */
     p->a64_exec = NULL;                       /* res busy state is gone: the table frees its objects at once */
     lagfx_a64_objects_free(r->objs);
     for (uint32_t i = 0; i < r->ndef; i++) {
@@ -404,6 +420,7 @@ void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uin
     if (destroyed) *destroyed = st.destroyed + md;
 }
 
+uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { a64_run_t *r = p ? RUN(p) : NULL; return r && r->pa ? lagfx_pipe_async_inflight(r->pa) : 0; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { a64_run_t *r = p ? RUN(p) : NULL; return r ? r->ndef : 0; }
 
 bool lagfx_a64_exec_readback_texture(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, void *dst, size_t dst_size, uint32_t *width, uint32_t *height) {
@@ -429,6 +446,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     r->x = NULL, r->cap = NULL, r->cap_pass = false;
     r->pass_open = r->rendering = r->wrote_storage = false, r->rt = NULL, r->pipe = NULL, r->pipe_set = false, r->pipe_failed = false;
     memset(r->rts, 0, sizeof r->rts), r->nslots = 0;
+    r->async_ok = r->defer_exec = r->committed = false;
     if (!r->vk) { CNT(p).no_vulkan++; return false; }
     flush_deferred(r);   /* an earlier submission may have finished */
     r->task = task;
@@ -442,7 +460,11 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     r->exec_draw = 0; memset(&r->xd, 0, sizeof r->xd);
     if (!task || (nres && !res)) return false;
     /* ONE exec context + ONE command buffer for Render and Blit segments; the resource-flag rules (0x01 / 0x02 uploads, stale guard) are applied inside */
-    r->x = lagfx_a64_res_begin(p, task->id, res, nres);
+    if (lagfx_pipe_async_enabled() && p->a64cq && p->a64_drain_depth > 0 && r->defer_streak < 8u) {   /* only where the command stays in the ring if it is deferred */
+        if (!r->pa) r->pa = lagfx_pipe_async_new(r->vk->device, 0);
+        r->async_ok = r->pa != NULL;
+    } else if (r->defer_streak >= 8u && lagfx_pipe_async_enabled()) CNT(p).pipe_defer_sync_fallback++;
+    r->x = r->async_ok ? lagfx_a64_res_begin_undoable(p, task->id, res, nres) : lagfx_a64_res_begin(p, task->id, res, nres);
     if (!r->x) {
         if (lagfx_a64_res_is_pending(p)) {   /* NOT reachable through the compute drain (it holds exec commands in the ring while one is in flight, see
                                               * channel_compute_dispatcher.c); only a direct caller or a FAULTed GPU gets here: this exec is not executed, so it must not claim success */
@@ -452,6 +474,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
         return false;
     }
     r->cap = lagfx_a64_cap_begin(p, r->x, task->id, 0);   /* NULL unless LAGFX_ARM64_DUMP_DATA=1 (+ dump dir) */
+    if (r->cap) r->async_ok = false;                       /* a capture cannot be taken back */
     /* the resource list's pipeline / sampler objects (serialized, type 7) are resolved here, as before: the mirror only owns buffers and textures */
     for (uint32_t i = 0; i < nres; i++) {
         uint32_t ref = lagfx_le32(res + 8u * i), e[3];
@@ -545,7 +568,7 @@ static void blend_for_formats(a64_run_t *r, lagfx_protocol_t *p, lagfx_pipeline_
 }
 
 /* The VkPipeline for (pass colour format, topology): built lazily, cached on the pipeline object (which is per generation). */
-static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, const VkFormat fmts[4], uint32_t nslots, uint32_t topo) {
+static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, const VkFormat fmts[4], uint32_t nslots, uint32_t topo, bool *pending) {
     const VkFormat dfm[2] = { r->ds_dfmt, r->ds_sfmt };
     const uint32_t key = topo; topo &= 15u;   /* bits 4..6 of the key: 1 + index of the unnormalized-sampler shader variant of the pipeline (0 = the shaders as resolved) */
     for (uint32_t i = 0; i < pp->ncache; i++)
@@ -605,16 +628,33 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     VkPipeline pl = VK_NULL_HANDLE;
     const uint64_t hold_t0 = lagfx_hold_now_ns();
     uint32_t pvar = 0;
-    const bool built = lagfx_pipeline_build_fallback(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h) */
+    bool built = false; bool have_result = false; uint64_t async_ns = 0;
+    if (r->async_ok && !r->committed && r->pa) {   /* the build runs on a worker: ask, and either take the result or defer this exec (see lagfx_a64_exec_end) */
+        struct { uint32_t ref; VkFormat fmts[4], dfm[2]; uint32_t key, samples, fmask; uint64_t lkey; } k;
+        memset(&k, 0, sizeof k);
+        k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
+        lagfx_pa_info_t info = { 0, 0 };
+        switch (lagfx_pipe_async_request(r->pa, pp, &k, sizeof k, &d, &pl, &info)) {
+        case LAGFX_PA_PENDING:
+            r->defer_exec = true;
+            if (pending) *pending = true;
+            return VK_NULL_HANDLE;   /* not cached, not a failure */
+        case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
+        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_fail++; break;
+        case LAGFX_PA_REFUSED: break;
+        }
+    }
+    if (!have_result) built = lagfx_pipeline_build_fallback(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h) */
+    const uint64_t build_ns = have_result ? async_ns : lagfx_hold_now_ns() - hold_t0;
     if (built && pvar) p->diag2.exec.pipe.pipe_fallback_built++;
     lagfx_hold_note(built ? LAGFX_HOLD_PIPE_BUILD : LAGFX_HOLD_PIPE_FAIL, hold_t0, 0);
     if (built) {   /* one line per pipeline the library builds: its vertex-input shape, to be read next to a "using dummy_vb placeholder" draw (a 256-byte stand-in buffer is only harmless when the pipeline reads nothing from it) */
         bool fbf = false; for (uint32_t bi = 0; bi < pp->src.n_bind; bi++) fbf |= pp->src.bind[bi].kind == LAGFX_A64_BIND_INPUT;
-        LAGFX_WARN("g7-pipe-built: pipe_ref=%u vtx_inputs=%u pso_attrs=%u vtx_stride=%u vertex_reads_buffer=%d framebuffer_fetch=%d n_bind=%u build_ms=%llu", pp->ref, (unsigned)pp->src.desc.n_vtx_inputs, (unsigned)pp->src.desc.n_pso_attrs, (unsigned)pp->src.desc.vtx_stride,
-                   (int)(pp->src.desc.n_vtx_inputs > 0u), (int)fbf, pp->src.n_bind, (unsigned long long)((lagfx_hold_now_ns() - hold_t0) / 1000000ull));
+        LAGFX_WARN("g7-pipe-built: pipe_ref=%u vtx_inputs=%u pso_attrs=%u vtx_stride=%u vertex_reads_buffer=%d framebuffer_fetch=%d n_bind=%u build_ms=%llu async=%d", pp->ref, (unsigned)pp->src.desc.n_vtx_inputs, (unsigned)pp->src.desc.n_pso_attrs, (unsigned)pp->src.desc.vtx_stride,
+                   (int)(pp->src.desc.n_vtx_inputs > 0u), (int)fbf, pp->src.n_bind, (unsigned long long)(build_ns / 1000000ull), (int)have_result);
     }
     {   /* a driver compile of seconds (seen: 26 s on Adreno 840 / 34 s on Adreno 730, each right before an exec whose fence never signalled): say WHICH pipeline it was */
-        const uint64_t dt_ms = (lagfx_hold_now_ns() - hold_t0) / 1000000ull;
+        const uint64_t dt_ms = build_ns / 1000000ull;
         if (dt_ms >= 1000ull) {
             bool fb = false; for (uint32_t bi = 0; bi < pp->src.n_bind; bi++) fb |= pp->src.bind[bi].kind == LAGFX_A64_BIND_INPUT;
             LAGFX_WARN("g7-pipe-slow: build took %llu ms (built=%d variant=%u) pipe_ref=%u framebuffer_fetch=%d n_bind=%u color_slots=%u", (unsigned long long)dt_ms, (int)built, pvar, pp->ref,
@@ -1118,7 +1158,9 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
             else alt = (uint32_t)v << 4, (vmask | fmask) ? (void)CNT(p).ext_unnorm_lod0++ : (void)0;
         }
     }
-    VkPipeline vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | alt);
+    bool pend = false;
+    VkPipeline vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | alt, &pend);
+    if (!vp && pend) { CNT(p).draws_skipped++; return false; }   /* still compiling: this exec is thrown away at its end and re-run (counted there) */
     if (!vp) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[2]++; CNT(p).draws_skipped++; if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) p->diag2.exec.pipe.legacy_draws_dropped_pipe++; return false; }   /* 2: vkCreateGraphicsPipelines failed (now or earlier: failures are cached) */
     if (r->bound_vk != vp) {
         if (lagfx_translate_render_bind_vk_pipeline(&r->rs, vp, r->pipe->src.desc.layout) != LAGFX_OK) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[3]++; CNT(p).draws_skipped++; return false; }   /* 3: recording the bind failed */
@@ -2024,6 +2066,8 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
         lagfx_a64_res_blit_segment(r->x, buf + hl, s->body_len < have_b ? s->body_len : have_b);
         return;
     }
+    if (s->type == 4u && r->defer_exec) return;                  /* this exec is thrown away: its replies are written by the re-run */
+    if (s->type == 4u || (s->type == 1u && lagfx_a64_cmp_enabled())) r->committed = true;   /* effects outside the mirror: from here no deferral */
     if (s->type == 4u) {                                        /* Information: the InfoDecoder records (tags 450..464 = 0x1c2..0x1d0) get their replies written into the guest's buffer */
         uint32_t hl = s->prot_skipped ? 24u : 8u, have_i = avail > hl ? avail - hl : 0;
         uint64_t lim = s->body_len < have_i ? s->body_len : have_i, q = 0; uint32_t guard = 0;
@@ -2127,6 +2171,16 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
     a64_run_t *r = p ? RUN(p) : NULL;
     if (!r || !r->x) return LAGFX_A64_EXEC_NONE;
     pass_end(r);
+    if (r->defer_exec) {   /* a pipeline this exec needs is still compiling: nothing was submitted; the command (still in the ring) runs again when the builds are done */
+        lagfx_a64_rexec_t *dx = r->x;
+        r->x = NULL, r->cap = NULL, r->defer_exec = false, r->async_ok = false;
+        r->defer_streak++;
+        lagfx_a64_res_abort(dx);
+        CNT(p).exec_deferred_pipe++;
+        return LAGFX_A64_EXEC_DEFERRED;
+    }
+    if (r->defer_streak) CNT(p).exec_redriven_pipe++;
+    r->defer_streak = 0;
     lagfx_a64_rexec_t *x = r->x;
     r->x = NULL, r->cap = NULL;   /* the capture now belongs to the mirror's finish hook (written once the fence signalled) */
     const uint64_t hold_t0 = lagfx_hold_now_ns(), hold_down0 = CNT(p).mapped_bytes_down;
