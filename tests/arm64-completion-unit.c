@@ -180,6 +180,26 @@ static void test_hard_timeout_fault(void) {
     free(m); rm(p);
 }
 
+/* the hard limit is ON by default (30 s): a fence that never signals (no DEVICE_LOST) must not keep the guest's stamp pending forever; "0" opts out explicitly */
+static void test_hard_timeout_default_on(void) {
+    unsetenv("LAGFX_GPU_HARD_TIMEOUT_MS");
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE); assert(lagfx_arm64_cq_enable(p));
+    assert(lagfx_arm64_cq_hard_limit_ms(p) == 30000ull);
+    mock_t *m = mock_new();
+    assert(!sub(p, 1, 1, m, NULL, 0, 0));
+    assert(lagfx_arm64_poll_completions(p) == 0 && !lagfx_arm64_gpu_faulted(p));   /* never-signalling work: pending, not yet faulted at t~0 */
+    free(m); rm(p);
+    setenv("LAGFX_GPU_HARD_TIMEOUT_MS", "0", 1);
+    p = mk(LAGFX_PROTO_ARM64_VMAPPLE); assert(lagfx_arm64_cq_enable(p));
+    assert(lagfx_arm64_cq_hard_limit_ms(p) == 0);
+    rm(p);
+    setenv("LAGFX_GPU_HARD_TIMEOUT_MS", "250", 1);
+    p = mk(LAGFX_PROTO_ARM64_VMAPPLE); assert(lagfx_arm64_cq_enable(p));
+    assert(lagfx_arm64_cq_hard_limit_ms(p) == 250ull);
+    rm(p);
+    unsetenv("LAGFX_GPU_HARD_TIMEOUT_MS");
+}
+
 /* (b)/(4) device lost: pending stamps complete as failed, new work rejected cheaply but its stamp completes */
 static void test_fault_device_lost(void) {
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE); assert(lagfx_arm64_cq_enable(p));
@@ -436,6 +456,7 @@ int main(void) {
     test_barrier();
     test_slow_stays_pending();
     test_hard_timeout_fault();
+    test_hard_timeout_default_on();
     test_fault_device_lost();
     test_teardown();
     test_reentrancy();

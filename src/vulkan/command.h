@@ -84,6 +84,25 @@ VkResult lagfx_vk_wait_fences(struct lagfx_vk_state *vk, uint32_t n, const VkFen
 /* Test seam: make the next lagfx_vk_queue_submit return this VkResult WITHOUT submitting (0x7fffffff = off); VK_ERROR_DEVICE_LOST also sets the sticky flag. */
 void     lagfx_vk_test_inject_submit_result(int vkresult);
 
+/* After a bounded wait timed out: one more bounded wait on the same fence (NEVER vkDeviceWaitIdle, which has no timeout).
+ * DONE: finished, safe to free. LOST: device lost (sticky flag set), nothing runs, safe to free. INFLIGHT: still unsignalled -> the caller must LEAK the fence, command buffer and
+ * everything the work touches, and answer its own caller (the guest) with an error instead of waiting. grace_ns 0 = lagfx_vk_wait_default_ns(). */
+typedef enum { LAGFX_VK_RETIRE_DONE = 0, LAGFX_VK_RETIRE_LOST, LAGFX_VK_RETIRE_INFLIGHT } lagfx_vk_retire_t;
+lagfx_vk_retire_t lagfx_vk_retire_fence(struct lagfx_vk_state *vk, VkFence fence, uint64_t grace_ns);
+
+/* Drop-in for the old "vkDeviceWaitIdle(); treat anything but SUCCESS / DEVICE_LOST as 'completion not established'" idiom: VK_SUCCESS when the fence finished or the device is lost
+ * (nothing runs), VK_TIMEOUT when it is still unsignalled after the grace wait (then the caller keeps / leaks what the work uses and reports an error). Never blocks unboundedly. */
+static inline VkResult lagfx_vk_idle_after_timeout(struct lagfx_vk_state *vk, const VkFence *fence) {
+    return lagfx_vk_retire_fence(vk, *fence, 0) == LAGFX_VK_RETIRE_INFLIGHT ? VK_TIMEOUT : VK_SUCCESS;
+}
+
+/* Submit one command buffer on a fresh fence and wait, bounded (timeout_ns 0 = default; at most 2 waits). The ONE helper for "record, submit, wait" one-shots.
+ * OK: finished. SUBMIT_FAILED: nothing in flight. LOST: device lost, nothing in flight. All three: fence already destroyed, the command buffer may be freed.
+ * TIMEOUT: the fence never signalled; fence and command buffer are leaked ON PURPOSE (the work may still run): the caller must not free the command buffer or
+ * anything it uses, and must report an error (never wait again). */
+typedef enum { LAGFX_VK_RUN_OK = 0, LAGFX_VK_RUN_SUBMIT_FAILED, LAGFX_VK_RUN_LOST, LAGFX_VK_RUN_TIMEOUT } lagfx_vk_run_t;
+lagfx_vk_run_t lagfx_vk_submit_wait(struct lagfx_vk_state *vk, VkCommandBuffer cb, uint64_t timeout_ns);
+
 /* Free a previously-allocated primary command buffer. */
 void lagfx_vk_cmdbuf_free(struct lagfx_vk_state *vk, VkCommandBuffer cb);
 

@@ -479,6 +479,52 @@ VkResult lagfx_vk_wait_fences(struct lagfx_vk_state *vk, uint32_t n, const VkFen
     return r;
 }
 
+/* Bounded, never-blocking-forever replacement for "vkWaitForFences timed out -> vkDeviceWaitIdle() -> free": one more bounded wait on the SAME fence.
+ * vkDeviceWaitIdle has no timeout; on a driver whose fence never signals (observed class: Adreno stock drivers) it blocks the dispatcher forever. */
+lagfx_vk_retire_t lagfx_vk_retire_fence(struct lagfx_vk_state *vk, VkFence fence, uint64_t grace_ns) {
+    if (!vk || vk->device == VK_NULL_HANDLE || fence == VK_NULL_HANDLE) return LAGFX_VK_RETIRE_INFLIGHT;
+    if (lagfx_vk_device_lost(vk)) return LAGFX_VK_RETIRE_LOST;
+    VkResult r = lagfx_vk_fence_status_raw(vk, fence, grace_ns ? grace_ns : lagfx_vk_wait_default_ns());
+    if (r == VK_SUCCESS) return LAGFX_VK_RETIRE_DONE;
+    if (r == VK_ERROR_DEVICE_LOST) { lagfx_vk_mark_device_lost(vk); return LAGFX_VK_RETIRE_LOST; }
+    /* timeout / unknown after two bounded waits: the queue is serial, so every later submission would wait behind this one (the observed Adreno stock-driver
+     * behaviour: a fence that never signals, no DEVICE_LOST). Treat the device as lost from now on: no new work, every later caller answers at once with an error
+     * instead of paying the bounded wait again. The work may still run: the caller must leak what it uses. */
+    LAGFX_ERR("vk: fence unsignalled after the grace wait: device treated as hung/lost (sticky), no further GPU work");
+    lagfx_vk_mark_device_lost(vk);
+    return LAGFX_VK_RETIRE_INFLIGHT;
+}
+
+lagfx_vk_run_t lagfx_vk_submit_wait(struct lagfx_vk_state *vk, VkCommandBuffer cb, uint64_t timeout_ns) {
+    if (!vk || vk->device == VK_NULL_HANDLE || cb == VK_NULL_HANDLE) return LAGFX_VK_RUN_SUBMIT_FAILED;
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(vk->device, &fci, NULL, &fence) != VK_SUCCESS) return LAGFX_VK_RUN_SUBMIT_FAILED;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    VkResult r = lagfx_vk_queue_submit(vk, &si, fence);
+    if (r != VK_SUCCESS) {
+        atomic_fetch_add(&g_gpu_submit_failures, 1);
+        vkDestroyFence(vk->device, fence, NULL);
+        return r == VK_ERROR_DEVICE_LOST ? LAGFX_VK_RUN_LOST : LAGFX_VK_RUN_SUBMIT_FAILED;
+    }
+    uint64_t t = timeout_ns ? timeout_ns : lagfx_vk_wait_default_ns();
+    r = lagfx_vk_fence_status_raw(vk, fence, t);
+    if (r == VK_SUCCESS) { vkDestroyFence(vk->device, fence, NULL); return LAGFX_VK_RUN_OK; }
+    if (r == VK_TIMEOUT || r == VK_NOT_READY) {
+        lagfx_vk_note_gpu_failure(true);
+        lagfx_vk_retire_t g = lagfx_vk_retire_fence(vk, fence, t);
+        if (g == LAGFX_VK_RETIRE_DONE) { vkDestroyFence(vk->device, fence, NULL); return LAGFX_VK_RUN_OK; }   /* only slow */
+        if (g == LAGFX_VK_RETIRE_LOST) { vkDestroyFence(vk->device, fence, NULL); return LAGFX_VK_RUN_LOST; }
+        LAGFX_ERR("vk submit_wait: fence not signalled after 2 bounded waits (%llu ms each): work treated as in flight, fence + command buffer leaked, caller answers with an error",
+                  (unsigned long long)(t / 1000000ull));
+        return LAGFX_VK_RUN_TIMEOUT;   /* fence intentionally NOT destroyed */
+    }
+    lagfx_vk_note_gpu_failure(false);
+    if (r == VK_ERROR_DEVICE_LOST) lagfx_vk_mark_device_lost(vk);
+    vkDestroyFence(vk->device, fence, NULL);   /* a lost device runs nothing */
+    return r == VK_ERROR_DEVICE_LOST ? LAGFX_VK_RUN_LOST : LAGFX_VK_RUN_SUBMIT_FAILED;
+}
+
 lagfx_status_t lagfx_vk_submit_checked(struct lagfx_vk_state *vk, const VkSubmitInfo *si, VkFence fence) {
     if (!vk || !si || vk->graphics_queue == VK_NULL_HANDLE) return LAGFX_ERR_INVALID_ARG;
     VkResult r = lagfx_vk_queue_submit(vk, si, fence);

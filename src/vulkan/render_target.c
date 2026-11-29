@@ -617,6 +617,10 @@ lagfx_status_t lagfx_vk_render_target_readback(struct lagfx_vk_state *vk,
         LAGFX_ERR("render_target_readback: vkWaitForFences failed/timeout (%d)",
                   (int)vr);
         result = LAGFX_ERR_BACKEND;
+        if (lagfx_vk_retire_fence(vk, fence, timeout_ns) == LAGFX_VK_RETIRE_INFLIGHT) {
+            /* still unsignalled: the copy may still write the staging buffer and the command buffer is still in use: leak all three, the guest gets an error */
+            fence = VK_NULL_HANDLE; cb = VK_NULL_HANDLE; staging_mem = VK_NULL_HANDLE; staging_buf = VK_NULL_HANDLE;
+        }
         goto cleanup;
     }
 

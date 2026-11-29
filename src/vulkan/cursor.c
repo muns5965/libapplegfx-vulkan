@@ -188,7 +188,7 @@ lagfx_status_t lagfx_vk_cursor_upload_glyph(struct lagfx_vk_state *vk,
         const uint64_t timeout_ns = 1ull * 1000ull * 1000ull * 1000ull;
         vr = lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE, timeout_ns);
         if (vr != VK_SUCCESS) {
-            VkResult idle = vkDeviceWaitIdle(vk->device);
+            VkResult idle = lagfx_vk_idle_after_timeout(vk, &fence);
             vk->cursor_sync_failed = true;
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
                 /* Completion not established: retain pending objects until device teardown. */
