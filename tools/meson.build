@@ -12,3 +12,14 @@ if vulkan_dep.found()
     build_by_default : true,
   )
 endif
+
+# Driver-independent end-to-end GPU compat probe (tools/gpu-compat/gpucompat.c): render -> bounded fence wait -> readback -> pixel compare for plain draw, framebuffer fetch
+# (render-pass input attachment and dynamic-rendering local read) and fragment-stage subgroup ops. No lagfx code is linked, so a failure is the driver. Runs on any ICD (lavapipe here).
+if vulkan_dep.found()
+  gpucompat = executable('gpucompat',
+    'gpu-compat/gpucompat.c',
+    dependencies : [vulkan_dep],
+    build_by_default : true,
+  )
+  test('gpu-compat (lavapipe or any ICD)', gpucompat, timeout : 120)
+endif
