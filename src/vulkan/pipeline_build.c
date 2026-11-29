@@ -255,6 +255,31 @@ bool lagfx_pipeline_vertex_input(const lagfx_pipeline_desc_t *desc, VkVertexInpu
     return lagfx_pipeline_vertex_input_ex(desc, vbind, vattr, out_n, bad_attr, NULL);
 }
 
+/* Pairing by ELIMINATION for the one input whose source the translator could not trace (src_known=0, not unfed): when every other input resolves to exactly one decoded attribute
+ * (same slot + offset, or the positional attribute for an unfed input) and exactly ONE decoded attribute is left unclaimed, that attribute is the only layout the PSO has for it.
+ * Nothing is guessed: two unknown inputs, an ambiguous known input, or more than one leftover attribute all return npa (= no pairing, the caller refuses as before).
+ * Seen on device (Adreno 840, FS 4cd952bb: {loc0 unknown, loc1 buf1@8} vs {Float2@0, Half4@8}, stride 16): 1,980 draws were skipped for lack of this. */
+static uint32_t vin_pair_by_elimination(const lagfx_pipeline_desc_t *desc, uint32_t nvi, uint32_t npa, uint32_t a) {
+    if (npa == 0u || npa > 8u) return npa;
+    uint32_t claimed = 0u;
+    for (uint32_t b = 0; b < nvi; b++) {
+        if (b == a) continue;
+        if (desc->vtx_in_src_unfed[b]) { if (b < npa) claimed |= 1u << b; continue; }
+        if (!desc->vtx_in_src_known[b]) return npa;   /* a second unknown input: no elimination */
+        uint32_t nhit = 0, hit = npa;
+        for (uint32_t k = 0; k < npa; k++) {
+            if (desc->pso_attr_off[k] != desc->vtx_in_src_off[b]) continue;
+            if (desc->vtx_in_buf_known[b] && desc->pso_attr_buf_known && desc->pso_attr_buf[k] != desc->vtx_in_buf[b]) continue;
+            nhit++, hit = k;
+        }
+        if (nhit != 1u) return npa;   /* none or ambiguous: the known input is not settled, so nothing can be left over */
+        claimed |= 1u << hit;
+    }
+    uint32_t left = 0, pick = npa;
+    for (uint32_t k = 0; k < npa; k++) if (!(claimed & (1u << k))) left++, pick = k;
+    return left == 1u ? pick : npa;
+}
+
 bool lagfx_pipeline_vertex_input_ex(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
                                     VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why) {
     if (why) *why = LAGFX_VIN_OK;
@@ -296,7 +321,16 @@ bool lagfx_pipeline_vertex_input_ex(const lagfx_pipeline_desc_t *desc, VkVertexI
                 else fmt = (c == 1u) ? VK_FORMAT_R32_SFLOAT : (c == 2u) ? VK_FORMAT_R32G32_SFLOAT : (c == 3u) ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
                 goto paired;
             }
-            if (!desc->vtx_in_src_known[a]) r = LAGFX_VIN_UNKNOWN_SRC;
+            if (!desc->vtx_in_src_known[a]) {
+                const uint32_t k = vin_pair_by_elimination(desc, nvi, npa, a);
+                if (k >= npa) r = LAGFX_VIN_UNKNOWN_SRC;
+                else {   /* the only decoded attribute left; fewer components than the input loads are filled by the format conversion (Vulkan: missing components read as 0,0,1) */
+                    aoff = desc->pso_attr_off[k]; fmt = lagfx_pso_vertex_format_to_vk(desc->pso_attr_fmt[k]);
+                    if (fmt == VK_FORMAT_UNDEFINED) r = LAGFX_VIN_UNKNOWN_FMT;
+                    else { static _Atomic uint32_t n_elim; const uint32_t q = atomic_fetch_add_explicit(&n_elim, 1u, memory_order_relaxed);
+                           if (q < 8u) LAGFX_WARN("g7-vin-elim: input %u (loc%u, %u comp) has no traced source; paired with the only unclaimed decoded attribute a%u (fmt=%u off=%u) by elimination", a, (unsigned)desc->vtx_in_loc[a], (unsigned)c, k, (unsigned)desc->pso_attr_fmt[k], (unsigned)desc->pso_attr_off[k]); }
+                }
+            }
             else if (nhit == 0u) r = LAGFX_VIN_NO_ATTR_AT_OFFSET;
             else if (nhit_ok > 1u) r = LAGFX_VIN_AMBIGUOUS_OFFSET;        /* two attributes with this slot+offset and both fit: never pick the first silently */
             else if (nhit_ok == 0u) r = LAGFX_VIN_INCOMPATIBLE;           /* fewer components than the shader loads */
