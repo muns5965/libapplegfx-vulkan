@@ -60,6 +60,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #include "../vulkan/filter_cubic.h"
 #include "../translate/render_encoder.h"
 #include "../handlers/compute/render_inner_ops.h"
+#include "../handlers/compute/info_replies.h"
 #include "render_pass.h"
 #include "vulkan/render_pass.h"
 #include "arm64_capture_rec.h"
@@ -2012,7 +2013,24 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
         lagfx_a64_res_blit_segment(r->x, buf + hl, s->body_len < have_b ? s->body_len : have_b);
         return;
     }
-    if (s->type != 0u) {   /* compute (1), information (4) and the rest: counted, not executed */
+    if (s->type == 4u) {                                        /* Information: the InfoDecoder records (tags 450..464 = 0x1c2..0x1d0) get their replies written into the guest's buffer */
+        uint32_t hl = s->prot_skipped ? 24u : 8u, have_i = avail > hl ? avail - hl : 0;
+        uint64_t lim = s->body_len < have_i ? s->body_len : have_i, q = 0; uint32_t guard = 0;
+        CNT(p).seg_info++;
+        while (q + 8u <= lim && guard++ < LAGFX_EXEC_MAX_INNER) {
+            uint32_t tag = lagfx_le32(buf + hl + q), sz = lagfx_le32(buf + hl + q + 4);
+            if (sz < 8u || q + sz > lim) break;
+            if (tag >= 0x1c2u && tag <= 0x1d0u) {
+                int rc = lagfx_info_dispatch_a64(p, task, tag, buf + hl + q + 8u, sz - 8u);
+                if (rc > 0) CNT(p).info_replied++; else if (rc == 0) CNT(p).info_noreply++; else CNT(p).info_failed++;
+            } else {
+                CNT(p).info_unknown++;                          /* a tag outside the documented range: counted, not guessed at */
+            }
+            q += sz;
+        }
+        return;
+    }
+    if (s->type != 0u) {   /* compute (1) and the rest: counted, not executed */
         CNT(p).seg_unsupported++; CNT(p).seg_unsup_type[s->type < 7u ? s->type : 7u]++;   /* 7 = type 7 and above */
         lagfx_seg_census_note(s->type, s->prot_skipped, s->body_len, s->cont, buf, avail, getenv("LAGFX_AIR_CAPTURE_DIR"));
         return;

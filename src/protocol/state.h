@@ -574,7 +574,7 @@ typedef struct lagfx_protocol {
             struct {
                 uint64_t execs, passes, draws, draws_skipped, submits, submit_failed, submit_pending, pending_leaked;
                 uint64_t busy_skipped, pending_unqueued, seg_blit, held;   /* execs refused while the previous one was in flight / PENDING without a completion queue / blit segments recorded */
-                uint64_t seg_render, seg_unsupported;              /* render segments executed / segments of other types skipped */
+                uint64_t seg_render, seg_unsupported, seg_info, info_replied, info_noreply, info_failed, info_unknown;              /* render segments executed / segments of other types skipped */
                 uint64_t no_vulkan, bad_rec, no_pass, no_target, no_target_pass, no_target_draw /* no_target = pass-stage error EVENTS (no_target_pass: a target / attachment / begin failure; several can occur in one pass, and a pass may still run on another attachment) + draws skipped because their pass was not rendering (no_target_draw). Neither is a count of failed passes */, no_pipeline, no_pipeline_why[4], no_vertex_buf, no_index_buf, prim_unsupported;
                 uint64_t multi_attach, blend_indep_mismatch, extra_attach_ignored, load_uninit_cleared, pipeline_unresolved, obj_unsupported, obj_unsupported_linear;
                 /* depth / stencil / raster state (arm64_depth_stencil.c, arm64_exec_run.c) */

@@ -2645,3 +2645,14 @@ surface_422f_test = executable('surface-422f-unit',
   build_by_default : true,
 )
 test('422f surface planes as guest-surface transfers (CPU)', surface_422f_test)
+
+# ARM64 information segments (CPU only): InfoDecoder replies into the guest buffer object named by buffer_id.
+if fs.is_file(meson.current_source_dir() / 'arm64-info-unit.c')
+  info_a64_test = executable('arm64-info-unit',
+    'arm64-info-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 information segments (unit)', info_a64_test)
+endif

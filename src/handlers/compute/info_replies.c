@@ -68,27 +68,11 @@
 
 #include <string.h>
 
-void lagfx_info_dispatch(lagfx_protocol_t *p,
-                          uint32_t inner_opcode,
-                          const uint8_t *body,
-                          size_t body_len,
-                          const uint8_t *outer_resources,
-                          uint32_t resource_count,
-                          const lagfx_task_entry_t *task,
-                          lagfx_info_translate_fn translate) {
-    if (!p || !p->dev || body == NULL) {
-        return;
-    }
-    lagfx_device_t *dev = (lagfx_device_t *)p->dev;
-    if (!dev->desc.shell.write_memory) {
-        LAGFX_WARN("info_reply: no shell.write_memory — cannot reply to 0x%04x",
-                   (unsigned)inner_opcode);
-        return;
-    }
+typedef struct { uint32_t ref, buffer_id; uint64_t reply_offset; size_t reply_size; uint8_t reply[32]; const char *opname; } info_reply_t;
 
-    /* Common decode + per-opcode reply build. The values below mirror
-     * pre-refactor ops_cmdbuf.c (af87e8c~1 .. b652199~1). See
-     * info-decoder-opcodes.md per-opcode sections for field offsets. */
+/* Decode one Info record and build its reply (shared by the x86 path and the ARM64 path: the record layout is the same, only the resolution of
+ * buffer_id differs). false = nothing to reply (no-reply opcode, body too small, opcode out of range). */
+static bool info_build(uint32_t inner_opcode, const uint8_t *body, size_t body_len, info_reply_t *o) {
     uint32_t   ref          = 0;
     uint32_t   buffer_id    = 0;
     uint64_t   reply_offset = 0;
@@ -171,7 +155,7 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
         opname     = "0x1c5 CopyRasterizationRateParameterBuffer";
         reply_size = 0;
         LAGFX_LOG("info_reply: %s — no-op (no reply)", opname);
-        return;
+        return false;
 
     case 0x1c6u:
     case 0x1c7u:
@@ -205,7 +189,7 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
                       "variable reply not stubbed",
                       opname, ref, buffer_id, (unsigned long long)reply_offset);
         }
-        return;  /* no reply emitted */
+        return false;  /* no reply emitted */
 
     case 0x1c9u:
         /* RE: info-decoder-opcodes.md §0x1c9 — RenderPipelineStateInfo
@@ -310,7 +294,7 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
         /* Caller should restrict to 0x1c2..0x1d0, but be defensive. */
         LAGFX_TRACE("info_reply: opcode 0x%04x outside InfoDecoder range",
                     (unsigned)inner_opcode);
-        return;
+        return false;
     }
 
     /* Defensive: never let 0x1c2 ship threadExecutionWidth=0 — SkyLight
@@ -325,11 +309,39 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
     }
 
     if (!have_triplet || reply_size == 0u) {
-        LAGFX_TRACE("info_reply: %s — body_len=%zu too small or no-reply opcode",
-                    opname, body_len);
+        LAGFX_TRACE("info_reply: %s — body_len=%zu too small or no-reply opcode", opname, body_len);
+        return false;
+    }
+    o->ref = ref; o->buffer_id = buffer_id; o->reply_offset = reply_offset; o->reply_size = reply_size; o->opname = opname;
+    memcpy(o->reply, reply, sizeof o->reply);
+    return true;
+}
+
+void lagfx_info_dispatch(lagfx_protocol_t *p,
+                          uint32_t inner_opcode,
+                          const uint8_t *body,
+                          size_t body_len,
+                          const uint8_t *outer_resources,
+                          uint32_t resource_count,
+                          const lagfx_task_entry_t *task,
+                          lagfx_info_translate_fn translate) {
+    if (!p || !p->dev || body == NULL) {
+        return;
+    }
+    lagfx_device_t *dev = (lagfx_device_t *)p->dev;
+    if (!dev->desc.shell.write_memory) {
+        LAGFX_WARN("info_reply: no shell.write_memory — cannot reply to 0x%04x",
+                   (unsigned)inner_opcode);
         return;
     }
 
+    /* Common decode + per-opcode reply build. The values below mirror
+     * pre-refactor ops_cmdbuf.c (af87e8c~1 .. b652199~1). See
+     * info-decoder-opcodes.md per-opcode sections for field offsets. */
+    info_reply_t ir;
+    if (!info_build(inner_opcode, body, body_len, &ir)) return;
+    uint32_t ref = ir.ref, buffer_id = ir.buffer_id; uint64_t reply_offset = ir.reply_offset; size_t reply_size = ir.reply_size;
+    const uint8_t *reply = ir.reply; const char *opname = ir.opname;
     /* Resolve buffer_id against outer resource_table */
     if (buffer_id >= resource_count) {
         LAGFX_WARN("info_reply: %s buffer_id=%u >= resource_count=%u — skip reply",
@@ -386,4 +398,46 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
         LAGFX_WARN("info_reply: %s write_memory failed at gpa=0x%llx (reply_size=%zu)",
                    opname, (unsigned long long)target_gpa, reply_size);
     }
+}
+
+/* ---- ARM64 exec (information segments, type 4) ---------------------------------------------------------------------------------------------------------------------
+ * The records are the InfoDecoder ones (tags 450..464 = 0x1c2..0x1d0; the logged payloads match the documented layouts: tag 450 = {ref, buffer_id, u64 offset}, tag 460 =
+ * {ref, objectType, buffer_id, u64 offset}). What differs from the x86 path is the reply target: there is no outer resource table here; buffer_id is a REF of the exec's
+ * task object table (the same ref space as `ref`), a buffer object (type 1 / 19) whose entry points at a header {u64 length, u32 ?, u32 first page (16 KiB units)}; the reply
+ * goes to task address (first page << 14) + reply_offset, the way arm64_resources.c writes buffer pages back. Same bounds rule as the x86 path (offset + size <= length). */
+#include "protocol/arm64_exec_decode.h"
+
+int lagfx_info_dispatch_a64(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t inner_opcode, const uint8_t *body, size_t body_len) {
+    if (!p || !task || !body) return -1;
+    info_reply_t ir;
+    if (!info_build(inner_opcode, body, body_len, &ir)) return 0;   /* no-reply opcode or too small a body: nothing to answer */
+    if (!task->lists_set || !task->objects_addr || (task->objects_len && ((uint64_t)ir.buffer_id + 1u) * 12u > task->objects_len)) {
+        LAGFX_WARN("info_reply(arm64): %s buffer_id=%u has no object table entry (lists_set=%d)", ir.opname, ir.buffer_id, (int)task->lists_set);
+        return -1;
+    }
+    uint8_t eb[12], hd[16];
+    if (!lagfx_arm64_task_read(p, task, task->objects_addr + (uint64_t)ir.buffer_id * 12u, eb, 12)) {
+        LAGFX_WARN("info_reply(arm64): %s object entry %u unreadable", ir.opname, ir.buffer_id);
+        return -1;
+    }
+    uint32_t type = lagfx_le32(eb) & 0xffu;
+    uint64_t at = (uint64_t)lagfx_le32(eb + 8) << 32 | lagfx_le32(eb + 4);
+    if ((type != 1u && type != 19u) || !lagfx_arm64_task_read(p, task, at, hd, 16)) {
+        LAGFX_WARN("info_reply(arm64): %s buffer_id=%u is not a readable buffer object (type %u)", ir.opname, ir.buffer_id, type);
+        return -1;
+    }
+    uint64_t len = lagfx_le64(hd), page = lagfx_le32(hd + 8);
+    if (!page || ir.reply_offset > len || (uint64_t)ir.reply_size > len - ir.reply_offset) {
+        LAGFX_WARN("info_reply(arm64): %s buffer_id=%u length=%llu offset=0x%llx + %zu does not fit (page %llu)", ir.opname, ir.buffer_id, (unsigned long long)len,
+                   (unsigned long long)ir.reply_offset, ir.reply_size, (unsigned long long)page);
+        return -1;
+    }
+    if (!lagfx_arm64_task_write(p, task, (page << 14) + ir.reply_offset, ir.reply, ir.reply_size)) {
+        LAGFX_WARN("info_reply(arm64): %s write to task address 0x%llx failed", ir.opname, (unsigned long long)((page << 14) + ir.reply_offset));
+        return -1;
+    }
+    static unsigned shown;
+    if (shown++ < 16u)
+        LAGFX_LOG("info_reply(arm64): %s ref=%u buffer_id=%u offset=0x%llx %zuB written", ir.opname, ir.ref, ir.buffer_id, (unsigned long long)ir.reply_offset, ir.reply_size);
+    return 1;
 }

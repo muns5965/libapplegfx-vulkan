@@ -294,6 +294,11 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                 (unsigned long long)p->diag2.exec.pipe.pipe_fallback_built, (unsigned long long)R->ext_storage_img_unsupported, (unsigned long long)R->ext_storage_img_why[0], (unsigned long long)R->ext_storage_img_why[1], (unsigned long long)R->ext_storage_img_why[2],
                 (unsigned long long)R->ext_storage_img_why[3], (unsigned long long)R->ext_storage_img_log_overflow);
             fprintf(stderr, "%s\n", ul); LAGFX_LOG("%s", ul);
+            {   /* information segments (type 4) are executed since the ARM64 InfoDecoder wiring: replies written / records with no reply / reply due but not writable / tags outside 450..464 */
+                char il[240]; snprintf(il, sizeof il, "g7-gpu-info: info_segments=%llu replied=%llu noreply=%llu failed=%llu unknown_tag=%llu",
+                    (unsigned long long)R->seg_info, (unsigned long long)R->info_replied, (unsigned long long)R->info_noreply, (unsigned long long)R->info_failed, (unsigned long long)R->info_unknown);
+                fprintf(stderr, "%s\n", il); LAGFX_LOG("%s", il);
+            }
             lagfx_seg_census_summary();
         }
         {   /* mapped write-back host-sync counters (read-only): HOST_READ barriers recorded / failed-exec clears / finishes skipped / unreadable descriptors */
