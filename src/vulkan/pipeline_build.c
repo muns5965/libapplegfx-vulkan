@@ -63,6 +63,7 @@ static void spv_stats_once(const char *stage, const void *spv, size_t bytes) {
     size_t *cnt = (size_t *)calloc(NOP + 1u, sizeof *cnt), *wds = (size_t *)calloc(NOP + 1u, sizeof *wds);
     if (!cnt || !wds) { free(cnt); free(wds); return; }
     size_t ninst = 0, nfunc = 0, nbad = 0, curw = 0, fw[4] = {0,0,0,0}; unsigned cur_id = 0, fid[4] = {0,0,0,0};
+    uint32_t caps[24]; size_t ncap = 0, ndemote = 0;   /* OpCapability ids of the module */
     size_t hdr_words = 0; int in_fn = 0;   /* words before the first OpFunction: capabilities, types, decorations, constants, global variables */
     for (size_t i = 5; i < nw; ) {
         const uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
@@ -70,6 +71,8 @@ static void spv_stats_once(const char *stage, const void *spv, size_t bytes) {
         ninst++;
         const size_t k = op < NOP ? op : NOP;
         cnt[k]++; wds[k] += wc;
+        if (op == 17u && wc >= 2 && ncap < 24u) caps[ncap++] = w[i + 1];
+        if (op == 5380u) ndemote++;   /* above the table range (NOP): counted here */
         if (op == 54u) { nfunc++; in_fn = 1; curw = 0; cur_id = wc > 2 ? w[i + 2] : 0; }
         if (!in_fn) hdr_words += wc; else curw += wc;
         if (op == 56u) { in_fn = 0; size_t q = 0; while (q < 4u && fw[q] >= curw) q++; if (q < 4u) { for (size_t m = 3; m > q; m--) fw[m] = fw[m-1], fid[m] = fid[m-1]; fw[q] = curw; fid[q] = cur_id; } }
@@ -81,6 +84,13 @@ static void spv_stats_once(const char *stage, const void *spv, size_t bytes) {
     for (uint32_t o = 65; o <= 68; o++) chain += cnt[o];   /* OpAccessChain, InBounds, PtrAccessChain, InBoundsPtrAccessChain */
     LAGFX_WARN("g7-spv-stats: %s hash=%016llx %zu B words=%zu instrs=%zu functions=%zu calls=%zu blocks=%zu br=%zu br_cond=%zu switch=%zu loop_merge=%zu selection_merge=%zu phi=%zu select=%zu undef=%zu extinst=%zu image_sample_fetch_gather=%zu image_read_write=%zu load=%zu store=%zu access_chain=%zu variable=%zu header_words(before 1st function)=%zu bad=%zu",
                stage, (unsigned long long)h, bytes, nw, ninst, nfunc, cnt[57], cnt[248], cnt[249], cnt[250], cnt[251], cnt[246], cnt[247], cnt[245], cnt[169], cnt[1], cnt[12], simg, rw, cnt[61], cnt[62], chain, cnt[59], hdr_words, nbad);
+    {   /* the question "does this module use subgroup operations / barriers": the capabilities it declares and the counts of the instructions that depend on the subgroup size or on invocation order */
+        size_t sg = 0; for (uint32_t o = 333; o <= 366; o++) sg += cnt[o];   /* OpGroupNonUniform* (Elect 333 .. QuadSwap 366) */
+        char cl[220]; size_t cn = 0; cl[0] = 0;
+        for (size_t c = 0; c < ncap && cn + 8u < sizeof cl; c++) cn += (size_t)snprintf(cl + cn, sizeof cl - cn, "%s%u", c ? "," : "", caps[c]);
+        LAGFX_WARN("g7-spv-caps: %s hash=%016llx capabilities=[%s] group_non_uniform_ops=%zu control_barrier=%zu memory_barrier=%zu kill=%zu demote=%zu (333..366 / 224 / 225 / 252 / 5380; capability ids: 61 GroupNonUniform, 62 Vote, 63 Arithmetic, 64 Ballot, 65 Shuffle, 66 ShuffleRelative, 67 Clustered, 68 Quad, 4437 DeviceGroup, 5301 DemoteToHelperInvocation, 4442 VariablePointers)",
+                   stage, (unsigned long long)h, cl, sg, cnt[224], cnt[225], cnt[252], ndemote);
+    }
     for (int top = 0; top < 10; top++) {   /* the ten opcodes that weigh the most in words */
         size_t best = 0, bw = 0;
         for (size_t o = 0; o <= NOP; o++) if (wds[o] > bw) bw = wds[o], best = o;
