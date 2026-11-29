@@ -375,6 +375,15 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
              * attributes are not re-packed as float either. Callers already treat a non-OK status as "this PSO is unusable": the arm64 path caches the failure and
              * skips its draws, the x86 path skips the draw. One warning per failing build (the callers cache the result per pipeline). */
             if (!g_quiet) {
+                if (why == LAGFX_VIN_UNKNOWN_SRC || why == LAGFX_VIN_NO_ATTR_AT_OFFSET) {   /* evidence for the pairing rule (nothing is guessed here): every reflected input and every decoded attribute */
+                    char ib[512] = "", ab[512] = ""; size_t ni = 0, na = 0;
+                    for (uint32_t q = 0; q < desc->n_vtx_inputs && q < 8u && ni + 64 < sizeof ib; q++)
+                        ni += (size_t)snprintf(ib + ni, sizeof ib - ni, "[loc%u c%u src_known=%d unfed=%d buf=%d off=%u] ", (unsigned)desc->vtx_in_loc[q], (unsigned)desc->vtx_in_comp[q], (int)desc->vtx_in_src_known[q], (int)desc->vtx_in_src_unfed[q],
+                                               desc->vtx_in_buf_known[q] ? (int)desc->vtx_in_buf[q] : -1, (unsigned)desc->vtx_in_src_off[q]);
+                    for (uint32_t q = 0; q < desc->n_pso_attrs && q < 8u && na + 48 < sizeof ab; q++)
+                        na += (size_t)snprintf(ab + na, sizeof ab - na, "[a%u fmt=%u off=%u buf=%d] ", q, (unsigned)desc->pso_attr_fmt[q], (unsigned)desc->pso_attr_off[q], desc->pso_attr_buf_known ? (int)desc->pso_attr_buf[q] : -1);
+                    LAGFX_WARN("g7-vin-evidence: refused input %u; reflected inputs: %s| decoded attributes: %s| stride=%u", bad_attr, ib, ab, (unsigned)desc->vtx_stride);
+                }
                 if (why == LAGFX_VIN_NO_ATTR_AT_OFFSET || why == LAGFX_VIN_AMBIGUOUS_OFFSET || why == LAGFX_VIN_INCOMPATIBLE || why == LAGFX_VIN_UNKNOWN_SRC)
                     LAGFX_WARN("pipeline-build: vertex input location %u (reflected input %u of %u, %u components) source buffer %d offset %u: %s (the descriptor decoded %u attributes); pipeline not built",
                                (unsigned)desc->vtx_in_loc[bad_attr], bad_attr, (unsigned)desc->n_vtx_inputs, (unsigned)desc->vtx_in_comp[bad_attr],
