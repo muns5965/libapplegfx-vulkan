@@ -12,6 +12,7 @@
 
 #include <stdatomic.h>
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -600,8 +601,20 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
     };
 
     VkPipeline pipe = VK_NULL_HANDLE;
+    struct timespec t_vk0; clock_gettime(CLOCK_MONOTONIC, &t_vk0);
     VkResult vr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci,
                                             NULL, &pipe);
+    {   /* the driver's own compile time, separate from everything else in the build (shader modules are made by the caller; the retry variants come later): a multi-second one names the SPIR-V by size and hash */
+        struct timespec t_vk1; clock_gettime(CLOCK_MONOTONIC, &t_vk1);
+        const long long ms = (long long)(t_vk1.tv_sec - t_vk0.tv_sec) * 1000ll + (t_vk1.tv_nsec - t_vk0.tv_nsec) / 1000000ll;
+        if (ms >= 1000ll) {
+            uint64_t hv = 1469598103934665603ull, hf = 1469598103934665603ull;
+            if (desc->vertex_spv) for (size_t i = 0; i < desc->vertex_spv_bytes; i++) hv = (hv ^ ((const uint8_t *)desc->vertex_spv)[i]) * 1099511628211ull;
+            if (desc->fragment_spv) for (size_t i = 0; i < desc->fragment_spv_bytes; i++) hf = (hf ^ ((const uint8_t *)desc->fragment_spv)[i]) * 1099511628211ull;
+            LAGFX_WARN("g7-pipe-slow-vk: vkCreateGraphicsPipelines alone took %lld ms (VkResult %d) vs_spirv=%zu B hash=%016llx fs_spirv=%zu B hash=%016llx", ms, (int)vr,
+                       desc->vertex_spv_bytes, (unsigned long long)hv, desc->fragment_spv_bytes, (unsigned long long)hf);
+        }
+    }
     g_last_vr = (int32_t)vr;
     if (vr != VK_SUCCESS && g_quiet) return LAGFX_ERR_BACKEND;
     if (vr != VK_SUCCESS) {

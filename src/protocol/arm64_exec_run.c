@@ -119,7 +119,7 @@ typedef struct {
     lagfx_a64_cap_t *cap; bool cap_pass;   /* render replay capture (LAGFX_ARM64_DUMP_DATA=1): the exec's recorder (owned by the mirror's finish hook once the exec ended) and an open captured pass */
     uint32_t fsref[A64_MAX_FSAMP], vsref[A64_MAX_FSAMP];   /* object refs of the bound fragment / vertex samplers (capture only) */
     struct { uint8_t bkind, stage; int16_t slot; uint32_t vkb, ref; } ddm;   /* the binding that stopped the current draw (draw_diag.h); reset per draw, written on failure paths only */
-    struct { uint32_t draws, fetch, pass, ref; uint32_t w, h; uint8_t samples; } xd;   /* what this exec recorded, for the hang diagnostic when its fence does not signal */
+    struct { uint32_t draws, fetch, pass, ref; uint32_t w, h; uint8_t samples; uint32_t nlog; struct { uint32_t ref, pass, draw, w, h; uint8_t fetch, samples; } log[24]; } xd;   /* what this exec recorded, for the hang diagnostic when its fence does not signal */
     uint32_t exec_draw;              /* draw records seen in this exec so far (log context of an unresolved texture) */
     bool pass_open;                  /* a tag 26 was seen and the segment chain has not ended it */
     bool last_fetch;                 /* the previous draw of this pass read input attachments (framebuffer fetch) */
@@ -1114,6 +1114,10 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
         if (fetch) p->diag2.exec.pipe.fbfetch_draws++;
     }
     r->xd.draws++; r->xd.ref = r->pipe->ref; if (fetch) r->xd.fetch++;
+    if (r->xd.nlog < 24u && (r->xd.nlog == 0 || r->xd.log[r->xd.nlog - 1].ref != r->pipe->ref || r->xd.log[r->xd.nlog - 1].pass != r->xd.pass || r->xd.log[r->xd.nlog - 1].fetch != (uint8_t)fetch)) {   /* one entry per change of (pipeline, pass, fetch) in draw order */
+        r->xd.log[r->xd.nlog].ref = r->pipe->ref, r->xd.log[r->xd.nlog].pass = r->xd.pass, r->xd.log[r->xd.nlog].draw = r->xd.draws, r->xd.log[r->xd.nlog].fetch = (uint8_t)fetch;
+        r->xd.log[r->xd.nlog].w = r->rt_w, r->xd.log[r->xd.nlog].h = r->rt_h, r->xd.log[r->xd.nlog].samples = r->rt ? r->rt->samples : 0; r->xd.nlog++;
+    }
     if (r->rt) { r->xd.w = r->rt_w; r->xd.h = r->rt_h; r->xd.samples = r->rt->samples; }
     r->last_fetch = fetch;
     return true;
@@ -1170,6 +1174,7 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
     pass_end(r);
     lagfx_a64_res_sync_linear(r->x);   /* linear textures whose buffer changed since the last pull: copied now, outside any pass */
     CNT(p).passes++;
+    r->xd.pass++;
     r->pass_open = true;                        /* even without a usable target: the following tags belong to this pass */
     memset(r->vb, 0, sizeof r->vb);
     memset(&r->region, 0, sizeof r->region);
@@ -2050,6 +2055,8 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
         /* the stamp of this command must not complete until lagfx_a64_res_poll reports DONE (write-backs included): the queue polls pending_wait */
         if (!lagfx_arm64_submit_add_work(ctx, &w)) CNT(p).pending_unqueued++;   /* no queue (decode used without the drain): the caller owns the stamp */
         LAGFX_WARN("g7-gpu-pending: exec not finished after the bounded wait (fence NOT signalled; this is not a slow guest): draws=%u fetch_draws=%u last_pipe_ref=%u target=%ux%u samples=%u", r->xd.draws, r->xd.fetch, r->xd.ref, r->xd.w, r->xd.h, (unsigned)r->xd.samples);
+        for (uint32_t i = 0; i < r->xd.nlog; i++)   /* every pipeline / pass change of the exec in draw order: the LAST one is not necessarily the one that hung */
+            LAGFX_WARN("g7-gpu-pending: seq=%u first_draw=%u pass=%u pipe_ref=%u framebuffer_fetch=%u target=%ux%u samples=%u", i, r->xd.log[i].draw, r->xd.log[i].pass, r->xd.log[i].ref, (unsigned)r->xd.log[i].fetch, r->xd.log[i].w, r->xd.log[i].h, (unsigned)r->xd.log[i].samples);
         LAGFX_LOG("arm64 exec: not finished after the bounded wait: kept pending, stamp deferred");
         return LAGFX_A64_EXEC_PENDING;
     }
