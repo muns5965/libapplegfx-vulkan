@@ -58,6 +58,18 @@ bool lagfx_spv_required_caps_ex(const void *spv, size_t bytes, uint32_t *mask);
  * loads, and OpAccessChain-family indices that are 64-bit. "only indices and constants" means the 64-bit values could be narrowed to 32 bits. Writes a one-line summary to `out`. */
 void lagfx_spv_int64_report(const void *spv, size_t bytes, char *out, size_t out_n);
 
+/* What in a module depends on the SUBGROUP SIZE or on invocation order. Not only OpGroupNonUniform* (333..366): also the legacy OpGroup* (261..272), the SPV_KHR_shader_ballot ops (4421..4432),
+ * and every use of a subgroup BUILT-IN (SubgroupSize / NumSubgroups / SubgroupId / SubgroupLocalInvocationId / SubgroupEq,Ge,Gt,Le,LtMask), which depends on the size even with no operation at all.
+ * caps[] holds up to 64 declared OpCapability ids; cap_total is the real count, so cap_total > ncap means the list is TRUNCATED (never silently). valid=false: not a usable module. */
+struct lagfx_spv_sg_info {
+    bool valid;
+    uint32_t caps[64]; uint32_t ncap, cap_total;
+    uint32_t group_non_uniform_ops, legacy_group_ops, khr_ballot_ops, quad_ops;   /* quad_ops (OpGroupNonUniformQuadBroadcast / QuadSwap) is a subset of group_non_uniform_ops */
+    uint32_t builtin_subgroup_size, builtin_num_subgroups, builtin_subgroup_id, builtin_local_invocation_id, builtin_masks;   /* decorations, not accesses */
+    uint32_t control_barrier, memory_barrier, kill, demote;
+};
+void lagfx_spv_subgroup_info(const void *spv, size_t bytes, struct lagfx_spv_sg_info *out);
+
 /* Declares (OpCapability, plus OpExtension SPV_KHR_8bit_storage below SPIR-V 1.5) the 8/16-bit storage capabilities the module USES but does not declare, so a
  * device that has the feature accepts it. *spv is a malloc'd blob and may be replaced (realloc'd). Returns false only on allocation failure (blob unchanged). */
 #include <stdbool.h>

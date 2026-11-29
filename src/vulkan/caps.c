@@ -304,6 +304,37 @@ uint32_t lagfx_vk_wide_pin_subgroup(const struct lagfx_vk_state *vk) {
     return vk->sg_min;
 }
 
+void lagfx_spv_subgroup_info(const void *spv, size_t bytes, struct lagfx_spv_sg_info *o) {
+    if (!o) return;
+    memset(o, 0, sizeof *o);
+    const uint32_t *w = spv; const size_t n = bytes / 4u;
+    if (!w || (bytes & 3u) || n < 6u || w[0] != 0x07230203u) return;
+    for (size_t i = 5; i < n; ) {
+        const uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (!wc || i + wc > n) return;   /* malformed: valid stays false, the partial counts are not trustworthy */
+        if (op == 17u && wc >= 2) { if (o->ncap < 64u) o->caps[o->ncap++] = w[i + 1]; o->cap_total++; }
+        else if (op >= 333u && op <= 366u) { o->group_non_uniform_ops++; if (op == 365u || op == 366u) o->quad_ops++; }
+        else if (op >= 261u && op <= 272u) o->legacy_group_ops++;
+        else if (op >= 4421u && op <= 4432u) o->khr_ballot_ops++;
+        else if (op == 71u && wc >= 4 && w[i + 2] == 11u) {   /* OpDecorate <target> BuiltIn <which> */
+            switch (w[i + 3]) {
+            case 36u: o->builtin_subgroup_size++; break;
+            case 38u: o->builtin_num_subgroups++; break;
+            case 40u: o->builtin_subgroup_id++; break;
+            case 41u: o->builtin_local_invocation_id++; break;
+            case 4416u: case 4417u: case 4418u: case 4419u: case 4420u: o->builtin_masks++; break;
+            default: break;
+            }
+        }
+        else if (op == 224u) o->control_barrier++;
+        else if (op == 225u) o->memory_barrier++;
+        else if (op == 252u) o->kill++;
+        else if (op == 5380u) o->demote++;
+        i += wc;
+    }
+    o->valid = true;
+}
+
 void lagfx_spv_int64_report(const void *spv, size_t bytes, char *out, size_t out_n) {
     const uint32_t *w = spv; const size_t n = bytes / 4u;
     if (!out || !out_n) return;

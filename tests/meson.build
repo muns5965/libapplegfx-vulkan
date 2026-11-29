@@ -2582,6 +2582,17 @@ if fs.is_file(meson.current_source_dir() / 'spv-msfetch-unit.c')
   test('spv msfetch rewrite (unit, spirv-val)', spv_msfetch_test)
 endif
 
+# lagfx_spv_subgroup_info (caps.c): subgroup operations AND built-ins, legacy / KHR ops, truncation reporting, malformed input; real glslang modules from tools/gpu-compat.
+if fs.is_file(meson.current_source_dir() / 'spv-subgroup-info-unit.c')
+  spv_subgroup_info_test = executable('spv-subgroup-info-unit',
+    'spv-subgroup-info-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('spv subgroup info (unit)', spv_subgroup_info_test)
+endif
+
 # Display gamma LUT application (gamma_apply.c): table build, channel order, env gate, end to end through the checksum selection; no Vulkan device.
 if fs.is_file(meson.current_source_dir() / 'gamma-apply-unit.c')
   gamma_apply_test = executable('gamma-apply-unit',
