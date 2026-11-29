@@ -595,6 +595,14 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     const bool built = lagfx_pipeline_build_fallback(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h) */
     if (built && pvar) p->diag2.exec.pipe.pipe_fallback_built++;
     lagfx_hold_note(built ? LAGFX_HOLD_PIPE_BUILD : LAGFX_HOLD_PIPE_FAIL, hold_t0, 0);
+    {   /* a driver compile of seconds (seen: 26 s on Adreno 840 / 34 s on Adreno 730, each right before an exec whose fence never signalled): say WHICH pipeline it was */
+        const uint64_t dt_ms = (lagfx_hold_now_ns() - hold_t0) / 1000000ull;
+        if (dt_ms >= 1000ull) {
+            bool fb = false; for (uint32_t bi = 0; bi < pp->src.n_bind; bi++) fb |= pp->src.bind[bi].kind == LAGFX_A64_BIND_INPUT;
+            LAGFX_WARN("g7-pipe-slow: build took %llu ms (built=%d variant=%u) pipe_ref=%u framebuffer_fetch=%d n_bind=%u color_slots=%u", (unsigned long long)dt_ms, (int)built, pvar, pp->ref,
+                       (int)fb, pp->src.n_bind, (unsigned)r->nslots);
+        }
+    }
     if (!built) {
         p->diag2.exec.pipe.pipe_build_failed++;
         lagfx_a64_dump_spirv(p, d.vertex_spv, d.vertex_spv_bytes, d.fragment_spv, d.fragment_spv_bytes);   /* LAGFX_ARM64_DUMP=1 + dir: the failing modules, for offline spirv-val */
