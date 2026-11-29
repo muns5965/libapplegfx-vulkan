@@ -188,7 +188,7 @@ static void test_hard_timeout_default_on(void) {
     mock_t *m = mock_new();
     assert(!sub(p, 1, 1, m, NULL, 0, 0));
     assert(lagfx_arm64_poll_completions(p) == 0 && !lagfx_arm64_gpu_faulted(p));   /* never-signalling work: pending, not yet faulted at t~0 */
-    free(m); rm(p);
+    rm(p); free(m);   /* rm drains the queue, which still calls mock_wait(m): free the mock after */
     setenv("LAGFX_GPU_HARD_TIMEOUT_MS", "0", 1);
     p = mk(LAGFX_PROTO_ARM64_VMAPPLE); assert(lagfx_arm64_cq_enable(p));
     assert(lagfx_arm64_cq_hard_limit_ms(p) == 0);
