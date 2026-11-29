@@ -182,6 +182,13 @@ static uint64_t wait_ns(void) {
 static bool submit_fence(struct lagfx_vk_state *vk, mgr2_t *m, VkCommandBuffer cb, VkFence *out) {
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     *out = VK_NULL_HANDLE;
+    if (lagfx_vk_device_lost(vk)) {   /* nothing new goes to a lost device: no fence, no submit, and one line per 1024 refusals (a lost run used to log 56k identical lines) */
+        static unsigned lost_refused;
+        m->st.gpu_fail++;
+        if ((__atomic_fetch_add(&lost_refused, 1, __ATOMIC_RELAXED) & 1023u) == 0)
+            LAGFX_WARN("arm64 exec: device lost, submit refused (this line: every 1024th refusal, %u so far)", lost_refused);
+        return false;
+    }
     VkResult r = vkCreateFence(vk->device, &fi, NULL, out);
     if (r != VK_SUCCESS) { m->st.gpu_fail++; *out = VK_NULL_HANDLE; return false; }
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
