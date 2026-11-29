@@ -14,6 +14,7 @@
  */
 
 #include "translate.h"
+#include "spv_dce.h"
 #include "msaa_air_scan.h"
 #include "spv_lower_int64.h"
 #include <string.h>
@@ -329,6 +330,15 @@ static int16_t md_kernel_loc(const lagfx_air_module_t *m, const lagfx_air_metada
 }
 
 /* The entry function of a module: the first non-prototype function that is not a C++ static initializer. (uint32_t)-1 when there is none. */
+/* Dead-code elimination on the finished module (spv_dce.h): drops write-only Function variables and their stores, unused pure results, unreachable blocks, uncalled functions and
+ * unused types/constants. Semantics preserving; resource variables and bindings are untouched. LAGFX_NO_SPV_DCE=1 disables it. On failure the module is left as it was. */
+static void dce_module(uint8_t **blob, size_t *bytes) {
+    lagfx_spv_dce_stats_t st;
+    size_t before = *bytes;
+    int r = lagfx_spv_dce(blob, bytes, &st);
+    if (r == 1) LAGFX_LOG("air2spv: dce %zu -> %zu bytes (vars=%u stores=%u pure=%u blocks=%u stubs=%u funcs=%u globals=%u)", before, *bytes, st.vars, st.stores, st.pure, st.blocks, st.block_stubs, st.funcs, st.globals);
+}
+
 static uint32_t pick_body_fn(const lagfx_air_module_t *m) {
     uint32_t n_fns = 0;
     const lagfx_air_function_t *fns = lagfx_air_module_functions(m, &n_fns);
@@ -452,6 +462,7 @@ lagfx_air2spv_translate_module_ex(const lagfx_air_module_t *m,
             if (bst == LAGFX_OK) {
                 /* the translator does not always declare the 8/16-bit storage capabilities it relies on: add them so a device that has the feature accepts the module */
                 if (!lagfx_spv_declare_used_caps(out_blob, out_size_bytes)) { free(*out_blob); *out_blob = NULL; *out_size_bytes = 0u; return LAGFX_ERR_OUT_OF_MEMORY; }
+                dce_module(out_blob, out_size_bytes);
                 lagfx_spv_undef_report_t ur; lagfx_spv_undef_analyze(*out_blob, *out_size_bytes, &ur);
                 uint32_t ctl = ur.reach_branch + ur.reach_switch + ur.reach_select_cond;
                 g_undef_totals.modules++; g_undef_totals.undef_used += ur.undef_used; g_undef_totals.reach_ctl += ctl; g_undef_totals.reach_store += ur.reach_store;
@@ -484,6 +495,7 @@ lagfx_air2spv_translate_module_ex(const lagfx_air_module_t *m,
                     int lr = lagfx_spv_lower_int64(wide, wide_n, &low, &low_n, why, sizeof why);
                     free(wide);
                     if (lr == 1 && low && lagfx_spv_declare_used_caps(&low, &low_n)) {
+                        dce_module(&low, &low_n);
                         LAGFX_LOG("air2spv: narrowing refused (%s); 64-bit integers lowered to 32-bit word pairs instead", nr);
                         *out_blob = low; *out_size_bytes = low_n; return LAGFX_OK;
                     }

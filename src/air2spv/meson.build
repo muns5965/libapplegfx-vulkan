@@ -25,6 +25,7 @@ air2spv_sources = files(
    'ce_cast.c',
     'translate_function.c',
     'spv_undef_report.c',
+    'spv_dce.c',
     'spv_reflect.c',
     'spv_lower_int64.c',
     'spv_storage_swizzle.c',

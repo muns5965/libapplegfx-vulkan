@@ -1801,7 +1801,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-tile-unit.c') and vulkan_dep.f
     c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
     build_by_default : true,
   )
-  test('arm64 tile shader pipeline + dispatch between render pass halves (lavapipe)', tile_unit_test, env : ['LAGFX_VK_VALIDATION=1'])
+  test('arm64 tile shader pipeline + dispatch between render pass halves (lavapipe)', tile_unit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_NO_SPV_DCE=1'])   # golden hash of the raw translation
 endif
 
 # ARM64: tile-path and graphics-path storage-buffer gathers share one exec's 64 scratch slots (under / at / over the cap, reuse across execs) on lavapipe.
@@ -1813,7 +1813,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-gather-mix-unit.c') and vulkan
     c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
     build_by_default : true,
   )
-  test('arm64 tile + graphics gathers share the exec scratch slots (lavapipe)', gather_mix_test, env : ['LAGFX_VK_VALIDATION=1'])
+  test('arm64 tile + graphics gathers share the exec scratch slots (lavapipe)', gather_mix_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_NO_SPV_DCE=1'])   # golden hash of the raw translation
 endif
 
 # ARM64 depth/stencil state object (serialized tag 4) decoder: pure, synthetic records.
@@ -1950,6 +1950,7 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-int-intrinsics-unit.c')
     build_by_default : true,
   )
   test('air2spv integer intrinsics (unit)', air2spv_int_test,
+    env : ['LAGFX_NO_SPV_DCE=1'],   # counts raw emission (the fixtures' results are unused, which the DCE pass would delete)
     workdir : meson.current_source_dir() / '..')
 endif
 
@@ -1989,6 +1990,7 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-ce-cast-unit.c')
     build_by_default : true,
   )
   test('air2spv constant-expression casts (unit)', air2spv_cec_test,
+    env : ['LAGFX_NO_SPV_DCE=1'],   # counts raw emission
     workdir : meson.current_source_dir() / '..')
 endif
 
@@ -2547,6 +2549,7 @@ if vulkan_dep.found()
     build_by_default : true,
   )
   test('spv ssa promotion (unit + lavapipe equivalence)', spv_ssa_test, timeout : 600,
+    env : ['LAGFX_NO_SPV_DCE=1'],   # pins promotion counters of the raw translation
     workdir : meson.current_source_dir() / '..')
 endif
 
@@ -2656,3 +2659,22 @@ if fs.is_file(meson.current_source_dir() / 'arm64-info-unit.c')
   )
   test('arm64 information segments (unit)', info_a64_test)
 endif
+
+# SPIR-V dead-code elimination pass (src/air2spv/spv_dce.c): counts, validity (spirv-val when installed), idempotence, kill switch; LAGFX_DCE_SAMPLE=<file.spv> adds a before/after measurement.
+air2spv_dce_test = executable('air2spv-dce-unit',
+  'air2spv-dce-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('air2spv SPIR-V dead-code elimination (unit)', air2spv_dce_test)
+
+# Same pass on a captured fragment module (LAGFX_DCE_SAMPLE=<file.spv>): the original and the DCE'd module both build a pipeline on lavapipe (skips without the sample / a device).
+air2spv_dce_vk_test = executable('air2spv-dce-lavapipe',
+  'air2spv-dce-lavapipe.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  c_args : ['-D_GNU_SOURCE'],
+  build_by_default : true,
+)
+test('air2spv DCE module builds a pipeline (lavapipe, needs LAGFX_DCE_SAMPLE)', air2spv_dce_vk_test)
