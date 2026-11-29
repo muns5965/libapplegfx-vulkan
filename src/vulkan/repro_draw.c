@@ -86,6 +86,22 @@ static void fill_vertices(uint8_t *p, size_t n, uint32_t stride) {
     for (size_t off = 0; off + 16 <= n; off += 16) memcpy(p + off, corner[(off / stride) % 3u], 16);
 }
 
+/* Counts the pixels that differ from the clear colour (0.25 0.5 0.75 1) in a readback of `npix` pixels of format `fmt`. UNORM8: per channel within +-1 (the conversion of 0.5 may round to 127 or
+ * 128 depending on the driver); RGBA16F: within 1 unit of half precision. *known = 0 for formats this check does not encode (the return is then 0). */
+uint32_t lagfx_repro_count_off_clear(const uint8_t *px, size_t npix, VkFormat fmt, int *known) {
+    static const uint8_t bgra[4] = { 191, 128, 64, 255 }, rgba[4] = { 64, 128, 191, 255 };
+    static const uint16_t half[4] = { 0x3400, 0x3800, 0x3a00, 0x3c00 };
+    uint32_t off = 0;
+    *known = 1;
+    if (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+        const uint8_t *c = fmt == VK_FORMAT_B8G8R8A8_UNORM ? bgra : rgba;
+        for (size_t i = 0; i < npix; i++) { int bad = 0; for (int k = 0; k < 4; k++) { int d = (int)px[i * 4 + k] - (int)c[k]; if (d > 1 || d < -1) bad = 1; } off += (uint32_t)bad; }
+    } else if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        for (size_t i = 0; i < npix; i++) { int bad = 0; for (int k = 0; k < 4; k++) { uint16_t v; memcpy(&v, px + i * 8 + k * 2, 2); int d = (int)v - (int)half[k]; if (d > 1 || d < -1) bad = 1; } off += (uint32_t)bad; }
+    } else { *known = 0; return 0; }
+    return off;
+}
+
 void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipelineLayout layout, VkDescriptorSetLayout dsl, const lagfx_repro_draw_io_t *io, lagfx_repro_draw_result_t *res) {
     memset(res, 0, sizeof *res);
     res->verdict = LAGFX_RD_NOT_RUN;
@@ -145,8 +161,8 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     buf_t vb, db, rb;
     if (!make_buf(vk, BUF_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &vb) ||
         !make_buf(vk, BUF_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &db) ||
-        !make_buf(vk, (VkDeviceSize)RT_W * RT_H * 16u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb)) { say(io, "DRAW: SKIPPED: buffers"); res->verdict = LAGFX_RD_SKIPPED; return; }
-    memset(db.map, 0, BUF_BYTES), memset(rb.map, 0, (size_t)RT_W * RT_H * 16u);
+        !make_buf(vk, (VkDeviceSize)RT_W * RT_H * 16u * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb)) { say(io, "DRAW: SKIPPED: buffers"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    memset(db.map, 0, BUF_BYTES), memset(rb.map, 0, (size_t)RT_W * RT_H * 16u * 4u);
     fill_vertices(vb.map, BUF_BYTES, d0->vtx_stride);
     img_t tex;
     bool need_tex = false;
@@ -228,9 +244,12 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     for (uint32_t i = 0; i < b->n_push; i++) { uint8_t zero[256] = { 0 }; uint32_t n = b->push[i].size < sizeof zero ? b->push[i].size : (uint32_t)sizeof zero; vkCmdPushConstants(cb, layout, b->push[i].stageFlags, b->push[i].offset, n, zero); }
     vkCmdDraw(cb, 3, 1, 0, 0);
     lagfx_vk_render_end(vk, cb);
-    barrier(cb, col[0].img, VK_IMAGE_ASPECT_COLOR_BIT, col_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy cp = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { RT_W, RT_H, 1 } };
-    vkCmdCopyImageToBuffer(cb, col[0].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &cp);
+    /* every colour attachment is copied out (attachment k at byte offset k * RT_W * RT_H * 16) */
+    for (uint32_t k = 0; k < ncol; k++) {
+        barrier(cb, col[k].img, VK_IMAGE_ASPECT_COLOR_BIT, col_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy cp = { .bufferOffset = (VkDeviceSize)k * RT_W * RT_H * 16u, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { RT_W, RT_H, 1 } };
+        vkCmdCopyImageToBuffer(cb, col[k].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &cp);
+    }
     vkEndCommandBuffer(cb);
 
     /* ---- submit, fence, readback ---- */
@@ -252,21 +271,24 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     for (uint32_t i = 1; i < RT_W * RT_H; i++) if (memcmp(px + i * bpp, first, bpp)) differ++;
     char hex[40] = "";
     for (size_t k = 0; k < bpp; k++) snprintf(hex + k * 2, 3, "%02x", px[((size_t)cy * RT_W + cx) * bpp + k]);
-    /* Did the fragment stage change anything? Compare every pixel with the clear colour in the formats we can encode (BGRA8 = 44, RGBA8 = 37, RGBA16F = 97); other formats: unknown.
-     * "Completed" alone does not prove the fragment shader ran: a triangle that was clipped, a discard on every pixel or a shader that never wrote leave the clear colour behind. */
-    uint8_t clearpx[16]; int have_clear = 1;
-    if (col[0].fmt == VK_FORMAT_B8G8R8A8_UNORM) { clearpx[0] = 191; clearpx[1] = 128; clearpx[2] = 64; clearpx[3] = 255; }
-    else if (col[0].fmt == VK_FORMAT_R8G8B8A8_UNORM) { clearpx[0] = 64; clearpx[1] = 128; clearpx[2] = 191; clearpx[3] = 255; }
-    else if (col[0].fmt == VK_FORMAT_R16G16B16A16_SFLOAT) { static const uint16_t h[4] = { 0x3400, 0x3800, 0x3a00, 0x3c00 }; memcpy(clearpx, h, 8); }
-    else have_clear = 0;
-    uint32_t off_clear = 0;
-    if (have_clear) for (uint32_t i = 0; i < RT_W * RT_H; i++) if (memcmp(px + (size_t)i * bpp, clearpx, bpp)) off_clear++;
-    res->center_nonclear = have_clear ? (off_clear ? 1u : 0u) : 2u;   /* 1 = the output changed, 0 = every pixel still the clear colour, 2 = format not encodable here */
+    /* Did the fragment stage change anything? Judged per attachment against the clear colour (see lagfx_repro_count_off_clear). "Completed" alone does not prove the fragment shader
+     * ran: a clipped triangle, a discard on every pixel or a shader that never wrote leave the clear colour behind. */
+    res->out_known_mask = res->out_changed_mask = 0;
+    uint32_t off_each[4] = { 0 };
+    for (uint32_t k = 0; k < ncol; k++) {
+        int known = 0;
+        off_each[k] = lagfx_repro_count_off_clear(px + (size_t)k * RT_W * RT_H * 16u, (size_t)RT_W * RT_H, col[k].fmt, &known);
+        if (known) { res->out_known_mask |= 1u << k; if (off_each[k]) res->out_changed_mask |= 1u << k; }
+    }
+    res->center_nonclear = res->out_known_mask ? (res->out_changed_mask ? 1u : 0u) : 2u;
     res->verdict = LAGFX_RD_OK;
     say(io, "DRAW: COMPLETED: submit OK, fence signalled, %ux%u readback of colour 0 (VkFormat %d): %u of %u pixels differ from pixel 0, centre pixel bytes %s (the clear colour was 0.25 0.5 0.75 1)", RT_W, RT_H, (int)col[0].fmt, differ, RT_W * RT_H - 1u, hex);
-    if (!have_clear) say(io, "DRAW: FRAGMENT OUTPUT: UNKNOWN (colour format %d is not encoded by this check)", (int)col[0].fmt);
-    else if (off_clear) say(io, "DRAW: FRAGMENT OUTPUT: CHANGED (%u of %u pixels differ from the clear colour)", off_clear, RT_W * RT_H);
-    else say(io, "DRAW: FRAGMENT OUTPUT: NOT PROVEN - every pixel still holds the clear colour (the fragment stage may not have run, discarded every pixel, or wrote nothing; completion alone is not a rendering check)");
+    for (uint32_t k = 0; k < ncol; k++) {
+        if (!(res->out_known_mask & (1u << k))) say(io, "DRAW: FRAGMENT OUTPUT colour %u: UNKNOWN (VkFormat %d is not checked here)", k, (int)col[k].fmt);
+        else if (off_each[k]) say(io, "DRAW: FRAGMENT OUTPUT colour %u: CHANGED (%u of %u pixels differ from the clear colour)", k, off_each[k], RT_W * RT_H);
+        else say(io, "DRAW: FRAGMENT OUTPUT colour %u: NOT PROVEN - every pixel still holds the clear colour (the fragment stage may not have run, discarded every pixel, or wrote nothing)", k);
+    }
+    say(io, "DRAW: submit/fence = COMPLETED; output changed on attachments mask 0x%x of checked mask 0x%x (completion is NOT a rendering check)", res->out_changed_mask, res->out_known_mask);
     /* resources are released only after a COMPLETED draw (a hung / lost one may still use them) */
     vkDestroyFence(dev, fence, NULL);
     lagfx_vk_cmdbuf_free(vk, cb);

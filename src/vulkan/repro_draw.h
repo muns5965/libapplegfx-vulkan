@@ -28,8 +28,9 @@ typedef enum {
 } lagfx_rd_verdict_t;
 
 typedef struct { void (*emit)(void *user, const char *line); void *user; uint32_t timeout_ms; /* 0 = 10000 */ } lagfx_repro_draw_io_t;
-typedef struct { lagfx_rd_verdict_t verdict; int32_t build_result, submit_result; uint32_t center_nonclear; /* 1 output changed, 0 every pixel is still the clear colour, 2 format not checked */ } lagfx_repro_draw_result_t;
+typedef struct { lagfx_rd_verdict_t verdict; int32_t build_result, submit_result; uint32_t center_nonclear, out_known_mask /* bit k: attachment k's format is checked */, out_changed_mask /* bit k: attachment k differs from the clear colour */; /* 1 output changed, 0 every pixel is still the clear colour, 2 format not checked */ } lagfx_repro_draw_result_t;
 
+uint32_t lagfx_repro_count_off_clear(const uint8_t *px, size_t npix, VkFormat fmt, int *known);
 void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipelineLayout layout, VkDescriptorSetLayout dsl, const lagfx_repro_draw_io_t *io, lagfx_repro_draw_result_t *res);
 #endif
 #endif

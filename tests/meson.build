@@ -2773,3 +2773,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-pipe-async-unit.c') and vulkan
   )
   test('arm64 exec async pipeline compile: defer, order, failure, shutdown (unit, lavapipe)', pae_test, timeout : 180)
 endif
+
+# pipeline-repro --draw output judgement (clear-colour comparison per attachment). No GPU.
+if fs.is_file(meson.current_source_dir() / 'repro-draw-verdict-unit.c') and vulkan_dep.found()
+  rdv_test = executable('repro-draw-verdict-unit',
+    'repro-draw-verdict-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('pipeline-repro draw output judgement (unit)', rdv_test, timeout : 60)
+endif
