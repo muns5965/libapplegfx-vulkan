@@ -560,6 +560,7 @@ static void o_set_stale(lagfx_a64_obj_t *o, bool v) { if (o->ms) o->ms->guest_st
 #define MDU_MAX 16
 static struct { uint32_t fourcc, mtl, plane; int rc; unsigned n; bool used; } g_mdu[MDU_MAX];
 static pthread_mutex_t g_mdu_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_mdu_overflow;   /* descriptors of a 17th or later distinct kind: counted, never silently dropped */
 static void ms_desc_undecoded_log(const uint8_t *d, size_t n, uint32_t mapping, uint32_t mtl, uint32_t plane, int rc) {
     const uint32_t fcc = lagfx_guest_surface_fourcc(d, n);
     int slot = -1; bool fresh = false;
@@ -567,13 +568,29 @@ static void ms_desc_undecoded_log(const uint8_t *d, size_t n, uint32_t mapping, 
     for (int i = 0; i < MDU_MAX; i++) if (g_mdu[i].used && g_mdu[i].fourcc == fcc && g_mdu[i].mtl == mtl && g_mdu[i].plane == plane && g_mdu[i].rc == rc) { slot = i; break; }
     if (slot < 0) for (int i = 0; i < MDU_MAX; i++) if (!g_mdu[i].used) { g_mdu[i].used = true; g_mdu[i].fourcc = fcc; g_mdu[i].mtl = mtl; g_mdu[i].plane = plane; g_mdu[i].rc = rc; slot = i; fresh = true; break; }
     unsigned cnt = slot >= 0 ? ++g_mdu[slot].n : 0;
+    unsigned ovf = slot < 0 ? ++g_mdu_overflow : 0;
     pthread_mutex_unlock(&g_mdu_mu);
+    if (slot < 0) {   /* before the early return below: the old order made this line unreachable */
+        if (ovf == 1u || ovf == 10u || ovf == 100u || ovf == 1000u)
+            LAGFX_LOG("g7-mapdesc-undecoded: OVERFLOW more than %d distinct kinds; %u descriptors of further kinds so far (fourcc 0x%08x mtl_format %u plane %u decode_rc %d); also counted in mapped_unsupported", MDU_MAX, ovf, (unsigned)fcc, (unsigned)mtl, (unsigned)plane, rc);
+        return;
+    }
     if (!fresh && cnt != 10u && cnt != 100u && cnt != 1000u) return;   /* first of a kind, then a count line at 10 / 100 / 1000 */
     char hex[32 * 3 + 1]; size_t k = n < 32u ? n : 32u, o = 0;
     for (size_t i = 0; i < k; i++) o += (size_t)snprintf(hex + o, sizeof hex - o, "%02x ", d[i]);
     hex[o] = 0;
     LAGFX_LOG("g7-mapdesc-undecoded: %s mapping %u desc_bytes %zu fourcc 0x%08x mtl_format %u plane %u decode_rc %d count_of_this_kind %u first32 %s", fresh ? "NEW-KIND" : "count", (unsigned)mapping, n, (unsigned)fcc, (unsigned)mtl, (unsigned)plane, rc, cnt, hex);
-    if (slot < 0) LAGFX_LOG("g7-mapdesc-undecoded: more than %d distinct kinds; further kinds are only counted in mapped_unsupported", MDU_MAX);
+}
+
+/* Test hook (not part of the public API): feeds one undecodable descriptor through the per-kind logger and reports how many distinct kinds are held and how many descriptors overflowed the table. */
+void lagfx_a64_mdu_test(const uint8_t *d, size_t n, uint32_t mtl, uint32_t plane, int rc, unsigned *kinds, unsigned *overflow) {
+    ms_desc_undecoded_log(d, n, 0, mtl, plane, rc);
+    unsigned k = 0;
+    pthread_mutex_lock(&g_mdu_mu);
+    for (int i = 0; i < MDU_MAX; i++) k += g_mdu[i].used ? 1u : 0u;
+    if (kinds) *kinds = k;
+    if (overflow) *overflow = g_mdu_overflow;
+    pthread_mutex_unlock(&g_mdu_mu);
 }
 
 /* The shell's descriptor of `mapping`, decoded (BGRA or RGhA). Counts mapped_no_desc (no callback / unknown id) or mapped_unsupported (does not decode / not BGRA). */

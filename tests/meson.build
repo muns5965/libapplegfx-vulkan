@@ -2731,3 +2731,13 @@ air2spv_dce_vk_test = executable('air2spv-dce-lavapipe',
   build_by_default : true,
 )
 test('air2spv DCE module builds a pipeline (lavapipe, needs LAGFX_DCE_SAMPLE)', air2spv_dce_vk_test)
+
+if fs.is_file(meson.current_source_dir() / 'mapdesc-undecoded-unit.c')
+  mdu_test = executable('mapdesc-undecoded-unit',
+    'mapdesc-undecoded-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('mapped descriptor diagnostic: per kind, counts, 16-kind overflow, threads (unit)', mdu_test)
+endif
