@@ -164,6 +164,18 @@ int main(void) {
         CHECK(lagfx_bundle_load(b2, &b2l, e2, sizeof e2) && b2l.vs_bytes == sizeof k_vs_vin_spv && b2l.fs_bytes == sizeof k_fs_vin_spv, "the exec-failure bundle loads like a failure bundle: %s", e2);
         lagfx_bundle_free(&b2l);
         CHECK(!lagfx_pipeline_bundle_write_exec(&d, "again", NULL, 0) && count_bundles(d2, NULL, 0) == 1, "the same pipeline state is not written twice");
+        {   /* the synthetic draw stage of the repro runner on this bundle: a valid pipeline builds AND its draw completes (build and draw are separate facts) */
+            lagfx_pipeline_repro_opts_t ro = { .struct_size = sizeof ro, .flags = LAGFX_PIPELINE_REPRO_DRAW, .draw_timeout_ms = 20000 };
+            lagfx_pipeline_repro_result_t rr;
+            char *rep = NULL;
+            setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", d2, 1);
+            CHECK(lagfx_pipeline_repro_run(b2, &ro, &rr, &rep) == LAGFX_OK && rep, "repro with DRAW runs");
+            CHECK(strstr(rep, "synthetic draw") && strstr(rep, "DRAW: COMPLETED") && strstr(rep, "draw verdict code: 1"), "the synthetic draw completes on lavapipe:\n%s", strstr(rep, "-- synthetic draw") ? strstr(rep, "-- synthetic draw") : rep);
+            lagfx_pipeline_repro_free_report(rep);
+            lagfx_pipeline_repro_opts_t ro2 = { .struct_size = sizeof ro2, .flags = 0 };
+            CHECK(lagfx_pipeline_repro_run(b2, &ro2, &rr, &rep) == LAGFX_OK && rep && !strstr(rep, "synthetic draw"), "without the flag no draw is run");
+            lagfx_pipeline_repro_free_report(rep);
+        }
         lagfx_pipeline_desc_t d3 = d; d3.vtx_stride = 24;
         CHECK(lagfx_pipeline_bundle_write_exec(&d3, "another pipeline", NULL, 0) && count_bundles(d2, NULL, 0) == 2, "a different pipeline of the same exec is written too");
         lagfx_pipeline_desc_t nospv = d; nospv.vertex_spv = NULL;

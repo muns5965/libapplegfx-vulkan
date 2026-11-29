@@ -1,0 +1,269 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * libapplegfx-vulkan — pipeline repro: a SYNTHETIC draw of a bundle's pipeline (build -> record -> submit -> fence -> readback). See repro_draw.h.
+ */
+#include "repro_draw.h"
+
+#ifdef LAGFX_HAVE_VULKAN
+
+#include "command.h"
+#include "common/log.h"
+#include "instance.h"
+#include "pipeline_build.h"
+#include "render_pass.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RT_W 64u
+#define RT_H 64u
+#define BUF_BYTES (64u * 1024u)
+
+typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; VkFormat fmt; } img_t;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; void *map; } buf_t;
+
+static void say(const lagfx_repro_draw_io_t *io, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void say(const lagfx_repro_draw_io_t *io, const char *fmt, ...) {
+    char l[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(l, sizeof l, fmt, ap);
+    va_end(ap);
+    if (io->emit) io->emit(io->user, l);
+}
+
+static bool find_mem(struct lagfx_vk_state *vk, uint32_t bits, VkMemoryPropertyFlags want, uint32_t *out) {
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(vk->phys_device, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) { *out = i; return true; }
+    return false;
+}
+
+static bool make_buf(struct lagfx_vk_state *vk, VkDeviceSize n, VkBufferUsageFlags use, buf_t *b) {
+    memset(b, 0, sizeof *b);
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = use, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    if (vkCreateBuffer(vk->device, &bi, NULL, &b->buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(vk->device, b->buf, &mr);
+    uint32_t mt;
+    if (!find_mem(vk, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &mt)) return false;
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt };
+    if (vkAllocateMemory(vk->device, &ai, NULL, &b->mem) != VK_SUCCESS || vkBindBufferMemory(vk->device, b->buf, b->mem, 0) != VK_SUCCESS) return false;
+    return vkMapMemory(vk->device, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map) == VK_SUCCESS;
+}
+
+static bool make_img(struct lagfx_vk_state *vk, VkFormat fmt, uint32_t w, uint32_t h, VkImageUsageFlags use, VkImageAspectFlags aspect, img_t *o) {
+    memset(o, 0, sizeof *o);
+    o->fmt = fmt;
+    VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
+                             .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = use, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+    if (vkCreateImage(vk->device, &ci, NULL, &o->img) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(vk->device, o->img, &mr);
+    uint32_t mt;
+    if (!find_mem(vk, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mt) && !find_mem(vk, mr.memoryTypeBits, 0, &mt)) return false;
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt };
+    if (vkAllocateMemory(vk->device, &ai, NULL, &o->mem) != VK_SUCCESS || vkBindImageMemory(vk->device, o->img, o->mem, 0) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt, .subresourceRange = { aspect, 0, 1, 0, 1 } };
+    return vkCreateImageView(vk->device, &vi, NULL, &o->view) == VK_SUCCESS;
+}
+
+static void barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                               .oldLayout = from, .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = img, .subresourceRange = { aspect, 0, 1, 0, 1 } };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+static bool fmt_has_stencil(VkFormat f) { return f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_S8_UINT; }
+
+/* The vertex data of the synthetic draw: every 16-byte slot of vertex v holds the corner (v % 3) of a triangle covering the whole target (clip space), as four floats: the vertex
+ * stage's position input (whatever its offset) is a covering triangle, so the fragment stage runs. Other attributes get the same numbers: it is a SYNTHETIC input. */
+static void fill_vertices(uint8_t *p, size_t n, uint32_t stride) {
+    static const float corner[3][4] = { { -1.f, -1.f, 0.5f, 1.f }, { 3.f, -1.f, 0.5f, 1.f }, { -1.f, 3.f, 0.5f, 1.f } };
+    if (!stride) stride = 16;
+    for (size_t off = 0; off + 16 <= n; off += 16) memcpy(p + off, corner[(off / stride) % 3u], 16);
+}
+
+void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipelineLayout layout, VkDescriptorSetLayout dsl, const lagfx_repro_draw_io_t *io, lagfx_repro_draw_result_t *res) {
+    memset(res, 0, sizeof *res);
+    res->verdict = LAGFX_RD_NOT_RUN;
+    VkDevice dev = vk->device;
+    const lagfx_pipeline_desc_t *d0 = &b->desc;
+    if (d0->raster_samples > 1u) { say(io, "DRAW: SKIPPED: the pipeline rasterizes with %u samples (a multisampled synthetic target is not modelled)", (unsigned)d0->raster_samples); res->verdict = LAGFX_RD_SKIPPED; return; }
+    if (lagfx_vk_device_lost(vk)) { say(io, "DRAW: SKIPPED: the device is already lost"); res->verdict = LAGFX_RD_SKIPPED; return; }
+
+    /* ---- the pipeline (kept) ---- */
+    VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = b->vs_bytes, .pCode = (const uint32_t *)b->vs_spv };
+    VkPipeline pl = VK_NULL_HANDLE;
+    lagfx_pipeline_desc_t d = *d0;
+    if (vkCreateShaderModule(dev, &ci, NULL, &vm) != VK_SUCCESS) { say(io, "DRAW: SKIPPED: vertex module"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    ci.codeSize = b->fs_bytes, ci.pCode = (const uint32_t *)b->fs_spv;
+    if (vkCreateShaderModule(dev, &ci, NULL, &fm) != VK_SUCCESS) { say(io, "DRAW: SKIPPED: fragment module"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    d.vertex_shader = vm, d.fragment_shader = fm, d.layout = layout, d.vertex_entry_point = b->vs_entry, d.fragment_entry_point = b->fs_entry;
+    d.vertex_spv = (const uint32_t *)b->vs_spv, d.vertex_spv_bytes = b->vs_bytes, d.fragment_spv = (const uint32_t *)b->fs_spv, d.fragment_spv_bytes = b->fs_bytes, d.diag = NULL;
+    lagfx_pipeline_bundle_suppress(1);
+    lagfx_status_t bst = lagfx_pipeline_build(dev, &d, &pl);
+    lagfx_pipeline_bundle_suppress(0);
+    res->build_result = bst == LAGFX_OK ? 0 : lagfx_pipeline_build_last_result();
+    if (bst != LAGFX_OK || !pl) { say(io, "DRAW: NOT RUN: the pipeline did not build (VkResult %d): that is the build result, not a draw result", res->build_result); res->verdict = LAGFX_RD_BUILD_FAILED; return; }
+
+    /* ---- targets ---- */
+    uint32_t ncol = d0->n_color ? d0->n_color : 1u;
+    if (ncol > LAGFX_RENDER_MAX_COLOR || ncol > 4u) ncol = 4u;
+    bool has_fetch = false;
+    for (uint32_t i = 0; i < b->n_dsl; i++) if (b->dsl[i].descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) has_fetch = true;
+    const VkImageLayout col_layout = has_fetch ? lagfx_vk_fetch_layout(vk) : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    img_t col[4];
+    lagfx_render_desc_t rd;
+    memset(&rd, 0, sizeof rd);
+    rd.width = RT_W, rd.height = RT_H, rd.color_count = ncol;
+    for (uint32_t i = 0; i < ncol; i++) {
+        VkFormat f = d0->n_color >= 2u ? (VkFormat)d0->color_formats[i] : d0->color_format;
+        if (f == VK_FORMAT_UNDEFINED) f = VK_FORMAT_B8G8R8A8_UNORM;
+        if (!make_img(vk, f, RT_W, RT_H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &col[i])) {
+            say(io, "DRAW: SKIPPED: colour target %u (VkFormat %d) could not be created", i, (int)f); res->verdict = LAGFX_RD_SKIPPED; return;
+        }
+        rd.color[i] = (lagfx_render_attachment_t){ .view = col[i].view, .format = f, .samples = VK_SAMPLE_COUNT_1_BIT, .layout = col_layout, .load = VK_ATTACHMENT_LOAD_OP_CLEAR, .store = VK_ATTACHMENT_STORE_OP_STORE,
+                                                    .clear = { .color = { .float32 = { 0.25f, 0.5f, 0.75f, 1.f } } } };
+    }
+    if (has_fetch) rd.fetch_mask = lagfx_legacy_fetch_mask(&rd);
+    img_t dep;
+    const VkFormat dfmt = d0->ds_depth_format ? d0->ds_depth_format : d0->ds_stencil_format ? d0->ds_stencil_format : d0->depth_format;
+    const bool have_dep = dfmt != VK_FORMAT_UNDEFINED;
+    if (have_dep) {
+        const VkImageAspectFlags da = VK_IMAGE_ASPECT_DEPTH_BIT | (fmt_has_stencil(dfmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        if (!make_img(vk, dfmt, RT_W, RT_H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, da, &dep)) { say(io, "DRAW: SKIPPED: depth target (VkFormat %d)", (int)dfmt); res->verdict = LAGFX_RD_SKIPPED; return; }
+        rd.has_depth_stencil = true;
+        rd.depth_stencil = (lagfx_render_attachment_t){ .view = dep.view, .format = dfmt, .samples = VK_SAMPLE_COUNT_1_BIT, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                              .store = VK_ATTACHMENT_STORE_OP_STORE, .stencil_load = VK_ATTACHMENT_LOAD_OP_CLEAR, .stencil_store = VK_ATTACHMENT_STORE_OP_STORE, .clear = { .depthStencil = { 1.f, 0 } } };
+    }
+
+    /* ---- synthetic inputs: vertices, one resource per descriptor binding, push constants ---- */
+    buf_t vb, db, rb;
+    if (!make_buf(vk, BUF_BYTES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &vb) ||
+        !make_buf(vk, BUF_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &db) ||
+        !make_buf(vk, (VkDeviceSize)RT_W * RT_H * 16u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb)) { say(io, "DRAW: SKIPPED: buffers"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    memset(db.map, 0, BUF_BYTES), memset(rb.map, 0, (size_t)RT_W * RT_H * 16u);
+    fill_vertices(vb.map, BUF_BYTES, d0->vtx_stride);
+    img_t tex;
+    bool need_tex = false;
+    for (uint32_t i = 0; i < b->n_dsl; i++) { VkDescriptorType t = b->dsl[i].descriptorType; if (t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) need_tex = true; }
+    if (need_tex && !make_img(vk, VK_FORMAT_R8G8B8A8_UNORM, 16, 16, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &tex)) { say(io, "DRAW: SKIPPED: texture"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    VkSampler smp = VK_NULL_HANDLE;
+    VkSamplerCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.f };
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (b->n_sets && b->n_dsl) {
+        VkDescriptorPoolSize ps[16];
+        uint32_t nps = 0;
+        for (uint32_t i = 0; i < b->n_dsl; i++) {
+            uint32_t k = 0;
+            for (; k < nps; k++) if (ps[k].type == b->dsl[i].descriptorType) break;
+            if (k == nps) { if (nps == 16) break; ps[nps++] = (VkDescriptorPoolSize){ b->dsl[i].descriptorType, 0 }; }
+            ps[k].descriptorCount += b->dsl[i].descriptorCount ? b->dsl[i].descriptorCount : 1u;
+        }
+        VkDescriptorPoolCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = nps, .pPoolSizes = ps };
+        VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+        if (vkCreateDescriptorPool(dev, &pi, NULL, &pool) != VK_SUCCESS || (ai.descriptorPool = pool, vkAllocateDescriptorSets(dev, &ai, &set) != VK_SUCCESS)) { say(io, "DRAW: SKIPPED: descriptor set"); res->verdict = LAGFX_RD_SKIPPED; return; }
+        vkCreateSampler(dev, &si, NULL, &smp);
+        for (uint32_t i = 0; i < b->n_dsl; i++) {
+            const VkDescriptorSetLayoutBinding *bd = &b->dsl[i];
+            uint32_t cnt = bd->descriptorCount ? bd->descriptorCount : 1u;
+            if (cnt > 64u) { say(io, "DRAW: SKIPPED: binding %u has %u descriptors (bindless arrays are not modelled)", bd->binding, cnt); res->verdict = LAGFX_RD_SKIPPED; return; }
+            VkDescriptorBufferInfo bi[64]; VkDescriptorImageInfo ii[64];
+            VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = bd->binding, .descriptorCount = cnt, .descriptorType = bd->descriptorType };
+            switch (bd->descriptorType) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                for (uint32_t k = 0; k < cnt; k++) bi[k] = (VkDescriptorBufferInfo){ db.buf, 0, BUF_BYTES };
+                w.pBufferInfo = bi; break;
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+                for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .sampler = smp };
+                w.pImageInfo = ii; break;
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .sampler = smp, .imageView = tex.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+                w.pImageInfo = ii; break;
+            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .imageView = col[k < ncol ? k : 0].view, .imageLayout = col_layout };
+                w.pImageInfo = ii; break;
+            default: say(io, "DRAW: SKIPPED: descriptor type %d at binding %u is not modelled", (int)bd->descriptorType, bd->binding); res->verdict = LAGFX_RD_SKIPPED; return;
+            }
+            vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
+        }
+    }
+
+    /* ---- record ---- */
+    VkCommandBuffer cb;
+    if (lagfx_vk_cmdbuf_alloc(vk, &cb) != LAGFX_OK) { say(io, "DRAW: SKIPPED: command buffer"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    VkCommandBufferBeginInfo bgi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    vkBeginCommandBuffer(cb, &bgi);
+    for (uint32_t i = 0; i < ncol; i++) barrier(cb, col[i].img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, col_layout);
+    if (have_dep) barrier(cb, dep.img, VK_IMAGE_ASPECT_DEPTH_BIT | (fmt_has_stencil(dfmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    if (need_tex) {
+        barrier(cb, tex.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkClearColorValue cc = { .float32 = { 0.5f, 0.5f, 0.5f, 1.f } };
+        VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdClearColorImage(cb, tex.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cc, 1, &sr);
+        barrier(cb, tex.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    if (lagfx_vk_render_begin_desc(vk, cb, &rd) != LAGFX_OK) { say(io, "DRAW: SKIPPED: render begin refused"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
+    VkViewport vp = { 0, 0, (float)RT_W, (float)RT_H, 0.f, 1.f };
+    VkRect2D sc = { { 0, 0 }, { RT_W, RT_H } };
+    vkCmdSetViewport(cb, 0, 1, &vp), vkCmdSetScissor(cb, 0, 1, &sc);
+    if (d0->blend_const_dyn) { const float bc[4] = { 0, 0, 0, 0 }; vkCmdSetBlendConstants(cb, bc); }
+    if (d0->dyn_state && vk->have_eds) {   /* the encoder state the pipeline leaves dynamic */
+        vk->eds.cull(cb, VK_CULL_MODE_NONE), vk->eds.front_face(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE), vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
+        if (have_dep) {
+            vk->eds.depth_test(cb, VK_FALSE), vk->eds.depth_write(cb, VK_FALSE), vk->eds.depth_compare(cb, VK_COMPARE_OP_ALWAYS), vk->eds.stencil_test(cb, VK_FALSE);
+            vk->eds.stencil_op(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+            vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff), vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff), vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+        }
+    } else if (d0->dyn_state) { say(io, "DRAW: SKIPPED: the pipeline needs extended dynamic state this device does not have enabled"); res->verdict = LAGFX_RD_SKIPPED; return; }
+    if (d0->n_vtx_inputs) { VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &off); }
+    if (set) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+    for (uint32_t i = 0; i < b->n_push; i++) { uint8_t zero[256] = { 0 }; uint32_t n = b->push[i].size < sizeof zero ? b->push[i].size : (uint32_t)sizeof zero; vkCmdPushConstants(cb, layout, b->push[i].stageFlags, b->push[i].offset, n, zero); }
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    lagfx_vk_render_end(vk, cb);
+    barrier(cb, col[0].img, VK_IMAGE_ASPECT_COLOR_BIT, col_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy cp = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { RT_W, RT_H, 1 } };
+    vkCmdCopyImageToBuffer(cb, col[0].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &cp);
+    vkEndCommandBuffer(cb);
+
+    /* ---- submit, fence, readback ---- */
+    VkFence fence;
+    VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    vkCreateFence(dev, &fi, NULL, &fence);
+    VkSubmitInfo sub = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    VkResult sr = lagfx_vk_queue_submit(vk, &sub, fence);
+    res->submit_result = (int32_t)sr;
+    if (sr != VK_SUCCESS) { say(io, "DRAW: SUBMIT FAILED (VkResult %d %s): the pipeline built, the draw could not even be queued", (int)sr, lagfx_vk_result_name(sr)); res->verdict = sr == VK_ERROR_DEVICE_LOST ? LAGFX_RD_DEVICE_LOST : LAGFX_RD_SUBMIT_FAILED; return; }
+    lagfx_vk_wait_result_t w = lagfx_vk_wait_bounded(vk, fence, (uint64_t)(io->timeout_ms ? io->timeout_ms : 10000u) * 1000000ull);
+    if (w == LAGFX_VK_WAIT_TIMEOUT) { say(io, "DRAW: FENCE NOT SIGNALLED within %u ms (the draw is still in flight; nothing is destroyed)", io->timeout_ms ? io->timeout_ms : 10000u); res->verdict = LAGFX_RD_FENCE_TIMEOUT; return; }
+    if (w == LAGFX_VK_WAIT_FAILED) { say(io, "DRAW: FENCE WAIT FAILED: VK_ERROR_DEVICE_LOST or another error (device_lost=%d)", (int)lagfx_vk_device_lost(vk)); res->verdict = LAGFX_RD_DEVICE_LOST; return; }
+    const uint8_t *px = rb.map;
+    const size_t bpp = (col[0].fmt == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : (col[0].fmt == VK_FORMAT_R32G32B32A32_SFLOAT) ? 16u : 4u;
+    uint32_t differ = 0, cx = RT_W / 2u, cy = RT_H / 2u;
+    uint8_t first[16];
+    memcpy(first, px, bpp);
+    for (uint32_t i = 1; i < RT_W * RT_H; i++) if (memcmp(px + i * bpp, first, bpp)) differ++;
+    char hex[40] = "";
+    for (size_t k = 0; k < bpp; k++) snprintf(hex + k * 2, 3, "%02x", px[((size_t)cy * RT_W + cx) * bpp + k]);
+    res->center_nonclear = 1;
+    res->verdict = LAGFX_RD_OK;
+    say(io, "DRAW: COMPLETED: submit OK, fence signalled, %ux%u readback of colour 0 (VkFormat %d): %u of %u pixels differ from pixel 0, centre pixel bytes %s (the clear colour was 0.25 0.5 0.75 1)", RT_W, RT_H, (int)col[0].fmt, differ, RT_W * RT_H - 1u, hex);
+    /* resources are released only after a COMPLETED draw (a hung / lost one may still use them) */
+    vkDestroyFence(dev, fence, NULL);
+    lagfx_vk_cmdbuf_free(vk, cb);
+    if (pool) vkDestroyDescriptorPool(dev, pool, NULL);
+    if (smp) vkDestroySampler(dev, smp, NULL);
+    vkDestroyPipeline(dev, pl, NULL);
+    vkDestroyShaderModule(dev, vm, NULL), vkDestroyShaderModule(dev, fm, NULL);
+}
+
+#else
+void lagfx_repro_draw_stub_unused(void) {}
+#endif

@@ -456,6 +456,7 @@ LAGFX_EXPORT const char *lagfx_build_info(void);  /* short build/ident string */
 #define LAGFX_PIPELINE_REPRO_M13    0x2u   /* run the -13 matrix (rows M0..M10, src/vulkan/pipeline_matrix.h) on the bundle's pair: one log line per row, "pipeline-matrix: row=<id> result=BUILT|FAIL|n/a ...". Default off. */
 
 #define LAGFX_PIPELINE_REPRO_REDUCE  0x4u   /* run the fragment-module reduction ladder (src/vulkan/pipeline_reduce.h): one `pipeline-reduce: row=<id> result=BUILT|FAIL|CRASH|TIMEOUT|INVALID|n/a ...` line per row. Default off. */
+#define LAGFX_PIPELINE_REPRO_DRAW    0x10u  /* after the as-is rebuild: a SYNTHETIC draw of the pipeline (64x64 target, covering triangle, dummy descriptors): submit, bounded fence wait, readback (src/vulkan/repro_draw.h). Reports DRAW: COMPLETED / FENCE NOT SIGNALLED / DEVICE_LOST / SKIPPED separately from the build result; also on with env LAGFX_REPRO_DRAW=1. */
 #define LAGFX_PIPELINE_REPRO_ISOLATE 0x8u   /* with REDUCE: every row runs in a forked child that opens its OWN Vulkan instance (the parent never creates one: Vulkan after fork is not safe), 20 s timeout, so a compiler crash costs one row. */
 
 typedef struct {
@@ -465,6 +466,7 @@ typedef struct {
     const char *reduce_from;   /* REDUCE: start at this row id (resume) ; NULL = env LAGFX_PIPELINE_REDUCE_FROM */
     uint32_t reduce_timeout_ms;   /* isolated rows; 0 = 20000 */
     uint32_t reduce_list_only;    /* 1 = print the static row ids and exit */
+    uint32_t draw_timeout_ms;     /* DRAW: bounded fence wait; 0 = 10000 */
 } lagfx_pipeline_repro_opts_t;
 
 typedef struct {

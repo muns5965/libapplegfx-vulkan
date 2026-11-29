@@ -30,6 +30,7 @@ void lagfx_pipeline_repro_free_report(char *report) { free(report); }
 #include "pipeline_bundle.h"
 #include "pipeline_matrix.h"
 #include "pipeline_reduce.h"
+#include "repro_draw.h"
 #include "spv_variants.h"
 
 #include <stdarg.h>
@@ -164,6 +165,7 @@ static void run_matrix(ctx_t *c, const lagfx_pipeline_desc_t *d0, const uint32_t
 }
 
 static void m13_emit(void *u, const char *l) { rp((rep_t *)u, "%s\n", l); }
+static void draw_emit(void *u, const char *l) { rp((rep_t *)u, "%s\n", l); }
 
 static void reduce_cfg_from(lagfx_reduce_cfg_t *cfg, const lagfx_pipeline_repro_opts_t *opts, const lagfx_bundle_t *b, const char *bundle_dir, rep_t *rep, lagfx_reduce_target_t *t) {
     const char *m8 = getenv("LAGFX_PIPELINE_MATRIX_DIR");
@@ -314,6 +316,13 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
             rp(&rep, "\n-- the fragment-module reduction ladder (DIAGNOSTIC: every row builds a rewritten COPY; in-process: a compiler crash ends the process, use ISOLATE) --\n");
             lagfx_reduce_result_t rr;
             lagfx_pipeline_reduce_run(&cfg, &rr);
+        }
+        if ((flags & LAGFX_PIPELINE_REPRO_DRAW) || (getenv("LAGFX_REPRO_DRAW") && getenv("LAGFX_REPRO_DRAW")[0] == '1')) {   /* last: a hang or a lost device must not cost the rows above */
+            lagfx_repro_draw_io_t io = { .emit = draw_emit, .user = &rep, .timeout_ms = opts && opts->struct_size >= sizeof *opts ? opts->draw_timeout_ms : 0u };
+            lagfx_repro_draw_result_t dr;
+            rp(&rep, "\n-- synthetic draw (SYNTHETIC inputs: a COMPLETED draw is not the guest's draw; a hang / DEVICE_LOST is a finding about this pipeline on this driver, not a reproduction of the recorded failure) --\n");
+            lagfx_repro_draw(vk, &b, c.layout, c.dsl, &io, &dr);
+            rp(&rep, "draw verdict code: %d (0 not run, 1 completed, 2 skipped, 3 build failed, 4 submit failed, 5 fence timeout, 6 device lost)\n", (int)dr.verdict);
         }
         res.variants_ok = c.ok, res.variants_failed = c.fail, res.variants_na = c.na;
         if (flags & LAGFX_PIPELINE_REPRO_MATRIX) rp(&rep, "variant-matrix a..j + n (the OLD variant rows, n = the D2 NaN-min/max candidate; includes the d0/d1 stub-stage CONTROLS that build by design, NOT the -13 matrix M0..M10, whose own line is 'pipeline-matrix: summary'): %u built, %u failed, %u not applicable\n", c.ok, c.fail, c.na);

@@ -14,6 +14,8 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--matrix")) o.flags |= LAGFX_PIPELINE_REPRO_MATRIX;
         else if (!strcmp(argv[i], "--m13")) o.flags |= LAGFX_PIPELINE_REPRO_M13;
+        else if (!strcmp(argv[i], "--draw")) o.flags |= LAGFX_PIPELINE_REPRO_DRAW;
+        else if (!strcmp(argv[i], "--draw-timeout") && i + 1 < argc) o.draw_timeout_ms = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--reduce")) o.flags |= LAGFX_PIPELINE_REPRO_REDUCE | (noiso ? 0u : LAGFX_PIPELINE_REPRO_ISOLATE);
         else if (!strcmp(argv[i], "--no-isolate")) noiso = 1, o.flags &= ~LAGFX_PIPELINE_REPRO_ISOLATE;
         else if (!strcmp(argv[i], "--only") && i + 1 < argc) o.reduce_only = argv[++i];
