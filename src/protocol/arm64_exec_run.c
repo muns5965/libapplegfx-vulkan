@@ -120,7 +120,7 @@ typedef struct {
     lagfx_a64_cap_t *cap; bool cap_pass;   /* render replay capture (LAGFX_ARM64_DUMP_DATA=1): the exec's recorder (owned by the mirror's finish hook once the exec ended) and an open captured pass */
     uint32_t fsref[A64_MAX_FSAMP], vsref[A64_MAX_FSAMP];   /* object refs of the bound fragment / vertex samplers (capture only) */
     struct { uint8_t bkind, stage; int16_t slot; uint32_t vkb, ref; } ddm;   /* the binding that stopped the current draw (draw_diag.h); reset per draw, written on failure paths only */
-    struct { uint32_t draws, fetch, pass, ref; uint32_t w, h; uint8_t samples; uint32_t nlog, nlog_dropped; uint32_t last_ref, last_pass; uint8_t last_fetch, have_last; struct { uint32_t ref, pass, draw, w, h; uint8_t fetch, samples; } log[24]; } xd;   /* what this exec recorded, for the hang diagnostic when its fence does not signal */
+    struct { uint32_t draws, fetch, pass, ref; uint32_t w, h; uint8_t samples; uint32_t nlog, nlog_dropped; uint32_t last_ref, last_pass; uint8_t last_fetch, have_last; struct { uint32_t ref, pass, draw, w, h; uint8_t fetch, samples; a64_pipe_t *pp; } log[24]; } xd;   /* what this exec recorded, for the hang diagnostic when its fence does not signal */
     uint32_t exec_draw;              /* draw records seen in this exec so far (log context of an unresolved texture) */
     bool pass_open;                  /* a tag 26 was seen and the segment chain has not ended it */
     bool last_fetch;                 /* the previous draw of this pass read input attachments (framebuffer fetch) */
@@ -1125,7 +1125,7 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     r->xd.have_last = 1, r->xd.last_ref = r->pipe->ref, r->xd.last_pass = r->xd.pass, r->xd.last_fetch = (uint8_t)fetch;
     if (xd_changed && r->xd.nlog >= 24u) r->xd.nlog_dropped++;   /* the table is full: count the changes that could not be listed */
     if (xd_changed && r->xd.nlog < 24u) {   /* one entry per change of (pipeline, pass, fetch) in draw order */
-        r->xd.log[r->xd.nlog].ref = r->pipe->ref, r->xd.log[r->xd.nlog].pass = r->xd.pass, r->xd.log[r->xd.nlog].draw = r->xd.draws, r->xd.log[r->xd.nlog].fetch = (uint8_t)fetch;
+        r->xd.log[r->xd.nlog].ref = r->pipe->ref, r->xd.log[r->xd.nlog].pass = r->xd.pass, r->xd.log[r->xd.nlog].draw = r->xd.draws, r->xd.log[r->xd.nlog].fetch = (uint8_t)fetch, r->xd.log[r->xd.nlog].pp = r->pipe;
         r->xd.log[r->xd.nlog].w = r->rt_w, r->xd.log[r->xd.nlog].h = r->rt_h, r->xd.log[r->xd.nlog].samples = r->rt ? r->rt->samples : 0; r->xd.nlog++;
     }
     if (r->rt) { r->xd.w = r->rt_w; r->xd.h = r->rt_h; r->xd.samples = r->rt->samples; }
@@ -1419,6 +1419,40 @@ static void apply_encoder_state(a64_run_t *r, lagfx_protocol_t *p) {
     r->es.dirty = false;
 }
 
+/* Diagnostic (the draw is NOT skipped): does the vertex range of this draw lie inside the bound vertex buffer? Last vertex = first_vertex + count - 1 (non-indexed) or
+ * base_vertex + the largest index read (indexed; the index buffer is scanned when it is host-mapped, at most 1M indices); a vertex needs stride bytes in general and at least
+ * (largest known attribute offset + 1) at the end. Per-instance attributes are not modelled. Overflow-checked. Counts into *n_short; logs the first 8. */
+static bool vb_last_vertex(const lagfx_a64_draw_t *d, uint64_t index_start, const lagfx_a64_obj_t *ib, uint32_t isz, uint64_t *out) {
+    if (!d->indexed) { *out = d->first_vertex + d->count - 1u; return true; }
+    if (!ib || !ib->map) return false;
+    uint64_t n = d->count < 1048576ull ? d->count : 1048576ull, mx = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t off = d->index_offset + (index_start + i) * isz, v;
+        if (off + isz > ib->length) return false;
+        v = isz == 4u ? lagfx_le32(ib->map + off) : (uint64_t)(ib->map[off] | (ib->map[off + 1] << 8));
+        if (v > mx) mx = v;
+    }
+    int64_t last = (int64_t)mx + d->base_vertex;
+    if (last < 0) return false;
+    *out = (uint64_t)last;
+    return true;
+}
+static void vb_range_diag(a64_run_t *r, const lagfx_a64_draw_t *d, uint64_t index_start, const lagfx_a64_obj_t *ib, uint32_t isz) {
+    if (!r->pipe || !r->pipe->src.desc.n_vtx_inputs || !r->pipe->src.desc.vtx_stride) return;
+    const lagfx_pipeline_desc_t *pd = &r->pipe->src.desc;
+    const uint32_t vs = r->pipe->src.vertex_buffer_index;
+    const uint64_t avail = vs < A64_MAX_VB && r->vb[vs].b && r->vb[vs].off < r->vb[vs].b->length ? r->vb[vs].b->length - r->vb[vs].off : 0;
+    uint64_t lastv = 0, bytes = 0, tail = 0;
+    if (!vb_last_vertex(d, index_start, ib, isz, &lastv)) return;
+    for (uint32_t a = 0; a < pd->n_vtx_inputs && a < 8u; a++) if (pd->vtx_in_src_known[a] && pd->vtx_in_src_off[a] > tail) tail = pd->vtx_in_src_off[a];
+    uint64_t need;
+    if (__builtin_mul_overflow(lastv, (uint64_t)pd->vtx_stride, &bytes) || __builtin_add_overflow(bytes, tail + 1u, &need)) need = UINT64_MAX;
+    static unsigned n_short;
+    if (need > avail && n_short++ < 8u)
+        LAGFX_WARN("g7-vb-range: draw reads past the bound vertex buffer: pipe_ref=%u slot=%u %s last_vertex=%llu stride=%u max_attr_offset=%llu needs=%llu buffer_avail=%llu (diagnostic: the draw is NOT skipped; per-instance attributes not modelled)",
+                   r->pipe->ref, vs, d->indexed ? "indexed" : "non-indexed", (unsigned long long)lastv, (unsigned)pd->vtx_stride, (unsigned long long)tail, (unsigned long long)need, (unsigned long long)avail);
+}
+
 static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     if (!prepare_pipeline(r, p, prim)) return false;
     apply_encoder_state(r, p);
@@ -1546,15 +1580,7 @@ static void draw_cmd_inner(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, cons
     }
     if (di) di->have = true, di->d = d, di->index_start = index_start, di->ib = ib;
     if (!bind_for_draw(r, p, d.prim)) { tag_partial(p, tag); return; }
-    if (!d.indexed && r->pipe && r->pipe->src.desc.n_vtx_inputs && r->pipe->src.desc.vtx_stride) {   /* the vertex range of a non-indexed draw against the bound buffer (bind_for_draw only checked offset < length) */
-        const uint32_t vs = r->pipe->src.vertex_buffer_index;
-        const uint64_t avail = vs < A64_MAX_VB && r->vb[vs].b && r->vb[vs].off < r->vb[vs].b->length ? r->vb[vs].b->length - r->vb[vs].off : 0;
-        const uint64_t last = (d.first_vertex + d.count - 1u) * (uint64_t)r->pipe->src.desc.vtx_stride;   /* first byte of the last vertex (per-vertex step; per-instance attributes are not modelled) */
-        static unsigned n_short;
-        if (last >= avail && n_short++ < 8u)
-            LAGFX_WARN("g7-vb-range: draw reads past the bound vertex buffer: pipe_ref=%u slot=%u first_vertex=%llu count=%llu stride=%u last_vertex_byte=%llu buffer_avail=%llu (diagnostic: the draw is NOT skipped)",
-                       r->pipe->ref, vs, (unsigned long long)d.first_vertex, (unsigned long long)d.count, (unsigned)r->pipe->src.desc.vtx_stride, (unsigned long long)last, (unsigned long long)avail);
-    }
+    vb_range_diag(r, &d, index_start, ib, isz);
     lagfx_status_t st;
     uint64_t sp_n = 0; uint32_t sp_nv = 0, sp_step = 0;
     const int plan = fbf_split_plan(r, p, &d, &sp_n, &sp_nv, &sp_step);
@@ -2055,7 +2081,8 @@ static void pending_release(void *opaque) { (void)opaque; }   /* nothing to free
 /* The per-exec pipeline sequence (every change of pipeline / pass / fetch in draw order), printed when an exec did not complete: fence never signalled
  * (PENDING) or the wait failed (DEVICE_LOST etc.). `why` names the path. nlog_dropped = changes beyond the 24-entry table. */
 static void xd_dump(const a64_run_t *r, const char *why) {
-    (void)lagfx_pipeline_bundle_flush_recent(why);   /* GPU execution failure: keep the recent builds' bundles (no-op unless AIR capture / bundle dir is on) */
+    for (uint32_t i = 0; i < r->xd.nlog; i++)   /* GPU execution failure: a bundle of every pipeline THIS exec drew with (no-op unless AIR capture / bundle dir is on) */
+        if (r->xd.log[i].pp) (void)lagfx_pipeline_bundle_write_exec(&r->xd.log[i].pp->src.desc, why, NULL, 0);
     LAGFX_WARN("g7-gpu-pending: %s: draws=%u fetch_draws=%u last_pipe_ref=%u target=%ux%u samples=%u listed=%u dropped=%u", why, r->xd.draws, r->xd.fetch, r->xd.ref, r->xd.w, r->xd.h, (unsigned)r->xd.samples, r->xd.nlog, r->xd.nlog_dropped);
     for (uint32_t i = 0; i < r->xd.nlog; i++)   /* the LAST entry is not necessarily the one that hung */
         LAGFX_WARN("g7-gpu-pending: seq=%u first_draw=%u pass=%u pipe_ref=%u framebuffer_fetch=%u target=%ux%u samples=%u", i, r->xd.log[i].draw, r->xd.log[i].pass, r->xd.log[i].ref, (unsigned)r->xd.log[i].fetch, r->xd.log[i].w, r->xd.log[i].h, (unsigned)r->xd.log[i].samples);

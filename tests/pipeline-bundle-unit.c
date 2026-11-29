@@ -142,23 +142,19 @@ int main(void) {
     int nb = count_bundles(dir, NULL, 0);
     CHECK(nb == (int)LAGFX_BUNDLE_MAX_FAILURES, "bundles bounded to %u (got %d)", LAGFX_BUNDLE_MAX_FAILURES, nb);
 
-    {   /* capture on a GPU EXECUTION failure: a fast, successful build writes nothing at build time, but is written when an exec fails */
+    {   /* capture on a GPU EXECUTION failure: the failed exec hands over the descriptor of a pipeline it drew with (a build that succeeded and was fast) */
         char t2[] = "/tmp/pipefail-exec-XXXXXX";
         char *d2 = mkdtemp(t2);
         CHECK(d2, "mkdtemp 2");
         setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", d2, 1);
         lagfx_pipeline_bundle_reset();
-        CHECK(lagfx_pipeline_bundle_flush_recent("nothing built") == 0 && count_bundles(d2, NULL, 0) == 0, "flush with nothing remembered writes nothing");
         pl = VK_NULL_HANDLE;
         CHECK(lagfx_pipeline_build(dev, &d, &pl) == LAGFX_OK && pl, "valid fast build");
         vkDestroyPipeline(dev, pl, NULL);
-        pl = VK_NULL_HANDLE;
-        CHECK(lagfx_pipeline_build(dev, &d, &pl) == LAGFX_OK && pl, "same build again");
-        vkDestroyPipeline(dev, pl, NULL);
-        CHECK(count_bundles(d2, NULL, 0) == 0, "a fast successful build still writes nothing by itself");
-        CHECK(lagfx_pipeline_bundle_flush_recent("fence timeout (unit)") == 1, "the exec failure writes exactly one bundle (the same build twice = one)");
-        char b2[1400];
-        CHECK(count_bundles(d2, b2, sizeof b2) == 1, "one directory");
+        CHECK(count_bundles(d2, NULL, 0) == 0, "a fast successful build writes nothing by itself");
+        char b2[1400] = "";
+        CHECK(lagfx_pipeline_bundle_write_exec(&d, "fence timeout (unit)", b2, sizeof b2), "the exec failure writes the used pipeline's bundle");
+        CHECK(count_bundles(d2, NULL, 0) == 1, "one directory");
         size_t n2 = 0;
         char *ef = slurp(b2, "exec-failure.txt", &n2);
         CHECK(ef && n2 && strstr(ef, "fence timeout (unit)"), "exec-failure.txt names the cause");
@@ -167,7 +163,16 @@ int main(void) {
         char e2[256] = "";
         CHECK(lagfx_bundle_load(b2, &b2l, e2, sizeof e2) && b2l.vs_bytes == sizeof k_vs_vin_spv && b2l.fs_bytes == sizeof k_fs_vin_spv, "the exec-failure bundle loads like a failure bundle: %s", e2);
         lagfx_bundle_free(&b2l);
-        CHECK(lagfx_pipeline_bundle_flush_recent("again") == 0, "a second failure does not rewrite the same bundle");
+        CHECK(!lagfx_pipeline_bundle_write_exec(&d, "again", NULL, 0) && count_bundles(d2, NULL, 0) == 1, "the same pipeline state is not written twice");
+        lagfx_pipeline_desc_t d3 = d; d3.vtx_stride = 24;
+        CHECK(lagfx_pipeline_bundle_write_exec(&d3, "another pipeline", NULL, 0) && count_bundles(d2, NULL, 0) == 2, "a different pipeline of the same exec is written too");
+        lagfx_pipeline_desc_t nospv = d; nospv.vertex_spv = NULL;
+        CHECK(!lagfx_pipeline_bundle_write_exec(&nospv, "no spirv", NULL, 0), "a descriptor without SPIR-V writes nothing");
+        setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", "/nonexistent-dir-for-unit/x", 1);
+        lagfx_pipeline_desc_t d4 = d; d4.vtx_stride = 28;
+        CHECK(!lagfx_pipeline_bundle_write_exec(&d4, "io error", NULL, 0), "an unwritable directory reports failure");
+        setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", d2, 1);
+        CHECK(lagfx_pipeline_bundle_write_exec(&d4, "retry after io error", NULL, 0), "after a failed write the same pipeline can be retried");
         setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", dir, 1);
         char c2[1500]; snprintf(c2, sizeof c2, "rm -rf '%s'", d2);
         if (system(c2)) {}

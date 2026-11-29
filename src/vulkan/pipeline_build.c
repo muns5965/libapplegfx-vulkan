@@ -676,11 +676,6 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
                 if (lagfx_pipeline_bundle_write(desc, vr, local, at, sizeof at)) LAGFX_WARN("g7-pipe-slow-vk: slow-build bundle written to %s", at);
             }
         }
-        else if (vr == VK_SUCCESS && lagfx_pipeline_bundle_dir()) {   /* fast build: kept in memory only, written if an exec later fails (lagfx_pipeline_bundle_flush_recent) */
-            char local[6144];
-            describe_state(local, sizeof local, &gpci, &rendering_info);
-            lagfx_pipeline_bundle_remember(desc, vr, local);
-        }
     }
     g_last_vr = (int32_t)vr;
     if (vr != VK_SUCCESS && g_quiet) return LAGFX_ERR_BACKEND;

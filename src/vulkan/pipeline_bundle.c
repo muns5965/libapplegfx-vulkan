@@ -165,7 +165,7 @@ static bool emit_bundle(const char *base, uint64_t key, const bundle_src_t *s, c
         ok = write_file(dir, "state", s->st, s->n) && write_file(dir, "vs.spv", s->vs, s->vsn) && write_file(dir, "fs.spv", s->fs, s->fsn);
         if (ok && s->vsbc && s->vsbcn && s->vsbcn <= BC_MAX) write_file(dir, "vs.bc", s->vsbc, s->vsbcn);
         if (ok && s->fsbc && s->fsbcn && s->fsbcn <= BC_MAX) write_file(dir, "fs.bc", s->fsbc, s->fsbcn);
-        if (ok && extra) write_file(dir, "exec-failure.txt", extra, strlen(extra));
+        if (ok && extra) ok = write_file(dir, "exec-failure.txt", extra, strlen(extra));
         if (!ok) LAGFX_WARN("pipeline-build-fail: bundle %s incomplete: errno %d", dir, errno);
     } else if (errno != EEXIST) LAGFX_WARN("pipeline-build-fail: cannot create bundle dir %s: errno %d (%s)", dir, errno, strerror(errno));
     else LAGFX_LOG("pipeline-build-fail: bundle %s already exists", dir);
@@ -195,66 +195,53 @@ bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr,
     return ok;
 }
 
-/* ---- capture on a GPU EXECUTION failure (independent of the build time / result) ---------------------------------------------------------------
- * A pipeline that builds in < 1 s writes no bundle (the build looked fine), yet the exec that draws with it can still end in a fence timeout or
- * VK_ERROR_DEVICE_LOST. The last LAGFX_BUNDLE_RECENT such builds are kept IN MEMORY (state text + SPIR-V + AIR copies, option on only) and written by
- * lagfx_pipeline_bundle_flush_recent() when an exec fails. Own budget (LAGFX_BUNDLE_MAX_EXEC_FAIL directories), so slow / failed builds do not use it up. */
-#define LAGFX_BUNDLE_RECENT 8u
-#define LAGFX_BUNDLE_MAX_EXEC_FAIL 8u
-typedef struct { char *st; size_t n; uint64_t key; void *vs, *fs, *vsbc, *fsbc; size_t vsn, fsn, vsbcn, fsbcn; bool flushed; } recent_t;
-static recent_t g_recent[LAGFX_BUNDLE_RECENT];
-static uint32_t g_recent_next, g_exec_written;
-static pthread_mutex_t g_recent_mu = PTHREAD_MUTEX_INITIALIZER;
-static void recent_free(recent_t *r) { free(r->st); free(r->vs); free(r->fs); free(r->vsbc); free(r->fsbc); memset(r, 0, sizeof *r); }
-static void *dupn(const void *p, size_t n) { void *q = p && n ? malloc(n) : NULL; if (q) memcpy(q, p, n); return q; }
+/* ---- capture on a GPU EXECUTION failure (independent of the build time / result) -------------------------------------------------------------
+ * The exec that failed (fence timeout / VK_ERROR_DEVICE_LOST) knows which pipelines it drew with; the caller passes THOSE pipelines' descriptors (their SPIR-V / AIR are
+ * kept by the pipeline object while the option is on). Own budget (LAGFX_BUNDLE_MAX_EXEC_FAIL directories), so slow / failed builds do not use it up; the same pipeline
+ * state is written once. The mutex only guards the budget / seen set: no file I/O under it. */
+#define LAGFX_BUNDLE_MAX_EXEC_FAIL 16u
+static struct { uint64_t key[LAGFX_BUNDLE_MAX_EXEC_FAIL]; uint32_t n; } g_exec_seen;
+static pthread_mutex_t g_exec_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void lagfx_pipeline_bundle_reset(void) {
     memset(&g_seen, 0, sizeof g_seen);
-    pthread_mutex_lock(&g_recent_mu);
-    for (uint32_t i = 0; i < LAGFX_BUNDLE_RECENT; i++) recent_free(&g_recent[i]);
-    g_recent_next = g_exec_written = 0;
-    pthread_mutex_unlock(&g_recent_mu);
+    pthread_mutex_lock(&g_exec_mu);
+    memset(&g_exec_seen, 0, sizeof g_exec_seen);
+    pthread_mutex_unlock(&g_exec_mu);
 }
 
-void lagfx_pipeline_bundle_remember(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived) {
-    if (g_suppress || !lagfx_pipeline_bundle_dir()) return;
+bool lagfx_pipeline_bundle_write_exec(const lagfx_pipeline_desc_t *desc, const char *why, char *out_dir, size_t out_cap) {
+    const char *base = lagfx_pipeline_bundle_dir();
+    if (g_suppress || !base) return false;
+    char derived[384];
+    snprintf(derived, sizeof derived, "exec-failure bundle: this pipeline was used by an exec that failed (the descriptor is the pipeline object's own); the cause is in exec-failure.txt");
     size_t n = 0;
     uint64_t key = 0;
-    char *st = compose_state(desc, vr, derived, &n, &key);
-    if (!st) return;
+    char *st = compose_state(desc, VK_SUCCESS, derived, &n, &key);
+    if (!st) return false;
+    pthread_mutex_lock(&g_exec_mu);
+    bool dup = false;
+    for (uint32_t i = 0; i < g_exec_seen.n; i++) if (g_exec_seen.key[i] == key) dup = true;
+    bool full = g_exec_seen.n >= LAGFX_BUNDLE_MAX_EXEC_FAIL;
+    if (!dup && !full) g_exec_seen.key[g_exec_seen.n++] = key;   /* reserved before the I/O; released again below when nothing was written */
+    pthread_mutex_unlock(&g_exec_mu);
+    if (dup || full) { free(st); return false; }
     const lagfx_pipeline_diag_t *dg = desc->diag;
-    recent_t r = { st, n, key, dupn(desc->vertex_spv, desc->vertex_spv_bytes), dupn(desc->fragment_spv, desc->fragment_spv_bytes),
-                   dg && dg->vs_bc_bytes <= BC_MAX ? dupn(dg->vs_bc, dg->vs_bc_bytes) : NULL, dg && dg->fs_bc_bytes <= BC_MAX ? dupn(dg->fs_bc, dg->fs_bc_bytes) : NULL,
-                   desc->vertex_spv_bytes, desc->fragment_spv_bytes, dg && dg->vs_bc_bytes <= BC_MAX ? dg->vs_bc_bytes : 0, dg && dg->fs_bc_bytes <= BC_MAX ? dg->fs_bc_bytes : 0, false };
-    if (!r.vs || !r.fs) { recent_free(&r); return; }
-    pthread_mutex_lock(&g_recent_mu);
-    for (uint32_t i = 0; i < LAGFX_BUNDLE_RECENT; i++) if (g_recent[i].st && g_recent[i].key == key) { pthread_mutex_unlock(&g_recent_mu); recent_free(&r); return; }   /* same pipeline again */
-    recent_free(&g_recent[g_recent_next]);
-    g_recent[g_recent_next] = r;
-    g_recent_next = (g_recent_next + 1u) % LAGFX_BUNDLE_RECENT;
-    pthread_mutex_unlock(&g_recent_mu);
-}
-
-uint32_t lagfx_pipeline_bundle_flush_recent(const char *why) {
-    const char *base = lagfx_pipeline_bundle_dir();
-    if (!base) return 0;
-    char extra[512];
-    snprintf(extra, sizeof extra, "exec-failure %s\nThe pipeline was one of the last %u builds before the failing exec; WHICH of them the exec drew with is in the g7-gpu-pending log lines (pipe_ref), not in this file.\n", why ? why : "?", LAGFX_BUNDLE_RECENT);
-    uint32_t wrote = 0;
-    pthread_mutex_lock(&g_recent_mu);
-    for (uint32_t k = 0; k < LAGFX_BUNDLE_RECENT; k++) {
-        recent_t *r = &g_recent[(g_recent_next + k) % LAGFX_BUNDLE_RECENT];   /* oldest first */
-        if (!r->st || r->flushed) continue;
-        r->flushed = true;
-        bool seen = false;
-        for (uint32_t i = 0; i < g_seen.n; i++) if (g_seen.key[i] == r->key) seen = true;
-        if (seen || g_exec_written >= LAGFX_BUNDLE_MAX_EXEC_FAIL) continue;
-        bundle_src_t src = { r->st, r->n, r->vs, r->fs, r->vsbc, r->fsbc, r->vsn, r->fsn, r->vsbcn, r->fsbcn };
-        char dir[1300] = "";
-        if (emit_bundle(base, r->key, &src, extra, dir, sizeof dir)) { g_exec_written++; wrote++; LAGFX_WARN("g7-exec-fail-bundle: %s: wrote %s (vs %zu B, fs %zu B)", why ? why : "?", dir, r->vsn, r->fsn); }
+    bundle_src_t src = { st, n, desc->vertex_spv, desc->fragment_spv, dg ? dg->vs_bc : NULL, dg ? dg->fs_bc : NULL, desc->vertex_spv_bytes, desc->fragment_spv_bytes, dg ? dg->vs_bc_bytes : 0, dg ? dg->fs_bc_bytes : 0 };
+    char dir[1300] = "";
+    char extra[256];
+    snprintf(extra, sizeof extra, "exec-failure %s\n", why ? why : "?");
+    bool ok = emit_bundle(base, key, &src, extra, dir, sizeof dir);
+    free(st);
+    if (!ok) {   /* nothing (complete) was written: a later failure may try again */
+        pthread_mutex_lock(&g_exec_mu);
+        for (uint32_t i = 0; i < g_exec_seen.n; i++) if (g_exec_seen.key[i] == key) { g_exec_seen.key[i] = g_exec_seen.key[--g_exec_seen.n]; break; }
+        pthread_mutex_unlock(&g_exec_mu);
+        return false;
     }
-    pthread_mutex_unlock(&g_recent_mu);
-    return wrote;
+    LAGFX_WARN("g7-exec-fail-bundle: %s: wrote %s (vs %zu B, fs %zu B)", why ? why : "?", dir, desc->vertex_spv_bytes, desc->fragment_spv_bytes);
+    if (out_dir) snprintf(out_dir, out_cap, "%s", dir);
+    return true;
 }
 
 /* ---- loader ---- */
