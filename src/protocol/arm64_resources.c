@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — ARM64 exec: guest-memory-backed object mirror + Blit executor. See arm64_resources.h for the rules.
  * SPDX-License-Identifier: MIT
  */
+#include <pthread.h>
 #include "vulkan/render_pass.h"
 #include "arm64_resources.h"
 #include "arm64_exec_decode.h"
@@ -554,15 +555,25 @@ static void o_set_hv(lagfx_a64_obj_t *o, bool v) { if (o->ms) o->ms->host_valid 
 static bool o_stale(const lagfx_a64_obj_t *o) { return o->ms ? o->ms->guest_stale : o->guest_stale; }
 static void o_set_stale(lagfx_a64_obj_t *o, bool v) { if (o->ms) o->ms->guest_stale = v; else o->guest_stale = v; }
 
-/* The first few descriptors that do not decode (mapped_unsupported site 0), with what is needed to tell a 422f surface from an odd BGRA one: mapping, descriptor size, FourCC, the Metal pixel format
- * of the texture asked for (0xffffffff when the caller has none), the plane asked for, and the first 32 bytes. Logged at most 8 times per process; counts nothing by itself. */
+/* Descriptors that do not decode (mapped_unsupported site 0), logged ONCE PER DISTINCT combination of (FourCC, Metal pixel format asked for, plane asked for, decode result), at most 16 combinations per process,
+ * with the mapping, the descriptor size, the first 32 bytes and a running count for that combination in the later summary line. A flood of one kind therefore cannot hide another kind. Counts nothing itself. */
+#define MDU_MAX 16
+static struct { uint32_t fourcc, mtl, plane; int rc; unsigned n; bool used; } g_mdu[MDU_MAX];
+static pthread_mutex_t g_mdu_mu = PTHREAD_MUTEX_INITIALIZER;
 static void ms_desc_undecoded_log(const uint8_t *d, size_t n, uint32_t mapping, uint32_t mtl, uint32_t plane, int rc) {
-    static _Atomic unsigned logged;
-    if (atomic_fetch_add(&logged, 1u) >= 8u) return;
+    const uint32_t fcc = lagfx_guest_surface_fourcc(d, n);
+    int slot = -1; bool fresh = false;
+    pthread_mutex_lock(&g_mdu_mu);
+    for (int i = 0; i < MDU_MAX; i++) if (g_mdu[i].used && g_mdu[i].fourcc == fcc && g_mdu[i].mtl == mtl && g_mdu[i].plane == plane && g_mdu[i].rc == rc) { slot = i; break; }
+    if (slot < 0) for (int i = 0; i < MDU_MAX; i++) if (!g_mdu[i].used) { g_mdu[i].used = true; g_mdu[i].fourcc = fcc; g_mdu[i].mtl = mtl; g_mdu[i].plane = plane; g_mdu[i].rc = rc; slot = i; fresh = true; break; }
+    unsigned cnt = slot >= 0 ? ++g_mdu[slot].n : 0;
+    pthread_mutex_unlock(&g_mdu_mu);
+    if (!fresh && cnt != 10u && cnt != 100u && cnt != 1000u) return;   /* first of a kind, then a count line at 10 / 100 / 1000 */
     char hex[32 * 3 + 1]; size_t k = n < 32u ? n : 32u, o = 0;
     for (size_t i = 0; i < k; i++) o += (size_t)snprintf(hex + o, sizeof hex - o, "%02x ", d[i]);
     hex[o] = 0;
-    LAGFX_LOG("g7-mapdesc-undecoded: mapping %u desc_bytes %zu fourcc 0x%08x mtl_format %u plane %u decode_rc %d first32 %s", (unsigned)mapping, n, (unsigned)lagfx_guest_surface_fourcc(d, n), (unsigned)mtl, (unsigned)plane, rc, hex);
+    LAGFX_LOG("g7-mapdesc-undecoded: %s mapping %u desc_bytes %zu fourcc 0x%08x mtl_format %u plane %u decode_rc %d count_of_this_kind %u first32 %s", fresh ? "NEW-KIND" : "count", (unsigned)mapping, n, (unsigned)fcc, (unsigned)mtl, (unsigned)plane, rc, cnt, hex);
+    if (slot < 0) LAGFX_LOG("g7-mapdesc-undecoded: more than %d distinct kinds; further kinds are only counted in mapped_unsupported", MDU_MAX);
 }
 
 /* The shell's descriptor of `mapping`, decoded (BGRA or RGhA). Counts mapped_no_desc (no callback / unknown id) or mapped_unsupported (does not decode / not BGRA). */
