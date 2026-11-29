@@ -119,6 +119,7 @@ typedef struct {
     lagfx_a64_cap_t *cap; bool cap_pass;   /* render replay capture (LAGFX_ARM64_DUMP_DATA=1): the exec's recorder (owned by the mirror's finish hook once the exec ended) and an open captured pass */
     uint32_t fsref[A64_MAX_FSAMP], vsref[A64_MAX_FSAMP];   /* object refs of the bound fragment / vertex samplers (capture only) */
     struct { uint8_t bkind, stage; int16_t slot; uint32_t vkb, ref; } ddm;   /* the binding that stopped the current draw (draw_diag.h); reset per draw, written on failure paths only */
+    struct { uint32_t draws, fetch, pass, ref; uint32_t w, h; uint8_t samples; } xd;   /* what this exec recorded, for the hang diagnostic when its fence does not signal */
     uint32_t exec_draw;              /* draw records seen in this exec so far (log context of an unresolved texture) */
     bool pass_open;                  /* a tag 26 was seen and the segment chain has not ended it */
     bool last_fetch;                 /* the previous draw of this pass read input attachments (framebuffer fetch) */
@@ -425,7 +426,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     r->ngc = 0, r->gc_bytes = 0, r->gc_budget = A64_GATHER_BUDGET, r->gc_cap = A64_GATHER_CACHE;
     { const char *e = getenv("LAGFX_A64_GATHER_BUDGET"); if (e && *e) { char *end; unsigned long long v = strtoull(e, &end, 10); if (!*end && v <= A64_GATHER_BUDGET) r->gc_budget = v; } }   /* test / tuning hook: may only LOWER the budget */
     { const char *e = getenv("LAGFX_A64_GATHER_CACHE"); if (e && *e) { char *end; unsigned long v = strtoul(e, &end, 10); if (!*end && v <= A64_GATHER_CACHE) r->gc_cap = (uint32_t)v; } }   /* same, for the copy count */
-    r->exec_draw = 0;
+    r->exec_draw = 0; memset(&r->xd, 0, sizeof r->xd);
     if (!task || (nres && !res)) return false;
     /* ONE exec context + ONE command buffer for Render and Blit segments; the resource-flag rules (0x01 / 0x02 uploads, stale guard) are applied inside */
     r->x = lagfx_a64_res_begin(p, task->id, res, nres);
@@ -1104,6 +1105,8 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
         fetch_barrier(r);
         if (fetch) p->diag2.exec.pipe.fbfetch_draws++;
     }
+    r->xd.draws++; r->xd.ref = r->pipe->ref; if (fetch) r->xd.fetch++;
+    if (r->rt) { r->xd.w = r->rt_w; r->xd.h = r->rt_h; r->xd.samples = r->rt->samples; }
     r->last_fetch = fetch;
     return true;
 }
@@ -2038,6 +2041,7 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
         lagfx_arm64_gpu_work_t w = { p, pending_wait, pending_release };
         /* the stamp of this command must not complete until lagfx_a64_res_poll reports DONE (write-backs included): the queue polls pending_wait */
         if (!lagfx_arm64_submit_add_work(ctx, &w)) CNT(p).pending_unqueued++;   /* no queue (decode used without the drain): the caller owns the stamp */
+        LAGFX_WARN("g7-gpu-pending: exec not finished after the bounded wait (fence NOT signalled; this is not a slow guest): draws=%u fetch_draws=%u last_pipe_ref=%u target=%ux%u samples=%u", r->xd.draws, r->xd.fetch, r->xd.ref, r->xd.w, r->xd.h, (unsigned)r->xd.samples);
         LAGFX_LOG("arm64 exec: not finished after the bounded wait: kept pending, stamp deferred");
         return LAGFX_A64_EXEC_PENDING;
     }
