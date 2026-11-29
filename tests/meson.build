@@ -2741,3 +2741,12 @@ if fs.is_file(meson.current_source_dir() / 'mapdesc-undecoded-unit.c')
   )
   test('mapped descriptor diagnostic: per kind, counts, 16-kind overflow, threads (unit)', mdu_test)
 endif
+
+# Which guest surface descriptor shapes the mapped-texture decoder takes / refuses (mapped_unsupported site 0), table driven, CPU only.
+mapdesc_shapes_test = executable('mapdesc-shapes-unit',
+  'mapdesc-shapes-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('mapped descriptor shapes: accepted / refused table (CPU)', mapdesc_shapes_test)

@@ -71,7 +71,9 @@ static lagfx_device_t *g_dev;
 #define SFIRST 0x100u     /* first-byte offset; 0x100 + 320 * 80 spans two 16 KiB pages */
 #define SENT 0xabu
 #define HROW 640u         /* RGhA: 64 * 8 = 512 bytes of pixels + 128 of padding; 0x100 + 640 * 80 spans four pages */
-enum { MAP_OK = 7, MAP_OK2 = 17, MAP_RGHA = 8, MAP_HALF = 12, MAP_HOLE = 9, MAP_BADLIST = 10, MAP_BADGEOM = 11, MAP_NONE = 99, MAP_B = 20 };
+enum { MAP_OK = 7, MAP_OK2 = 17, MAP_RGHA = 8, MAP_HALF = 12, MAP_HOLE = 9, MAP_BADLIST = 10, MAP_BADGEOM = 11, MAP_NONE = 99, MAP_B = 20, MAP_422F = 30, MAP_422F_SHORT = 31 };
+#define S422ROW 96u        /* 422f: Y row pitch (64 payload bytes + 32 padding); CbCr rows are 32 samples * 2 bytes = 64 payload bytes at the same pitch */
+#define S422FIRST 0x1000u  /* first-byte offset: Y at 0x1000, CbCr at 0x1000 + 96 * 80; 0x1000 + 2 * 96 * 80 spans two 16 KiB pages */
 static int g_get_calls;
 static void mkdesc(uint8_t *d, uint32_t list_gpa, uint32_t fourcc, uint64_t row, uint32_t first) {
     memset(d, 0, 0x70);
@@ -90,6 +92,9 @@ static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len
     case MAP_RGHA: mkdesc(d, PFN_LIST << 14, 0x58585858u, SROW, SFIRST); break;                       /* an unknown fourcc: refused */
     case MAP_HALF: mkdesc(d, PFN_LIST << 14, 0x52476841u, HROW, SFIRST); break;                        /* 'RGhA': RGBA16Float, 8 bytes per pixel */
     case MAP_B: mkdesc(d, PFN_LISTB << 14, 0x42475241u, SROW, SFIRST); break;                          /* surface B: other pages */
+    case MAP_422F: case MAP_422F_SHORT: {   /* '422f' (0x34323266): contiguous Y then CbCr planes with one pitch (the ASSUMED layout, surface_writeback.h); _SHORT: alloc one row too small for the CbCr plane */
+        mkdesc(d, PFN_LIST << 14, 0x34323266u, S422ROW, S422FIRST);
+        uint64_t alloc = (uint64_t)S422ROW * SH * 2u - (id == MAP_422F_SHORT ? S422ROW : 0u); memcpy(d + 0x18, &alloc, 8); break; }
     case MAP_HOLE: mkdesc(d, PFN_LIST2 << 14, 0x42475241u, SROW, SFIRST); break;                       /* second page not present */
     case MAP_BADLIST: mkdesc(d, (uint32_t)(MEM_SIZE + 0x10000u), 0x42475241u, SROW, SFIRST); break;   /* page list outside guest memory */
     case MAP_BADGEOM: mkdesc(d, PFN_LIST << 14, 0x42475241u, 0x20000u, SFIRST); break;                 /* row pitch beyond Henge's bound */
@@ -181,6 +186,11 @@ static lagfx_task_entry_t *def_task(lagfx_protocol_t *p, uint32_t task) {
 #define REF_M7   16u    /* MAP_BADGEOM */
 #define REF_M9   18u    /* MAP_HALF ('RGhA') */
 #define REF_MB   19u    /* MAP_B: a second, independent surface */
+#define REF_Y    21u    /* '422f' Y plane (R8Unorm 10) */
+#define REF_C    22u    /* '422f' CbCr plane (RG8Unorm 30) */
+#define REF_A8   23u    /* '422f' A8Unorm (1): the Y plane again */
+#define REF_422B 24u    /* '422f' asked as BGRA8 (80): not a plane view */
+#define REF_422S 25u    /* '422f' whose alloc is one row short */
 #define REF_M8   17u    /* MAP_OK2: another mapping id, same size */
 #define RED   0xffff0000u
 #define GREEN 0xff00ff00u
@@ -191,14 +201,15 @@ static void entry(uint32_t ref, uint32_t type, uint32_t size, uint64_t addr) {
     va_write(0x100u + ref * 12u, e, 12);
 }
 /* type 11 payload: {u64 mapping, u32 tag 0x39, u32 size 0x38, u32 ref, v2 description (0x38 bytes: type 2 at +0, format 80 at +1)} */
-static void put_mapped(uint32_t ref, uint32_t pay_off, uint64_t mapping, uint32_t tag) {
+static void put_mapped_fmt(uint32_t ref, uint32_t pay_off, uint64_t mapping, uint32_t tag, uint32_t fmt) {
     uint8_t h[20 + 0x38]; memset(h, 0, sizeof h);
     uint32_t sz = tag == 0x2f ? 48u : 0x38u; memcpy(h, &mapping, 8); memcpy(h + 8, &tag, 4); memcpy(h + 12, &sz, 4); memcpy(h + 16, &ref, 4);
     uint8_t *d = h + 20;
-    if (tag == 0x39) { d[0] = 2; d[1] = 80; } else { d[0] = 2; d[2] = 80; }
+    if (tag == 0x39) { d[0] = 2; d[1] = (uint8_t)fmt; d[2] = (uint8_t)(fmt >> 8); } else { d[0] = 2; d[2] = (uint8_t)fmt; d[3] = (uint8_t)(fmt >> 8); }
     va_write(VA_PAY + pay_off, h, sizeof h);
     entry(ref, 11, sizeof h, VA_PAY + pay_off);
 }
+static void put_mapped(uint32_t ref, uint32_t pay_off, uint64_t mapping, uint32_t tag) { put_mapped_fmt(ref, pay_off, mapping, tag, 80); }
 static void build_objects(void) {
     const float v[8] = { -0.9f, -0.9f, 0.9f, -0.9f, 0.0f, 0.9f, 0.0f, 0.0f };
     va_write((uint64_t)VPN_VB << 14, v, sizeof v);
@@ -215,6 +226,11 @@ static void build_objects(void) {
     put_mapped(REF_M7, 0x700, MAP_BADGEOM, 0x39);
     put_mapped(REF_M8, 0x780, MAP_OK2, 0x39);
     put_mapped(REF_MB, 0x880, MAP_B, 0x39);
+    put_mapped_fmt(REF_Y, 0x900, MAP_422F, 0x39, 10);
+    put_mapped_fmt(REF_C, 0x980, MAP_422F, 0x39, 30);
+    put_mapped_fmt(REF_A8, 0xa00, MAP_422F, 0x39, 1);
+    put_mapped_fmt(REF_422B, 0xa80, MAP_422F, 0x39, 80);
+    put_mapped_fmt(REF_422S, 0xb00, MAP_422F_SHORT, 0x39, 10);
     put_mapped(REF_M9, 0x800, MAP_HALF, 0x2f);   /* the real guest's tag 0x2f, desc_size 48 (v1 layout) */
 }
 
@@ -889,6 +905,68 @@ int main(void) {
     { uint64_t sum = 0; for (int k = 0; k < 12; k++) sum += CNT(p).mapped_unsup_site[k];
       assert(CNT(p).mapped_unsupported > 0 && sum == CNT(p).mapped_unsupported);
       printf("PASS: mapped_unsupported (%llu) == sum of its 12 by-site cells\n", (unsigned long long)sum); }
+
+    /* (6) '422f' planes through the exec path (descriptor -> msurf -> R8 / R8G8 image -> upload / sampling-usage image -> write-back), compared with a CPU reference.
+     * The plane layout is the ASSUMED one (surface_writeback.h): Y at first_offset, CbCr right after it, one pitch. NOT a statement about the real guest layout. */
+    {
+        const uint32_t cw = SW / 2u; const uint64_t yo = S422FIRST, co = S422FIRST + (uint64_t)S422ROW * SH;
+        #define ABS(o) (surf_page(0) + (o))   /* the four surface pages are contiguous in the fake guest memory */
+        surf_fill(SENT); memset(surf_page(0), SENT, 4u << 14);
+        for (uint32_t y = 0; y < SH; y++) {
+            for (uint32_t x = 0; x < SW; x++) *ABS(yo + (uint64_t)y * S422ROW + x) = (uint8_t)(x * 7 + y * 3 + 1);
+            for (uint32_t x = 0; x < cw; x++) { *ABS(co + (uint64_t)y * S422ROW + 2u * x) = (uint8_t)(x * 5 + y + 100); *ABS(co + (uint64_t)y * S422ROW + 2u * x + 1) = (uint8_t)(x + y * 11 + 50); }
+        }
+        uint64_t un0 = CNT(p).mapped_unsupported, up_b = CNT(p).mapped_uploaded, cr0 = CNT(p).mapped_created;
+        { const uint32_t res[2][2] = { { REF_Y, 1 }, { REF_C, 1 } }; run_exec(p, 200, 0, 0, green, false, res, 2, false); }
+        assert(cell(1) == 200 && CNT(p).mapped_unsupported == un0 && CNT(p).mapped_uploaded == up_b + 2 && CNT(p).mapped_created == cr0 + 2);
+        uint8_t *img = malloc((size_t)SW * SH * 2u); uint32_t w = 0, h = 0;
+        assert(lagfx_a64_res_readback(p, 1, REF_Y, img, (size_t)SW * SH, &w, &h) && w == SW && h == SH);   /* Y: one byte per pixel, R8 */
+        for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) assert(img[(size_t)y * SW + x] == (uint8_t)(x * 7 + y * 3 + 1));
+        assert(lagfx_a64_res_readback(p, 1, REF_C, img, (size_t)cw * SH * 2u, &w, &h) && w == cw && h == SH);   /* CbCr: R8G8, half width */
+        for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < cw; x++) {
+            assert(img[((size_t)y * cw + x) * 2u] == (uint8_t)(x * 5 + y + 100)); assert(img[((size_t)y * cw + x) * 2u + 1] == (uint8_t)(x + y * 11 + 50)); }
+        /* A8Unorm (1) names the Y plane again: it shares the Y image */
+        { uint64_t sh0 = CNT(p).mapped_shared; const uint32_t res[1][2] = { { REF_A8, 0 } }; run_exec(p, 201, 0, 0, green, false, res, 1, false);
+          assert(cell(1) == 201 && CNT(p).mapped_shared == sh0 + 1 && CNT(p).mapped_unsupported == un0);
+          assert(lagfx_a64_res_readback(p, 1, REF_A8, img, (size_t)SW * SH, &w, &h) && w == SW && h == SH && img[5] == (uint8_t)(5 * 7 + 1)); }
+        /* synchronize writes each plane back: payload bytes only, padding and the other plane untouched */
+        memset(surf_page(0), SENT, 4u << 14);
+        synchronize(p, 202, REF_Y);
+        for (uint32_t y = 0; y < SH; y++) {
+            for (uint32_t x = 0; x < SW; x++) assert(*ABS(yo + (uint64_t)y * S422ROW + x) == (uint8_t)(x * 7 + y * 3 + 1));
+            for (uint32_t x = SW; x < S422ROW; x++) assert(*ABS(yo + (uint64_t)y * S422ROW + x) == SENT);
+            for (uint32_t x = 0; x < S422ROW; x++) assert(*ABS(co + (uint64_t)y * S422ROW + x) == SENT);   /* CbCr not written by the Y write-back */
+        }
+        synchronize(p, 203, REF_C);
+        for (uint32_t y = 0; y < SH; y++) {
+            for (uint32_t x = 0; x < cw; x++) { assert(*ABS(co + (uint64_t)y * S422ROW + 2u * x) == (uint8_t)(x * 5 + y + 100)); assert(*ABS(co + (uint64_t)y * S422ROW + 2u * x + 1) == (uint8_t)(x + y * 11 + 50)); }
+            for (uint32_t x = 2u * cw; x < S422ROW; x++) assert(*ABS(co + (uint64_t)y * S422ROW + x) == SENT);
+            for (uint32_t x = SW; x < S422ROW; x++) assert(*ABS(yo + (uint64_t)y * S422ROW + x) == SENT);
+        }
+        /* a render into the planes (clear colours) lands in the guest bytes: R8 gets r, R8G8 gets r,g */
+        memset(surf_page(0), SENT, 4u << 14);
+        { static const double cl[4] = { 0.2, 0.4, 0, 1 };
+          const uint32_t ry[1][2] = { { REF_Y, 2 | 4 } }, rc[1][2] = { { REF_C, 2 | 4 } };
+          run_exec(p, 204, REF_Y, 2, cl, false, ry, 1, true); run_exec(p, 205, REF_C, 2, cl, false, rc, 1, true);
+          assert(cell(1) == 205);
+          for (uint32_t y = 0; y < SH; y += 13) {
+              for (uint32_t x = 0; x < SW; x++) assert(*ABS(yo + (uint64_t)y * S422ROW + x) == 51);
+              for (uint32_t x = 0; x < cw; x++) { assert(*ABS(co + (uint64_t)y * S422ROW + 2u * x) == 51); assert(*ABS(co + (uint64_t)y * S422ROW + 2u * x + 1) == 102); }
+              for (uint32_t x = SW; x < S422ROW; x++) assert(*ABS(yo + (uint64_t)y * S422ROW + x) == SENT);
+          } }
+        free(img);
+        /* a 422f surface asked as a whole BGRA8 texture is NOT a plane view: refused at site 0, counted, nothing created */
+        { uint64_t s0 = CNT(p).mapped_unsup_site[0], u1 = CNT(p).mapped_unsupported, cr1 = CNT(p).mapped_created;
+          const uint32_t res[1][2] = { { REF_422B, 4 } }; run_exec(p, 206, REF_422B, 2, green, true, res, 1, true);
+          assert(cell(1) == 206 && CNT(p).mapped_unsup_site[0] > s0 && CNT(p).mapped_unsupported > u1 && CNT(p).mapped_created == cr1 && !lagfx_a64_res_lookup(p, 1, REF_422B)); }
+        /* alloc one row short: the CbCr plane does not fit the assumed layout, so even the Y request of that descriptor is refused (never reinterpreted) */
+        { uint64_t s0 = CNT(p).mapped_unsup_site[0];
+          const uint32_t res[1][2] = { { REF_422S, 4 } }; run_exec(p, 207, REF_422S, 2, green, true, res, 1, true);
+          assert(cell(1) == 207 && CNT(p).mapped_unsup_site[0] > s0 && !lagfx_a64_res_lookup(p, 1, REF_422S)); }
+        #undef ABS
+        printf("PASS: '422f' mapped planes (assumed contiguous layout): Y=R8 / CbCr=R8G8 upload equals the CPU reference, write-back keeps padding + the other plane, clear lands as 51 / 51,102, non-plane format and short alloc refused at site 0\n");
+    }
+
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
     lagfx_arm64_cq_shutdown(p, 0);
