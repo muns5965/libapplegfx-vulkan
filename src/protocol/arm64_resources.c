@@ -111,7 +111,7 @@ int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = th
  * Every mapped-texture object (any ref / task) naming the same mapping id and size holds a reference; host_valid / guest_stale are the surface's, not the object's. */
 typedef struct lagfx_a64_msurf {
     mgr2_t *m;
-    uint32_t mapping, w, h, refs, fourcc, bpp, mtl_fmt;   /* mtl_fmt: the Metal pixel format number of the guest description (diagnostics only) */
+    uint32_t mapping, w, h, refs, fourcc, bpp, mtl_fmt, plane;   /* plane: 0 = a whole BGRA / RGhA surface, 1 / 2 = the Y / CbCr plane of a '422f' surface (its own image + staging, in the plane's tight row layout) */   /* mtl_fmt: the Metal pixel format number of the guest description (diagnostics only) */
     VkFormat format; VkImageUsageFlags usage;
     VkImage img; VkDeviceMemory img_mem;
     VkBuffer stage; VkDeviceMemory stage_mem; uint8_t *stage_map;
@@ -547,15 +547,32 @@ static bool o_stale(const lagfx_a64_obj_t *o) { return o->ms ? o->ms->guest_stal
 static void o_set_stale(lagfx_a64_obj_t *o, bool v) { if (o->ms) o->ms->guest_stale = v; else o->guest_stale = v; }
 
 /* The shell's descriptor of `mapping`, decoded (BGRA or RGhA). Counts mapped_no_desc (no callback / unknown id) or mapped_unsupported (does not decode / not BGRA). */
-static bool ms_desc(lagfx_protocol_t *p, uint32_t mapping, lagfx_guest_surface_t *gs) {
+static bool ms_desc(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, lagfx_guest_surface_t *gs) {
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
     uint8_t d[256];
     size_t n = 0;
     memset(d, 0, sizeof d);
     if (!sh || !sh->get_surface_desc || !sh->get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) || n < LAGFX_SURF_DESC_BYTES || n > sizeof d) { MRUN(p).mapped_no_desc++; return false; }
-    if (lagfx_guest_surface_decode_any(d, n, gs) != LAGFX_OK) { MAPUNS(p, 0); return false; }
+    /* plane != 0: one plane of a '422f' surface (the layout is ASSUMED, surface_writeback.h); 0: a whole BGRA / RGhA surface */
+    if ((plane ? lagfx_guest_surface_decode_422f_plane(d, n, plane, gs) : lagfx_guest_surface_decode_any(d, n, gs)) != LAGFX_OK) { MAPUNS(p, 0); return false; }
     return true;
+}
+/* The plane of a '422f' surface that a mapped texture of Metal pixel format `mtl` is: R8Unorm (10, A8 1) = Y, RG8Unorm (30) = CbCr; any other format of such a surface is not a plane view (0). */
+static uint32_t ms_plane_for(uint32_t mtl) { return mtl == 10u || mtl == 1u ? 1u : mtl == 30u ? 2u : 0u; }
+/* The descriptor of `mapping` for a texture of Metal format `mtl`: a '422f' surface yields the plane that format names, everything else the whole surface. */
+static bool ms_desc_for_fmt(lagfx_protocol_t *p, uint32_t mapping, uint32_t mtl, lagfx_guest_surface_t *gs) {
+    lagfx_device_t *dev = (lagfx_device_t *)p->dev;
+    const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
+    uint8_t d[256];
+    size_t n = 0;
+    memset(d, 0, sizeof d);
+    if (sh && sh->get_surface_desc && sh->get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) && n >= LAGFX_SURF_DESC_BYTES && n <= sizeof d && lagfx_guest_surface_fourcc(d, n) == LAGFX_FOURCC_422F) {
+        const uint32_t pl = ms_plane_for(mtl);
+        if (!pl) { MAPUNS(p, 0); return false; }
+        return ms_desc(p, mapping, pl, gs);
+    }
+    return ms_desc(p, mapping, 0, gs);
 }
 
 static const lagfx_shell_callbacks_t *ms_shell(lagfx_protocol_t *p) { lagfx_device_t *dev = (lagfx_device_t *)p->dev; return dev ? &dev->desc.shell : NULL; }
@@ -578,8 +595,8 @@ static uint64_t ms_list_hash(lagfx_protocol_t *p, const lagfx_guest_surface_t *g
 static bool ms_pull(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t *ms) {
     if (ms->up_epoch == m->epoch) return true;   /* already taken in this exec */
     lagfx_guest_surface_t gs;
-    if (!ms_desc(p, ms->mapping, &gs)) return false;
-    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc) { MAPUNS(p, 1); return false; }   /* the guest re-made the surface with another size */
+    if (!ms_desc(p, ms->mapping, ms->plane, &gs)) return false;
+    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 1); return false; }   /* the guest re-made the surface with another size */
     lagfx_guest_surface_xfer_stats_t st;
     memset(&st, 0, sizeof st);
     if (lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, false, &st) != LAGFX_OK) { MRUN(p).mapped_no_desc++; return false; }
@@ -651,8 +668,8 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     if (!ms->down_pending || ms->down_gen != gen) { if (ms->down_gen != gen) MRUN(p).wb_down_skipped_not_recorded++; return 0; }   /* (same generation, already finished: a second ref of the same surface in one exec, not counted) */   /* this exec / sync / swap copy did not record the copy for this surface: its staging bytes are not ours to write (a pending recording of another generation is left alone) */
     ms->down_pending = false;
     lagfx_guest_surface_t gs;
-    if (lagfx_a64_test_hook == 4 ? (lagfx_a64_test_hook = 0, true) : !ms_desc(p, ms->mapping, &gs)) { ms_owe(p, ms); MRUN(p).wb_finish_desc_unreadable_owed++; return 0; }   /* descriptor unreadable: counted and owed again in every mode (ms_owe); the next display command retries, up to WB_RETRY_MAX consecutive failures */
-    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc) { MAPUNS(p, 2); return -1; }
+    if (lagfx_a64_test_hook == 4 ? (lagfx_a64_test_hook = 0, true) : !ms_desc(p, ms->mapping, ms->plane, &gs)) { ms_owe(p, ms); MRUN(p).wb_finish_desc_unreadable_owed++; return 0; }   /* descriptor unreadable: counted and owed again in every mode (ms_owe); the next display command retries, up to WB_RETRY_MAX consecutive failures */
+    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 2); return -1; }
     if (ms->id_set && (gs.page_list_gpa != ms->id_pl || gs.alloc != ms->id_alloc || gs.first_offset != ms->id_first || gs.npages != ms->id_np || gs.row_bytes != ms->id_row ||
                       (ms->id_hash && ms_list_hash(p, &gs) != ms->id_hash))) { MRUN(p).mapped_remapped++; return -1; }
     lagfx_guest_surface_xfer_stats_t st;
@@ -680,10 +697,10 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
     if (mapping > 0xffffffffull) { MAPUNS(p, 4); return false; }
     lagfx_guest_surface_t gs;
     { uint64_t nd = MRUN(p).mapped_no_desc;
-      if (!ms_desc(p, (uint32_t)mapping, &gs)) { MKFAIL(MRUN(p).mapped_no_desc != nd ? TEXWHY_C_MAPPED_NODESC : TEXWHY_C_MAPPED_BAD); return false; } }
+      if (!ms_desc_for_fmt(p, (uint32_t)mapping, fmt, &gs)) { MKFAIL(MRUN(p).mapped_no_desc != nd ? TEXWHY_C_MAPPED_NODESC : TEXWHY_C_MAPPED_BAD); return false; } }
     if ((uint64_t)gs.width * gs.height * gs.bpp > LAGFX_A64_MAX_OBJ_BYTES) { MAPUNS(p, 5); return false; }
     msurf_t *ms = NULL;
-    for (uint32_t i = m->nms; i-- > 0;) if (m->ms[i]->mapping == (uint32_t)mapping && m->ms[i]->w == gs.width && m->ms[i]->h == gs.height && m->ms[i]->fourcc == gs.fourcc) { ms = m->ms[i]; break; }
+    for (uint32_t i = m->nms; i-- > 0;) if (m->ms[i]->mapping == (uint32_t)mapping && m->ms[i]->w == gs.width && m->ms[i]->h == gs.height && m->ms[i]->fourcc == gs.fourcc && m->ms[i]->plane == gs.plane) { ms = m->ms[i]; break; }
     if (!ms) {
         if (m->nms >= MAX_MS) { MAPUNS(p, 6); return false; }
         if (m->nms == 0 || (m->nms & (m->nms - 1u)) == 0) {   /* grow the registry on powers of two */
@@ -693,7 +710,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
             m->ms = nn;
         }
         /* the image format follows the SURFACE's fourcc (not the description): BGRA -> B8G8R8A8, 'RGhA' -> R16G16B16A16_SFLOAT (raw half floats, no conversion) */
-        o->format = gs.fourcc == LAGFX_FOURCC_RGHA ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt == 81u ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+        o->format = gs.plane ? (gs.plane == 1u ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8_UNORM) : gs.fourcc == LAGFX_FOURCC_RGHA ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt == 81u ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
         o->img_type = VK_IMAGE_TYPE_2D, o->width = gs.width, o->height = gs.height, o->depth = 1, o->mips = 1, o->layers = 1, o->bpp = gs.bpp;
         if (!create_image(vk, m, o)) { MAPUNS(p, 8); return false; }
         if (!(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(o->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { MAPUNS(p, 9); return false; }   /* o frees its own image */
@@ -702,11 +719,12 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         if (!make_buf(vk, (VkDeviceSize)gs.width * gs.height * gs.bpp, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ms->stage, &ms->stage_mem, &ms->stage_map)) {
             free(ms); MAPUNS(p, 11); return false;
         }
-        ms->m = m, ms->mapping = (uint32_t)mapping, ms->w = gs.width, ms->h = gs.height, ms->fourcc = gs.fourcc, ms->bpp = gs.bpp, ms->format = o->format, ms->usage = o->usage, ms->mtl_fmt = fmt;
+        ms->m = m, ms->mapping = (uint32_t)mapping, ms->w = gs.width, ms->h = gs.height, ms->fourcc = gs.fourcc, ms->plane = gs.plane, ms->bpp = gs.bpp, ms->format = o->format, ms->usage = o->usage, ms->mtl_fmt = fmt;
         ms->img = o->img, ms->img_mem = o->img_mem;   /* ownership moves to the surface */
         o->img_mem = VK_NULL_HANDLE;
         m->ms[m->nms++] = ms;
         MRUN(p).mapped_created++;
+        if (gs.plane) LAGFX_WARN("g7-422f: mapped texture of mapping %u is plane %u (%s) of a 422f surface: %ux%u bpp %u first_offset %u row %llu; the plane layout is ASSUMED (Y at first_offset, CbCr right after it, same pitch)", (unsigned)mapping, gs.plane, gs.plane == 1u ? "Y" : "CbCr", gs.width, gs.height, gs.bpp, gs.first_offset, (unsigned long long)gs.row_bytes);
         LAGFX_LOG("arm64 mapped texture: mapping %u surface %ux%u row %llu first %u, description tag 0x%x format %u", (unsigned)mapping, gs.width, gs.height, (unsigned long long)gs.row_bytes, gs.first_offset, tag, fmt);
     } else {
         o->format = ms->format, o->usage = ms->usage, o->img = ms->img;

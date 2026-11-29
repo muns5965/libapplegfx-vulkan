@@ -26,12 +26,14 @@
 #define LAGFX_SURF_DESC_BYTES   0x64u
 #define LAGFX_SURF_PAGE_SHIFT   14u
 #define LAGFX_FOURCC_BGRA       0x42475241u
+#define LAGFX_FOURCC_422F       0x34323266u   /* '422f': 8-bit bi-planar 4:2:2, see planar422.h */
 #define LAGFX_FOURCC_RGHA       0x52476841u   /* 'RGhA': RGBA16Float, 8 bytes per pixel (the guest's main display surface) */
 
 typedef struct {
     uint32_t fourcc, width, height, first_offset, npages;
     uint32_t bpp;   /* bytes per pixel: 4 (BGRA) or 8 (RGhA, only from lagfx_guest_surface_decode_any) */
     uint64_t row_bytes, alloc, page_list_gpa;
+    uint32_t plane;   /* 0 = a whole BGRA / RGhA surface; 1 = the Y plane, 2 = the CbCr plane of a '422f' surface (lagfx_guest_surface_decode_422f_plane): width / height / bpp / first_offset / row_bytes describe THAT plane */
 } lagfx_guest_surface_t;
 
 /* Decode + bounds-check a descriptor. LAGFX_ERR_INVALID_ARG on anything Henge's decode_surface rejects or a fourcc other than BGRA. */
@@ -40,6 +42,15 @@ lagfx_status_t lagfx_guest_surface_decode(const uint8_t *desc, size_t desc_len, 
 /* Like lagfx_guest_surface_decode but also accepts 'RGhA' (bpp 8; same row / first-offset / page bounds with width * 8). Only the mirror of mapped textures uses it; the
  * display swap path (write_bgra) keeps refusing everything but BGRA. */
 lagfx_status_t lagfx_guest_surface_decode_any(const uint8_t *desc, size_t desc_len, lagfx_guest_surface_t *out);
+
+/* The fourcc of a descriptor without decoding it (0 when shorter than the descriptor). */
+uint32_t lagfx_guest_surface_fourcc(const uint8_t *desc, size_t desc_len);
+
+/* One PLANE of a '422f' (8-bit bi-planar 4:2:2, planar422.h) surface as a lagfx_guest_surface_t that lagfx_guest_surface_xfer moves like any other: Y = 1 byte per pixel (width x height),
+ * CbCr = 2 bytes per chroma sample (ceil(width / 2) x height). ASSUMED LAYOUT: the descriptor's own plane fields are not known, so the Y plane starts at first_offset with the surface's row
+ * pitch and the CbCr plane follows it with the same pitch (y_off = 0, c_off = pitch * height): the layout the S8 log's single 422f surface (512x512, row 512, alloc 524288) fits EXACTLY.
+ * Anything that does not fit (planar422.h layout check: bounds, pitch, overlap) is refused. LAGFX_ERR_INVALID_ARG on a refusal. */
+lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t desc_len, uint32_t plane, lagfx_guest_surface_t *out);
 
 /* Write w x h BGRA pixels (src, src_stride bytes per row) at the top-left of the surface: min(w, surface width) x min(h, surface height).
  * Reads the page list with shell->read_memory, then writes row by row with shell->write_memory (a row may straddle pages). Every page that will be
