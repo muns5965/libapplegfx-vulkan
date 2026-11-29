@@ -252,9 +252,21 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     for (uint32_t i = 1; i < RT_W * RT_H; i++) if (memcmp(px + i * bpp, first, bpp)) differ++;
     char hex[40] = "";
     for (size_t k = 0; k < bpp; k++) snprintf(hex + k * 2, 3, "%02x", px[((size_t)cy * RT_W + cx) * bpp + k]);
-    res->center_nonclear = 1;
+    /* Did the fragment stage change anything? Compare every pixel with the clear colour in the formats we can encode (BGRA8 = 44, RGBA8 = 37, RGBA16F = 97); other formats: unknown.
+     * "Completed" alone does not prove the fragment shader ran: a triangle that was clipped, a discard on every pixel or a shader that never wrote leave the clear colour behind. */
+    uint8_t clearpx[16]; int have_clear = 1;
+    if (col[0].fmt == VK_FORMAT_B8G8R8A8_UNORM) { clearpx[0] = 191; clearpx[1] = 128; clearpx[2] = 64; clearpx[3] = 255; }
+    else if (col[0].fmt == VK_FORMAT_R8G8B8A8_UNORM) { clearpx[0] = 64; clearpx[1] = 128; clearpx[2] = 191; clearpx[3] = 255; }
+    else if (col[0].fmt == VK_FORMAT_R16G16B16A16_SFLOAT) { static const uint16_t h[4] = { 0x3400, 0x3800, 0x3a00, 0x3c00 }; memcpy(clearpx, h, 8); }
+    else have_clear = 0;
+    uint32_t off_clear = 0;
+    if (have_clear) for (uint32_t i = 0; i < RT_W * RT_H; i++) if (memcmp(px + (size_t)i * bpp, clearpx, bpp)) off_clear++;
+    res->center_nonclear = have_clear ? (off_clear ? 1u : 0u) : 2u;   /* 1 = the output changed, 0 = every pixel still the clear colour, 2 = format not encodable here */
     res->verdict = LAGFX_RD_OK;
     say(io, "DRAW: COMPLETED: submit OK, fence signalled, %ux%u readback of colour 0 (VkFormat %d): %u of %u pixels differ from pixel 0, centre pixel bytes %s (the clear colour was 0.25 0.5 0.75 1)", RT_W, RT_H, (int)col[0].fmt, differ, RT_W * RT_H - 1u, hex);
+    if (!have_clear) say(io, "DRAW: FRAGMENT OUTPUT: UNKNOWN (colour format %d is not encoded by this check)", (int)col[0].fmt);
+    else if (off_clear) say(io, "DRAW: FRAGMENT OUTPUT: CHANGED (%u of %u pixels differ from the clear colour)", off_clear, RT_W * RT_H);
+    else say(io, "DRAW: FRAGMENT OUTPUT: NOT PROVEN - every pixel still holds the clear colour (the fragment stage may not have run, discarded every pixel, or wrote nothing; completion alone is not a rendering check)");
     /* resources are released only after a COMPLETED draw (a hung / lost one may still use them) */
     vkDestroyFence(dev, fence, NULL);
     lagfx_vk_cmdbuf_free(vk, cb);
