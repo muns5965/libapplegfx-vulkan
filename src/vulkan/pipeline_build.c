@@ -669,6 +669,12 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
             if (desc->fragment_spv) for (size_t i = 0; i < desc->fragment_spv_bytes; i++) hf = (hf ^ ((const uint8_t *)desc->fragment_spv)[i]) * 1099511628211ull;
             LAGFX_WARN("g7-pipe-slow-vk: vkCreateGraphicsPipelines alone took %lld ms (VkResult %d) vs_spirv=%zu B hash=%016llx fs_spirv=%zu B hash=%016llx", ms, (int)vr,
                        desc->vertex_spv_bytes, (unsigned long long)hv, desc->fragment_spv_bytes, (unsigned long long)hf);
+            if (lagfx_pipeline_bundle_dir()) {   /* same bundle format as a failure, for a pipeline that BUILT but took >= 1 s (result is the VkResult, 0): lets the repro runner build it on the other drivers and compare time / results. Constant text, so one bundle per distinct pipeline. */
+                char local[6144]; char at[1300] = "";
+                describe_state(local, sizeof local, &gpci, &rendering_info);
+                size_t ln = strlen(local); snprintf(local + ln, sizeof local - ln, "slow-build: vkCreateGraphicsPipelines took >= 1000 ms on the capturing device (see the g7-pipe-slow-vk log line for the time)\n");
+                if (lagfx_pipeline_bundle_write(desc, vr, local, at, sizeof at)) LAGFX_WARN("g7-pipe-slow-vk: slow-build bundle written to %s", at);
+            }
         }
     }
     g_last_vr = (int32_t)vr;
