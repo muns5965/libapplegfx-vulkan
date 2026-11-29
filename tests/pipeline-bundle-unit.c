@@ -142,6 +142,36 @@ int main(void) {
     int nb = count_bundles(dir, NULL, 0);
     CHECK(nb == (int)LAGFX_BUNDLE_MAX_FAILURES, "bundles bounded to %u (got %d)", LAGFX_BUNDLE_MAX_FAILURES, nb);
 
+    {   /* capture on a GPU EXECUTION failure: a fast, successful build writes nothing at build time, but is written when an exec fails */
+        char t2[] = "/tmp/pipefail-exec-XXXXXX";
+        char *d2 = mkdtemp(t2);
+        CHECK(d2, "mkdtemp 2");
+        setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", d2, 1);
+        lagfx_pipeline_bundle_reset();
+        CHECK(lagfx_pipeline_bundle_flush_recent("nothing built") == 0 && count_bundles(d2, NULL, 0) == 0, "flush with nothing remembered writes nothing");
+        pl = VK_NULL_HANDLE;
+        CHECK(lagfx_pipeline_build(dev, &d, &pl) == LAGFX_OK && pl, "valid fast build");
+        vkDestroyPipeline(dev, pl, NULL);
+        pl = VK_NULL_HANDLE;
+        CHECK(lagfx_pipeline_build(dev, &d, &pl) == LAGFX_OK && pl, "same build again");
+        vkDestroyPipeline(dev, pl, NULL);
+        CHECK(count_bundles(d2, NULL, 0) == 0, "a fast successful build still writes nothing by itself");
+        CHECK(lagfx_pipeline_bundle_flush_recent("fence timeout (unit)") == 1, "the exec failure writes exactly one bundle (the same build twice = one)");
+        char b2[1400];
+        CHECK(count_bundles(d2, b2, sizeof b2) == 1, "one directory");
+        size_t n2 = 0;
+        char *ef = slurp(b2, "exec-failure.txt", &n2);
+        CHECK(ef && n2 && strstr(ef, "fence timeout (unit)"), "exec-failure.txt names the cause");
+        free(ef);
+        lagfx_bundle_t b2l;
+        char e2[256] = "";
+        CHECK(lagfx_bundle_load(b2, &b2l, e2, sizeof e2) && b2l.vs_bytes == sizeof k_vs_vin_spv && b2l.fs_bytes == sizeof k_fs_vin_spv, "the exec-failure bundle loads like a failure bundle: %s", e2);
+        lagfx_bundle_free(&b2l);
+        CHECK(lagfx_pipeline_bundle_flush_recent("again") == 0, "a second failure does not rewrite the same bundle");
+        setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", dir, 1);
+        char c2[1500]; snprintf(c2, sizeof c2, "rm -rf '%s'", d2);
+        if (system(c2)) {}
+    }
     vkDestroyShaderModule(dev, vs, NULL), vkDestroyShaderModule(dev, fs, NULL);
     lagfx_vk_shutdown(vk);
     printf("pipeline bundle: ok (%s)\n", b1);

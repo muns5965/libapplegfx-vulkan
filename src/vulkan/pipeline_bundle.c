@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,7 +66,6 @@ const char *lagfx_pipeline_bundle_dir(void) {
 static struct { uint64_t key[LAGFX_BUNDLE_MAX_FAILURES]; uint32_t n; } g_seen;   /* the writer's bound: process-wide on purpose (it limits disk use); the REPRO keeps no global state */
 static _Thread_local int g_suppress;
 void lagfx_pipeline_bundle_suppress(int on) { g_suppress = on; }
-void lagfx_pipeline_bundle_reset(void) { memset(&g_seen, 0, sizeof g_seen); }
 
 typedef struct { char *p; size_t n, cap; } sb_t;
 static void sb(sb_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -106,13 +106,12 @@ static bool write_file(const char *dir, const char *name, const void *data, size
     return close(fd) == 0;
 }
 
-bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived, char *out_dir, size_t out_cap) {
-    const char *base = lagfx_pipeline_bundle_dir();
-    if (g_suppress) return false;
-    if (!base || !desc || !desc->vertex_spv || !desc->fragment_spv || !desc->vertex_spv_bytes || !desc->fragment_spv_bytes) return false;
-    if (desc->vertex_spv_bytes > SPV_MAX || desc->fragment_spv_bytes > SPV_MAX) return false;
+/* The bundle's state text for one build (malloc'd, STATE_MAX bounded; NULL when the inputs cannot make a bundle) + the identity key. */
+static char *compose_state(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived, size_t *out_n, uint64_t *out_key) {
+    if (!desc || !desc->vertex_spv || !desc->fragment_spv || !desc->vertex_spv_bytes || !desc->fragment_spv_bytes) return NULL;
+    if (desc->vertex_spv_bytes > SPV_MAX || desc->fragment_spv_bytes > SPV_MAX) return NULL;
     char *st = malloc(STATE_MAX);
-    if (!st) return false;
+    if (!st) return NULL;
     sb_t b = { st, 0, STATE_MAX };
     const lagfx_pipeline_diag_t *dg = desc->diag;
     uint64_t vh = lagfx_pipeline_spv_hash(desc->vertex_spv, desc->vertex_spv_bytes), fh = lagfx_pipeline_spv_hash(desc->fragment_spv, desc->fragment_spv_bytes);
@@ -151,26 +150,111 @@ bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr,
         q += l + (nl ? 1 : 0);
     }
     /* identity of the failure: both modules + the whole state text (distinct states of the same modules get their own bundle) */
-    uint64_t key = lagfx_pipeline_spv_hash(st, b.n) ^ (vh * 1099511628211ull) ^ (fh * 0x9e3779b97f4a7c15ull);
-    for (uint32_t i = 0; i < g_seen.n; i++) if (g_seen.key[i] == key) { free(st); return false; }
-    if (g_seen.n >= LAGFX_BUNDLE_MAX_FAILURES) { free(st); return false; }
-    g_seen.key[g_seen.n++] = key;
+    *out_key = lagfx_pipeline_spv_hash(st, b.n) ^ (vh * 1099511628211ull) ^ (fh * 0x9e3779b97f4a7c15ull);
+    *out_n = b.n;
+    return st;
+}
+
+/* Writes pipefail_<key>/ ; false (nothing written) if the directory cannot be made / already exists. `extra` = optional text for exec-failure.txt. */
+typedef struct { const char *st; size_t n; const void *vs, *fs, *vsbc, *fsbc; size_t vsn, fsn, vsbcn, fsbcn; } bundle_src_t;
+static bool emit_bundle(const char *base, uint64_t key, const bundle_src_t *s, const char *extra, char *out_dir, size_t out_cap) {
     char dir[1300];
     snprintf(dir, sizeof dir, "%s/pipefail_%016llx", base, (unsigned long long)key);
     bool ok = false;
     if (mkdir(dir, 0700) == 0) {
-        ok = write_file(dir, "state", st, b.n) && write_file(dir, "vs.spv", desc->vertex_spv, desc->vertex_spv_bytes) && write_file(dir, "fs.spv", desc->fragment_spv, desc->fragment_spv_bytes);
-        if (ok && dg && dg->vs_bc && dg->vs_bc_bytes && dg->vs_bc_bytes <= BC_MAX) write_file(dir, "vs.bc", dg->vs_bc, dg->vs_bc_bytes);
-        if (ok && dg && dg->fs_bc && dg->fs_bc_bytes && dg->fs_bc_bytes <= BC_MAX) write_file(dir, "fs.bc", dg->fs_bc, dg->fs_bc_bytes);
+        ok = write_file(dir, "state", s->st, s->n) && write_file(dir, "vs.spv", s->vs, s->vsn) && write_file(dir, "fs.spv", s->fs, s->fsn);
+        if (ok && s->vsbc && s->vsbcn && s->vsbcn <= BC_MAX) write_file(dir, "vs.bc", s->vsbc, s->vsbcn);
+        if (ok && s->fsbc && s->fsbcn && s->fsbcn <= BC_MAX) write_file(dir, "fs.bc", s->fsbc, s->fsbcn);
+        if (ok && extra) write_file(dir, "exec-failure.txt", extra, strlen(extra));
         if (!ok) LAGFX_WARN("pipeline-build-fail: bundle %s incomplete: errno %d", dir, errno);
     } else if (errno != EEXIST) LAGFX_WARN("pipeline-build-fail: cannot create bundle dir %s: errno %d (%s)", dir, errno, strerror(errno));
     else LAGFX_LOG("pipeline-build-fail: bundle %s already exists", dir);
+    if (ok && out_dir) snprintf(out_dir, out_cap, "%s", dir);
+    return ok;
+}
+
+bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived, char *out_dir, size_t out_cap) {
+    const char *base = lagfx_pipeline_bundle_dir();
+    if (g_suppress || !base) return false;
+    size_t n = 0;
+    uint64_t key = 0;
+    char *st = compose_state(desc, vr, derived, &n, &key);
+    if (!st) return false;
+    for (uint32_t i = 0; i < g_seen.n; i++) if (g_seen.key[i] == key) { free(st); return false; }
+    if (g_seen.n >= LAGFX_BUNDLE_MAX_FAILURES) { free(st); return false; }
+    g_seen.key[g_seen.n++] = key;
+    const lagfx_pipeline_diag_t *dg = desc->diag;
+    bundle_src_t src = { st, n, desc->vertex_spv, desc->fragment_spv, dg ? dg->vs_bc : NULL, dg ? dg->fs_bc : NULL, desc->vertex_spv_bytes, desc->fragment_spv_bytes, dg ? dg->vs_bc_bytes : 0, dg ? dg->fs_bc_bytes : 0 };
+    char dir[1300] = "";
+    bool ok = emit_bundle(base, key, &src, NULL, dir, sizeof dir);
     free(st);
     if (ok) {
         LAGFX_ERR("pipeline-build-fail: failure bundle written to %s (rebuild offline: examples/pipeline-repro <dir>)", dir);
         if (out_dir) snprintf(out_dir, out_cap, "%s", dir);
     }
     return ok;
+}
+
+/* ---- capture on a GPU EXECUTION failure (independent of the build time / result) ---------------------------------------------------------------
+ * A pipeline that builds in < 1 s writes no bundle (the build looked fine), yet the exec that draws with it can still end in a fence timeout or
+ * VK_ERROR_DEVICE_LOST. The last LAGFX_BUNDLE_RECENT such builds are kept IN MEMORY (state text + SPIR-V + AIR copies, option on only) and written by
+ * lagfx_pipeline_bundle_flush_recent() when an exec fails. Own budget (LAGFX_BUNDLE_MAX_EXEC_FAIL directories), so slow / failed builds do not use it up. */
+#define LAGFX_BUNDLE_RECENT 8u
+#define LAGFX_BUNDLE_MAX_EXEC_FAIL 8u
+typedef struct { char *st; size_t n; uint64_t key; void *vs, *fs, *vsbc, *fsbc; size_t vsn, fsn, vsbcn, fsbcn; bool flushed; } recent_t;
+static recent_t g_recent[LAGFX_BUNDLE_RECENT];
+static uint32_t g_recent_next, g_exec_written;
+static pthread_mutex_t g_recent_mu = PTHREAD_MUTEX_INITIALIZER;
+static void recent_free(recent_t *r) { free(r->st); free(r->vs); free(r->fs); free(r->vsbc); free(r->fsbc); memset(r, 0, sizeof *r); }
+static void *dupn(const void *p, size_t n) { void *q = p && n ? malloc(n) : NULL; if (q) memcpy(q, p, n); return q; }
+
+void lagfx_pipeline_bundle_reset(void) {
+    memset(&g_seen, 0, sizeof g_seen);
+    pthread_mutex_lock(&g_recent_mu);
+    for (uint32_t i = 0; i < LAGFX_BUNDLE_RECENT; i++) recent_free(&g_recent[i]);
+    g_recent_next = g_exec_written = 0;
+    pthread_mutex_unlock(&g_recent_mu);
+}
+
+void lagfx_pipeline_bundle_remember(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived) {
+    if (g_suppress || !lagfx_pipeline_bundle_dir()) return;
+    size_t n = 0;
+    uint64_t key = 0;
+    char *st = compose_state(desc, vr, derived, &n, &key);
+    if (!st) return;
+    const lagfx_pipeline_diag_t *dg = desc->diag;
+    recent_t r = { st, n, key, dupn(desc->vertex_spv, desc->vertex_spv_bytes), dupn(desc->fragment_spv, desc->fragment_spv_bytes),
+                   dg && dg->vs_bc_bytes <= BC_MAX ? dupn(dg->vs_bc, dg->vs_bc_bytes) : NULL, dg && dg->fs_bc_bytes <= BC_MAX ? dupn(dg->fs_bc, dg->fs_bc_bytes) : NULL,
+                   desc->vertex_spv_bytes, desc->fragment_spv_bytes, dg && dg->vs_bc_bytes <= BC_MAX ? dg->vs_bc_bytes : 0, dg && dg->fs_bc_bytes <= BC_MAX ? dg->fs_bc_bytes : 0, false };
+    if (!r.vs || !r.fs) { recent_free(&r); return; }
+    pthread_mutex_lock(&g_recent_mu);
+    for (uint32_t i = 0; i < LAGFX_BUNDLE_RECENT; i++) if (g_recent[i].st && g_recent[i].key == key) { pthread_mutex_unlock(&g_recent_mu); recent_free(&r); return; }   /* same pipeline again */
+    recent_free(&g_recent[g_recent_next]);
+    g_recent[g_recent_next] = r;
+    g_recent_next = (g_recent_next + 1u) % LAGFX_BUNDLE_RECENT;
+    pthread_mutex_unlock(&g_recent_mu);
+}
+
+uint32_t lagfx_pipeline_bundle_flush_recent(const char *why) {
+    const char *base = lagfx_pipeline_bundle_dir();
+    if (!base) return 0;
+    char extra[512];
+    snprintf(extra, sizeof extra, "exec-failure %s\nThe pipeline was one of the last %u builds before the failing exec; WHICH of them the exec drew with is in the g7-gpu-pending log lines (pipe_ref), not in this file.\n", why ? why : "?", LAGFX_BUNDLE_RECENT);
+    uint32_t wrote = 0;
+    pthread_mutex_lock(&g_recent_mu);
+    for (uint32_t k = 0; k < LAGFX_BUNDLE_RECENT; k++) {
+        recent_t *r = &g_recent[(g_recent_next + k) % LAGFX_BUNDLE_RECENT];   /* oldest first */
+        if (!r->st || r->flushed) continue;
+        r->flushed = true;
+        bool seen = false;
+        for (uint32_t i = 0; i < g_seen.n; i++) if (g_seen.key[i] == r->key) seen = true;
+        if (seen || g_exec_written >= LAGFX_BUNDLE_MAX_EXEC_FAIL) continue;
+        bundle_src_t src = { r->st, r->n, r->vs, r->fs, r->vsbc, r->fsbc, r->vsn, r->fsn, r->vsbcn, r->fsbcn };
+        char dir[1300] = "";
+        if (emit_bundle(base, r->key, &src, extra, dir, sizeof dir)) { g_exec_written++; wrote++; LAGFX_WARN("g7-exec-fail-bundle: %s: wrote %s (vs %zu B, fs %zu B)", why ? why : "?", dir, r->vsn, r->fsn); }
+    }
+    pthread_mutex_unlock(&g_recent_mu);
+    return wrote;
 }
 
 /* ---- loader ---- */

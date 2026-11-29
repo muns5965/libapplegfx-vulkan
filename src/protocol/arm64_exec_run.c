@@ -53,6 +53,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #else  /* LAGFX_HAVE_VULKAN */
 
 #include "../vulkan/instance.h"
+#include "../vulkan/pipeline_bundle.h"
 #include "../vulkan/command.h"
 #include "../vulkan/draw_record.h"
 #include "../vulkan/format_caps.h"
@@ -2045,6 +2046,7 @@ static void pending_release(void *opaque) { (void)opaque; }   /* nothing to free
 /* The per-exec pipeline sequence (every change of pipeline / pass / fetch in draw order), printed when an exec did not complete: fence never signalled
  * (PENDING) or the wait failed (DEVICE_LOST etc.). `why` names the path. nlog_dropped = changes beyond the 24-entry table. */
 static void xd_dump(const a64_run_t *r, const char *why) {
+    (void)lagfx_pipeline_bundle_flush_recent(why);   /* GPU execution failure: keep the recent builds' bundles (no-op unless AIR capture / bundle dir is on) */
     LAGFX_WARN("g7-gpu-pending: %s: draws=%u fetch_draws=%u last_pipe_ref=%u target=%ux%u samples=%u listed=%u dropped=%u", why, r->xd.draws, r->xd.fetch, r->xd.ref, r->xd.w, r->xd.h, (unsigned)r->xd.samples, r->xd.nlog, r->xd.nlog_dropped);
     for (uint32_t i = 0; i < r->xd.nlog; i++)   /* the LAST entry is not necessarily the one that hung */
         LAGFX_WARN("g7-gpu-pending: seq=%u first_draw=%u pass=%u pipe_ref=%u framebuffer_fetch=%u target=%ux%u samples=%u", i, r->xd.log[i].draw, r->xd.log[i].pass, r->xd.log[i].ref, (unsigned)r->xd.log[i].fetch, r->xd.log[i].w, r->xd.log[i].h, (unsigned)r->xd.log[i].samples);

@@ -35,6 +35,10 @@ const char *lagfx_pipeline_bundle_dir(void);
  * the SPIR-V exactly as lagfx_build_pipeline_layout_from_spv() does. Returns true and the directory name when a NEW bundle was written. */
 bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived, char *out_dir, size_t out_cap);
 void lagfx_pipeline_bundle_reset(void);
+/* Capture on a GPU EXECUTION failure (fence timeout / DEVICE_LOST), independent of build time: remember() keeps an in-memory copy of a build (option on only);
+ * flush_recent() writes the remembered, not yet written bundles (+ exec-failure.txt naming `why`) and returns how many directories it made. */
+void lagfx_pipeline_bundle_remember(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived);
+uint32_t lagfx_pipeline_bundle_flush_recent(const char *why);
 void lagfx_pipeline_bundle_suppress(int on);   /* this thread writes no bundle while on (the repro rebuilds failing pipelines on purpose) */   /* test seam: forgets the distinct-failure set */
 
 /* A parsed bundle (lagfx_bundle_load). desc has its scalar fields set, every pointer NULL. */
