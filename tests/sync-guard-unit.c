@@ -123,6 +123,15 @@ static void test_submit_wait(struct lagfx_vk_state *vk) {
     lagfx_vk_test_inject_submit_result(VK_ERROR_OUT_OF_HOST_MEMORY);
     CHECK(lagfx_vk_submit_wait(vk, cb, 40ull * 1000000ull) == LAGFX_VK_RUN_SUBMIT_FAILED && !lagfx_vk_device_lost(vk), "submit OOM -> SUBMIT_FAILED, device not lost");
     lagfx_vk_cmdbuf_free(vk, cb);
+    {   /* the gate every exec submit (arm64_resources.c submit_fence) goes through: a lost device refuses at once, whatever the driver would answer */
+        vk_reset(vk); cb = empty_cb(vk);
+        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+        lagfx_vk_mark_device_lost(vk);
+        lagfx_vk_test_inject_submit_result(VK_SUCCESS);   /* a driver that would accept: must not be reached */
+        CHECK(lagfx_vk_queue_submit(vk, &si, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST, "queue_submit on a lost device -> DEVICE_LOST without reaching the driver");
+        CHECK(lagfx_vk_queue_submit(vk, &si, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST, "...every time (sticky)");
+        lagfx_vk_cmdbuf_free(vk, cb);
+    }
     vk_reset(vk);
 }
 
