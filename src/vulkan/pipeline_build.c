@@ -46,48 +46,50 @@ static const char *vr_name(VkResult r) {
 
 static uint64_t fnv64(const void *data, size_t n) { return lagfx_pipeline_spv_hash(data, n); }
 
-/* Structure of a large SPIR-V module, logged ONCE per distinct module (before the driver sees it, so it is on disk even when the driver then hangs).
- * Pure counting over the word stream: no semantics are assumed. Answers "where do 350 KB come from": instruction mix, function count, how much the
- * biggest functions weigh, calls (helpers are real OpFunction/OpFunctionCall, not inlined copies, when OpFunction is > 1), branches, loops, undefs. */
+/* Structure of a large SPIR-V module, logged once per distinct module the first time it reaches vkCreateGraphicsPipelines (shader modules may already exist by then;
+ * this is not a vkCreateShaderModule-stage diagnostic). Pure counting over the word stream: no semantics are assumed. Answers "where do 350 KB come from":
+ * the opcodes that weigh the most in WORDS (an instruction's length varies, a count alone misleads), the biggest functions in words, calls, branches, undefs.
+ * Dedup: 64 hashes; once full, further new modules are NOT printed (one note), and a seen module is never printed again. */
 static void spv_stats_once(const char *stage, const void *spv, size_t bytes) {
     if (!spv || bytes < 64u * 1024u || (bytes & 3u)) return;
-    static uint64_t seen[8]; static unsigned nseen;
+    static uint64_t seen[64]; static unsigned nseen; static int said_full;
     const uint64_t h = fnv64(spv, bytes);
     for (unsigned i = 0; i < nseen; i++) if (seen[i] == h) return;
-    if (nseen < 8u) seen[nseen++] = h;
+    if (nseen >= 64u) { if (!said_full) { said_full = 1; LAGFX_WARN("g7-spv-stats: 64 distinct large modules already listed; no more are printed"); } return; }
+    seen[nseen++] = h;
     const uint32_t *w = (const uint32_t *)spv; const size_t nw = bytes / 4u;
     if (nw < 6u || w[0] != 0x07230203u) { LAGFX_WARN("g7-spv-stats: %s: not a SPIR-V module (%zu B)", stage, bytes); return; }
-    size_t ninst = 0, nfunc = 0, ncall = 0, nlabel = 0, nbrc = 0, nbr = 0, nswitch = 0, nloop = 0, nundef = 0, nphi = 0, nsel = 0, nsample = 0, nimg = 0, nextinst = 0, nload = 0, nstore = 0, nchain = 0, nvar = 0, ncons = 0, nbad = 0;
-    size_t cur = 0, fsz[4] = {0,0,0,0}; unsigned cur_id = 0, fid[4] = {0,0,0,0};
+    enum { NOP = 1024 };
+    size_t *cnt = (size_t *)calloc(NOP + 1u, sizeof *cnt), *wds = (size_t *)calloc(NOP + 1u, sizeof *wds);
+    if (!cnt || !wds) { free(cnt); free(wds); return; }
+    size_t ninst = 0, nfunc = 0, nbad = 0, curw = 0, fw[4] = {0,0,0,0}; unsigned cur_id = 0, fid[4] = {0,0,0,0};
+    size_t hdr_words = 0; int in_fn = 0;   /* words before the first OpFunction: capabilities, types, decorations, constants, global variables */
     for (size_t i = 5; i < nw; ) {
         const uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
         if (!wc || i + wc > nw) { nbad++; break; }
         ninst++;
-        switch (op) {
-        case 54: nfunc++; cur = 0; cur_id = wc > 2 ? w[i + 2] : 0; break;
-        case 56: { size_t k = 0; while (k < 4u && fsz[k] >= cur) k++; if (k < 4u) { for (size_t m = 3; m > k; m--) fsz[m] = fsz[m-1], fid[m] = fid[m-1]; fsz[k] = cur; fid[k] = cur_id; } break; }
-        case 57: ncall++; break;
-        case 248: nlabel++; break;
-        case 250: nbrc++; break;
-        case 249: nbr++; break;
-        case 251: nswitch++; break;
-        case 246: nloop++; break;
-        case 1: nundef++; break;
-        case 245: nphi++; break;
-        case 169: nsel++; break;
-        case 12: nextinst++; break;
-        case 61: nload++; break;
-        case 62: nstore++; break;
-        case 65: case 66: nchain++; break;
-        case 59: nvar++; break;
-        case 43: case 44: case 50: case 51: case 41: case 42: ncons++; break;
-        default: if ((op >= 87u && op <= 97u)) nsample++; else if (op == 98u || op == 99u || op == 100u) nimg++; break;
-        }
-        cur++; i += wc;
+        const size_t k = op < NOP ? op : NOP;
+        cnt[k]++; wds[k] += wc;
+        if (op == 54u) { nfunc++; in_fn = 1; curw = 0; cur_id = wc > 2 ? w[i + 2] : 0; }
+        if (!in_fn) hdr_words += wc; else curw += wc;
+        if (op == 56u) { in_fn = 0; size_t q = 0; while (q < 4u && fw[q] >= curw) q++; if (q < 4u) { for (size_t m = 3; m > q; m--) fw[m] = fw[m-1], fid[m] = fid[m-1]; fw[q] = curw; fid[q] = cur_id; } }
+        i += wc;
     }
-    LAGFX_WARN("g7-spv-stats: %s hash=%016llx %zu B words=%zu instrs=%zu functions=%zu calls=%zu blocks=%zu br=%zu br_cond=%zu switch=%zu loop_merge=%zu phi=%zu select=%zu undef=%zu extinst=%zu sample=%zu image_rw=%zu load=%zu store=%zu access_chain=%zu variable=%zu constants=%zu bad=%zu",
-               stage, (unsigned long long)h, bytes, nw, ninst, nfunc, ncall, nlabel, nbr, nbrc, nswitch, nloop, nphi, nsel, nundef, nextinst, nsample, nimg, nload, nstore, nchain, nvar, ncons, nbad);
-    LAGFX_WARN("g7-spv-stats: %s biggest functions (id:instrs): %u:%zu %u:%zu %u:%zu %u:%zu", stage, fid[0], fsz[0], fid[1], fsz[1], fid[2], fsz[2], fid[3], fsz[3]);
+    size_t simg = 0, rw = 0, chain = 0;
+    for (uint32_t o = 87; o <= 97; o++) simg += cnt[o];   /* OpImageSample*, OpImageFetch (95), OpImageGather (96), OpImageDrefGather (97) */
+    rw = cnt[98] + cnt[99];                                /* OpImageRead, OpImageWrite (OpImage 100 is a view cast, not counted) */
+    for (uint32_t o = 65; o <= 68; o++) chain += cnt[o];   /* OpAccessChain, InBounds, PtrAccessChain, InBoundsPtrAccessChain */
+    LAGFX_WARN("g7-spv-stats: %s hash=%016llx %zu B words=%zu instrs=%zu functions=%zu calls=%zu blocks=%zu br=%zu br_cond=%zu switch=%zu loop_merge=%zu selection_merge=%zu phi=%zu select=%zu undef=%zu extinst=%zu image_sample_fetch_gather=%zu image_read_write=%zu load=%zu store=%zu access_chain=%zu variable=%zu header_words(before 1st function)=%zu bad=%zu",
+               stage, (unsigned long long)h, bytes, nw, ninst, nfunc, cnt[57], cnt[248], cnt[249], cnt[250], cnt[251], cnt[246], cnt[247], cnt[245], cnt[169], cnt[1], cnt[12], simg, rw, cnt[61], cnt[62], chain, cnt[59], hdr_words, nbad);
+    for (int top = 0; top < 10; top++) {   /* the ten opcodes that weigh the most in words */
+        size_t best = 0, bw = 0;
+        for (size_t o = 0; o <= NOP; o++) if (wds[o] > bw) bw = wds[o], best = o;
+        if (!bw) break;
+        LAGFX_WARN("g7-spv-stats: %s top-opcode #%d: op=%zu%s count=%zu words=%zu bytes=%zu (%.1f%% of the module)", stage, top + 1, best, best == NOP ? "+" : "", cnt[best], wds[best], wds[best] * 4u, 100.0 * (double)wds[best] / (double)nw);
+        wds[best] = 0;
+    }
+    LAGFX_WARN("g7-spv-stats: %s biggest functions (id:words): %u:%zu %u:%zu %u:%zu %u:%zu", stage, fid[0], fw[0], fid[1], fw[1], fid[2], fw[2], fid[3], fw[3]);
+    free(cnt); free(wds);
 }
 
 /* One diagnostic line per DISTINCT failure key (bounded to 8 keys per process; a repeat of a key is silent, the 9th distinct key says once that the rest is
