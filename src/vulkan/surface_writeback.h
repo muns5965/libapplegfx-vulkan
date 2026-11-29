@@ -49,6 +49,10 @@ uint32_t lagfx_guest_surface_fourcc(const uint8_t *desc, size_t desc_len);
 /* One PLANE of a '422f' (8-bit bi-planar 4:2:2, planar422.h) surface as a lagfx_guest_surface_t that lagfx_guest_surface_xfer moves like any other: Y = 1 byte per pixel (width x height),
  * CbCr = 2 bytes per chroma sample (ceil(width / 2) x height). ASSUMED LAYOUT: the descriptor's own plane fields are not known, so the Y plane starts at first_offset with the surface's row
  * pitch and the CbCr plane follows it with the same pitch (y_off = 0, c_off = pitch * height): the layout the S8 log's single 422f surface (512x512, row 512, alloc 524288) fits EXACTLY.
+ * EVIDENCE STATUS (re-checked against henge/docs/research, follow-ups 27/28/57/59): the ONLY facts are fourcc '422f' = kCVPixelFormatType_422YpCbCr8BiPlanarFullRange and one S8-log descriptor
+ * (512x512, row 512, alloc 524288 = Y 262144 + CbCr 262144). No document or log records a per-plane offset / pitch field of the descriptor, so contiguous-planes-with-one-pitch stays an UNVERIFIED
+ * hypothesis (the size match does not exclude e.g. a CbCr plane at another offset, or padded rows). It is deliberately NOT guessed further: a surface that does not fit the hypothesis is refused,
+ * never reinterpreted. Device-only unknown: the real plane offset / pitch fields (needs a descriptor header-word dump from the device).
  * Anything that does not fit (planar422.h layout check: bounds, pitch, overlap) is refused. LAGFX_ERR_INVALID_ARG on a refusal. */
 lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t desc_len, uint32_t plane, lagfx_guest_surface_t *out);
 

@@ -45,6 +45,7 @@
 #include "render_pass.h"
 #include "instance.h"
 #include "command.h"
+#include "pixel_convert.h"
 #include "common/log.h"
 #include "common/perf.h"
 #include <stdlib.h>
@@ -423,14 +424,11 @@ lagfx_status_t lagfx_vk_render_target_readback(struct lagfx_vk_state *vk,
      * staging buffer as 4 Bpp for an RGBA16F (8 Bpp) image overflows it by
      * w*h*4 bytes (lavapipe runs in-process: heap corruption killed two
      * containers minutes after a `passes` dump of the 66 MB backdrop). */
-    size_t bpp = 4u;
-    switch (rt->format) {
-    case VK_FORMAT_R16G16B16A16_SFLOAT: bpp = 8u; break;
-    case VK_FORMAT_R8_UNORM:            bpp = 1u; break;
-    default:                            bpp = 4u; break;
+    size_t stride = 0, need = 0;
+    if (!lagfx_readback_size(rt->width, rt->height, lagfx_texel_bytes((uint32_t)rt->format), &stride, &need)) {
+        LAGFX_ERR("render_target_readback: bad extent %ux%u (zero or size overflow)", rt->width, rt->height);
+        return LAGFX_ERR_INVALID_ARG;
     }
-    const size_t stride = (size_t)rt->width * bpp;
-    const size_t need   = stride * (size_t)rt->height;
     if (dst_size < need) {
         LAGFX_ERR("render_target_readback: dst_size=%zu < need=%zu",
                   dst_size, need);
@@ -611,7 +609,7 @@ lagfx_status_t lagfx_vk_render_target_readback(struct lagfx_vk_state *vk,
     }
     /* 1 second timeout — lavapipe readback of ~8 MB is sub-ms; generous
      * for CI headroom. */
-    const uint64_t timeout_ns = 1ull * 1000ull * 1000ull * 1000ull;
+    const uint64_t timeout_ns = (1ull + (uint64_t)need / (64ull << 20)) * 1000ull * 1000ull * 1000ull;   /* 1 s + 1 s per 64 MiB (a 4K RGBA16F image is 63 MiB) */
     vr = lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE, timeout_ns);
     if (vr != VK_SUCCESS) {
         LAGFX_ERR("render_target_readback: vkWaitForFences failed/timeout (%d)",
