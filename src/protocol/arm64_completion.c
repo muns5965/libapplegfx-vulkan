@@ -43,6 +43,8 @@ struct lagfx_arm64_cq {
     lagfx_arm64_cq_stats_t st;
     uint32_t submitted[CQ_SLOTS];         /* last stamp handed over (dispatched) per channel */
     uint32_t barrier_waits[CQ_SLOTS];     /* consecutive holds of the channel's head command */
+    uint64_t barrier_pipe_since[CQ_SLOTS]; /* when the channel's current wait began to be exempt (blocker waiting for an async build); 0 = not exempt now */
+    uint64_t barrier_pipe_max_ns;         /* bound of that exemption (LAGFX_ARM64_BARRIER_PIPE_MS, default 120000): a build that never ends must not hold a barrier forever */
     uint32_t held, draining;              /* channel bitmasks: head command held by a barrier / currently inside a drain */
     uint32_t retry_limit;
 };
@@ -64,6 +66,8 @@ bool lagfx_arm64_cq_enable(lagfx_protocol_t *p) {
     cq->slow_ns = lagfx_vk_wait_default_ns();
     {   const char *r = getenv("LAGFX_ARM64_BARRIER_RETRIES");
         cq->retry_limit = r && *r ? (uint32_t)strtoul(r, NULL, 10) : 20000u; }   /* Henge: ~20000 retries, then let it through */
+    { const char *pm = getenv("LAGFX_ARM64_BARRIER_PIPE_MS");
+      cq->barrier_pipe_max_ns = (pm && *pm ? strtoull(pm, NULL, 10) : 120000ull) * 1000000ull; }
     const char *t = getenv("LAGFX_GPU_HARD_TIMEOUT_MS");
     /* DEFAULT ON (30 s). It used to default to 0 = off, so a fence that never signals (no DEVICE_LOST either: observed on Adreno stock drivers) kept the stamp pending forever
      * and the guest waited forever. Now the stamp completes as FAILED after the hard limit; LAGFX_GPU_HARD_TIMEOUT_MS=0 still turns it off explicitly. */
@@ -424,8 +428,9 @@ lagfx_barrier_verdict_t lagfx_arm64_barrier_gate(lagfx_protocol_t *p, uint32_t s
     pthread_mutex_lock(&cq->lock);
     lagfx_barrier_verdict_t v = LAGFX_BARRIER_GO;
     uint32_t b = first_blocker(cq, slot, slots, n);
-    if (!b) { cq->barrier_waits[slot] = 0; cq->held &= ~(1u << slot); }
-    else if (b < 32u && (p->a64_pipe_wait_mask & (1u << b))) {
+    if (!b) { cq->barrier_waits[slot] = 0; cq->barrier_pipe_since[slot] = 0; cq->held &= ~(1u << slot); }
+    else if (b < 32u && (p->a64_pipe_wait_mask & (1u << b)) &&
+             (cq->barrier_pipe_since[slot] ? now_ns() - cq->barrier_pipe_since[slot] < cq->barrier_pipe_max_ns : (cq->barrier_pipe_since[slot] = now_ns(), true))) {
         /* The blocker's head command is deferred behind a pipeline that is still compiling in the background (async compile). It cannot advance until the build finishes, so waiting
          * here is not a stuck dependency: hold WITHOUT spending the retry budget (the budget counts calls, and the poll can call thousands of times a second; observed: 4 premature
          * timeouts during one 38 s build). A build that never finishes is bounded by the pipeline-async timeout and the GPU hard timeout, not by this counter. */
@@ -435,7 +440,7 @@ lagfx_barrier_verdict_t lagfx_arm64_barrier_gate(lagfx_protocol_t *p, uint32_t s
         cq->barrier_waits[slot]++; cq->held |= 1u << slot; cq->st.barrier_holds++; v = LAGFX_BARRIER_HOLD;
     } else {
         LAGFX_WARN("arm64 barrier: channel %u gave up waiting for channel %u (submitted 0x%x); letting it through", slot, b, cq->submitted[b]);
-        cq->barrier_waits[slot] = 0; cq->held &= ~(1u << slot); cq->st.barrier_timeouts++; v = LAGFX_BARRIER_LET_THROUGH;
+        cq->barrier_waits[slot] = 0; cq->barrier_pipe_since[slot] = 0; cq->held &= ~(1u << slot); cq->st.barrier_timeouts++; v = LAGFX_BARRIER_LET_THROUGH;
     }
     pthread_mutex_unlock(&cq->lock);
     return v;

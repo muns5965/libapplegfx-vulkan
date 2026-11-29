@@ -401,6 +401,19 @@ static void test_barrier_processing_order(void) {
     assert(cell(2) == 9 && rdptr(2) == g_wp2);
     lagfx_arm64_cq_stats(p, &q); assert(q.barrier_timeouts == 1);
     rm(p);
+    /* 4d. the exemption is bounded: a build that never ends (mask stays set) stops exempting after LAGFX_ARM64_BARRIER_PIPE_MS, then the normal budget lets the command through */
+    setenv("LAGFX_ARM64_BARRIER_RETRIES", "4", 1); setenv("LAGFX_ARM64_BARRIER_PIPE_MS", "60", 1);
+    p = mk2(); unsetenv("LAGFX_ARM64_BARRIER_RETRIES"); unsetenv("LAGFX_ARM64_BARRIER_PIPE_MS");
+    ring_cmd_ch(2, 0x24, 1, 1, 50, 9);
+    p->a64_pipe_wait_mask = 1u << 1;
+    for (int i = 0; i < 10; i++) doorbell_ch(p, 2);
+    assert(cell(2) == 0);                                    /* inside the bound: held, no timeout */
+    lagfx_arm64_cq_stats(p, &q); assert(q.barrier_timeouts == 0);
+    usleep(120 * 1000);                                      /* the mask is still set (a build that never ends) */
+    for (int i = 0; i < 8 && cell(2) == 0; i++) doorbell_ch(p, 2);
+    assert(cell(2) == 9 && rdptr(2) == g_wp2);               /* past the bound the retry budget counts again and the command goes through */
+    lagfx_arm64_cq_stats(p, &q); assert(q.barrier_timeouts == 1);
+    rm(p);
     /* 4c. a build of ANOTHER channel (not the blocker) does not exempt the wait */
     setenv("LAGFX_ARM64_BARRIER_RETRIES", "4", 1);
     p = mk2(); unsetenv("LAGFX_ARM64_BARRIER_RETRIES");
