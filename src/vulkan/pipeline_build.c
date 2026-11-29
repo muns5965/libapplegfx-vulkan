@@ -46,6 +46,50 @@ static const char *vr_name(VkResult r) {
 
 static uint64_t fnv64(const void *data, size_t n) { return lagfx_pipeline_spv_hash(data, n); }
 
+/* Structure of a large SPIR-V module, logged ONCE per distinct module (before the driver sees it, so it is on disk even when the driver then hangs).
+ * Pure counting over the word stream: no semantics are assumed. Answers "where do 350 KB come from": instruction mix, function count, how much the
+ * biggest functions weigh, calls (helpers are real OpFunction/OpFunctionCall, not inlined copies, when OpFunction is > 1), branches, loops, undefs. */
+static void spv_stats_once(const char *stage, const void *spv, size_t bytes) {
+    if (!spv || bytes < 64u * 1024u || (bytes & 3u)) return;
+    static uint64_t seen[8]; static unsigned nseen;
+    const uint64_t h = fnv64(spv, bytes);
+    for (unsigned i = 0; i < nseen; i++) if (seen[i] == h) return;
+    if (nseen < 8u) seen[nseen++] = h;
+    const uint32_t *w = (const uint32_t *)spv; const size_t nw = bytes / 4u;
+    if (nw < 6u || w[0] != 0x07230203u) { LAGFX_WARN("g7-spv-stats: %s: not a SPIR-V module (%zu B)", stage, bytes); return; }
+    size_t ninst = 0, nfunc = 0, ncall = 0, nlabel = 0, nbrc = 0, nbr = 0, nswitch = 0, nloop = 0, nundef = 0, nphi = 0, nsel = 0, nsample = 0, nimg = 0, nextinst = 0, nload = 0, nstore = 0, nchain = 0, nvar = 0, ncons = 0, nbad = 0;
+    size_t cur = 0, fsz[4] = {0,0,0,0}; unsigned cur_id = 0, fid[4] = {0,0,0,0};
+    for (size_t i = 5; i < nw; ) {
+        const uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) { nbad++; break; }
+        ninst++;
+        switch (op) {
+        case 54: nfunc++; cur = 0; cur_id = wc > 2 ? w[i + 2] : 0; break;
+        case 56: { size_t k = 0; while (k < 4u && fsz[k] >= cur) k++; if (k < 4u) { for (size_t m = 3; m > k; m--) fsz[m] = fsz[m-1], fid[m] = fid[m-1]; fsz[k] = cur; fid[k] = cur_id; } break; }
+        case 57: ncall++; break;
+        case 248: nlabel++; break;
+        case 250: nbrc++; break;
+        case 249: nbr++; break;
+        case 251: nswitch++; break;
+        case 246: nloop++; break;
+        case 1: nundef++; break;
+        case 245: nphi++; break;
+        case 169: nsel++; break;
+        case 12: nextinst++; break;
+        case 61: nload++; break;
+        case 62: nstore++; break;
+        case 65: case 66: nchain++; break;
+        case 59: nvar++; break;
+        case 43: case 44: case 50: case 51: case 41: case 42: ncons++; break;
+        default: if ((op >= 87u && op <= 97u)) nsample++; else if (op == 98u || op == 99u || op == 100u) nimg++; break;
+        }
+        cur++; i += wc;
+    }
+    LAGFX_WARN("g7-spv-stats: %s hash=%016llx %zu B words=%zu instrs=%zu functions=%zu calls=%zu blocks=%zu br=%zu br_cond=%zu switch=%zu loop_merge=%zu phi=%zu select=%zu undef=%zu extinst=%zu sample=%zu image_rw=%zu load=%zu store=%zu access_chain=%zu variable=%zu constants=%zu bad=%zu",
+               stage, (unsigned long long)h, bytes, nw, ninst, nfunc, ncall, nlabel, nbr, nbrc, nswitch, nloop, nphi, nsel, nundef, nextinst, nsample, nimg, nload, nstore, nchain, nvar, ncons, nbad);
+    LAGFX_WARN("g7-spv-stats: %s biggest functions (id:instrs): %u:%zu %u:%zu %u:%zu %u:%zu", stage, fid[0], fsz[0], fid[1], fsz[1], fid[2], fsz[2], fid[3], fsz[3]);
+}
+
 /* One diagnostic line per DISTINCT failure key (bounded to 8 keys per process; a repeat of a key is silent, the 9th distinct key says once that the rest is
  * suppressed). Called only after vkCreateGraphicsPipelines failed; creates the two shader modules separately (and destroys them again) to tell which one the driver
  * rejects. Builds nothing that is used afterwards. */
@@ -609,6 +653,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
         .subpass = desc->render_pass ? desc->subpass : desc->diag_render_pass ? desc->diag_subpass : 0,
     };
 
+    spv_stats_once("vs", desc->vertex_spv, desc->vertex_spv_bytes); spv_stats_once("fs", desc->fragment_spv, desc->fragment_spv_bytes);
     VkPipeline pipe = VK_NULL_HANDLE;
     struct timespec t_vk0; clock_gettime(CLOCK_MONOTONIC, &t_vk0);
     VkResult vr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci,

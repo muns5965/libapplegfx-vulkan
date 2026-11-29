@@ -119,7 +119,7 @@ typedef struct {
     lagfx_a64_cap_t *cap; bool cap_pass;   /* render replay capture (LAGFX_ARM64_DUMP_DATA=1): the exec's recorder (owned by the mirror's finish hook once the exec ended) and an open captured pass */
     uint32_t fsref[A64_MAX_FSAMP], vsref[A64_MAX_FSAMP];   /* object refs of the bound fragment / vertex samplers (capture only) */
     struct { uint8_t bkind, stage; int16_t slot; uint32_t vkb, ref; } ddm;   /* the binding that stopped the current draw (draw_diag.h); reset per draw, written on failure paths only */
-    struct { uint32_t draws, fetch, pass, ref; uint32_t w, h; uint8_t samples; uint32_t nlog, nlog_dropped; struct { uint32_t ref, pass, draw, w, h; uint8_t fetch, samples; } log[24]; } xd;   /* what this exec recorded, for the hang diagnostic when its fence does not signal */
+    struct { uint32_t draws, fetch, pass, ref; uint32_t w, h; uint8_t samples; uint32_t nlog, nlog_dropped; uint32_t last_ref, last_pass; uint8_t last_fetch, have_last; struct { uint32_t ref, pass, draw, w, h; uint8_t fetch, samples; } log[24]; } xd;   /* what this exec recorded, for the hang diagnostic when its fence does not signal */
     uint32_t exec_draw;              /* draw records seen in this exec so far (log context of an unresolved texture) */
     bool pass_open;                  /* a tag 26 was seen and the segment chain has not ended it */
     bool last_fetch;                 /* the previous draw of this pass read input attachments (framebuffer fetch) */
@@ -1114,8 +1114,10 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
         if (fetch) p->diag2.exec.pipe.fbfetch_draws++;
     }
     r->xd.draws++; r->xd.ref = r->pipe->ref; if (fetch) r->xd.fetch++;
-    const int xd_changed = r->xd.nlog == 0 || r->xd.log[r->xd.nlog - 1].ref != r->pipe->ref || r->xd.log[r->xd.nlog - 1].pass != r->xd.pass || r->xd.log[r->xd.nlog - 1].fetch != (uint8_t)fetch;
-    if (xd_changed && r->xd.nlog >= 24u) r->xd.nlog_dropped++;   /* the table is full: count what could not be listed instead of silently losing it */
+    /* compared against the last OBSERVED state (not the last stored entry), so a full table does not over-count repeats of one pipeline */
+    const int xd_changed = !r->xd.have_last || r->xd.last_ref != r->pipe->ref || r->xd.last_pass != r->xd.pass || r->xd.last_fetch != (uint8_t)fetch;
+    r->xd.have_last = 1, r->xd.last_ref = r->pipe->ref, r->xd.last_pass = r->xd.pass, r->xd.last_fetch = (uint8_t)fetch;
+    if (xd_changed && r->xd.nlog >= 24u) r->xd.nlog_dropped++;   /* the table is full: count the changes that could not be listed */
     if (xd_changed && r->xd.nlog < 24u) {   /* one entry per change of (pipeline, pass, fetch) in draw order */
         r->xd.log[r->xd.nlog].ref = r->pipe->ref, r->xd.log[r->xd.nlog].pass = r->xd.pass, r->xd.log[r->xd.nlog].draw = r->xd.draws, r->xd.log[r->xd.nlog].fetch = (uint8_t)fetch;
         r->xd.log[r->xd.nlog].w = r->rt_w, r->xd.log[r->xd.nlog].h = r->rt_h, r->xd.log[r->xd.nlog].samples = r->rt ? r->rt->samples : 0; r->xd.nlog++;
