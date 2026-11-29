@@ -1202,6 +1202,20 @@ static uint32_t emit_const_uint32(xlate_ctx_t *c, uint32_t val) {
     return id;
 }
 
+/* OpConstant of a SIGNED 32-bit int (cached). ConstOffset is read as a signed value: with a uint element type -1 becomes 4294967295, which the Khronos layer rejects
+ * (VUID-RuntimeSpirv-OpImageSample-06436, seen on the 09fbb7b8bbff30db bundle) and which an Adreno compiler may mis-handle. */
+static uint32_t emit_const_sint32(xlate_ctx_t *c, int32_t val) {
+    uint32_t ty = emit_type_int_w(c, 32u, 1u);
+    uint32_t bits = (uint32_t)val;
+    uint32_t cached = cache_lookup_const(c, 1, ty, (uint64_t)bits);
+    if (cached) return cached;
+    uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+    uint32_t ops[] = { ty, id, bits };
+    lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT, ops, 3);
+    cache_store_const(c, 1, ty, (uint64_t)bits, id);
+    return id;
+}
+
 /* OpConstant of a 32-bit float (cached by bit pattern). Must precede
  * OpFunction per SPIR-V layout — pre-warm in the prologue before body use. */
 static uint32_t emit_const_float32(xlate_ctx_t *c, float val) {
@@ -5000,12 +5014,12 @@ static bool sample_opt_ivec(xlate_ctx_t *c, uint32_t vid, uint32_t n, int32_t *o
 
 /* OpConstantComposite of a <2 x i32> (cached): the ConstOffset image operand. */
 static uint32_t sample_const_ivec2(xlate_ctx_t *c, int32_t x, int32_t y) {
-    uint32_t u32 = emit_type_int_w(c, 32u, 0u);
+    uint32_t u32 = emit_type_int_w(c, 32u, 1u);
     uint32_t vty = emit_type_vec(c, u32, 2u);
     uint64_t key = ((uint64_t)(uint32_t)x << 32) | (uint32_t)y;
     uint32_t cached = cache_lookup_const(c, 3, vty, key);
     if (cached) return cached;
-    uint32_t cx = emit_const_uint32(c, (uint32_t)x), cy = emit_const_uint32(c, (uint32_t)y);
+    uint32_t cx = emit_const_sint32(c, x), cy = emit_const_sint32(c, y);
     uint32_t id = lagfx_spv_builder_alloc_id(c->b);
     uint32_t ops[] = { vty, id, cx, cy };
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT_COMPOSITE, ops, 4);
@@ -5015,12 +5029,12 @@ static uint32_t sample_const_ivec2(xlate_ctx_t *c, int32_t x, int32_t y) {
 
 /* ConstOffset of a Dim3D sample: the operand must have as many components as the coordinate (3). The cache key packs three 10-bit lanes (offsets are in [-8, 7]). */
 static uint32_t sample_const_ivec3(xlate_ctx_t *c, int32_t x, int32_t y, int32_t z) {
-    uint32_t u32 = emit_type_int_w(c, 32u, 0u);
+    uint32_t u32 = emit_type_int_w(c, 32u, 1u);
     uint32_t vty = emit_type_vec(c, u32, 3u);
     uint64_t key = ((uint64_t)((uint32_t)x & 0x3ffu) << 20) | ((uint64_t)((uint32_t)y & 0x3ffu) << 10) | ((uint32_t)z & 0x3ffu);
     uint32_t cached = cache_lookup_const(c, 3, vty, key);
     if (cached) return cached;
-    uint32_t cx = emit_const_uint32(c, (uint32_t)x), cy = emit_const_uint32(c, (uint32_t)y), cz = emit_const_uint32(c, (uint32_t)z);
+    uint32_t cx = emit_const_sint32(c, x), cy = emit_const_sint32(c, y), cz = emit_const_sint32(c, z);
     uint32_t id = lagfx_spv_builder_alloc_id(c->b);
     uint32_t ops[] = { vty, id, cx, cy, cz };
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT_COMPOSITE, ops, 5);

@@ -100,9 +100,10 @@ static int spirv_val(const uint8_t *spv, size_t sz) {
 typedef struct { uint8_t kind; uint32_t type, val, lanes[4], n; } kc_t;   /* kind 1 = OpConstant, 2 = composite */
 static kc_t g_k[MAXID];
 static uint8_t g_float32[MAXID];
+static uint8_t g_sint32[MAXID];   /* OpTypeInt 32 with signedness 1 */
 
 static void scan(const uint32_t *w, size_t nw, const want_t *exp, size_t nexp, const char *fixture) {
-    memset(g_k, 0, sizeof g_k); memset(g_float32, 0, sizeof g_float32);
+    memset(g_k, 0, sizeof g_k); memset(g_float32, 0, sizeof g_float32); memset(g_sint32, 0, sizeof g_sint32);
     size_t seen = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
@@ -110,6 +111,7 @@ static void scan(const uint32_t *w, size_t nw, const want_t *exp, size_t nexp, c
         if (op == 17u) {   /* OpCapability: nothing that needs a device feature we never enable may be declared by the sampling lowering */
             EXPECT(w[i + 1] != 42u /* MinLod */ && w[i + 1] != 50u /* ImageQuery */ && w[i + 1] != 25u /* ImageGatherExtended */, "%s: capability %u must not be declared", fixture, w[i + 1]);
         } else if (op == 22u && wc >= 3u && w[i + 2] == 32u && w[i + 1] < MAXID) g_float32[w[i + 1]] = 1;   /* OpTypeFloat 32 */
+        else if (op == 21u && wc >= 4u && w[i + 1] < MAXID && w[i + 2] == 32u && w[i + 3] == 1u) g_sint32[w[i + 1]] = 1;   /* OpTypeInt 32 1 */
         else if (op == 43u && wc >= 4u && w[i + 2] < MAXID) { g_k[w[i + 2]].kind = 1; g_k[w[i + 2]].type = w[i + 1]; g_k[w[i + 2]].val = w[i + 3]; }
         else if (op == 44u && wc >= 3u && w[i + 2] < MAXID) {
             kc_t *k = &g_k[w[i + 2]]; k->kind = 2; k->type = w[i + 1]; k->n = wc - 3u > 4u ? 4u : wc - 3u;
@@ -133,6 +135,8 @@ static void scan(const uint32_t *w, size_t nw, const want_t *exp, size_t nexp, c
                     int ok = id < MAXID && g_k[id].kind == 2 && (int)g_k[id].n == e->nl;
                     EXPECT(ok, "%s: sample #%zu ConstOffset is not a %d-lane OpConstantComposite", fixture, seen, e->nl);
                     if (ok) {
+                        /* ConstOffset is signed: a uint lane turns -1 into 4294967295 (VUID-RuntimeSpirv-OpImageSample-06436 on the 09fbb7b8bbff30db bundle) */
+                        for (int l = 0; l < e->nl; l++) { uint32_t lid = g_k[id].lanes[l]; EXPECT(lid < MAXID && g_k[lid].type < MAXID && g_sint32[g_k[lid].type], "%s: sample #%zu ConstOffset lane %d is not a signed 32-bit int", fixture, seen, l); }
                         int32_t ox = (int32_t)g_k[g_k[id].lanes[0]].val, oy = (int32_t)g_k[g_k[id].lanes[1]].val, oz = e->nl == 3 ? (int32_t)g_k[g_k[id].lanes[2]].val : 0;
                         EXPECT(ox == e->ox && oy == e->oy && oz == e->oz, "%s: sample #%zu offset (%d,%d,%d), want (%d,%d,%d)", fixture, seen, ox, oy, oz, e->ox, e->oy, e->oz);
                     }
