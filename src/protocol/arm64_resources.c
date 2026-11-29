@@ -554,8 +554,19 @@ static void o_set_hv(lagfx_a64_obj_t *o, bool v) { if (o->ms) o->ms->host_valid 
 static bool o_stale(const lagfx_a64_obj_t *o) { return o->ms ? o->ms->guest_stale : o->guest_stale; }
 static void o_set_stale(lagfx_a64_obj_t *o, bool v) { if (o->ms) o->ms->guest_stale = v; else o->guest_stale = v; }
 
+/* The first few descriptors that do not decode (mapped_unsupported site 0), with what is needed to tell a 422f surface from an odd BGRA one: mapping, descriptor size, FourCC, the Metal pixel format
+ * of the texture asked for (0xffffffff when the caller has none), the plane asked for, and the first 32 bytes. Logged at most 8 times per process; counts nothing by itself. */
+static void ms_desc_undecoded_log(const uint8_t *d, size_t n, uint32_t mapping, uint32_t mtl, uint32_t plane, int rc) {
+    static _Atomic unsigned logged;
+    if (atomic_fetch_add(&logged, 1u) >= 8u) return;
+    char hex[32 * 3 + 1]; size_t k = n < 32u ? n : 32u, o = 0;
+    for (size_t i = 0; i < k; i++) o += (size_t)snprintf(hex + o, sizeof hex - o, "%02x ", d[i]);
+    hex[o] = 0;
+    LAGFX_LOG("g7-mapdesc-undecoded: mapping %u desc_bytes %zu fourcc 0x%08x mtl_format %u plane %u decode_rc %d first32 %s", (unsigned)mapping, n, (unsigned)lagfx_guest_surface_fourcc(d, n), (unsigned)mtl, (unsigned)plane, rc, hex);
+}
+
 /* The shell's descriptor of `mapping`, decoded (BGRA or RGhA). Counts mapped_no_desc (no callback / unknown id) or mapped_unsupported (does not decode / not BGRA). */
-static bool ms_desc(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, lagfx_guest_surface_t *gs) {
+static bool ms_desc_m(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, uint32_t mtl, lagfx_guest_surface_t *gs) {
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
     uint8_t d[256];
@@ -563,9 +574,11 @@ static bool ms_desc(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, lagfx
     memset(d, 0, sizeof d);
     if (!sh || !sh->get_surface_desc || !sh->get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) || n < LAGFX_SURF_DESC_BYTES || n > sizeof d) { MRUN(p).mapped_no_desc++; return false; }
     /* plane != 0: one plane of a '422f' surface (the layout is ASSUMED, surface_writeback.h); 0: a whole BGRA / RGhA surface */
-    if ((plane ? lagfx_guest_surface_decode_422f_plane(d, n, plane, gs) : lagfx_guest_surface_decode_any(d, n, gs)) != LAGFX_OK) { MAPUNS(p, 0); return false; }
+    int rc = plane ? (int)lagfx_guest_surface_decode_422f_plane(d, n, plane, gs) : (int)lagfx_guest_surface_decode_any(d, n, gs);
+    if (rc != (int)LAGFX_OK) { ms_desc_undecoded_log(d, n, mapping, mtl, plane, rc); MAPUNS(p, 0); return false; }
     return true;
 }
+static bool ms_desc(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, lagfx_guest_surface_t *gs) { return ms_desc_m(p, mapping, plane, 0xffffffffu, gs); }
 /* The plane of a '422f' surface that a mapped texture of Metal pixel format `mtl` is: R8Unorm (10, A8 1) = Y, RG8Unorm (30) = CbCr; any other format of such a surface is not a plane view (0). */
 static uint32_t ms_plane_for(uint32_t mtl) { return mtl == 10u || mtl == 1u ? 1u : mtl == 30u ? 2u : 0u; }
 /* The descriptor of `mapping` for a texture of Metal format `mtl`: a '422f' surface yields the plane that format names, everything else the whole surface. */
@@ -577,10 +590,10 @@ static bool ms_desc_for_fmt(lagfx_protocol_t *p, uint32_t mapping, uint32_t mtl,
     memset(d, 0, sizeof d);
     if (sh && sh->get_surface_desc && sh->get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) && n >= LAGFX_SURF_DESC_BYTES && n <= sizeof d && lagfx_guest_surface_fourcc(d, n) == LAGFX_FOURCC_422F) {
         const uint32_t pl = ms_plane_for(mtl);
-        if (!pl) { MAPUNS(p, 0); return false; }
-        return ms_desc(p, mapping, pl, gs);
+        if (!pl) { ms_desc_undecoded_log(d, n, mapping, mtl, 0, -1); MAPUNS(p, 0); return false; }
+        return ms_desc_m(p, mapping, pl, mtl, gs);
     }
-    return ms_desc(p, mapping, 0, gs);
+    return ms_desc_m(p, mapping, 0, mtl, gs);
 }
 
 static const lagfx_shell_callbacks_t *ms_shell(lagfx_protocol_t *p) { lagfx_device_t *dev = (lagfx_device_t *)p->dev; return dev ? &dev->desc.shell : NULL; }
