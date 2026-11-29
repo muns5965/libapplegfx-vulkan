@@ -25,6 +25,7 @@
 #include "../display.h"
 #include "../vulkan/command.h"
 #include "../vulkan/format_caps.h"
+#include "../vulkan/sync_barrier.h"
 #include "../vulkan/iosurface.h"
 
 #include <stdlib.h>
@@ -267,18 +268,16 @@ lagfx_status_t lagfx_translate_blit_fill_image_color(void *vk, const lagfx_blit_
         goto cleanup_tmp;
     }
 
-    VkFence fence = VK_NULL_HANDLE;
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    vr = vkCreateFence(vk_impl->device, &fci, NULL, &fence);
-    if (vr == VK_SUCCESS) {
-        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
-        vr = lagfx_vk_queue_submit(vk_impl, &si, fence);
-        if (vr == VK_SUCCESS) lagfx_vk_wait_fences(vk_impl, 1, &fence, VK_TRUE, UINT64_MAX);
-        vkDestroyFence(vk_impl->device, fence, NULL);
+    lagfx_vk_run_t run = lagfx_vk_submit_wait(vk_impl, cb, 0);   /* bounded; never UINT64_MAX */
+    if (run == LAGFX_VK_RUN_TIMEOUT) {
+        /* the fill may still run: the command buffer, the fence and the temp image stay alive (leaked), the layout is NOT updated, the caller gets an error */
+        LAGFX_ERR("blit_fill_texture_color: fence not signalled (bounded wait): leaking cb/tmp image, reporting error");
+        g_fill_stats.fill_failed++;
+        return LAGFX_ERR_BACKEND;
     }
     lagfx_vk_cmdbuf_free(vk, cb);
-    if (vr != VK_SUCCESS) {
-        LAGFX_WARN("blit_fill_texture_color: fence / submit failed (%d)", (int)vr);
+    if (run != LAGFX_VK_RUN_OK) {
+        LAGFX_WARN("blit_fill_texture_color: submit / wait failed (run=%d)", (int)run);
         st = LAGFX_ERR_BACKEND;
         goto cleanup_tmp;
     }
@@ -377,49 +376,14 @@ lagfx_status_t lagfx_translate_blit_copy_texture_to_texture(void *vk,
         return LAGFX_ERR_BACKEND;
     }
 
-    /* Transition src to transfer source layout */
-    VkImageMemoryBarrier src_barrier = {
-        .sType         = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = 0,
-        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout     = VK_IMAGE_LAYOUT_GENERAL,
-        .newLayout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image         = src_tex->image,
-        .subresourceRange = {
-            .aspectMask  = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel = 0,
-            .levelCount   = 1,
-            .baseArrayLayer = 0,
-            .layerCount   = 1,
-        },
-    };
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                          0, NULL, 0, NULL, 1, &src_barrier);
-
-    /* Transition dst to transfer dest layout */
-    VkImageMemoryBarrier dst_barrier = {
-        .sType         = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = 0,
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .oldLayout     = VK_IMAGE_LAYOUT_GENERAL,
-        .newLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image         = dst_tex->image,
-        .subresourceRange = {
-            .aspectMask  = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel = dst_level,
-            .levelCount   = 1,
-            .baseArrayLayer = dst_slice,
-            .layerCount   = 1,
-        },
-    };
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                          0, NULL, 0, NULL, 1, &dst_barrier);
+    /* Barriers: the source/destination may have been written by a render pass, a compute dispatch or an earlier transfer in ANOTHER submission, so the entry
+     * barriers name ALL_COMMANDS / MEMORY_WRITE as the source (TOP_OF_PIPE + access 0 ordered nothing); see sync_barrier.h. */
+    VkImageMemoryBarrier src_barrier, dst_barrier;
+    VkPipelineStageFlags bs, bd;
+    lagfx_sync_image_barrier(LAGFX_SYNC_ENTER_TRANSFER_SRC, src_tex->image, 0, 0, src_tex->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &src_barrier, &bs, &bd);
+    vkCmdPipelineBarrier(cb, bs, bd, 0, 0, NULL, 0, NULL, 1, &src_barrier);
+    lagfx_sync_image_barrier(LAGFX_SYNC_ENTER_TRANSFER_DST, dst_tex->image, dst_level, dst_slice, dst_tex->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dst_barrier, &bs, &bd);
+    vkCmdPipelineBarrier(cb, bs, bd, 0, 0, NULL, 0, NULL, 1, &dst_barrier);
 
     /* Issue copy command */
     VkImageCopy region = {
@@ -452,51 +416,25 @@ lagfx_status_t lagfx_translate_blit_copy_texture_to_texture(void *vk,
                     dst_tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     1, &region);
 
-    /* Restore layouts */
-    src_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    src_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    src_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    src_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-                          0, NULL, 0, NULL, 1, &src_barrier);
+    /* Restore layouts: visible to ANY later consumer (render, compute, the write-back copy), not just the fragment shader */
+    lagfx_sync_image_barrier(LAGFX_SYNC_LEAVE_TRANSFER_SRC, src_tex->image, 0, 0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, &src_barrier, &bs, &bd);
+    vkCmdPipelineBarrier(cb, bs, bd, 0, 0, NULL, 0, NULL, 1, &src_barrier);
+    lagfx_sync_image_barrier(LAGFX_SYNC_LEAVE_TRANSFER_DST, dst_tex->image, dst_level, dst_slice, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, &dst_barrier, &bs, &bd);
+    vkCmdPipelineBarrier(cb, bs, bd, 0, 0, NULL, 0, NULL, 1, &dst_barrier);
 
-    dst_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    dst_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    dst_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    dst_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
-                          0, NULL, 0, NULL, 1, &dst_barrier);
-
-    vr = vkEndCommandBuffer(cb);
-    if (vr != VK_SUCCESS) {
-        LAGFX_ERR("blit_copy_texture_to_texture: vkEndCommandBuffer failed (%d)",
-                   (int)vr);
-        lagfx_vk_cmdbuf_free(vk, cb);
+    /* Submit and wait (bounded). The result is reported: the old code ignored the submit result and waited UINT64_MAX. */
+    lagfx_vk_run_t run = lagfx_vk_submit_wait(vk_impl, cb, 0);
+    if (run == LAGFX_VK_RUN_TIMEOUT) {
+        LAGFX_ERR("blit_copy_texture_to_texture: fence not signalled (bounded wait): command buffer leaked, reporting error");
+        return LAGFX_ERR_BACKEND;   /* in flight: cb and fence intentionally not freed */
+    }
+    lagfx_vk_cmdbuf_free(vk, cb);
+    if (run != LAGFX_VK_RUN_OK) {
+        LAGFX_WARN("blit_copy_texture_to_texture: submit / wait failed (run=%d)", (int)run);
         return LAGFX_ERR_BACKEND;
     }
-
-    /* Submit and wait */
-    VkFence fence = VK_NULL_HANDLE;
-    VkFenceCreateInfo fci = {
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-    };
-    vr = vkCreateFence(vk_impl->device, &fci, NULL, &fence);
-    if (vr == VK_SUCCESS) {
-        VkSubmitInfo si = {
-            .sType  = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1,
-            .pCommandBuffers    = &cb,
-        };
-        lagfx_vk_queue_submit(vk_impl, &si, fence);
-        lagfx_vk_wait_fences(vk_impl, 1, &fence, VK_TRUE, UINT64_MAX);
-        vkDestroyFence(vk_impl->device, fence, NULL);
-    } else {
-        LAGFX_WARN("blit_copy_texture_to_texture: create fence failed (%d)", (int)vr);
-    }
-
-    lagfx_vk_cmdbuf_free(vk, cb);
+    src_tex->layout = VK_IMAGE_LAYOUT_GENERAL;   /* only now: the recorded work ran; both images are back in GENERAL */
+    dst_tex->layout = VK_IMAGE_LAYOUT_GENERAL;
     return LAGFX_OK;
 }
 

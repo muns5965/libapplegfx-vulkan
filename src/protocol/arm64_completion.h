@@ -24,7 +24,7 @@
  *    recorder's business (one graphics queue = submission order).
  *  - Timeouts are NOT failures. After LAGFX_VK_WAIT_MS (default 2000, an initial test value) without the fence signalling, the entry is counted
  *    "slow" (logged once) and stays PENDING: no stamp is written, because the GPU may still be using memory the guest would then free or reuse.
- *    Nothing blocks on it; polls just re-check. Optional hard limit LAGFX_GPU_HARD_TIMEOUT_MS (default 0 = off) puts the GPU into FAULT.
+ *    Nothing blocks on it; polls just re-check. Hard limit LAGFX_GPU_HARD_TIMEOUT_MS (default 30000; 0 = off) puts the GPU into FAULT: the stamp then completes as failed, never waits forever.
  *  - FAULT (a work item reports failure, e.g. VK_ERROR_DEVICE_LOST, or the hard limit): nothing can still touch guest memory, so every pending
  *    stamp completes as failed (fault_completed), and later commands are rejected cheaply (begin marks the ctx rejected, add_work refuses) while
  *    their stamps still complete (fault_rejected). FAULT lasts until the queue is shut down / the protocol reset. On a hard timeout the possibly
@@ -136,6 +136,8 @@ typedef struct {
 void lagfx_arm64_cq_stats(lagfx_protocol_t *p, lagfx_arm64_cq_stats_t *out);
 /* True once the GPU is in FAULT: handlers should not record/submit (begin() already marks the ctx rejected; add_work then releases and returns false). */
 bool lagfx_arm64_gpu_faulted(lagfx_protocol_t *p);
+/* The effective hard limit in ms (0 = off). Default 30000 unless LAGFX_GPU_HARD_TIMEOUT_MS says otherwise. */
+uint64_t lagfx_arm64_cq_hard_limit_ms(lagfx_protocol_t *p);
 /* Wait up to timeout_ms for outstanding work, release everything, free the queue. No stamps are written. Safe on NULL / queue off. */
 void lagfx_arm64_cq_shutdown(lagfx_protocol_t *p, uint32_t timeout_ms);
 

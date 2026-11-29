@@ -119,7 +119,7 @@ static void display_rt_tint(lagfx_display_t *disp) {
             VkResult submit = lagfx_vk_queue_submit(vk, &si, fence);
             if (submit == VK_SUCCESS &&
                 lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE, 1000000000ull) != VK_SUCCESS) {
-                VkResult idle = vkDeviceWaitIdle(vk->device);
+                VkResult idle = lagfx_vk_idle_after_timeout(vk, &fence);
                 if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) return;
             }
             if (fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, fence, NULL);
@@ -308,7 +308,7 @@ void lagfx_display_free(lagfx_display_t *display) {
                 VkResult wr = lagfx_vk_wait_fences(vk, 1, &s->fence, VK_TRUE,
                                                1000ull * 1000ull * 1000ull);
                 if (wr != VK_SUCCESS) {
-                    VkResult idle = vkDeviceWaitIdle(vk->device);
+                    VkResult idle = lagfx_vk_idle_after_timeout(vk, &s->fence);
                     if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
                         LAGFX_ERR("display_free: pending GPU work; retaining display");
                         return;
@@ -754,7 +754,7 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
     vr = lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE, timeout_ns);
     if (vr != VK_SUCCESS) {
         vk->cursor_sync_failed = true;
-        VkResult idle = vkDeviceWaitIdle(vk->device);
+        VkResult idle = lagfx_vk_idle_after_timeout(vk, &fence);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST)
             return LAGFX_ERR_BACKEND;
     }
@@ -976,7 +976,7 @@ static lagfx_status_t display_staging_ring_ensure(lagfx_display_t *display,
             VkResult wr = lagfx_vk_wait_fences(vk, 1, &s->fence, VK_TRUE,
                                            1000ull * 1000ull * 1000ull);
             if (wr != VK_SUCCESS) {
-                VkResult idle = vkDeviceWaitIdle(vk->device);
+                VkResult idle = lagfx_vk_idle_after_timeout(vk, &s->fence);
                 if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST)
                     return LAGFX_ERR_BACKEND;
                 s->in_flight = false;
@@ -1120,7 +1120,7 @@ lagfx_status_t lagfx_display_overlay_cursor(lagfx_display_t *display) {
                              1000ull * 1000ull * 1000ull);
         if (vr != VK_SUCCESS) {
             vk->cursor_sync_failed = true;
-            VkResult idle = vkDeviceWaitIdle(vk->device);
+            VkResult idle = lagfx_vk_idle_after_timeout(vk, &fence);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST)
                 return LAGFX_ERR_BACKEND;
         }

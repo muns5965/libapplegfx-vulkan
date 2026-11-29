@@ -47,6 +47,8 @@ struct lagfx_arm64_cq {
     uint32_t retry_limit;
 };
 
+#define LAGFX_A64CQ_DEFAULT_HARD_MS 30000ull
+
 static uint64_t now_ns(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
@@ -63,11 +65,15 @@ bool lagfx_arm64_cq_enable(lagfx_protocol_t *p) {
     {   const char *r = getenv("LAGFX_ARM64_BARRIER_RETRIES");
         cq->retry_limit = r && *r ? (uint32_t)strtoul(r, NULL, 10) : 20000u; }   /* Henge: ~20000 retries, then let it through */
     const char *t = getenv("LAGFX_GPU_HARD_TIMEOUT_MS");
-    cq->hard_ns = t ? strtoull(t, NULL, 10) * 1000000ull : 0;
+    /* DEFAULT ON (30 s). It used to default to 0 = off, so a fence that never signals (no DEVICE_LOST either: observed on Adreno stock drivers) kept the stamp pending forever
+     * and the guest waited forever. Now the stamp completes as FAILED after the hard limit; LAGFX_GPU_HARD_TIMEOUT_MS=0 still turns it off explicitly. */
+    cq->hard_ns = (t && *t) ? strtoull(t, NULL, 10) * 1000000ull : LAGFX_A64CQ_DEFAULT_HARD_MS * 1000000ull;
     p->a64cq = cq;
-    LAGFX_LOG("arm64 completion queue enabled (slow after %llu ms, hard limit %llu ms, 0 = off)", (unsigned long long)(cq->slow_ns / 1000000ull), (unsigned long long)(cq->hard_ns / 1000000ull));
+    LAGFX_LOG("arm64 completion queue enabled (slow after %llu ms, hard limit %llu ms, 0 = off; default 30000)", (unsigned long long)(cq->slow_ns / 1000000ull), (unsigned long long)(cq->hard_ns / 1000000ull));
     return true;
 }
+
+uint64_t lagfx_arm64_cq_hard_limit_ms(lagfx_protocol_t *p) { return lagfx_protocol_is_valid(p) && p->a64cq ? p->a64cq->hard_ns / 1000000ull : 0; }
 
 bool lagfx_arm64_cq_ensure(lagfx_protocol_t *p) {
     if (!lagfx_protocol_is_valid(p) || !lagfx_proto_arm64(p)) return false;

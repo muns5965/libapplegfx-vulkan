@@ -197,9 +197,15 @@ lagfx_status_t lagfx_vk_clear_image(struct lagfx_vk_state *vk,
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(vk->device, &fci, NULL, &fence) != VK_SUCCESS) return LAGFX_ERR_BACKEND;
     lagfx_status_t st = LAGFX_OK;
-    if (vkQueueSubmit(vk->graphics_queue, 1, &si, fence) != VK_SUCCESS
-        || vkWaitForFences(vk->device, 1, &fence, VK_TRUE, 1000000000ull) != VK_SUCCESS)
-        st = LAGFX_ERR_BACKEND;
+    VkResult sr0 = lagfx_vk_queue_submit(vk, &si, fence);
+    if (sr0 != VK_SUCCESS) st = LAGFX_ERR_BACKEND;
+    else {
+        VkResult wr0 = lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE, 1000000000ull);
+        if (wr0 != VK_SUCCESS) {
+            st = LAGFX_ERR_BACKEND;
+            if (lagfx_vk_retire_fence(vk, fence, 0) == LAGFX_VK_RETIRE_INFLIGHT) return st;   /* in flight: fence leaked */
+        }
+    }
     vkDestroyFence(vk->device, fence, NULL);
     if (st == LAGFX_OK) *layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     return st;
@@ -280,9 +286,14 @@ lagfx_status_t lagfx_vk_composite_over(struct lagfx_vk_state *vk,
     if (vkCreateFence(dev, &fci, NULL, &fence) != VK_SUCCESS) { lagfx_vk_cmdbuf_free(vk, cb); return LAGFX_ERR_BACKEND; }
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                         .commandBufferCount = 1, .pCommandBuffers = &cb };
-    VkResult sr = vkQueueSubmit(vk->graphics_queue, 1, &si, fence);
-    if (sr == VK_SUCCESS)
-        vkWaitForFences(dev, 1, &fence, VK_TRUE, 1000000000ull);
+    VkResult sr = lagfx_vk_queue_submit(vk, &si, fence);
+    if (sr == VK_SUCCESS) {
+        VkResult wr = lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE, 1000000000ull);   /* the result used to be dropped: a timeout answered OK */
+        if (wr != VK_SUCCESS) {
+            sr = wr;
+            if (lagfx_vk_retire_fence(vk, fence, 0) == LAGFX_VK_RETIRE_INFLIGHT) return LAGFX_ERR_BACKEND;   /* in flight: fence + cb leaked */
+        }
+    }
     vkDestroyFence(dev, fence, NULL);
     lagfx_vk_cmdbuf_free(vk, cb);
     return (sr == VK_SUCCESS) ? LAGFX_OK : LAGFX_ERR_BACKEND;

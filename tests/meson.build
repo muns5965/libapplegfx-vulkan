@@ -2667,3 +2667,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-unit.c')
   )
   test('arm64 compute segments (decoder + lavapipe dispatch)', compute_a64_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
+
+# GPU sync guards: bounded fence waits, device-lost handling, blit barrier recipes + layout tracking (lavapipe; SKIPs without an ICD)
+if fs.is_file(meson.current_source_dir() / 'sync-guard-unit.c') and vulkan_dep.found()
+  sync_guard_test = executable('sync-guard-unit',
+    'sync-guard-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('gpu sync guards (bounded waits / device lost / barriers) (unit, lavapipe)', sync_guard_test)
+endif

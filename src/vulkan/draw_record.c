@@ -358,7 +358,12 @@ lagfx_status_t lagfx_vk_draw_record_and_submit_bound(
          * exceeded the fence timeout). Block until the device is idle —
          * bounded now that dispatched control flow carries a hard
          * iteration cap — then clean up safely. */
-        vkDeviceWaitIdle(vk->device);
+        if (lagfx_vk_retire_fence(vk, fence, timeout_ns) == LAGFX_VK_RETIRE_INFLIGHT) {
+            /* never signalled after two bounded waits (no vkDeviceWaitIdle: it cannot time out): the work may still run, so the fence and the command
+             * buffer are leaked and the caller gets an error. rt->layout stays at the pre-draw value: the guest-visible state is "not done". */
+            rt->layout = prev_layout;
+            return LAGFX_ERR_BACKEND;
+        }
         vkDestroyFence(vk->device, fence, NULL);
         lagfx_vk_cmdbuf_free(vk, cb);
         return LAGFX_ERR_BACKEND;
