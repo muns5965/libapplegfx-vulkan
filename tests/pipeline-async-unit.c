@@ -173,22 +173,28 @@ static void test_long_build(void) {
     uint64_t t0 = now_ms(), worst = 0; lagfx_pa_result_t r = LAGFX_PA_PENDING, r2 = LAGFX_PA_PENDING; uint64_t polls = 0;
     assert(lagfx_pipe_async_request(pa, &owner, k1, sizeof k1, &d1, &pl, &info) == LAGFX_PA_PENDING);
     assert(lagfx_pipe_async_request(pa, &owner, k2, sizeof k2, &d2, &pl, &info) == LAGFX_PA_PENDING);
+    uint64_t t_k2 = 0; VkPipeline pl2 = VK_NULL_HANDLE; lagfx_pa_info_t info2;
     while (now_ms() - t0 < 40000u) {
+        if (!t_k2) { lagfx_pa_result_t q = lagfx_pipe_async_request(pa, &owner, k2, sizeof k2, &d2, &pl2, &info2); if (q == LAGFX_PA_READY) t_k2 = now_ms() - t0; else assert(q == LAGFX_PA_PENDING); }
         uint64_t a = now_ms(); r = lagfx_pipe_async_request(pa, &owner, k1, sizeof k1, &d1, &pl, &info); uint64_t el = now_ms() - a; if (el > worst) worst = el; polls++;
         if (r != LAGFX_PA_PENDING) break;
         usleep(20000);
     }
     uint64_t took = now_ms() - t0;
+    while (!t_k2 && now_ms() - t0 < 40000u) {   /* the second key was requested a moment after the first: it may still be a few ms away */
+        lagfx_pa_result_t q = lagfx_pipe_async_request(pa, &owner, k2, sizeof k2, &d2, &pl2, &info2); if (q == LAGFX_PA_READY) t_k2 = now_ms() - t0; else usleep(2000);
+    }
     assert(r == LAGFX_PA_READY && pl == (VkPipeline)(uintptr_t)0x100b && took >= 24900u && took < 27000u);
     assert(worst < 50u && polls > 500u);   /* every one of the >500 polls during the 25 s returned in < 50 ms */
     assert(atomic_load(&g_max_active) == 2 && atomic_load(&g_calls) == 2);   /* two keys built in parallel, not queued behind each other */
-    r2 = lagfx_pipe_async_request(pa, &owner, k2, sizeof k2, &d2, &pl, &info); assert(r2 == LAGFX_PA_READY);
+    assert(t_k2 >= 24900u && t_k2 < 27000u && pl2 == (VkPipeline)(uintptr_t)0x100c);   /* the second key finished in its own 25 s window, measured separately */
+    (void)r2;
     /* shutdown with a 25 s build in flight: bounded */
     reset(25000, 0);
     const char k3[] = "turnip-fs-3"; lagfx_pipeline_desc_t d3 = desc_id(13);
     assert(lagfx_pipe_async_request(pa, &owner, k3, sizeof k3, &d3, &pl, &info) == LAGFX_PA_PENDING);
     usleep(100000); uint64_t f0 = now_ms(); bool clean = lagfx_pipe_async_free(pa, 300); uint64_t fd = now_ms() - f0;
-    assert(!clean && fd < 1500u);   /* did not wait the 25 s: the worker is detached and the object left to the caller to leak */
+    assert(!clean && fd >= 250u && fd < 700u);   /* bound 300 ms + scheduling slack, not the 25 s */   /* did not wait the 25 s: the worker is detached and the object left to the caller to leak */
     printf("long: 25 s build, %llu polls, worst poll %llu ms, shutdown during build %llu ms (clean=%d)\n", (unsigned long long)polls, (unsigned long long)worst, (unsigned long long)fd, (int)clean);
 }
 
