@@ -32,6 +32,15 @@ int main(void) { return 77; }
 
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); return 1; } } while (0)
 
+/* true when the report line that starts with `prefix` contains `needle` */
+static int line_has(const char *rep, const char *prefix, const char *needle) {
+    const char *l = strstr(rep, prefix);
+    if (!l) return 0;
+    const char *e = strchr(l, '\n');
+    const char *q = strstr(l, needle);
+    return q && (!e || q < e);
+}
+
 static int count_bundles(const char *dir, char *first, size_t cap) {
     int n = 0;
     DIR *d = opendir(dir);
@@ -170,14 +179,33 @@ int main(void) {
             char *rep = NULL;
             setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", d2, 1);
             CHECK(lagfx_pipeline_repro_run(b2, &ro, &rr, &rep) == LAGFX_OK && rep, "repro with DRAW runs");
-            CHECK(strstr(rep, "synthetic draw") && strstr(rep, "DRAW: COMPLETED") && strstr(rep, "draw verdict code: 1"), "the synthetic draw completes on lavapipe:\n%s", strstr(rep, "-- synthetic draw") ? strstr(rep, "-- synthetic draw") : rep);
+            CHECK(strstr(rep, "-- draw (") && strstr(rep, "DRAW: COMPLETED") && strstr(rep, "draw verdict code: 1"), "the draw completes on lavapipe:\n%s", strstr(rep, "-- draw (") ? strstr(rep, "-- draw (") : rep);
+            CHECK(line_has(rep, "DRAW INPUT render-target size", " SYNTHETIC: 64x64") && strstr(rep, "NOT a reproduction of the recorded failure"), "a bundle without exec.target reports a SYNTHETIC 64x64 target and no reproduction:\n%s", rep);
+            CHECK(line_has(rep, "DRAW INPUT attachment formats", " REAL "), "attachment formats are REAL:\n%s", rep);
             lagfx_pipeline_repro_free_report(rep);
             lagfx_pipeline_repro_opts_t ro2 = { .struct_size = sizeof ro2, .flags = 0 };
-            CHECK(lagfx_pipeline_repro_run(b2, &ro2, &rr, &rep) == LAGFX_OK && rep && !strstr(rep, "synthetic draw"), "without the flag no draw is run");
+            CHECK(lagfx_pipeline_repro_run(b2, &ro2, &rr, &rep) == LAGFX_OK && rep && !strstr(rep, "-- draw ("), "without the flag no draw is run");
             lagfx_pipeline_repro_free_report(rep);
         }
         lagfx_pipeline_desc_t d3 = d; d3.vtx_stride = 24;
         CHECK(lagfx_pipeline_bundle_write_exec(&d3, "another pipeline", NULL, 0) && count_bundles(d2, NULL, 0) == 2, "a different pipeline of the same exec is written too");
+        {   /* exec context: the executor's own record of the target is stored, loaded and USED by the draw (REAL size) */
+            lagfx_pipeline_desc_t dx = d; dx.vtx_stride = 36;
+            const lagfx_bundle_exec_ctx_t cx = { .pipe_ref = 40, .first_draw = 7, .pass = 3, .w = 128, .h = 96, .samples = 1, .fetch = false };
+            char b5[1400] = "";
+            CHECK(lagfx_pipeline_bundle_write_exec_ctx(&dx, "ctx (unit)", &cx, b5, sizeof b5), "an exec bundle with a context is written");
+            lagfx_bundle_t bl;
+            char e5[256] = "";
+            CHECK(lagfx_bundle_load(b5, &bl, e5, sizeof e5), "the ctx bundle loads: %s", e5);
+            CHECK(bl.have_exec && bl.exec.w == 128 && bl.exec.h == 96 && bl.exec.samples == 1 && bl.exec.pipe_ref == 40 && bl.exec.first_draw == 7 && bl.exec.pass == 3 && !bl.exec.fetch, "exec.* round-trips");
+            lagfx_bundle_free(&bl);
+            lagfx_pipeline_repro_opts_t ro = { .struct_size = sizeof ro, .flags = LAGFX_PIPELINE_REPRO_DRAW, .draw_timeout_ms = 20000 };
+            lagfx_pipeline_repro_result_t rr;
+            char *rep = NULL;
+            CHECK(lagfx_pipeline_repro_run(b5, &ro, &rr, &rep) == LAGFX_OK && rep, "repro of the ctx bundle runs");
+            CHECK(line_has(rep, "DRAW INPUT render-target size", " REAL     : 128x96") && strstr(rep, "128x96 readback") && strstr(rep, "NOT a reproduction") && strstr(rep, "draw arguments") , "target size is REAL (128x96); draw arguments stay SYNTHETIC:\n%s", rep);
+            lagfx_pipeline_repro_free_report(rep);
+        }
         lagfx_pipeline_desc_t nospv = d; nospv.vertex_spv = NULL;
         CHECK(!lagfx_pipeline_bundle_write_exec(&nospv, "no spirv", NULL, 0), "a descriptor without SPIR-V writes nothing");
         setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", "/nonexistent-dir-for-unit/x", 1);

@@ -2784,3 +2784,14 @@ if fs.is_file(meson.current_source_dir() / 'repro-draw-verdict-unit.c') and vulk
   )
   test('pipeline-repro draw output judgement (unit)', rdv_test, timeout : 60)
 endif
+
+# pipeline-repro --draw input provenance (REAL / SYNTHETIC per input). No GPU.
+if fs.is_file(meson.current_source_dir() / 'repro-draw-inputs-unit.c') and vulkan_dep.found()
+  rdi_test = executable('repro-draw-inputs-unit',
+    'repro-draw-inputs-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('pipeline-repro draw input provenance (unit)', rdi_test, timeout : 60)
+endif

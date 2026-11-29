@@ -320,7 +320,7 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
         if ((flags & LAGFX_PIPELINE_REPRO_DRAW) || (getenv("LAGFX_REPRO_DRAW") && getenv("LAGFX_REPRO_DRAW")[0] == '1')) {   /* last: a hang or a lost device must not cost the rows above */
             lagfx_repro_draw_io_t io = { .emit = draw_emit, .user = &rep, .timeout_ms = opts && opts->struct_size >= sizeof *opts ? opts->draw_timeout_ms : 0u };
             lagfx_repro_draw_result_t dr;
-            rp(&rep, "\n-- synthetic draw (SYNTHETIC inputs: a COMPLETED draw is not the guest's draw; a hang / DEVICE_LOST is a finding about this pipeline on this driver, not a reproduction of the recorded failure) --\n");
+            rp(&rep, "\n-- draw (per-input REAL / SYNTHETIC list below; any SYNTHETIC input means this is NOT a reproduction of the recorded failure: a COMPLETED draw is not the guest's draw, a hang / DEVICE_LOST is a finding about this pipeline on this driver) --\n");
             lagfx_repro_draw(vk, &b, c.layout, c.dsl, &io, &dr);
             rp(&rep, "draw verdict code: %d (0 not run, 1 completed, 2 skipped, 3 build failed, 4 submit failed, 5 fence timeout, 6 device lost)\n", (int)dr.verdict);
         }

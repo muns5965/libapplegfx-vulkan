@@ -2161,7 +2161,10 @@ static void pending_release(void *opaque) { (void)opaque; }   /* nothing to free
  * (PENDING) or the wait failed (DEVICE_LOST etc.). `why` names the path. nlog_dropped = changes beyond the 24-entry table. */
 static void xd_dump(const a64_run_t *r, const char *why) {
     for (uint32_t i = 0; i < r->xd.nlog; i++)   /* GPU execution failure: a bundle of every pipeline THIS exec drew with (no-op unless AIR capture / bundle dir is on) */
-        if (r->xd.log[i].pp) (void)lagfx_pipeline_bundle_write_exec(&r->xd.log[i].pp->src.desc, why, NULL, 0);
+        if (r->xd.log[i].pp) {
+            const lagfx_bundle_exec_ctx_t cx = { .pipe_ref = r->xd.log[i].ref, .first_draw = r->xd.log[i].draw, .pass = r->xd.log[i].pass, .w = r->xd.log[i].w, .h = r->xd.log[i].h, .samples = r->xd.log[i].samples, .fetch = r->xd.log[i].fetch != 0 };
+            (void)lagfx_pipeline_bundle_write_exec_ctx(&r->xd.log[i].pp->src.desc, why, &cx, NULL, 0);
+        }
     LAGFX_WARN("g7-gpu-pending: %s: draws=%u fetch_draws=%u last_pipe_ref=%u target=%ux%u samples=%u listed=%u dropped=%u", why, r->xd.draws, r->xd.fetch, r->xd.ref, r->xd.w, r->xd.h, (unsigned)r->xd.samples, r->xd.nlog, r->xd.nlog_dropped);
     for (uint32_t i = 0; i < r->xd.nlog; i++)   /* the LAST entry is not necessarily the one that hung */
         LAGFX_WARN("g7-gpu-pending: seq=%u first_draw=%u pass=%u pipe_ref=%u framebuffer_fetch=%u target=%ux%u samples=%u", i, r->xd.log[i].draw, r->xd.log[i].pass, r->xd.log[i].ref, (unsigned)r->xd.log[i].fetch, r->xd.log[i].w, r->xd.log[i].h, (unsigned)r->xd.log[i].samples);
