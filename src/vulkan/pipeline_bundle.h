@@ -12,6 +12,9 @@
  *
  * state keys: lagfx-pipefail-bundle 1 | result <VkResult> | translator <lagfx_build_info()> | origin <text> | vs_entry/fs_entry/vs_fn/fs_fn | vs_hash/fs_hash/vs_bytes/fs_bytes |
  *   desc.<field> <values...> (every scalar field of lagfx_pipeline_desc_t; the repro rebuilds the descriptor from them and calls lagfx_pipeline_build() itself) |
+ *   exec.target <w> <h> <samples> | exec.pipe_ref <n> | exec.first_draw <n> | exec.pass <n> | exec.fetch <0|1>  (ONLY in exec-failure bundles written through lagfx_pipeline_bundle_write_exec_ctx: the render
+ *     target the failed exec drew into when this pipeline was bound, from the executor's own record; build-failure bundles have none. exec.pipe_ref is the key into a Render Replay capture
+ *     (LAGFX_ARM64_DUMP_DATA_PIPE=<ref>), which holds the real draw arguments / buffers / textures / viewport / scissor.) |
  *   layout.sets <0|1> | layout.binding <binding> <VkDescriptorType> <count> <stageFlags> | layout.key <hex> | layout.error <status> conflicts=<n> overflows=<n> | layout.push <stageFlags> <offset> <size> | spec_constants 0 |
  *   dev.name/dev.driver_version/dev.api_version/dev.vendor_id/dev.device_id/dev.driver_name/dev.driver_info/dev.extensions/dev.features/dev.caps_enabled |
  *   env.<NAME> <value|(unset)> (the environment variables lagfx_pipeline_build() reads: they change the built state, the repro only REPORTS a difference).
@@ -38,6 +41,9 @@ void lagfx_pipeline_bundle_reset(void);
 /* Capture on a GPU EXECUTION failure (fence timeout / DEVICE_LOST): writes the bundle of a pipeline the FAILED exec drew with (the pipeline object's own descriptor), plus
  * exec-failure.txt naming `why`. Own budget, same pipeline state once; false when nothing new was written (option off, duplicate, budget, I/O error). */
 bool lagfx_pipeline_bundle_write_exec(const lagfx_pipeline_desc_t *desc, const char *why, char *out_dir, size_t out_cap);
+/* What the executor knew about the failed exec when this pipeline was bound (arm64_exec_run.c, xd.log). w == 0 = target unknown. */
+typedef struct { uint32_t pipe_ref, first_draw, pass, w, h, samples; bool fetch; } lagfx_bundle_exec_ctx_t;
+bool lagfx_pipeline_bundle_write_exec_ctx(const lagfx_pipeline_desc_t *desc, const char *why, const lagfx_bundle_exec_ctx_t *ctx, char *out_dir, size_t out_cap);
 void lagfx_pipeline_bundle_suppress(int on);   /* this thread writes no bundle while on (the repro rebuilds failing pipelines on purpose) */   /* test seam: forgets the distinct-failure set */
 
 /* A parsed bundle (lagfx_bundle_load). desc has its scalar fields set, every pointer NULL. */
@@ -56,6 +62,8 @@ typedef struct {
     bool     have_dev;
     char     env[8][96];   /* "NAME=value" as recorded */
     uint32_t n_env;
+    bool     have_exec;    /* exec.* lines present (an exec-failure bundle written with a context) */
+    lagfx_bundle_exec_ctx_t exec;
     uint8_t *vs_spv, *fs_spv, *vs_bc, *fs_bc;
     size_t   vs_bytes, fs_bytes, vs_bc_bytes, fs_bc_bytes;
 } lagfx_bundle_t;

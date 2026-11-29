@@ -107,7 +107,7 @@ static bool write_file(const char *dir, const char *name, const void *data, size
 }
 
 /* The bundle's state text for one build (malloc'd, STATE_MAX bounded; NULL when the inputs cannot make a bundle) + the identity key. */
-static char *compose_state(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived, size_t *out_n, uint64_t *out_key) {
+static char *compose_state(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived, const lagfx_bundle_exec_ctx_t *ctx, size_t *out_n, uint64_t *out_key) {
     if (!desc || !desc->vertex_spv || !desc->fragment_spv || !desc->vertex_spv_bytes || !desc->fragment_spv_bytes) return NULL;
     if (desc->vertex_spv_bytes > SPV_MAX || desc->fragment_spv_bytes > SPV_MAX) return NULL;
     char *st = malloc(STATE_MAX);
@@ -137,6 +137,10 @@ static char *compose_state(const lagfx_pipeline_desc_t *desc, VkResult vr, const
         sb(&b, "# layout source: derived from the SPIR-V by lagfx_layout_derive (shared binding table); no push constant ranges are ever declared by lagfx_build_pipeline_layout_from_spv\n");
     }
     sb(&b, "spec_constants 0\n");
+    if (ctx) {   /* only the executor's own record of the failed exec; nothing here is guessed */
+        if (ctx->w && ctx->h) sb(&b, "exec.target %u %u %u\n", ctx->w, ctx->h, ctx->samples ? ctx->samples : 1u);
+        sb(&b, "exec.pipe_ref %u\nexec.first_draw %u\nexec.pass %u\nexec.fetch %u\n", ctx->pipe_ref, ctx->first_draw, ctx->pass, ctx->fetch ? 1u : 0u);
+    }
     if (dg && dg->vk) {
         const struct lagfx_vk_state *vk = dg->vk;
         sb(&b, "dev.name %s\ndev.driver_version %u\ndev.api_version %u\ndev.vendor_id %u\ndev.device_id %u\n", vk->phys_props.deviceName, vk->phys_props.driverVersion, vk->phys_props.apiVersion, vk->phys_props.vendorID, vk->phys_props.deviceID);
@@ -178,7 +182,7 @@ bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr,
     if (g_suppress || !base) return false;
     size_t n = 0;
     uint64_t key = 0;
-    char *st = compose_state(desc, vr, derived, &n, &key);
+    char *st = compose_state(desc, vr, derived, NULL, &n, &key);
     if (!st) return false;
     for (uint32_t i = 0; i < g_seen.n; i++) if (g_seen.key[i] == key) { free(st); return false; }
     if (g_seen.n >= LAGFX_BUNDLE_MAX_FAILURES) { free(st); return false; }
@@ -210,14 +214,16 @@ void lagfx_pipeline_bundle_reset(void) {
     pthread_mutex_unlock(&g_exec_mu);
 }
 
-bool lagfx_pipeline_bundle_write_exec(const lagfx_pipeline_desc_t *desc, const char *why, char *out_dir, size_t out_cap) {
+bool lagfx_pipeline_bundle_write_exec(const lagfx_pipeline_desc_t *desc, const char *why, char *out_dir, size_t out_cap) { return lagfx_pipeline_bundle_write_exec_ctx(desc, why, NULL, out_dir, out_cap); }
+
+bool lagfx_pipeline_bundle_write_exec_ctx(const lagfx_pipeline_desc_t *desc, const char *why, const lagfx_bundle_exec_ctx_t *ctx, char *out_dir, size_t out_cap) {
     const char *base = lagfx_pipeline_bundle_dir();
     if (g_suppress || !base) return false;
     char derived[384];
     snprintf(derived, sizeof derived, "exec-failure bundle: this pipeline was used by an exec that failed (the descriptor is the pipeline object's own); the cause is in exec-failure.txt");
     size_t n = 0;
     uint64_t key = 0;
-    char *st = compose_state(desc, VK_SUCCESS, derived, &n, &key);
+    char *st = compose_state(desc, VK_SUCCESS, derived, ctx, &n, &key);
     if (!st) return false;
     pthread_mutex_lock(&g_exec_mu);
     bool dup = false;
@@ -293,6 +299,11 @@ bool lagfx_bundle_load(const char *dir, lagfx_bundle_t *b, char *err, size_t err
         else if (!strcmp(line, "layout.sets")) b->n_sets = (uint32_t)strtoul(val, NULL, 10);
         else if (!strcmp(line, "layout.key")) b->layout_key = strtoull(val, NULL, 16);
         else if (!strcmp(line, "layout.error")) b->layout_error = true;
+        else if (!strcmp(line, "exec.target")) { unsigned w, h, sm; if (sscanf(val, "%u %u %u", &w, &h, &sm) == 3) b->have_exec = true, b->exec.w = w, b->exec.h = h, b->exec.samples = sm; }
+        else if (!strcmp(line, "exec.pipe_ref")) b->exec.pipe_ref = (uint32_t)strtoul(val, NULL, 10);
+        else if (!strcmp(line, "exec.first_draw")) b->exec.first_draw = (uint32_t)strtoul(val, NULL, 10);
+        else if (!strcmp(line, "exec.pass")) b->exec.pass = (uint32_t)strtoul(val, NULL, 10);
+        else if (!strcmp(line, "exec.fetch")) b->exec.fetch = strtoul(val, NULL, 10) != 0;
         else if (!strcmp(line, "layout.binding") && b->n_dsl < LAGFX_BUNDLE_MAX_DSL) {
             unsigned bi, ty, ct, sf;
             if (sscanf(val, "%u %u %u %u", &bi, &ty, &ct, &sf) == 4) b->dsl[b->n_dsl++] = (VkDescriptorSetLayoutBinding){ .binding = bi, .descriptorType = (VkDescriptorType)ty, .descriptorCount = ct, .stageFlags = sf };
