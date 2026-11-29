@@ -387,6 +387,29 @@ static void test_barrier_processing_order(void) {
     assert(cell(2) == 9 && rdptr(2) == g_wp2);
     lagfx_arm64_cq_stats(p, &q); assert(q.barrier_holds == 3 && q.barrier_timeouts == 1 && lagfx_arm64_held_channels(p) == 0);
     rm(p);
+    /* 4b. the blocker is waiting for an async pipeline build (a64_pipe_wait_mask): holds do NOT spend the retry budget, so a long build produces no timeout; once the build is done the
+     *     normal bound applies again and the stuck dependency is let through */
+    setenv("LAGFX_ARM64_BARRIER_RETRIES", "4", 1);
+    p = mk2(); unsetenv("LAGFX_ARM64_BARRIER_RETRIES");
+    ring_cmd_ch(2, 0x24, 1, 1, 50, 9);
+    p->a64_pipe_wait_mask = 1u << 1;
+    for (int i = 0; i < 40; i++) doorbell_ch(p, 2);          /* 10x the retry limit */
+    assert(cell(2) == 0 && rdptr(2) == 0);
+    lagfx_arm64_cq_stats(p, &q); assert(q.barrier_timeouts == 0 && q.barrier_pipe_holds >= 40 && q.barrier_holds >= q.barrier_pipe_holds);
+    p->a64_pipe_wait_mask = 0;                               /* the build finished (or was never there): the budget applies again */
+    for (int i = 0; i < 6 && cell(2) == 0; i++) doorbell_ch(p, 2);
+    assert(cell(2) == 9 && rdptr(2) == g_wp2);
+    lagfx_arm64_cq_stats(p, &q); assert(q.barrier_timeouts == 1);
+    rm(p);
+    /* 4c. a build of ANOTHER channel (not the blocker) does not exempt the wait */
+    setenv("LAGFX_ARM64_BARRIER_RETRIES", "4", 1);
+    p = mk2(); unsetenv("LAGFX_ARM64_BARRIER_RETRIES");
+    ring_cmd_ch(2, 0x24, 1, 1, 50, 9);
+    p->a64_pipe_wait_mask = 1u << 3;
+    for (int i = 0; i < 6 && cell(2) == 0; i++) doorbell_ch(p, 2);
+    assert(cell(2) == 9);
+    lagfx_arm64_cq_stats(p, &q); assert(q.barrier_timeouts == 1 && q.barrier_pipe_holds == 0);
+    rm(p);
     /* 5. queue off: barriers are ignored exactly as before (no ensure, no hold) */
     p = mk(LAGFX_PROTO_ARM64_VMAPPLE); g_wp1 = g_wp2 = 0;
     { uint64_t d2 = ((uint64_t)SHARED_PFN << 14) + LAGFX_RING_FIFO_DESC_BASE_OFFSET + 20u;

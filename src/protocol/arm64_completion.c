@@ -425,6 +425,12 @@ lagfx_barrier_verdict_t lagfx_arm64_barrier_gate(lagfx_protocol_t *p, uint32_t s
     lagfx_barrier_verdict_t v = LAGFX_BARRIER_GO;
     uint32_t b = first_blocker(cq, slot, slots, n);
     if (!b) { cq->barrier_waits[slot] = 0; cq->held &= ~(1u << slot); }
+    else if (b < 32u && (p->a64_pipe_wait_mask & (1u << b))) {
+        /* The blocker's head command is deferred behind a pipeline that is still compiling in the background (async compile). It cannot advance until the build finishes, so waiting
+         * here is not a stuck dependency: hold WITHOUT spending the retry budget (the budget counts calls, and the poll can call thousands of times a second; observed: 4 premature
+         * timeouts during one 38 s build). A build that never finishes is bounded by the pipeline-async timeout and the GPU hard timeout, not by this counter. */
+        cq->held |= 1u << slot; cq->st.barrier_holds++; cq->st.barrier_pipe_holds++; v = LAGFX_BARRIER_HOLD;
+    }
     else if (cq->barrier_waits[slot] + 1u < cq->retry_limit) {
         cq->barrier_waits[slot]++; cq->held |= 1u << slot; cq->st.barrier_holds++; v = LAGFX_BARRIER_HOLD;
     } else {

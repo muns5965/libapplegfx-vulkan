@@ -132,7 +132,7 @@ typedef struct {
     uint64_t fault_rejected;  /* begun while FAULTed: rejected cheaply, stamp completed */
     uint64_t slow;            /* entries that passed the soft bound (kept pending, NOT failed) */
     uint64_t hard_timeouts;   /* entries that hit LAGFX_GPU_HARD_TIMEOUT_MS (-> FAULT) */
-    uint64_t barrier_holds, barrier_drains, barrier_timeouts;   /* processing-order barriers: held, dependency channel drained first, let through after the bound */
+    uint64_t barrier_holds, barrier_drains, barrier_timeouts, barrier_pipe_holds;   /* processing-order barriers: held, dependency channel drained first, let through after the bound */
     bool fault;
 } lagfx_arm64_cq_stats_t;
 void lagfx_arm64_cq_stats(lagfx_protocol_t *p, lagfx_arm64_cq_stats_t *out);
