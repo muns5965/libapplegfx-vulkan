@@ -1546,6 +1546,15 @@ static void draw_cmd_inner(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, cons
     }
     if (di) di->have = true, di->d = d, di->index_start = index_start, di->ib = ib;
     if (!bind_for_draw(r, p, d.prim)) { tag_partial(p, tag); return; }
+    if (!d.indexed && r->pipe && r->pipe->src.desc.n_vtx_inputs && r->pipe->src.desc.vtx_stride) {   /* the vertex range of a non-indexed draw against the bound buffer (bind_for_draw only checked offset < length) */
+        const uint32_t vs = r->pipe->src.vertex_buffer_index;
+        const uint64_t avail = vs < A64_MAX_VB && r->vb[vs].b && r->vb[vs].off < r->vb[vs].b->length ? r->vb[vs].b->length - r->vb[vs].off : 0;
+        const uint64_t last = (d.first_vertex + d.count - 1u) * (uint64_t)r->pipe->src.desc.vtx_stride;   /* first byte of the last vertex (per-vertex step; per-instance attributes are not modelled) */
+        static unsigned n_short;
+        if (last >= avail && n_short++ < 8u)
+            LAGFX_WARN("g7-vb-range: draw reads past the bound vertex buffer: pipe_ref=%u slot=%u first_vertex=%llu count=%llu stride=%u last_vertex_byte=%llu buffer_avail=%llu (diagnostic: the draw is NOT skipped)",
+                       r->pipe->ref, vs, (unsigned long long)d.first_vertex, (unsigned long long)d.count, (unsigned)r->pipe->src.desc.vtx_stride, (unsigned long long)last, (unsigned long long)avail);
+    }
     lagfx_status_t st;
     uint64_t sp_n = 0; uint32_t sp_nv = 0, sp_step = 0;
     const int plan = fbf_split_plan(r, p, &d, &sp_n, &sp_nv, &sp_step);

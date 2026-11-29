@@ -2627,3 +2627,12 @@ if vulkan_dep.found()
   )
   test('422f bi-planar surface mirror: R8 + R8G8 planes, padding-preserving transfers, dirty write-back, remap (lavapipe)', planar422_test)
 endif
+
+# Guest display surfaces at 1080p and 4K (CPU only): decoder limits + page-shuffled row transfer with padding, BGRA8 and RGBA16Float.
+surface_4k_test = executable('surface-4k-unit',
+  'surface-4k-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('guest surface 1080p / 4K decode + transfer (BGRA8, RGBA16F, padding)', surface_4k_test)
