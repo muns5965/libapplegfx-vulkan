@@ -34,7 +34,7 @@ int main(void) {
     for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
     lagfx_a64_mdu_test(D, sizeof D, 1, 0, -1, &kinds, &ovf);
     EXPECT(kinds == 16u);
-    EXPECT(ovf >= 1104u + 4u * 2000u * 24u / 40u);   /* concurrent updates lose no overflow counts */
+    EXPECT(ovf == 1104u + 4u * 2000u);   /* every call of every thread is a new (17th+) kind: none may be lost */
     printf(fails ? "mapdesc-undecoded-unit: %d FAILED\n" : "mapdesc-undecoded-unit: all passed\n", fails);
     return fails ? 1 : 0;
 }
