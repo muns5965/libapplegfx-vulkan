@@ -12,6 +12,7 @@
 #include "arm64_sampler.h"
 #include "arm64_resources.h"
 #include "arm64_tile.h"
+#include "arm64_compute.h"
 #include "arm64_completion.h"
 #include "arm64_hold.h"
 #include "arm64_dump.h"
@@ -153,6 +154,7 @@ typedef struct {
     struct { lagfx_a64_dss_t dss; uint32_t sref[2]; uint32_t cull, winding; float bias[3]; float blend_color[4]; bool dirty; } es;
     bool wrote_storage;              /* a draw of the open pass may write storage images: pass_end adds a shader-write barrier */
     deferred_t *def; uint32_t ndef, capdef;
+    lagfx_a64_cmp_t *cmp;            /* compute segments (arm64_compute.c), created by the first type 1 segment with LAGFX_ARM64_COMPUTE=1 */
     lagfx_a64_tile_t *tile;          /* tile shader stage (arm64_tile.c), created by the first tile record */
     lagfx_a64_msaa_pass_t ms;        /* multisample state of the open pass (arm64_msaa.c): sample count, deferred store tags, resolve targets */
     struct { VkRenderingAttachmentInfo ca[4], dai, sai; bool has_d, has_s; VkImage img; } rsnap;   /* how the open pass began: a tile dispatch ends and resumes it (LOAD ops) */
@@ -216,6 +218,7 @@ static void obj_destroy_cb(void *ctx, void *obj) {
 /* Only once no exec records and none is in flight (its fence signalled). */
 static void flush_deferred(a64_run_t *r) {
     if (lagfx_a64_res_busy(r->p)) return;
+    lagfx_a64_cmp_flush(r->cmp);
     lagfx_a64_tile_flush(r->tile);   /* its descriptor sets are no longer referenced */
     for (uint32_t i = 0; i < r->ndef; i++) {
         if (r->def[i].kind == 2) { if (r->vk && r->dpool) vkFreeDescriptorSets(r->vk->device, r->dpool, 1, &r->def[i].ds); }
@@ -344,6 +347,13 @@ void lagfx_a64_exec_set_pipeline_resolver(lagfx_protocol_t *p, lagfx_a64_pipelin
     if (r) r->resolver = fn, r->resolver_ctx = ctx;
 }
 
+void lagfx_a64_exec_set_compute_resolver(lagfx_protocol_t *p, lagfx_a64_cmp_resolver_t fn, void *ctx) {
+    a64_run_t *r = p ? run_get(p, true) : NULL;
+    if (!r) return;
+    if (!r->cmp) r->cmp = lagfx_a64_cmp_new(r->vk ? r->vk : get_vk(p));
+    lagfx_a64_cmp_set_resolver(r->cmp, fn, ctx);
+}
+
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) {
     a64_run_t *r = p ? RUN(p) : NULL;
     if (r) {
@@ -376,6 +386,7 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
         if (r->dpool) vkDestroyDescriptorPool(r->vk->device, r->dpool, NULL);
         if (r->defsamp) vkDestroySampler(r->vk->device, r->defsamp, NULL);
         lagfx_a64_tile_free(r->tile);
+        lagfx_a64_cmp_free(r->cmp);
     }
     free(r->def);
     free(r);
@@ -2029,6 +2040,12 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
             q += sz;
         }
         return;
+    }
+    if (s->type == 1u && lagfx_a64_cmp_enabled()) {             /* Compute (ASSUMED layouts, arm64_compute.h): opt-in */
+        uint32_t hl = s->prot_skipped ? 24u : 8u, have_c = avail > hl ? avail - hl : 0;
+        if (!r->cmp) r->cmp = lagfx_a64_cmp_new(r->vk ? r->vk : get_vk(p));
+        lagfx_seg_census_note(s->type, s->prot_skipped, s->body_len, s->cont, buf, avail, getenv("LAGFX_AIR_CAPTURE_DIR"));
+        if (r->cmp) { lagfx_a64_cmp_segment(r->cmp, p, r->x, task, buf + hl, s->body_len < have_c ? s->body_len : have_c); return; }
     }
     if (s->type != 0u) {   /* compute (1) and the rest: counted, not executed */
         CNT(p).seg_unsupported++; CNT(p).seg_unsup_type[s->type < 7u ? s->type : 7u]++;   /* 7 = type 7 and above */

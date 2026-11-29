@@ -2656,3 +2656,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-info-unit.c')
   )
   test('arm64 information segments (unit)', info_a64_test)
 endif
+
+# ARM64 compute segments (type 1): decoder / encoder-state walk on the CPU, then a synthetic segment executed on lavapipe against the guest write-back (ASSUMED layouts, see arm64_compute.h).
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-unit.c')
+  compute_a64_test = executable('arm64-compute-unit',
+    'arm64-compute-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : vulkan_dep.found() ? [libapplegfx_vulkan_dep, vulkan_dep] : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 compute segments (decoder + lavapipe dispatch)', compute_a64_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif

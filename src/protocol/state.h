@@ -655,6 +655,13 @@ typedef struct lagfx_protocol {
                 struct lagfx_tile_geom { bool region; uint32_t ox, oy, rw, rh, tw, th, td, tgt_w, tgt_h; } geom[LAGFX_TILE_SEEN_MAX]; uint32_t n_geom;
                 struct lagfx_tile_unal { uint32_t metal_index; bool written; uint64_t off, len, align; } unal[LAGFX_TILE_SEEN_MAX]; uint32_t n_unal;
             } tile;
+            /* ARM64 compute segments (type 1, src/protocol/arm64_compute.c; LAGFX_ARM64_COMPUTE=1; record layouts partly ASSUMED, see the header) */
+            struct {
+                uint64_t segments, records, rec_known, rec_assumed, rec_ignored, rec_unsupported, rec_bad;   /* walked / decoded from a documented layout / decoded from an ASSUMED layout / known no-ops / tags with no executor / short or malformed */
+                uint64_t pipes, pipe_failed;                           /* kernels resolved / refused (no kernel function, translate, unsupported binding kind) */
+                uint64_t dispatches, groups;                           /* dispatches recorded / workgroups in them */
+                uint64_t skip_no_pipe, skip_unbound, skip_unaligned, skip_local, skip_nonuniform, skip_tgmem, skip_pipe_build, skip_desc, skip_bad_rec;
+            } cmp;
             /* VK_QCOM_tile_shading opt-in (src/vulkan/qcom_tile.h): the tile dispatches that ran as compute emulation, and how many of them ran on a device that WAS created with the extension (the native path is not implemented: this stays the only path) */
             struct { uint64_t emul_dispatches, emul_while_enabled; } qcomtile;
             /* Format / usage / blend / MSAA / framebuffer-fetch ordering compat (src/vulkan/format_caps.c, arm64_resources.c, arm64_exec_run.c); printed as g7-gpu-fmt when any is non-zero. */
