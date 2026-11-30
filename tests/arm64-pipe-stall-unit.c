@@ -138,9 +138,13 @@ static void test_lost_during_async_compile(void) {
     assert(ring_empty(1) && ring_empty(2) && atomic_load(&g_calls) == 1 && !p->a64_pipe_wait_mask);
     assert(R->submit_failed >= submits_failed0 + 10 || R->no_vulkan > 0);   /* each command ended as a counted failure, not as a hang */
     t0 = now_ms();
+    const uint64_t failed1 = R->submit_failed, skipped1 = R->pipe_lost_skipped;
     lagfx_a64_exec_drop_task(p, 1);
-    draw_ch(p, 1, 2, 2, (double[4]){1, 0, 0, 1}, 1); /* a NEW pipeline object needs a build: skipped, the builder is not called again */
-    assert(atomic_load(&g_calls) == 1 && R->pipe_lost_skipped >= 1 && ring_empty(1) && now_ms() - t0 < 1000);
+    draw_ch(p, 1, 2, 2, (double[4]){1, 0, 0, 1}, 1); /* a NEW pipeline object needs a build: never built, the builder is not called again */
+    /* The property: no second driver compile, the command ends (as a counted failure) and nothing waits. Which layer stops it depends on the render backend: with dynamic rendering the build is requested
+     * first and the skip counter moves; on the legacy VkRenderPass path (LAGFX_VK_LEGACY_RENDERPASS_GPU=1) the failed pass setup ends the command before a pipeline is asked for. */
+    assert(atomic_load(&g_calls) == 1 && ring_empty(1) && now_ms() - t0 < 1000);
+    assert(R->pipe_lost_skipped > skipped1 || R->submit_failed > failed1);
     t0 = now_ms();
     finish(p);                                        /* shutdown after the latch: prompt */
     assert(now_ms() - t0 < 2000);
