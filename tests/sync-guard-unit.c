@@ -221,7 +221,8 @@ static void test_wait_idle_bounded(struct lagfx_vk_state *vk) {
  *           (LAGFX_VK_SHUTDOWN_IDLE_MS) and leaks the Vulkan objects instead of destroying them under running work
  *   mode 1: device marked lost (sticky flag, queue itself idle) -> free destroys normally, no crash
  *   mode 2: blocked, but released just before the free -> free succeeds normally (the bounded wait does not give up early)
- *   mode 3: plain free, nothing in flight */
+ *   mode 3: plain free, nothing in flight
+ *   mode 4: vk->leak_device (a pipeline compile worker was left running in the driver by lagfx_pipe_async_free): the device is NOT destroyed; the handle still works afterwards */
 static int shutdown_child(int mode) {
     setenv("LAGFX_VK_SHUTDOWN_IDLE_MS", mode == 2 ? "5000" : "300", 1);
     lagfx_device_t *dev = make_device();
@@ -239,23 +240,32 @@ static int shutdown_child(int mode) {
         if (vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return 79;
     }
     if (mode == 1) lagfx_vk_mark_device_lost(vk);
+    VkDevice dev_handle = vk->device;
+    if (mode == 4) vk->leak_device = true;
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
     if (mode == 2) {
         /* release first, then free: proves the free path with in-flight-then-finished work; the queue drains within the bound */
         vkSetEvent(vk->device, ev);
     }
+    const uint32_t leaks0 = lagfx_vk_test_shutdown_leaks();
     lagfx_device_free(dev);
+    if (mode == 4 && lagfx_vk_test_shutdown_leaks() != leaks0 + 1u) return 85;   /* shutdown took the leak path (a destroyed device cannot be told from its dead handle) */
     clock_gettime(CLOCK_MONOTONIC, &b);
     long ms = (long)((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
     fprintf(stdout, "shutdown mode %d: lagfx_device_free took %ld ms\n", mode, ms);
+    if (mode == 4) {   /* a destroyed device would be use-after-free here; the leaked one answers */
+        VkEventCreateInfo eci = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO }; VkEvent e2 = VK_NULL_HANDLE;
+        if (vkDeviceWaitIdle(dev_handle) != VK_SUCCESS || vkCreateEvent(dev_handle, &eci, NULL, &e2) != VK_SUCCESS) return 83;
+        vkDestroyEvent(dev_handle, e2, NULL);
+    }
     if (mode == 0 && (ms < 250 || ms > 5000)) return 80;   /* must wait about the bound, then give up */
     if (ms > 5000) return 81;
     return 0;
 }
 
 static void test_shutdown_paths(void) {
-    static const char *name[4] = { "blocked queue (fence never signals): bounded, leaks, no hang", "device marked lost: normal destroy", "blocked then released: normal destroy", "plain free" };
-    for (int mode = 0; mode < 4; mode++) {
+    static const char *name[5] = { "blocked queue (fence never signals): bounded, leaks, no hang", "device marked lost: normal destroy", "blocked then released: normal destroy", "plain free", "leak_device (compile worker left in the driver): device kept alive" };
+    for (int mode = 0; mode < 5; mode++) {
         fflush(stdout);
         pid_t pid = fork();
         if (pid == 0) {   /* re-exec instead of running on in the forked image: TSan refuses to start threads after a multi-threaded fork */

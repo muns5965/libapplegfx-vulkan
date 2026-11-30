@@ -86,6 +86,7 @@ struct lagfx_vk_state {
     bool have_shader_object;
     bool have_extended_dynamic_state3;
     bool have_buffer_device_address;  /* M2 host-flattening (PhysicalStorageBuffer) */
+    bool leak_device;     /* set by the exec teardown when a pipeline compile worker is still inside a driver call at shutdown (lagfx_pipe_async_free returned false): lagfx_vk_shutdown then frees only the host state and never destroys the device / pool / instance under that thread */
     bool device_lost;     /* sticky: a call saw VK_ERROR_DEVICE_LOST. Objects may still be destroyed, but NO new GPU work is recorded or submitted (render_begin and draw_record refuse with LAGFX_ERR_BACKEND) */
     int render_backend;   /* lagfx_render_backend_t, fixed at init (render_pass.h) */
     /* depth / stencil resolve (render_pass.c): core 1.2, or VK_KHR_depth_stencil_resolve + VK_KHR_create_renderpass2 enabled on a 1.1 device. Probed once at init. */
@@ -241,6 +242,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
 
 /* Tear down: pipeline resources + command pool + device + instance.
  * Safe on NULL. */
+uint32_t lagfx_vk_test_shutdown_leaks(void);   /* number of lagfx_vk_shutdown calls that leaked the Vulkan objects (tests) */
 void lagfx_vk_shutdown(struct lagfx_vk_state *state);
 
 #ifdef LAGFX_HAVE_VULKAN

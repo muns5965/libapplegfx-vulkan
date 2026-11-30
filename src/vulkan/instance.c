@@ -1149,6 +1149,9 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     return LAGFX_OK;
 }
 
+static uint32_t g_shutdown_leaks;   /* shutdowns that leaked the Vulkan objects instead of destroying them (busy queue / compile worker still in the driver) */
+uint32_t lagfx_vk_test_shutdown_leaks(void) { return __atomic_load_n(&g_shutdown_leaks, __ATOMIC_RELAXED); }
+
 void lagfx_vk_shutdown(struct lagfx_vk_state *state) {
     if (!state) {
         return;
@@ -1156,6 +1159,11 @@ void lagfx_vk_shutdown(struct lagfx_vk_state *state) {
     if (state->frame_in_progress) {
         vkEndCommandBuffer(state->frame_cmdbuf);
         state->frame_in_progress = false;
+    }
+    if (state->leak_device) {   /* a detached pipeline compile worker is still inside vkCreateGraphicsPipelines on this device (pipeline_async.h: "the caller must not destroy the VkDevice") */
+        LAGFX_ERR("vk_shutdown: a pipeline compile is still running in the driver: the Vulkan device, pool and instance are leaked, not destroyed under that thread");
+        __atomic_add_fetch(&g_shutdown_leaks, 1u, __ATOMIC_RELAXED);
+        return;   /* the state struct itself is leaked too: the detached worker's pipeline descriptor points at it (desc->vk: device properties for a failure bundle) */
     }
     /* Work submitted earlier (a fence that was given up on, a one-shot whose caller timed out) may still be executing on the queue (lavapipe: its own thread): the command pool
      * and the device must not be destroyed under it. Bounded (LAGFX_VK_SHUTDOWN_IDLE_MS, default 2000): a hung / lost device must not hang the shutdown; if it is still busy
@@ -1166,6 +1174,7 @@ void lagfx_vk_shutdown(struct lagfx_vk_state *state) {
         const uint32_t wms = we && *we ? (uint32_t)strtoul(we, NULL, 10) : 2000u;
         if (!lagfx_vk_wait_idle_bounded(state, wms)) {
             LAGFX_ERR("vk_shutdown: queue still busy after %u ms: the Vulkan device, pool and instance are leaked, not destroyed under running work", (unsigned)wms);
+            __atomic_add_fetch(&g_shutdown_leaks, 1u, __ATOMIC_RELAXED);
             memset(state, 0, sizeof(*state));
             free(state);
             return;

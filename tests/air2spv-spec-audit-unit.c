@@ -128,6 +128,31 @@ int main(void) {
         EXPECT(iid == 1, "instance_id: InstanceIndex builtins %d, want 1", iid);
         free(w);
     }
+    /* 7. REAL device shader (Adreno 840 stock driver answered -13 for a pipeline with it; pipefail bundle ffc34082ba5bdb7b, an air.vertexFetchFunction wrapper whose real
+     *    function takes (i16 vertex_id, i16 instance_id, ...) while the module's air.vertex keys describe the WRAPPER's order (buffers first)):
+     *    a. the keys are read through the wrapper's call, so the second integer argument is InstanceIndex (before: a duplicate VertexIndex variable, spirv-val
+     *       VUID-StandaloneSpirv-OpEntryPoint-09658);
+     *    b. zext of the i16 argument that the translator loaded as a 32-bit uint is NOT an OpUConvert uint <- uint (spirv-val "Expected input to have different bit width
+     *       from Result Type"; lavapipe accepts it): it is the exact zero-extension, OpBitwiseAnd with 0xFFFF. */
+    w = translate("pipefail_vfetch_vid.air.bc", false, &nw);
+    if (w) {
+        int vid = 0, iid = 0, same_width = 0, mask16 = 0;
+        uint32_t ty_of[512]; memset(ty_of, 0, sizeof ty_of);
+        uint32_t c65535 = 0;
+        for (size_t i = 5; i < nw;) {
+            uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu; if (!wc) break;
+            if (op == 71u && wc == 4u && w[i + 2] == 11u) { vid += w[i + 3] == 42u; iid += w[i + 3] == 43u; }
+            if (op == 43u && wc == 4u && w[i + 3] == 0xffffu) c65535 = w[i + 2];                              /* OpConstant <type> <id> 65535 */
+            if ((op == 61u || op == 199u || op == 83u) && wc >= 4u && w[i + 2] < 512u) ty_of[w[i + 2]] = w[i + 1];   /* OpLoad / OpBitwiseAnd / OpCopyObject: result id -> type */
+            if ((op == 113u || op == 114u) && wc == 4u && w[i + 3] < 512u && ty_of[w[i + 3]] == w[i + 1]) same_width++;
+            if (op == 199u && wc == 5u && c65535 && w[i + 4] == c65535) mask16++;
+            i += wc;
+        }
+        EXPECT(vid == 1 && iid == 1, "vertex fetch wrapper: VertexIndex %d InstanceIndex %d builtins, want 1 / 1", vid, iid);
+        EXPECT(same_width == 0, "vertex fetch wrapper: %d OpUConvert/OpSConvert from a value of the result's own type", same_width);
+        EXPECT(mask16 >= 1, "vertex fetch wrapper: no OpBitwiseAnd 0xFFFF for the zext of the i16 vertex_id (%d)", mask16);
+        free(w);
+    }
     w = translate("spec_convert_int_fragment.air.bc", false, &nw);   /* 4. int -> int air.convert: widening follows the SOURCE signedness (S07) */
     if (w) {
         lagfx_conv_totals_t ct; lagfx_air2spv_conv_totals(&ct);

@@ -390,7 +390,10 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
     if (r && r->pa) {   /* queued builds are cancelled, a running driver call is waited for (bounded): before anything it uses is destroyed */
         const char *e = getenv("LAGFX_PIPE_JOIN_MS");
         lagfx_pipe_async_t *pa = r->pa; r->pa = NULL;
-        if (!lagfx_pipe_async_free(pa, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) r->leak_pipes = true, r->vk = NULL;
+        if (!lagfx_pipe_async_free(pa, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) {   /* a driver call cannot be cancelled: the detached worker keeps using the VkDevice, so the device must outlive it */
+            if (r->vk) r->vk->leak_device = true;
+            r->leak_pipes = true, r->vk = NULL;
+        }
     }
     bool gpu_busy = lagfx_a64_res_is_pending(p) && lagfx_a64_res_poll(p, 2000) == LAGFX_A64_PENDING;   /* one bounded wait; what is not done is leaked, never freed under the GPU */
     lagfx_a64_res_destroy(p);                 /* mirror: abandons an open exec, frees every object (needs the Vulkan device alive) */

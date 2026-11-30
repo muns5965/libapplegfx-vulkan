@@ -253,7 +253,8 @@ static bool hung_busy(mgr2_t *m) {
     if (!m->nhung) return m->hung_untracked;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < m->nhung; i++) {
-        VkResult r = vk ? vkGetFenceStatus(vk->device, m->hung[i]) : VK_SUCCESS;
+        VkResult r = vk ? lagfx_vk_fence_status_raw(vk, m->hung[i], 0) : VK_SUCCESS;   /* (the raw status poll honours the test seam) */
+        if (r == VK_ERROR_DEVICE_LOST) lagfx_vk_mark_device_lost(vk);   /* the latch: every other path that sees DEVICE_LOST sets it, so no new GPU work is recorded or submitted from here on */
         /* finished = SUCCESS (signalled) or DEVICE_LOST (nothing runs any more). NOT_READY and every other error (e.g. OUT_OF_HOST_MEMORY) prove nothing: the fence is kept and the objects stay parked */
         if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) { m->hung[keep++] = m->hung[i]; continue; }
         if (vk) vkDestroyFence(vk->device, m->hung[i], NULL);

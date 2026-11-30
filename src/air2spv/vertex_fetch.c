@@ -187,9 +187,10 @@ size_t lagfx_air_vertex_fetch_inputs(const lagfx_air_module_t *m, uint32_t fn_id
                 uint32_t slot = 2u + (uint32_t)((x->ops[1] >> 17) & 1u) + 1u;
                 uint32_t callee = x->num_ops > slot ? REL(x->ops[slot]) : UINT32_MAX;
                 if (callee != UINT32_MAX && callee >= ng && callee - ng == fn_idx) {
-                    for (size_t k = 0; k < cap && k < callee_nargs; k++) out[k] = (lagfx_vfetch_in_t){ -1, -1, -1, 0 };
+                    for (size_t k = 0; k < cap && k < callee_nargs; k++) out[k] = (lagfx_vfetch_in_t){ -1, -1, -1, 0, -1 };
                     for (size_t k = 0; k < cap && k < callee_nargs && slot + 1 + k < x->num_ops; k++) {
                         uint32_t v = REL(x->ops[slot + 1 + k]);
+                        if (v != UINT32_MAX && v >= arg_base && v < arg_base + nargs) { out[k].warg = (int32_t)(v - arg_base); continue; }   /* a wrapper argument forwarded as is */
                         if (v != UINT32_MAX) {   /* an `undef` operand (module or function-local constant) */
                             const lagfx_air_constant_t *uc = NULL;
                             if (v >= mod_base && v < mod_end) { uint32_t n = 0; const lagfx_air_constant_t *cs = lagfx_air_module_constants(m, &n); if (v - mod_base < n) uc = &cs[v - mod_base]; }
@@ -197,7 +198,7 @@ size_t lagfx_air_vertex_fetch_inputs(const lagfx_air_module_t *m, uint32_t fn_id
                             if (uc && uc->kind == LAGFX_AIR_CONST_UNDEF) { out[k].unfed = 1; continue; }
                         }
                         if (v < inst_base + ni && vals[v].kind == V_LOADED && vals[v].off <= 0x7fffffff)
-                            out[k] = (lagfx_vfetch_in_t){ (int32_t)vals[v].off, vals[v].bytes, arg_buffer_slot(m, (uint32_t)vals[v].arg), 0 };
+                            out[k] = (lagfx_vfetch_in_t){ (int32_t)vals[v].off, vals[v].bytes, arg_buffer_slot(m, (uint32_t)vals[v].arg), 0, -1 };
                     }
                     result = callee_nargs < cap ? callee_nargs : cap;
                 }

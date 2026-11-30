@@ -198,6 +198,27 @@ static void test_long_build(void) {
     printf("long: 25 s build, %llu polls, worst poll %llu ms, shutdown during build %llu ms (clean=%d)\n", (unsigned long long)polls, (unsigned long long)worst, (unsigned long long)fd, (int)clean);
 }
 
+/* Shutdown ordering when the build SUCCEEDS after the owner gave up (free returned false): the worker must not touch the Vulkan device any more (the owner leaks it, see lagfx_vk_shutdown /
+ * lagfx_a64_exec_free): neither destroy the late pipeline of an unconsumed entry nor that of an abandoned (orphaned) one. The device handle here is VK_NULL_HANDLE, so any vkDestroyPipeline
+ * the worker made would crash through the loader; the pre-existing teardown test only used FAILING builds, which never reach that code. */
+static void test_abandoned_late_success(void) {
+    int a; VkPipeline pl;
+    lagfx_pipeline_desc_t d = desc_id(3);
+    for (int orphan = 0; orphan < 2; orphan++) {
+        reset(400, 0);   /* successful fake: a handle is returned */
+        lagfx_pipe_async_t *pa = lagfx_pipe_async_new(VK_NULL_HANDLE, 1);
+        assert(lagfx_pipe_async_request(pa, &a, "x", 2, &d, &pl, NULL) == LAGFX_PA_PENDING);
+        usleep(50000);
+        if (orphan) lagfx_pipe_async_abandon(pa, &a, "x", 2);   /* RUNNING: marked, the worker unlinks it when the driver call returns */
+        uint64_t t0 = now_ms();
+        assert(!lagfx_pipe_async_free(pa, 100));
+        assert(now_ms() - t0 < 350);
+        usleep(700000);   /* the detached worker returns with a real handle: it must leave the device alone and free only host memory */
+        assert(atomic_load(&g_calls) == 1);
+    }
+    puts("PASS: a build that succeeds after the owner gave up never touches the device");
+}
+
 int main(void) {
     lagfx_pipe_async_test_builder = fake_build;
     test_nonblocking();
@@ -205,6 +226,7 @@ int main(void) {
     test_order_and_parallel();
     test_failure();
     test_teardown();
+    test_abandoned_late_success();
     if (getenv("LAGFX_LONG_TESTS") && !strcmp(getenv("LAGFX_LONG_TESTS"), "1")) test_long_build();
     lagfx_pipe_async_test_builder = NULL;
     return 0;
