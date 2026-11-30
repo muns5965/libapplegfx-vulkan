@@ -449,6 +449,17 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
         fprintf(stderr, "%s\n", pl);
         LAGFX_LOG("%s", pl);
     }
+    if (X->cmp.segments || X->cmp.records) {   /* ARM64 compute segments (arm64_compute.c; only with LAGFX_ARM64_COMPUTE=1) */
+        const __typeof__(X->cmp) *C = &X->cmp;
+#define U(f) (unsigned long long)C->f
+        char cl[520];
+        snprintf(cl, sizeof cl, "g7-gpu-compute: segments=%llu records=%llu[known=%llu assumed=%llu ignored=%llu unsupported=%llu bad=%llu aux=%llu] pipes=%llu pipe_failed=%llu dispatches=%llu groups=%llu skipped[no_pipe=%llu unbound=%llu unaligned=%llu local=%llu nonuniform=%llu tgmem=%llu pipe_build=%llu desc=%llu bad_rec=%llu]",
+                 U(segments), U(records), U(rec_known), U(rec_assumed), U(rec_ignored), U(rec_unsupported), U(rec_bad), U(rec_aux), U(pipes), U(pipe_failed), U(dispatches), U(groups),
+                 U(skip_no_pipe), U(skip_unbound), U(skip_unaligned), U(skip_local), U(skip_nonuniform), U(skip_tgmem), U(skip_pipe_build), U(skip_desc), U(skip_bad_rec));
+#undef U
+        fprintf(stderr, "%s\n", cl);
+        LAGFX_LOG("%s", cl);
+    }
     if (X->tile.pipes || X->tile.pipe_failed || X->tile.dispatches || X->tile.binds_buf || X->tile.binds_tex || X->tile.draws_ignored) {   /* ARM64 tile shaders (arm64_tile.c) */
         const __typeof__(X->tile) *T = &X->tile;
 #define U(f) (unsigned long long)T->f

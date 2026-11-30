@@ -47,9 +47,16 @@ bool lagfx_a64_cmp_decode(uint32_t tag, const uint8_t *rec, uint32_t n, lagfx_a6
         for (int i = 0; i < 3; i++) o->n[i] = lagfx_le64(rec + 8 * i), o->tg[i] = lagfx_le64(rec + 24 + 8 * i);
         o->kind = LAGFX_A64_CMP_REC_DISPATCH;
         return true;
+    case LAGFX_A64_CMP_TAG_AUX_A: case LAGFX_A64_CMP_TAG_AUX_B:   /* ASSUMED shape {first, count, count x u32} (see the header): anything else stays a taint */
+        o->assumed = true;
+        if (n < 8u) { o->kind = LAGFX_A64_CMP_REC_BAD; return false; }
+        o->first = lagfx_le32(rec), o->count = lagfx_le32(rec + 4), o->table = tag == LAGFX_A64_CMP_TAG_AUX_B;
+        if (o->count > LAGFX_A64_CMP_MAX_SLOTS || o->first > LAGFX_A64_CMP_MAX_SLOTS || o->first + o->count > LAGFX_A64_CMP_MAX_SLOTS || (uint64_t)n != 8ull + 4ull * o->count) { o->kind = LAGFX_A64_CMP_REC_BAD; return false; }
+        o->entries = rec + 8, o->kind = LAGFX_A64_CMP_REC_AUX_TABLE;
+        return true;
     case 212: case 213: case 214: case 215: case 216: case 227:   /* 0xd4..0xd8 fences / barriers / imageblock size, 0xe3 */
         o->kind = LAGFX_A64_CMP_REC_IGNORED; return true;
-    case 204: case 205: case 206: case 207: case 209: case 210: case 217: case 218:   /* 0xcc..0xcf, 0xd1, 0xd2, 0xd9, 0xda */
+    case 205: case 207: case 209: case 210: case 217: case 218:   /* 0xcd, 0xcf, 0xd1, 0xd2, 0xd9, 0xda */
         o->kind = LAGFX_A64_CMP_REC_TAINT; return true;
     default:
         o->kind = LAGFX_A64_CMP_REC_UNSUPPORTED; return true;   /* indirect dispatches, ICB, control flow, ... */
@@ -65,11 +72,15 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
         lagfx_a64_cmp_rec_t r;
         bool ok = lagfx_a64_cmp_decode(tag, body + q + 8, sz - 8u, &r);
         CNTC(p, records);
-        if (!ok) { CNTC(p, rec_bad); if (r.kind == LAGFX_A64_CMP_REC_BAD && (tag == LAGFX_A64_CMP_TAG_SET_BUFFERS || tag == LAGFX_A64_CMP_TAG_SET_PIPELINE)) st->tainted = true; q += sz; continue; }
+        if (!ok) { CNTC(p, rec_bad); if (r.kind == LAGFX_A64_CMP_REC_BAD && (tag == LAGFX_A64_CMP_TAG_SET_BUFFERS || tag == LAGFX_A64_CMP_TAG_SET_PIPELINE || tag == LAGFX_A64_CMP_TAG_AUX_A || tag == LAGFX_A64_CMP_TAG_AUX_B)) st->tainted = true; q += sz; continue; }
         if (r.assumed) CNTC(p, rec_assumed); else if (r.kind != LAGFX_A64_CMP_REC_IGNORED && r.kind != LAGFX_A64_CMP_REC_UNSUPPORTED && r.kind != LAGFX_A64_CMP_REC_TAINT) CNTC(p, rec_known);
         switch (r.kind) {
         case LAGFX_A64_CMP_REC_SET_BUFFERS:
             for (uint32_t i = 0; i < r.count; i++) { uint32_t ref; uint64_t off; lagfx_a64_cmp_buffers_entry(&r, i, &ref, &off); st->buf[r.first + i].bound = ref != 0u, st->buf[r.first + i].ref = ref, st->buf[r.first + i].off = off; }
+            break;
+        case LAGFX_A64_CMP_REC_AUX_TABLE:
+            for (uint32_t i = 0; i < r.count; i++) { const uint8_t *e = r.entries + 4u * i; st->aux[r.table][r.first + i].set = true, st->aux[r.table][r.first + i].ref = lagfx_le32(e); }
+            CNTC(p, rec_aux);
             break;
         case LAGFX_A64_CMP_REC_SET_PIPELINE: st->have_pipe = true, st->pipe_ref = r.ref; break;
         case LAGFX_A64_CMP_REC_TGMEM: st->tg[r.index].set = true, st->tg[r.index].len = r.length; break;

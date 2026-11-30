@@ -23,7 +23,14 @@
  *   211  0xd3  setThreadgroupMemoryLength    {u64 length, u32 index}  (20 B total)                                            documented (pvg-vulkan oracle + Henge, henge docs/research/oss-opcodes.md 2.4)
  *   219  0xdb  writeDescriptor               {u32 dispatchType 0 serial / 1 concurrent} (12 B total)                          documented (same); recorded, dispatches stay serial (a valid refinement of concurrent)
  *   212..215 0xd4..0xd7 fences / barriers, 0xd8 imageblock size, 0xe3 compressed texture flush: no-ops here (every dispatch is bracketed by full barriers).
- *   0xcc..0xcf, 0xd1, 0xd2, 0xd9, 0xda (samplers, textures, buffer offset / stride variants, stage-in region): layout NOT known / not mapped. Such a record TAINTS the
+ *   204  0xcc  "table A"                     {u32 first, u32 count, count x u32 ref}  (20 B total for count 1)                       SHAPE ASSUMED from the device census (g7-seg-census: tag 204, 20 B, payload u32 0,1,2; present in
+ *                                                                                                                              120 of 153 segments, 160 of 204 in the larger runs); WHAT it binds (textures? offsets?) is NOT known
+ *   206  0xce  "table B"                     same shape                                                                         device census: tag 206, 20 B, payload u32 0,1,12; twice per segment (306 / 153)
+ *                                              Both are recorded and do NOT taint: before this change they did, so EVERY real segment (which carries 204 / 206 next to 200 / 203 / 208 / 219)
+ *                                              was skipped as skip_bad_rec and zero dispatches ran. Safety argument: a kernel with any texture / sampler binding is refused (pipe_failed, buffers
+ *                                              only), so a table that names textures / samplers is never consumed. NOT covered: if one of the tables were really buffer offsets the dispatch would
+ *                                              use the offset of tag 203 only. A shape that does not match (count / length) still taints.
+ *   0xcd, 0xcf, 0xd1, 0xd2, 0xd9, 0xda (sampler LOD, buffer offset / stride variants, stage-in region): layout NOT known / not mapped. Such a record TAINTS the
  *   encoder state: dispatches after it are skipped (counted skip_bad_rec) rather than run with a binding the executor did not apply.
  *
  * Record framing {u32 tag, u32 total size}: assumed to be the Render body's (the device sample 203 / 28 B is consistent with it; seg_census.h).
@@ -41,7 +48,7 @@
 
 enum {
     LAGFX_A64_CMP_TAG_DISPATCH_TG = 200, LAGFX_A64_CMP_TAG_DISPATCH_TG_IND = 201, LAGFX_A64_CMP_TAG_DISPATCH_THREADS = 202, LAGFX_A64_CMP_TAG_SET_BUFFERS = 203,
-    LAGFX_A64_CMP_TAG_SET_PIPELINE = 208, LAGFX_A64_CMP_TAG_TGMEM = 211, LAGFX_A64_CMP_TAG_DESCRIPTOR = 219, LAGFX_A64_CMP_TAG_DISPATCH_THREADS_IND = 230
+    LAGFX_A64_CMP_TAG_AUX_A = 204, LAGFX_A64_CMP_TAG_AUX_B = 206, LAGFX_A64_CMP_TAG_SET_PIPELINE = 208, LAGFX_A64_CMP_TAG_TGMEM = 211, LAGFX_A64_CMP_TAG_DESCRIPTOR = 219, LAGFX_A64_CMP_TAG_DISPATCH_THREADS_IND = 230
 };
 #define LAGFX_A64_CMP_MAX_SLOTS 31u   /* Metal buffer / threadgroup-memory argument table size */
 
@@ -51,6 +58,7 @@ typedef enum {
     LAGFX_A64_CMP_REC_SET_PIPELINE,
     LAGFX_A64_CMP_REC_TGMEM,
     LAGFX_A64_CMP_REC_DESCRIPTOR,
+    LAGFX_A64_CMP_REC_AUX_TABLE,      /* tags 204 / 206: {u32 first, u32 count, count x u32 ref} (ASSUMED shape, meaning unknown): recorded, does not taint */
     LAGFX_A64_CMP_REC_DISPATCH,       /* dispatchThreadgroups / dispatchThreads */
     LAGFX_A64_CMP_REC_IGNORED,        /* no-op by design (fences, barriers, imageblock size, compressed flush) */
     LAGFX_A64_CMP_REC_TAINT,          /* a state-changing record whose layout is not known: the encoder state can no longer be trusted */
@@ -61,7 +69,8 @@ typedef struct {
     lagfx_a64_cmp_kind_t kind;
     bool assumed;                     /* the layout is an assumption (see the table above) */
     uint32_t first, count;            /* SET_BUFFERS (the entries are read by lagfx_a64_cmp_buffers_entry) */
-    const uint8_t *entries;           /* SET_BUFFERS: points into the record */
+    const uint8_t *entries;           /* SET_BUFFERS: points into the record (AUX_TABLE: count x u32 ref) */
+    uint32_t table;                   /* AUX_TABLE: 0 = tag 204, 1 = tag 206 */
     uint32_t ref;                     /* SET_PIPELINE */
     uint32_t index; uint64_t length;  /* TGMEM */
     uint32_t dispatch_type;           /* DESCRIPTOR */
@@ -83,6 +92,7 @@ typedef struct {
     bool have_pipe; uint32_t pipe_ref;
     struct { bool bound; uint32_t ref; uint64_t off; } buf[LAGFX_A64_CMP_MAX_SLOTS];
     struct { bool set; uint64_t len; } tg[LAGFX_A64_CMP_MAX_SLOTS];
+    struct { bool set; uint32_t ref; } aux[2][LAGFX_A64_CMP_MAX_SLOTS];   /* tags 204 / 206 (meaning unknown; a kernel with a non-buffer binding is refused anyway, so these are never bound) */
     uint32_t dispatch_type;
     bool tainted;
 } lagfx_a64_cmp_state_t;

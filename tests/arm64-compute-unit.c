@@ -153,6 +153,15 @@ static int cpu_tests(void) {
     { uint8_t t[4]; w32(t, 1); CHECK(lagfx_a64_cmp_decode(219, t, 4, &r) && r.kind == LAGFX_A64_CMP_REC_DESCRIPTOR && r.dispatch_type == 1); }
     CHECK(lagfx_a64_cmp_decode(201, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_UNSUPPORTED);
     CHECK(lagfx_a64_cmp_decode(207, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);
+    /* tags 204 / 206: the two device samples (20 B total, payload u32 0,1,2 and 0,1,12) are well-formed {first, count, count x ref} tables: recorded, NOT a taint (they were before) */
+    { const uint8_t a[12] = { 0,0,0,0, 1,0,0,0, 2,0,0,0 }, b[12] = { 0,0,0,0, 1,0,0,0, 12,0,0,0 };
+      CHECK(lagfx_a64_cmp_decode(204, a, 12, &r) && r.kind == LAGFX_A64_CMP_REC_AUX_TABLE && r.assumed && r.table == 0 && r.first == 0 && r.count == 1 && r.entries[0] == 2);
+      CHECK(lagfx_a64_cmp_decode(206, b, 12, &r) && r.kind == LAGFX_A64_CMP_REC_AUX_TABLE && r.table == 1 && r.entries[0] == 12);
+      CHECK(!lagfx_a64_cmp_decode(204, a, 11, &r) && r.kind == LAGFX_A64_CMP_REC_BAD);                           /* short */
+      CHECK(!lagfx_a64_cmp_decode(206, a, 16, &r) && r.kind == LAGFX_A64_CMP_REC_BAD);                           /* length does not match count */
+      { uint8_t c[12]; memcpy(c, a, 12); w32(c + 4, 2); CHECK(!lagfx_a64_cmp_decode(204, c, 12, &r)); }          /* count 2 needs 16 bytes */
+      { uint8_t c[12]; memcpy(c, a, 12); w32(c, 31); CHECK(!lagfx_a64_cmp_decode(204, c, 12, &r)); }             /* first + count > 31 */
+    }
     /* walk: state + dispatch */
     lagfx_protocol_t *p = calloc(1, sizeof *p);
     lagfx_a64_cmp_state_t st; memset(&st, 0, sizeof st); memset(&g_ev, 0, sizeof g_ev); g_segn = 0;
@@ -165,6 +174,31 @@ static int cpu_tests(void) {
     CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0 && g_ev.n == 0);
     memset(&st, 0, sizeof st); g_segn = 0;
     rec_pipe(5); rec(207, NULL, 0); rec_disp(200, 1, 1);
+    CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0 && g_ev.n == 0 && st.tainted);
+    /* a segment shaped like the device census (g7-seg-census, 153 compute segments: per segment 219 x1, 208 x1, 203 x4, 204 x0.78, 206 x2, 200 x1; sizes 12 / 12 / 28 / 20 / 20 / 56; the sample
+     * payloads: 208 = {10}, 203 = {0,1,7,0,0}, 204 = {0,1,2}, 206 = {0,1,12}, 200 = {4,8,1 / 32,32,1}). The ORDER inside a segment is not in the log (only the order of first sightings), so 204 / 206 are
+     * placed between the buffer tables and the dispatch, the position that matters most (a taint there blocks the dispatch). */
+    {
+        unsigned seg_n = 153, runs = 0, tainted = 0;
+        for (unsigned i = 0; i < seg_n; i++) {
+            memset(&st, 0, sizeof st); memset(&g_ev, 0, sizeof g_ev); g_segn = 0;
+            uint32_t zero = 0, ten = 10;
+            rec(219, &zero, 4);
+            rec(208, &ten, 4);
+            rec_buf(0, 7, 0); rec_buf(1, 8, 0); rec_buf(2, 9, 0); rec_buf(3, 11, 0);
+            if (i % 100 < 78) { const uint8_t a[12] = { 0,0,0,0, 1,0,0,0, 2,0,0,0 }; rec(204, a, 12); }
+            { const uint8_t b[12] = { 0,0,0,0, 1,0,0,0, 12,0,0,0 }; rec(206, b, 12); rec(206, b, 12); }
+            { uint8_t d[48]; w64(d, 4); w64(d + 8, 8); w64(d + 16, 1); w64(d + 24, 32); w64(d + 32, 32); w64(d + 40, 1); rec(200, d, 48); }
+            lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL);
+            runs += g_ev.n; tainted += st.tainted;
+        }
+        printf("census-shaped compute segments: %u walked, %u dispatches reached the executor, %u tainted (before this change: 0 / 153 / 153 expected: 204 and 206 tainted every one)\n", seg_n, runs, tainted);
+        CHECK(runs == seg_n && tainted == 0);
+        CHECK(p->diag2.exec.cmp.rec_aux > 0);
+    }
+    /* a malformed 204 still taints: the dispatch after it is not passed on */
+    memset(&st, 0, sizeof st); memset(&g_ev, 0, sizeof g_ev); g_segn = 0;
+    { const uint8_t a[12] = { 0,0,0,0, 2,0,0,0, 2,0,0,0 }; rec_pipe(5); rec(204, a, 12); rec_disp(200, 1, 1); }
     CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0 && g_ev.n == 0 && st.tainted);
     /* truncated record stops the walk */
     memset(&st, 0, sizeof st); g_segn = 0; rec_pipe(5); w32(g_seg + g_segn, 200); w32(g_seg + g_segn + 4, 56); g_segn += 8;
@@ -202,6 +236,7 @@ static void put_seg(uint32_t type) {
     uint32_t info = type; w32(g_seg, g_segn); w32(g_seg + 4, info);
     va_write(VA_CMD, g_seg, g_segn);
 }
+static bool g_aux;   /* add the device-census 204 / 206 tables to the segment */
 static int gpu_run(const char *tag, uint32_t dispatch_tag, uint64_t tg, uint64_t grid_arg, bool expect_run, bool taint, unsigned expect_nonuniform) {
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
     lagfx_task_entry_t *t = def_task(p, 1); (void)t;
@@ -212,6 +247,7 @@ static int gpu_run(const char *tag, uint32_t dispatch_tag, uint64_t tg, uint64_t
     { uint8_t pl[64] = {0}; w32(pl, 0x33); w32(pl + 4, 16); w32(pl + 8, REF_PIPE); va_write(VA_PAY + 0x100, pl, 16); entry(REF_PIPE, LAGFX_A64_OBJ_SERIALIZED, 16, VA_PAY + 0x100); }
     lagfx_a64_exec_set_compute_resolver(p, test_resolver, NULL);
     g_segn = 8; rec_pipe(REF_PIPE); rec_buf(0, REF_IN, 0); rec_buf(1, REF_OUT, 0); if (taint) rec(207, NULL, 0);
+    if (g_aux) { const uint8_t a[12] = { 0,0,0,0, 1,0,0,0, 2,0,0,0 }, b[12] = { 0,0,0,0, 1,0,0,0, 12,0,0,0 }; rec(204, a, 12); rec(206, b, 12); rec(206, b, 12); }
     rec_disp(dispatch_tag, grid_arg, tg); put_seg(1);
     exec_compute(p, 1, g_segn);
     uint32_t out[NELEM]; uint64_t base = (uint64_t)(DATA_PFN0 + VPN_OUT) << 14; memcpy(out, g_mem + base, sizeof out);
@@ -232,6 +268,11 @@ static int gpu_tests(void) {
     rc |= gpu_run("dispatchThreads 256/64", 202, 64, 256, true, false, 0);
     rc |= gpu_run("dispatchThreads 250/64 (nonuniform: refused)", 202, 64, 250, false, false, 1);
     rc |= gpu_run("tainted state: not run", 200, 64, 4, false, true, 0);
+    g_aux = true;   /* the device-census records 204 x1, 206 x2 between the bindings and the dispatch: the dispatch must still run (they tainted it before) */
+    rc |= gpu_run("with 204/206 tables: runs", 200, 64, 4, true, false, 0);
+    rc |= gpu_run("with 204/206 tables + dispatchThreads 256/64", 202, 64, 256, true, false, 0);
+    rc |= gpu_run("with 204/206 tables + tainting 207: not run", 200, 64, 4, false, true, 0);
+    g_aux = false;
     /* with the gate off the same segment is not executed */
     unsetenv("LAGFX_ARM64_COMPUTE");
     rc |= gpu_run("gate off", 200, 64, 4, false, false, 0);

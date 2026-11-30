@@ -657,7 +657,7 @@ typedef struct lagfx_protocol {
             } tile;
             /* ARM64 compute segments (type 1, src/protocol/arm64_compute.c; LAGFX_ARM64_COMPUTE=1; record layouts partly ASSUMED, see the header) */
             struct {
-                uint64_t segments, records, rec_known, rec_assumed, rec_ignored, rec_unsupported, rec_bad;   /* walked / decoded from a documented layout / decoded from an ASSUMED layout / known no-ops / tags with no executor / short or malformed */
+                uint64_t segments, records, rec_known, rec_assumed, rec_ignored, rec_unsupported, rec_bad, rec_aux;   /* walked / decoded from a documented layout / decoded from an ASSUMED layout / known no-ops / tags with no executor / short or malformed */
                 uint64_t pipes, pipe_failed;                           /* kernels resolved / refused (no kernel function, translate, unsupported binding kind) */
                 uint64_t dispatches, groups;                           /* dispatches recorded / workgroups in them */
                 uint64_t skip_no_pipe, skip_unbound, skip_unaligned, skip_local, skip_nonuniform, skip_tgmem, skip_pipe_build, skip_desc, skip_bad_rec;
