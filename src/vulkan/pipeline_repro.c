@@ -31,6 +31,7 @@ void lagfx_pipeline_repro_free_report(char *report) { free(report); }
 #include "pipeline_matrix.h"
 #include "pipeline_reduce.h"
 #include "repro_draw.h"
+#include "repro_replay.h"
 #include "spv_variants.h"
 
 #include <stdarg.h>
@@ -321,7 +322,31 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
             lagfx_repro_draw_io_t io = { .emit = draw_emit, .user = &rep, .timeout_ms = opts && opts->struct_size >= sizeof *opts ? opts->draw_timeout_ms : 0u };
             lagfx_repro_draw_result_t dr;
             rp(&rep, "\n-- draw (per-input REAL / SYNTHETIC list below; any SYNTHETIC input means this is NOT a reproduction of the recorded failure: a COMPLETED draw is not the guest's draw, a hang / DEVICE_LOST is a finding about this pipeline on this driver) --\n");
+            /* REAL inputs: a Render Replay capture, explicit (opts / env) or the bundle's parent directory (bundles are written next to the capture's index.txt) */
+            lagfx_replay_t replay;
+            memset(&replay, 0, sizeof replay);
+            {
+                const bool full = opts && opts->struct_size >= sizeof *opts;
+                const char *cd = full && opts->capture_dir && opts->capture_dir[0] ? opts->capture_dir : NULL;
+                const char *ed = getenv("LAGFX_REPRO_CAPTURE_DIR"), *ew = getenv("LAGFX_REPRO_CAPTURE_DRAW");
+                char parent[1100] = "";
+                if (!cd && ed && ed[0]) cd = ed;
+                if (!cd) {
+                    snprintf(parent, sizeof parent, "%s", bundle_dir);
+                    size_t pl = strlen(parent);
+                    while (pl > 1 && parent[pl - 1] == '/') parent[--pl] = 0;
+                    char *sl = strrchr(parent, '/');
+                    if (sl) *(sl == parent ? sl + 1 : sl) = 0; else snprintf(parent, sizeof parent, ".");
+                    if (lagfx_replay_dir_has_capture(parent)) cd = parent;
+                }
+                int64_t want = full && opts->capture_draw_set ? (int64_t)opts->capture_draw : ew && ew[0] ? (int64_t)atoll(ew) : -1;
+                if (cd) {
+                    lagfx_replay_load(cd, &b, want, &replay);
+                    io.replay = &replay;
+                } else rp(&rep, "no Render Replay capture (--capture <dir> / LAGFX_REPRO_CAPTURE_DIR; none next to the bundle): every capture-backed input stays SYNTHETIC\n");
+            }
             lagfx_repro_draw(vk, &b, c.layout, c.dsl, &io, &dr);
+            lagfx_replay_free(&replay);
             rp(&rep, "draw verdict code: %d (0 not run, 1 completed, 2 skipped, 3 build failed, 4 submit failed, 5 fence timeout, 6 device lost)\n", (int)dr.verdict);
         }
         res.variants_ok = c.ok, res.variants_failed = c.fail, res.variants_na = c.na;

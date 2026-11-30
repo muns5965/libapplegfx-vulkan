@@ -20,6 +20,7 @@ lagfx_sources += files(
   'pipeline_bundle.c',
   'pipeline_repro.c',
   'repro_draw.c',
+  'repro_replay.c',
   'spv_variants.c',
   'spv_iface.c',
   'pipeline_matrix.c',

@@ -11,6 +11,7 @@
 #include "instance.h"
 #include "pipeline_build.h"
 #include "render_pass.h"
+#include "repro_replay.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -87,14 +88,45 @@ static void fill_vertices(uint8_t *p, size_t n, uint32_t stride) {
 #define RT_LIMIT_DIM 4096u
 #define RT_LIMIT_BYTES (256ull << 20)   /* readback buffer: 16 bytes per pixel per attachment */
 
-bool lagfx_repro_target(const lagfx_bundle_t *b, uint32_t *w, uint32_t *h) {
+bool lagfx_repro_target_ex(const lagfx_bundle_t *b, const struct lagfx_replay *rp, uint32_t *w, uint32_t *h) {
     *w = LAGFX_REPRO_SYN_W, *h = LAGFX_REPRO_SYN_H;
-    if (!b->have_exec || !b->exec.w || !b->exec.h || b->exec.w > RT_LIMIT_DIM || b->exec.h > RT_LIMIT_DIM) return false;
     uint32_t nc = b->desc.n_color ? b->desc.n_color : 1u;
     if (nc > 4u) nc = 4u;
+    if (rp && rp->ok && rp->pass_w && rp->pass_h && rp->pass_w <= RT_LIMIT_DIM && rp->pass_h <= RT_LIMIT_DIM && (uint64_t)rp->pass_w * rp->pass_h * 16u * nc <= RT_LIMIT_BYTES) { *w = rp->pass_w, *h = rp->pass_h; return true; }
+    if (!b->have_exec || !b->exec.w || !b->exec.h || b->exec.w > RT_LIMIT_DIM || b->exec.h > RT_LIMIT_DIM) return false;
     if ((uint64_t)b->exec.w * b->exec.h * 16u * nc > RT_LIMIT_BYTES) return false;
     *w = b->exec.w, *h = b->exec.h;
     return true;
+}
+bool lagfx_repro_target(const lagfx_bundle_t *b, uint32_t *w, uint32_t *h) { return lagfx_repro_target_ex(b, NULL, w, h); }
+
+/* The captured draw can be replayed as recorded: arguments > 0, the index data (indexed) and the vertex data (the pipeline has vertex inputs) are complete. Otherwise the synthetic
+ * 3-vertex draw runs and none of the draw-shaped inputs is REAL. */
+static bool real_draw(const lagfx_bundle_t *b, const lagfx_replay_t *rp) {
+    if (!rp || !rp->ok || !rp->draw.count || !rp->draw.instances || rp->draw.instances > 65536u || rp->draw.count > 0x10000000ull) return false;
+    if (rp->draw.indexed && !rp->idx_ok) return false;
+    if (b->desc.n_vtx_inputs && !rp->vtx_ok) return false;
+    return true;
+}
+
+typedef struct { uint32_t total, real; char why[96]; } cls_t;
+/* cls 0 = buffers, 1 = textures, 2 = samplers: how many of the bundle's bindings of that class the capture restores completely */
+static cls_t classify(const lagfx_bundle_t *b, const lagfx_replay_t *rp, int cls) {
+    cls_t c = { 0, 0, "" };
+    for (uint32_t i = 0; i < b->n_dsl; i++) {
+        VkDescriptorType t = b->dsl[i].descriptorType;
+        int k = (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) ? 0
+              : (t == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ? 1 : t == VK_DESCRIPTOR_TYPE_SAMPLER ? 2 : -1;
+        if (k != cls) continue;
+        c.total++;
+        const lagfx_replay_bind_t *rb = lagfx_replay_find_bind(rp, b->dsl[i].binding);
+        lagfx_rb_kind_t want = cls == 0 ? LAGFX_RB_BUFFER : cls == 1 ? LAGFX_RB_IMAGE : LAGFX_RB_SAMPLER;
+        if (t == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) { if (!c.why[0]) snprintf(c.why, sizeof c.why, "binding %u: storage image", b->dsl[i].binding); continue; }
+        if (t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) { if (!c.why[0]) snprintf(c.why, sizeof c.why, "binding %u: dynamic buffer", b->dsl[i].binding); continue; }
+        if (rb && rb->kind == want && rb->ok) c.real++;
+        else if (!c.why[0]) snprintf(c.why, sizeof c.why, "binding %u: %s", b->dsl[i].binding, rb ? (rb->kind == want ? rb->why : "capture holds another kind here") : "not in the capture");
+    }
+    return c;
 }
 
 static void ri_add(lagfx_repro_input_t *o, uint32_t *n, uint32_t *ns, const char *item, lagfx_ri_kind_t k, const char *fmt, ...) __attribute__((format(printf, 6, 7)));
@@ -109,7 +141,7 @@ static void ri_add(lagfx_repro_input_t *o, uint32_t *n, uint32_t *ns, const char
     if (k == LAGFX_RI_SYNTHETIC) (*ns)++;
 }
 
-uint32_t lagfx_repro_inputs(const lagfx_bundle_t *b, lagfx_repro_input_t *o, uint32_t *n_synth) {
+uint32_t lagfx_repro_inputs_ex(const lagfx_bundle_t *b, const lagfx_replay_t *rp, lagfx_repro_input_t *o, uint32_t *n_synth) {
     uint32_t n = 0, ns = 0;
     const lagfx_pipeline_desc_t *d = &b->desc;
     bool has_ubo = false, has_tex = false, has_samp = false, has_att = false;
@@ -129,30 +161,52 @@ uint32_t lagfx_repro_inputs(const lagfx_bundle_t *b, lagfx_repro_input_t *o, uin
     ri_add(o, &n, &ns, "attachment formats", fmt_ok ? LAGFX_RI_REAL : LAGFX_RI_SYNTHETIC, fmt_ok ? "%u colour attachment(s) as recorded in desc.color_format(s); depth/stencil as in desc" : "%u colour attachment(s); a format is UNDEFINED in the bundle: BGRA8 substituted", ncol);
     ri_add(o, &n, &ns, "sample count", LAGFX_RI_REAL, "%u (desc.raster_samples; >1 is SKIPPED)", (unsigned)d->raster_samples);
     uint32_t w, h;
-    if (lagfx_repro_target(b, &w, &h)) ri_add(o, &n, &ns, "render-target size", LAGFX_RI_REAL, "%ux%u (exec.target recorded by the failed exec)", w, h);
+    if (lagfx_repro_target_ex(b, rp, &w, &h)) ri_add(o, &n, &ns, "render-target size", LAGFX_RI_REAL, "%ux%u (%s)", w, h, rp && rp->ok ? "render area of the captured pass" : "exec.target recorded by the failed exec");
     else ri_add(o, &n, &ns, "render-target size", LAGFX_RI_SYNTHETIC, "%ux%u (%s)", w, h, b->have_exec ? "exec.target outside this runner's limits" : "no exec.target in this bundle: build-failure bundles do not record the target");
     ri_add(o, &n, &ns, "attachment initial contents", LAGFX_RI_SYNTHETIC, "cleared to 0.25 0.5 0.75 1 (never recorded in a bundle; Render Replay cap_att pre=)");
     ri_add(o, &n, &ns, "descriptor layout", b->n_dsl ? LAGFX_RI_REAL : LAGFX_RI_NONE, "%u binding(s): types / counts / stages from layout.binding", b->n_dsl);
-    if (has_ubo) ri_add(o, &n, &ns, "uniform/storage buffer contents", LAGFX_RI_SYNTHETIC, "zero-filled 64 KiB (bundle holds the binding table only)");
-    else ri_add(o, &n, &ns, "uniform/storage buffer contents", LAGFX_RI_NONE, "no buffer bindings");
-    if (has_tex) ri_add(o, &n, &ns, "texture contents", LAGFX_RI_SYNTHETIC, "one 16x16 RGBA8 grey image in every texture slot (format / size / mips not recorded)");
-    else ri_add(o, &n, &ns, "texture contents", LAGFX_RI_NONE, "no texture bindings");
-    if (has_samp) ri_add(o, &n, &ns, "sampler state", LAGFX_RI_SYNTHETIC, "nearest / clamp (the sampler is not recorded)");
+    const bool rd = real_draw(b, rp), rok = rp && rp->ok;
+    if (has_ubo) {
+        cls_t c = classify(b, rp, 0);
+        if (c.real == c.total) ri_add(o, &n, &ns, "uniform/storage buffer contents", LAGFX_RI_REAL, "%u binding(s) restored from the capture (bytes the draw bound)", c.total);
+        else ri_add(o, &n, &ns, "uniform/storage buffer contents", LAGFX_RI_SYNTHETIC, "%u of %u binding(s) restored, the rest zero-filled 64 KiB (%s)", c.real, c.total, rok ? c.why : "no capture: the bundle holds the binding table only");
+    } else ri_add(o, &n, &ns, "uniform/storage buffer contents", LAGFX_RI_NONE, "no buffer bindings");
+    if (has_tex) {
+        cls_t c = classify(b, rp, 1);
+        if (c.real == c.total) ri_add(o, &n, &ns, "texture contents", LAGFX_RI_REAL, "%u binding(s): level 0 pixels from the capture (array bindings: element 0, as the executor writes it)", c.total);
+        else ri_add(o, &n, &ns, "texture contents", LAGFX_RI_SYNTHETIC, "%u of %u binding(s) restored, the rest one 16x16 RGBA8 grey image (%s)", c.real, c.total, rok ? c.why : "no capture: format / size / mips not recorded in a bundle");
+    } else ri_add(o, &n, &ns, "texture contents", LAGFX_RI_NONE, "no texture bindings");
+    if (has_samp) {
+        cls_t c = classify(b, rp, 2);
+        if (c.real == c.total) ri_add(o, &n, &ns, "sampler state", LAGFX_RI_REAL, "%u binding(s): filter / address / lod / compare / border from the capture (anisotropy is not applied)", c.total);
+        else ri_add(o, &n, &ns, "sampler state", LAGFX_RI_SYNTHETIC, "%u of %u binding(s) restored, the rest nearest / clamp (%s)", c.real, c.total, rok ? c.why : "the sampler is not recorded in a bundle");
+    }
     if (has_att) ri_add(o, &n, &ns, "input-attachment contents", LAGFX_RI_SYNTHETIC, "the clear colour (framebuffer-fetch source is not recorded)");
-    if (d->n_vtx_inputs) ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_SYNTHETIC, "covering triangle in every 16-byte slot (vertex data is not in the bundle)");
-    else ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_NONE, "the pipeline has no vertex inputs");
-    ri_add(o, &n, &ns, "index buffer", LAGFX_RI_SYNTHETIC, "non-indexed draw (whether the guest draw was indexed is not recorded)");
-    if (b->n_push) ri_add(o, &n, &ns, "push constants", LAGFX_RI_SYNTHETIC, "%u range(s) declared: sizes REAL, values zero (not recorded)", b->n_push);
+    if (d->n_vtx_inputs) {
+        if (rd) ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_REAL, "%zu bytes from the captured vertex buffer at the bound offset (stride %u)", rp->vtx_len, rp->draw.vtx_stride);
+        else ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_SYNTHETIC, "covering triangle in every 16-byte slot (%s)", rok ? "the capture's vertex / index data is incomplete" : "vertex data is not in the bundle");
+    } else ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_NONE, "the pipeline has no vertex inputs");
+    if (rd && rp->draw.indexed) ri_add(o, &n, &ns, "index buffer", LAGFX_RI_REAL, "%zu index bytes (%s) from the capture", rp->idx_len, rp->draw.index_type ? "u32" : "u16");
+    else if (rd) ri_add(o, &n, &ns, "index buffer", LAGFX_RI_REAL, "non-indexed draw, as recorded");
+    else ri_add(o, &n, &ns, "index buffer", LAGFX_RI_SYNTHETIC, "non-indexed draw (whether the guest draw was indexed is not recorded)");
+    if (b->n_push) ri_add(o, &n, &ns, "push constants", LAGFX_RI_SYNTHETIC, "%u range(s) declared: sizes REAL, values zero (not recorded, also not in a capture)", b->n_push);
     else ri_add(o, &n, &ns, "push constants", LAGFX_RI_REAL, "none: the layout is derived from the SPIR-V and never declares a push range");
-    ri_add(o, &n, &ns, "draw arguments", LAGFX_RI_SYNTHETIC, "3 vertices, 1 instance, first 0 (the guest's count/instances/first are not in the bundle%s)", b->have_exec ? "; Render Replay cap_draw n= from exec.first_draw/exec.pipe_ref has them" : "");
-    ri_add(o, &n, &ns, "viewport", LAGFX_RI_SYNTHETIC, "the whole target, depth 0..1 (dynamic state: the '# viewport' line of the bundle is a static placeholder)");
-    ri_add(o, &n, &ns, "scissor", LAGFX_RI_SYNTHETIC, "the whole target (dynamic state, not recorded)");
-    if (d->dyn_state || d->blend_const_dyn) ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_SYNTHETIC, "cull none, CCW, depth/stencil off, bias 0, blend constant 0 (values not recorded; which states are dynamic is REAL)");
-    else ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_NONE, "the pipeline has none");
+    if (rd) ri_add(o, &n, &ns, "draw arguments", LAGFX_RI_REAL, "count %llu, instances %llu, first vertex %llu, base vertex %lld, base instance %llu (cap_draw n=%u)", (unsigned long long)rp->draw.count, (unsigned long long)rp->draw.instances,
+                   (unsigned long long)rp->draw.first_vertex, (long long)rp->draw.base_vertex, (unsigned long long)rp->draw.base_instance, rp->draw.n);
+    else ri_add(o, &n, &ns, "draw arguments", LAGFX_RI_SYNTHETIC, "3 vertices, 1 instance, first 0 (%s)", rok ? "the capture draw cannot be replayed as recorded" : "the guest's count/instances/first are not in the bundle; pass a Render Replay capture (--capture)");
+    if (rok) ri_add(o, &n, &ns, "viewport", LAGFX_RI_REAL, "%g %g %g %g depth %g..%g from the capture (all zero = the guest set none = the whole target)", rp->draw.vp[0], rp->draw.vp[1], rp->draw.vp[2], rp->draw.vp[3], rp->draw.vp[4], rp->draw.vp[5]);
+    else ri_add(o, &n, &ns, "viewport", LAGFX_RI_SYNTHETIC, "the whole target, depth 0..1 (dynamic state: the '# viewport' line of the bundle is a static placeholder)");
+    if (rok) ri_add(o, &n, &ns, "scissor", LAGFX_RI_REAL, "%u %u %u %u from the capture (all zero = none set = the whole target)", rp->draw.sc[0], rp->draw.sc[1], rp->draw.sc[2], rp->draw.sc[3]);
+    else ri_add(o, &n, &ns, "scissor", LAGFX_RI_SYNTHETIC, "the whole target (dynamic state, not recorded)");
+    if (d->dyn_state || d->blend_const_dyn) {
+        if (rok && !d->blend_const_dyn && !rp->draw.depth_test && !rp->draw.stencil_test && rp->draw.bias[0] == 0.f && rp->draw.bias[1] == 0.f) ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_REAL, "cull %u, winding %u from the capture; depth / stencil test off and bias 0 as recorded", rp->draw.cull, rp->draw.winding);
+        else ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_SYNTHETIC, "cull none, CCW, depth/stencil off, bias 0, blend constant 0 (%s; which states are dynamic is REAL)", rok ? "cull / winding come from the capture, but depth / stencil state, a depth bias or the blend constant are not restored" : "values not recorded");
+    } else ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_NONE, "the pipeline has none");
     ri_add(o, &n, &ns, "static pipeline state", LAGFX_RI_REAL, "blend / raster order / topology / masks / vertex layout from desc.*");
     *n_synth = ns;
     return n;
 }
+uint32_t lagfx_repro_inputs(const lagfx_bundle_t *b, lagfx_repro_input_t *o, uint32_t *n_synth) { return lagfx_repro_inputs_ex(b, NULL, o, n_synth); }
 
 /* Counts the pixels that differ from the clear colour (0.25 0.5 0.75 1) in a readback of `npix` pixels of format `fmt`. UNORM8: per channel within +-1 (the conversion of 0.5 may round to 127 or
  * 128 depending on the driver); RGBA16F: within 1 unit of half precision. *known = 0 for formats this check does not encode (the return is then 0). */
@@ -170,18 +224,37 @@ uint32_t lagfx_repro_count_off_clear(const uint8_t *px, size_t npix, VkFormat fm
     return off;
 }
 
+/* VkSampler from the captured sampler state (Vulkan values as the executor built it). Anisotropy is not applied. false + *why when the state cannot be expressed as captured. */
+static bool make_cap_sampler(VkDevice dev, const lagfx_cap_samp_t *c, VkSampler *out, const char **why) {
+    VkSamplerCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = c->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST, .minFilter = c->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                               .mipmapMode = c->mip_filter ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = (VkSamplerAddressMode)c->addr_u, .addressModeV = (VkSamplerAddressMode)c->addr_v,
+                               .addressModeW = (VkSamplerAddressMode)c->addr_w, .mipLodBias = c->lod_bias, .compareEnable = c->compare_enable ? VK_TRUE : VK_FALSE, .compareOp = (VkCompareOp)c->compare_op,
+                               .minLod = c->lod_min, .maxLod = c->mip_enabled ? c->lod_max : 0.f, .borderColor = (VkBorderColor)c->border, .unnormalizedCoordinates = c->unnorm ? VK_TRUE : VK_FALSE };
+    if (si.maxLod < si.minLod) si.minLod = si.maxLod;
+    if (c->unnorm && (si.minFilter != si.magFilter || si.minLod != 0.f || si.maxLod != 0.f || si.compareEnable || si.mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST ||
+                      (si.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && si.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) || (si.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && si.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER))) {
+        *why = "unnormalized coordinates with a state Vulkan forbids";
+        return false;
+    }
+    if (vkCreateSampler(dev, &si, NULL, out) != VK_SUCCESS) { *why = "vkCreateSampler refused the captured state"; return false; }
+    return true;
+}
+
 void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipelineLayout layout, VkDescriptorSetLayout dsl, const lagfx_repro_draw_io_t *io, lagfx_repro_draw_result_t *res) {
     memset(res, 0, sizeof *res);
     res->verdict = LAGFX_RD_NOT_RUN;
     VkDevice dev = vk->device;
     const lagfx_pipeline_desc_t *d0 = &b->desc;
     uint32_t W, H;
-    const bool real_target = lagfx_repro_target(b, &W, &H);
+    const lagfx_replay_t *rp = io->replay;
+    const bool real = real_draw(b, rp);
+    const bool real_target = lagfx_repro_target_ex(b, rp, &W, &H);
     (void)real_target;
     lagfx_repro_input_t ins[LAGFX_REPRO_MAX_INPUTS];
-    uint32_t nsyn = 0, nin = lagfx_repro_inputs(b, ins, &nsyn);
+    uint32_t nsyn = 0, nin = lagfx_repro_inputs_ex(b, rp, ins, &nsyn);
+    if (rp) say(io, "DRAW REPLAY: %s: %s", rp->ok ? "using" : "NOT used", rp->why);
     for (uint32_t i = 0; i < nin; i++) say(io, "DRAW INPUT %-32s %s: %s", ins[i].item, ins[i].kind == LAGFX_RI_REAL ? "REAL     " : ins[i].kind == LAGFX_RI_SYNTHETIC ? "SYNTHETIC" : "NONE     ", ins[i].detail);
-    if (nsyn) say(io, "DRAW INPUTS: %u SYNTHETIC of %u: this is NOT a reproduction of the recorded failure (a hang / lost device / OK here is a statement about this pipeline with invented inputs)", nsyn, nin);
+    if (nsyn) say(io, "DRAW INPUTS: %u SYNTHETIC of %u (more may be demoted below while the resources are created): this is NOT a reproduction of the recorded failure (a hang / lost device / OK here is a statement about this pipeline with invented inputs)", nsyn, nin);
     else say(io, "DRAW INPUTS: all REAL: the draw uses only inputs restored from the bundle");
     if (d0->raster_samples > 1u) { say(io, "DRAW: SKIPPED: the pipeline rasterizes with %u samples (a multisampled synthetic target is not modelled)", (unsigned)d0->raster_samples); res->verdict = LAGFX_RD_SKIPPED; return; }
     if (lagfx_vk_device_lost(vk)) { say(io, "DRAW: SKIPPED: the device is already lost"); res->verdict = LAGFX_RD_SKIPPED; return; }
@@ -247,6 +320,23 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     VkSampler smp = VK_NULL_HANDLE;
     VkSamplerCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.f };
+    /* ---- REAL inputs from the capture (only when real_draw): vertex / index data, then per binding below ---- */
+    uint32_t ndemote = 0;
+    buf_t rvb, rib, xbuf[LAGFX_BUNDLE_MAX_DSL];
+    memset(&rvb, 0, sizeof rvb), memset(&rib, 0, sizeof rib);
+    uint32_t nxb = 0;
+    struct { img_t img; buf_t stg; uint32_t w, h, bpp; } up[16];
+    uint32_t nup = 0;
+    VkSampler xsmp[LAGFX_BUNDLE_MAX_DSL];
+    uint32_t nxs = 0;
+    if (real && d0->n_vtx_inputs) {
+        if (!make_buf(vk, rp->vtx_len < 16 ? 16 : rp->vtx_len, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &rvb)) { say(io, "DRAW: SKIPPED: captured vertex buffer"); res->verdict = LAGFX_RD_SKIPPED; return; }
+        memset(rvb.map, 0, rp->vtx_len < 16 ? 16 : rp->vtx_len), memcpy(rvb.map, rp->vtx, rp->vtx_len);
+    }
+    if (real && rp->draw.indexed) {
+        if (!make_buf(vk, rp->idx_len < 16 ? 16 : rp->idx_len, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &rib)) { say(io, "DRAW: SKIPPED: captured index buffer"); res->verdict = LAGFX_RD_SKIPPED; return; }
+        memset(rib.map, 0, rp->idx_len < 16 ? 16 : rp->idx_len), memcpy(rib.map, rp->idx, rp->idx_len);
+    }
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (b->n_sets && b->n_dsl) {
@@ -270,13 +360,52 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
             VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = bd->binding, .descriptorCount = cnt, .descriptorType = bd->descriptorType };
             switch (bd->descriptorType) {
             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-                for (uint32_t k = 0; k < cnt; k++) bi[k] = (VkDescriptorBufferInfo){ db.buf, 0, BUF_BYTES };
+                {
+                    VkBuffer sb = db.buf;
+                    VkDeviceSize sr = BUF_BYTES;
+                    const lagfx_replay_bind_t *rb = lagfx_replay_find_bind(rp, bd->binding);
+                    const bool dyn = bd->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || bd->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                    if (real && rb && rb->kind == LAGFX_RB_BUFFER && rb->ok && !dyn && nxb < LAGFX_BUNDLE_MAX_DSL) {
+                        const VkDeviceSize lim = bd->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? vk->phys_props.limits.maxUniformBufferRange : vk->phys_props.limits.maxStorageBufferRange;
+                        buf_t nb;
+                        if (make_buf(vk, rb->len < 16 ? 16 : rb->len, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &nb)) {
+                            memset(nb.map, 0, rb->len < 16 ? 16 : rb->len), memcpy(nb.map, rb->data, rb->len);
+                            xbuf[nxb++] = nb, sb = nb.buf, sr = rb->len;
+                            if (sr > lim) { sr = lim; ndemote++; say(io, "DRAW INPUT DEMOTED to SYNTHETIC: binding %u: captured range %zu bytes exceeds the device limit %llu (truncated)", bd->binding, rb->len, (unsigned long long)lim); }
+                        } else { ndemote++; say(io, "DRAW INPUT DEMOTED to SYNTHETIC: binding %u: buffer could not be created", bd->binding); }
+                    }
+                    for (uint32_t k = 0; k < cnt; k++) bi[k] = (VkDescriptorBufferInfo){ sb, 0, sr };
+                }
                 w.pBufferInfo = bi; break;
             case VK_DESCRIPTOR_TYPE_SAMPLER:
-                for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .sampler = smp };
+                {
+                    VkSampler sm = smp;
+                    const lagfx_replay_bind_t *rb = lagfx_replay_find_bind(rp, bd->binding);
+                    if (real && rb && rb->kind == LAGFX_RB_SAMPLER && rb->ok && nxs < LAGFX_BUNDLE_MAX_DSL) {
+                        const char *why = "";
+                        VkSampler ns;
+                        if (make_cap_sampler(dev, &rb->samp, &ns, &why)) xsmp[nxs++] = ns, sm = ns;
+                        else { ndemote++; say(io, "DRAW INPUT DEMOTED to SYNTHETIC: sampler binding %u: %s", bd->binding, why); }
+                    }
+                    for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .sampler = sm };
+                }
                 w.pImageInfo = ii; break;
             case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-                for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .sampler = smp, .imageView = tex.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+                {
+                    VkImageView vw = tex.view;
+                    const lagfx_replay_bind_t *rb = lagfx_replay_find_bind(rp, bd->binding);
+                    if (real && rb && rb->kind == LAGFX_RB_IMAGE && rb->ok && bd->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && nup < 16u) {
+                        VkFormatProperties fp;
+                        vkGetPhysicalDeviceFormatProperties(vk->phys_device, (VkFormat)rb->vkfmt, &fp);
+                        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { ndemote++; say(io, "DRAW INPUT DEMOTED to SYNTHETIC: texture binding %u: VkFormat %u is not sampleable here", bd->binding, rb->vkfmt); }
+                        else if (make_img(vk, (VkFormat)rb->vkfmt, rb->w, rb->h, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, &up[nup].img) && make_buf(vk, rb->len, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &up[nup].stg)) {
+                            memcpy(up[nup].stg.map, rb->data, rb->len);
+                            up[nup].w = rb->w, up[nup].h = rb->h, up[nup].bpp = rb->bpp;
+                            vw = up[nup].img.view, nup++;
+                        } else { ndemote++; say(io, "DRAW INPUT DEMOTED to SYNTHETIC: texture binding %u: image could not be created", bd->binding); }
+                    }
+                    for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .sampler = smp, .imageView = vw, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+                }
                 w.pImageInfo = ii; break;
             case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
                 for (uint32_t k = 0; k < cnt; k++) ii[k] = (VkDescriptorImageInfo){ .imageView = col[k < ncol ? k : 0].view, .imageLayout = col_layout };
@@ -301,24 +430,45 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
         vkCmdClearColorImage(cb, tex.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cc, 1, &sr);
         barrier(cb, tex.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
     }
+    for (uint32_t i = 0; i < nup; i++) {
+        barrier(cb, up[i].img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy cp = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { up[i].w, up[i].h, 1 } };
+        vkCmdCopyBufferToImage(cb, up[i].stg.buf, up[i].img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        barrier(cb, up[i].img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    }
     if (lagfx_vk_render_begin_desc(vk, cb, &rd) != LAGFX_OK) { say(io, "DRAW: SKIPPED: render begin refused"); res->verdict = LAGFX_RD_SKIPPED; return; }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
     VkViewport vp = { 0, 0, (float)W, (float)H, 0.f, 1.f };
     VkRect2D sc = { { 0, 0 }, { W, H } };
+    if (rp && rp->ok) {   /* as recorded; all zero = the guest set none = the Metal default (the whole attachment) */
+        const lagfx_cap_draw_t *cd = &rp->draw;
+        if (cd->vp[2] > 0.f && cd->vp[3] > 0.f) vp = (VkViewport){ cd->vp[0], cd->vp[1], cd->vp[2], cd->vp[3], cd->vp[4] < 0.f ? 0.f : cd->vp[4] > 1.f ? 1.f : cd->vp[4], cd->vp[5] < 0.f ? 0.f : cd->vp[5] > 1.f ? 1.f : cd->vp[5] };
+        if (cd->sc[2] && cd->sc[3] && cd->sc[0] < W && cd->sc[1] < H) {
+            sc.offset.x = (int32_t)cd->sc[0], sc.offset.y = (int32_t)cd->sc[1];
+            sc.extent.width = cd->sc[2] > W - cd->sc[0] ? W - cd->sc[0] : cd->sc[2], sc.extent.height = cd->sc[3] > H - cd->sc[1] ? H - cd->sc[1] : cd->sc[3];
+        }
+    }
     vkCmdSetViewport(cb, 0, 1, &vp), vkCmdSetScissor(cb, 0, 1, &sc);
     if (d0->blend_const_dyn) { const float bc[4] = { 0, 0, 0, 0 }; vkCmdSetBlendConstants(cb, bc); }
     if (d0->dyn_state && vk->have_eds) {   /* the encoder state the pipeline leaves dynamic */
-        vk->eds.cull(cb, VK_CULL_MODE_NONE), vk->eds.front_face(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE), vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
+        if (rp && rp->ok) {   /* Metal cull 0 none / 1 front / 2 back; winding 0 CW / 1 CCW; bias const, slope, clamp */
+            vk->eds.cull(cb, rp->draw.cull == 1u ? VK_CULL_MODE_FRONT_BIT : rp->draw.cull == 2u ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+            vk->eds.front_face(cb, rp->draw.winding ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+            vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);   /* a non-zero captured bias is not applied (the input is then reported SYNTHETIC) */
+        } else vk->eds.cull(cb, VK_CULL_MODE_NONE), vk->eds.front_face(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE), vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
         if (have_dep) {
             vk->eds.depth_test(cb, VK_FALSE), vk->eds.depth_write(cb, VK_FALSE), vk->eds.depth_compare(cb, VK_COMPARE_OP_ALWAYS), vk->eds.stencil_test(cb, VK_FALSE);
             vk->eds.stencil_op(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
             vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff), vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff), vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
         }
     } else if (d0->dyn_state) { say(io, "DRAW: SKIPPED: the pipeline needs extended dynamic state this device does not have enabled"); res->verdict = LAGFX_RD_SKIPPED; return; }
-    if (d0->n_vtx_inputs) { VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &off); }
+    if (d0->n_vtx_inputs) { VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, real ? &rvb.buf : &vb.buf, &off); }
+    if (real && rp->draw.indexed) vkCmdBindIndexBuffer(cb, rib.buf, 0, rp->draw.index_type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     if (set) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
     for (uint32_t i = 0; i < b->n_push; i++) { uint8_t zero[256] = { 0 }; uint32_t n = b->push[i].size < sizeof zero ? b->push[i].size : (uint32_t)sizeof zero; vkCmdPushConstants(cb, layout, b->push[i].stageFlags, b->push[i].offset, n, zero); }
-    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (real && rp->draw.indexed) vkCmdDrawIndexed(cb, (uint32_t)rp->draw.count, (uint32_t)rp->draw.instances, 0, (int32_t)rp->draw.base_vertex, (uint32_t)rp->draw.base_instance);
+    else if (real) vkCmdDraw(cb, (uint32_t)rp->draw.count, (uint32_t)rp->draw.instances, (uint32_t)rp->draw.first_vertex, (uint32_t)rp->draw.base_instance);
+    else vkCmdDraw(cb, 3, 1, 0, 0);
     lagfx_vk_render_end(vk, cb);
     /* every colour attachment is copied out (attachment k at byte offset k * W * H * 16) */
     for (uint32_t k = 0; k < ncol; k++) {
@@ -358,7 +508,7 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     }
     res->center_nonclear = res->out_known_mask ? (res->out_changed_mask ? 1u : 0u) : 2u;
     res->verdict = LAGFX_RD_OK;
-    say(io, "DRAW: COMPLETED (%s): submit OK, fence signalled, %ux%u readback of colour 0 (VkFormat %d): %u of %u pixels differ from pixel 0, centre pixel bytes %s (the clear colour was 0.25 0.5 0.75 1)", nsyn ? "NOT a reproduction: SYNTHETIC inputs" : "all inputs REAL", W, H, (int)col[0].fmt, differ, W * H - 1u, hex);
+    say(io, "DRAW: COMPLETED (%s): submit OK, fence signalled, %ux%u readback of colour 0 (VkFormat %d): %u of %u pixels differ from pixel 0, centre pixel bytes %s (the clear colour was 0.25 0.5 0.75 1)", nsyn + ndemote ? "NOT a reproduction: SYNTHETIC inputs" : "all inputs REAL", W, H, (int)col[0].fmt, differ, W * H - 1u, hex);
     for (uint32_t k = 0; k < ncol; k++) {
         if (!(res->out_known_mask & (1u << k))) say(io, "DRAW: FRAGMENT OUTPUT colour %u: UNKNOWN (VkFormat %d is not checked here)", k, (int)col[k].fmt);
         else if (off_each[k]) say(io, "DRAW: FRAGMENT OUTPUT colour %u: CHANGED (%u of %u pixels differ from the clear colour)", k, off_each[k], W * H);
@@ -370,6 +520,7 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     lagfx_vk_cmdbuf_free(vk, cb);
     if (pool) vkDestroyDescriptorPool(dev, pool, NULL);
     if (smp) vkDestroySampler(dev, smp, NULL);
+    for (uint32_t i = 0; i < nxs; i++) vkDestroySampler(dev, xsmp[i], NULL);
     vkDestroyPipeline(dev, pl, NULL);
     vkDestroyShaderModule(dev, vm, NULL), vkDestroyShaderModule(dev, fm, NULL);
 }

@@ -467,6 +467,9 @@ typedef struct {
     uint32_t reduce_timeout_ms;   /* isolated rows; 0 = 20000 */
     uint32_t reduce_list_only;    /* 1 = print the static row ids and exit */
     uint32_t draw_timeout_ms;     /* DRAW: bounded fence wait; 0 = 10000 */
+    const char *capture_dir;      /* DRAW: a Render Replay capture directory (LAGFX_ARM64_DUMP_DATA=1) whose draw supplies REAL inputs (src/vulkan/repro_replay.h); NULL = env LAGFX_REPRO_CAPTURE_DIR, else the bundle's parent directory when it holds a capture */
+    uint32_t capture_draw_set;    /* 1 = use capture_draw (the cap_draw n=) instead of the automatic choice (env LAGFX_REPRO_CAPTURE_DRAW=<n>) */
+    uint32_t capture_draw;
 } lagfx_pipeline_repro_opts_t;
 
 typedef struct {
