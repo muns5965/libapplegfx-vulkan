@@ -161,6 +161,9 @@ static void test_shutdown_during_build(void) {
     puts("PASS: shutdown during a running build is bounded");
 }
 
+/* LAGFX_TEST_ONLY=<substring of a test name>: run only the matching tests (repeat loops under ASAN/TSAN: scripts/sanitizer-shutdown-loop.sh) */
+#define RUN_TEST(fn) do { const char *only_ = getenv("LAGFX_TEST_ONLY"); if (!only_ || !*only_ || strstr(#fn, only_)) fn(); } while (0)
+
 int main(void) {
     lagfx_test_validation_allow("Undefined-Value-ShaderOutputNotConsumed");
     g_mem = calloc(1, MEM_SIZE);
@@ -168,10 +171,10 @@ int main(void) {
     assert(g_dev);
     if (!(g_dev->vk && g_dev->vk->initialized)) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
     lagfx_pipe_async_test_builder = slow_builder;
-    test_defer_and_rerun();
-    test_order_preserved();
-    test_build_failure();
-    test_shutdown_during_build();
+    RUN_TEST(test_defer_and_rerun);
+    RUN_TEST(test_order_preserved);
+    RUN_TEST(test_build_failure);
+    RUN_TEST(test_shutdown_during_build);
     lagfx_pipe_async_test_builder = NULL;
     if (g_vs) vkDestroyShaderModule(g_dev->vk->device, g_vs, NULL);
     if (g_fs) vkDestroyShaderModule(g_dev->vk->device, g_fs, NULL);

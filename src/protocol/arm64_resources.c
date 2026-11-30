@@ -59,6 +59,8 @@ void lagfx_a64_res_blit_segment(lagfx_a64_rexec_t *x, const uint8_t *body, uint3
 lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) { (void)x; return LAGFX_A64_FAILED; }
 lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t w) { (void)p; (void)w; return LAGFX_A64_DONE; }
 bool lagfx_a64_res_is_pending(lagfx_protocol_t *p) { (void)p; return false; }
+uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p) { (void)p; return 0; }
+void lagfx_a64_test_hung_release(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_res_display_swap(lagfx_protocol_t *p) { (void)p; return 0; }
 uint32_t lagfx_a64_res_display_note(lagfx_protocol_t *p, uint64_t mapping) { (void)p; (void)mapping; return 0; }
 bool lagfx_a64_res_display_owner(lagfx_protocol_t *p, uint64_t mapping, uint32_t *task) { (void)p; (void)mapping; (void)task; return false; }
@@ -94,6 +96,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     lagfx_a64_obj_t **dead; uint32_t ndead, capdead;   /* replaced / forgotten / dropped while an exec was recording or in flight: freed after its fence signalled */
     bool quiet_kinds;            /* begin(): refs of the resource list that are not buffers/textures (pipelines...) are not 'bad objects' */
     struct lagfx_a64_msurf **ms; uint32_t nms;   /* shared surface images of type 11 mapped textures, newest last (not owning: an entry leaves when its last object is freed) */
+    VkFence *hung; uint32_t nhung, caphung;   /* fences of one-shot submits (object creation, sync_to_guest, readback) whose bounded wait TIMED OUT: the work may still run on the objects it touched, so nothing is freed until they signalled (hung_busy probes) */
     uint64_t sw_gen;   /* write-back generation of the parked swap copy */
     VkCommandBuffer sw_cb; VkFence sw_fence; struct lagfx_a64_msurf *sw_sel[256]; uint32_t sw_n;   /* a display-swap write-back whose GPU copy has not been seen finished: its images / staging buffers are in use */
     uint64_t down_gen_seq;       /* last write-back generation handed out: one per exec / sync / swap copy (a mapped surface's down_gen names the recording its staging bytes belong to) */
@@ -105,7 +108,8 @@ int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = th
 #define MRUN(p) ((p)->diag2.exec.run)
 /* mapped_unsupported with its site (g7-gpu-run mapped_unsup_site[k]: 0 descriptor does not decode, 1 re-made size/format (find), 2 same (bind), 3 payload unreadable, 4 id > 32 bit, 5 too large, 6 table full, 7 alloc, 8 create_image, 9 usage, 10 alloc ms, 11 ms init) */
 #define MAPUNS(p, k) do { MRUN(p).mapped_unsupported++; MRUN(p).mapped_unsup_site[(k)]++; } while (0)
-#define BUSY(m) ((m)->cur || (m)->pending || (m)->sw_fence)
+static bool hung_busy(mgr2_t *m);
+#define BUSY(m) ((m)->cur || (m)->pending || (m)->sw_fence || hung_busy(m))
 #define MAX_MS 256u
 #define OT(m) ((m)->p->diag2.exec.pipe)   /* object table counters */
 #define MKFAIL(w) do { m->mk_why = (w); } while (0)
@@ -217,12 +221,42 @@ static lagfx_a64_status_t submit_wait(struct lagfx_vk_state *vk, mgr2_t *m, VkCo
     uint64_t t0 = lagfx_rb_enabled() ? lagfx_wbv_now_ns() : 0;
     VkResult r = lagfx_vk_wait_fences(vk, 1, &f, VK_TRUE, wait_ns());
     if (t0) lagfx_rb_note_wait(lagfx_wbv_now_ns() - t0, r == VK_SUCCESS);
+    if (lagfx_a64_test_hook == 11 && r == VK_SUCCESS) {   /* test: a hung one-shot = a timeout whose tracked fence is NOT signalled until lagfx_a64_test_hung_release */
+        VkFenceCreateInfo f2i = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkFence f2;
+        lagfx_a64_test_hook = 0;
+        if (vkCreateFence(vk->device, &f2i, NULL, &f2) == VK_SUCCESS) { vkDestroyFence(vk->device, f, NULL); f = f2; r = VK_TIMEOUT; }
+    }
     if (r == VK_SUCCESS) { vkDestroyFence(vk->device, f, NULL); return LAGFX_A64_DONE; }
     *cb = VK_NULL_HANDLE;
-    if (r == VK_TIMEOUT) { m->st.gpu_timeout++; return LAGFX_A64_PENDING; }
+    if (r == VK_TIMEOUT) {   /* the work may still be running: keep the fence, and let nothing it touched be freed until it signals (hung_busy) */
+        m->st.gpu_timeout++;
+        if (m->nhung == m->caphung) { VkFence *n = realloc(m->hung, (m->caphung ? m->caphung * 2u : 8u) * sizeof *n); if (n) m->hung = n, m->caphung = m->caphung ? m->caphung * 2u : 8u; }
+        if (m->nhung < m->caphung) m->hung[m->nhung++] = f;   /* (out of memory: the fence stays leaked, as before) */
+        return LAGFX_A64_PENDING;
+    }
     m->st.gpu_fail++;
     LAGFX_WARN("arm64 exec: vkWaitForFences failed (%d)", (int)r);
     return LAGFX_A64_FAILED;
+}
+
+/* true while a timed-out one-shot submit is not known to have finished. A signalled (or device-lost: nothing runs) fence is retired here; the queue is serial, so an old fence that is still
+ * unsignalled behind a newer one cannot happen, but each is probed on its own anyway. Object release / flush / readback all go through BUSY(), so they park instead of freeing. */
+static bool hung_busy(mgr2_t *m) {
+    if (!m->nhung) return false;
+    struct lagfx_vk_state *vk = vk_of(m->p);
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < m->nhung; i++) {
+        VkResult r = vk ? vkGetFenceStatus(vk->device, m->hung[i]) : VK_SUCCESS;
+        if (r == VK_NOT_READY) { m->hung[keep++] = m->hung[i]; continue; }
+        if (vk) vkDestroyFence(vk->device, m->hung[i], NULL);   /* SUCCESS or DEVICE_LOST (or any error): nothing can still be using it */
+    }
+    m->nhung = keep;
+    return keep > 0;
+}
+uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; return m ? m->nhung : 0; }
+void lagfx_a64_test_hung_release(lagfx_protocol_t *p) {   /* tests: signal every tracked fence (an empty submit on the serial queue), then wait for it */
+    mgr2_t *m = p ? p->a64_res : NULL; struct lagfx_vk_state *vk = vk_of(p);
+    for (uint32_t i = 0; m && vk && i < m->nhung; i++) { VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO }; if (vkQueueSubmit(vk->graphics_queue, 1, &si, m->hung[i]) == VK_SUCCESS) vkWaitForFences(vk->device, 1, &m->hung[i], VK_TRUE, 5000000000ull); }
 }
 
 static bool cb_begin(struct lagfx_vk_state *vk, VkCommandBuffer *cb) {
@@ -358,17 +392,23 @@ void lagfx_a64_res_destroy(lagfx_protocol_t *p) {
     mgr2_t *m = p->a64_res;
     struct lagfx_vk_state *vk = vk_of(p);
     bool busy = m->pending != NULL || m->sw_fence != VK_NULL_HANDLE;
+    const bool hung = hung_busy(m);   /* a timed-out one-shot: its objects may still be in use */
     if (busy && vk) {   /* give an unfinished exec one bounded chance; else leak its objects rather than free what the GPU may still use */
         if (!m->pending || pending_wait(vk, m)) busy = false;
         if (!busy && m->sw_fence && lagfx_vk_wait_bounded(vk, m->sw_fence, 0) != LAGFX_VK_WAIT_OK) busy = true;
     }
-    if (!busy && vk) vkDeviceWaitIdle(vk->device);
+    if (hung && hung_busy(m)) busy = true;
+    if (!busy && vk) {   /* BOUNDED (was an unbounded vkDeviceWaitIdle): a timed-out earlier submit whose fence was dropped is not tracked above, and on a driver whose fence never signals the shutdown would hang here for ever; if the queue is not idle, leak like the other busy cases */
+        const char *we = getenv("LAGFX_VK_SHUTDOWN_IDLE_MS");
+        if (!lagfx_vk_wait_idle_bounded(vk, we && *we ? (uint32_t)strtoul(we, NULL, 10) : 2000u)) { busy = true; LAGFX_ERR("arm64 res: queue still busy at shutdown: objects leaked, not destroyed under running work"); }
+    }
     if (!busy && vk && m->sw_fence) { vkDestroyFence(vk->device, m->sw_fence, NULL); if (m->sw_cb) lagfx_vk_cmdbuf_free(vk, m->sw_cb); m->sw_fence = VK_NULL_HANDLE, m->sw_cb = VK_NULL_HANDLE; }   /* an abandoned swap copy (its fence was waited for above) */
     for (uint32_t i = 0; i < m->n; i++) { if (vk && !busy) obj_free_m(m, vk, m->objs[i]); else if (!vk) free(m->objs[i]); }
     for (uint32_t i = 0; i < m->ndead; i++) { if (vk && !busy) obj_free_m(m, vk, m->dead[i]); else if (!vk) free(m->dead[i]); }
     if (vk && !busy) limbo_retry(m, vk);
     for (uint32_t i = 0; i < m->nlimbo; i++) { m->limbo_leaked++; LAGFX_ERR("arm64 res: object task=%u ref=%u leaked at shutdown (device could not be proven idle)", m->limbo[i]->task, m->limbo[i]->ref); free(m->limbo[i]); }
     free(m->limbo);
+    free(m->hung);   /* (fences still unsignalled at shutdown stay leaked with the device) */
     free(m->dead);
     free(m->objs);
     free(m->ms);

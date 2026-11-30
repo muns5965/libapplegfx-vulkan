@@ -239,6 +239,8 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x);   /* x is freed unle
 lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t wait_ms);
 extern int lagfx_a64_test_hook;   /* tests only (see arm64_resources.c) */
 int  lagfx_a64_test_ms_down_pending(lagfx_protocol_t *p, uint32_t mapping);   /* tests only */
+void lagfx_a64_test_hung_release(lagfx_protocol_t *p);   /* tests only: signal the tracked fences */
+uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p);   /* tests only: timed-out one-shot submits whose fence has not been seen signalled (their objects are not freed meanwhile) */
 int  lagfx_a64_test_ms_rb_allocated(lagfx_protocol_t *p, uint32_t mapping);   /* tests only: 1 if the surface owns a LAGFX_GPU_READBACK buffer */
 void lagfx_a64_test_ms_force_pending(lagfx_protocol_t *p, uint32_t mapping);  /* tests only */
 uint32_t          lagfx_a64_res_display_swap(lagfx_protocol_t *p);   /* LAGFX_ARM64_MAPPED_WRITEBACK=swap: pay the owed mapped surfaces (before a display command is forwarded) */
