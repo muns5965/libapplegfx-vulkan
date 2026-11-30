@@ -1299,15 +1299,29 @@ static void rd_box(const uint8_t *r, uint32_t org, uint32_t sz, uint32_t sl_off,
     b->slice = lagfx_le16(r + sl_off), b->level = lagfx_le16(r + lv_off);
 }
 
+/* Why a blit command was rejected (g7-gpu-blit rej_why[...], and the first rejects of each reason logged with the refs): 100 percent of the 0x12c commands in the S8 / S26 logs were
+ * rejected with no cause recorded, so every refusal below now names its reason. */
+enum { BW_OTHER, BW_SHORT, BW_OBJ_A, BW_OBJ_B, BW_KIND, BW_BOX, BW_PITCH, BW_FIT, BW_LIN, BW_OVERLAP, BW_FORMAT, BW_MS, BW_SCRATCH, BW_RANGE, BW_COUNT };
+static _Thread_local unsigned t_bw;
+static bool bw(unsigned why) { t_bw = why; return false; }
+static bool bw_obj(lagfx_a64_rexec_t *x, unsigned why, uint32_t ref) {
+    static unsigned nlog;
+    t_bw = why;
+    if (__atomic_add_fetch(&nlog, 1, __ATOMIC_RELAXED) <= 8u)
+        LAGFX_WARN("g7-blit-reject: object ref %u not resolved (reason %s): table entry unreadable / not mirrored, texwhy=%s", ref, why == BW_OBJ_A ? "first ref" : "second ref", lagfx_a64_texwhy_name(lagfx_a64_res_fail_why(x, ref)));
+    return false;
+}
+
 static bool buf_tex_copy(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b, lagfx_a64_obj_t *t, uint64_t off, uint64_t row, uint64_t img, const box_t *bx, bool to_tex) {
-    if (b->kind != LAGFX_A64_BUFFER || t->kind != LAGFX_A64_TEXTURE || !box_ok(t, bx)) { if (t->kind == LAGFX_A64_TEXTURE && t->samples_req > 1u) x->p->diag2.exec.msaa.blit_ms_refused++; return false; }
-    if (!row || row % t->bpp || row / t->bpp < bx->w || off % t->bpp || row > (1ull << 31)) return false;
-    if (bx->d > 1 && (img < row * bx->h || img % row)) return false;
-    if (!xfer_fits(off, row, bx->d > 1 ? img : 0, bx->w, bx->h, bx->d, t->bpp, b->length)) return false;
+    if (b->kind != LAGFX_A64_BUFFER || t->kind != LAGFX_A64_TEXTURE) return bw(BW_KIND);
+    if (!box_ok(t, bx)) { if (t->samples_req > 1u) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(t->samples_req > 1u ? BW_MS : BW_BOX); }
+    if (!row || row % t->bpp || row / t->bpp < bx->w || off % t->bpp || row > (1ull << 31)) return bw(BW_PITCH);
+    if (bx->d > 1 && (img < row * bx->h || img % row)) return bw(BW_PITCH);
+    if (!xfer_fits(off, row, bx->d > 1 ? img : 0, bx->w, bx->h, bx->d, t->bpp, b->length)) return bw(BW_FIT);
     VkBufferImageCopy r = { .bufferOffset = off, .bufferRowLength = (uint32_t)(row / t->bpp), .bufferImageHeight = bx->d > 1 ? (uint32_t)(img / row) : 0,
         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, bx->level, bx->slice, 1 },
         .imageOffset = { (int32_t)bx->x, (int32_t)bx->y, (int32_t)bx->z }, .imageExtent = { (uint32_t)bx->w, (uint32_t)bx->h, (uint32_t)bx->d } };
-    if (!to_tex && !lin_pull_x(x, t)) return false;   /* a linear texture is read: take the buffer's current bytes first */
+    if (!to_tex && !lin_pull_x(x, t)) return bw(BW_LIN);   /* a linear texture is read: take the buffer's current bytes first */
     lagfx_translate_blit_cmd_buffer_image(x->cb, b->buf, t->img, &r, to_tex);
     if (!to_tex) host_barrier(x->m, x->cb), gpu_wrote(x, b);   /* image -> buffer: the host may read the buffer (flag 4 / gathers) after the fence */
     if (to_tex) lin_push_x(x, t);                       /* ... written: back into the buffer (and so the guest pages of the buffer) */
@@ -1318,13 +1332,15 @@ static bool blit_300_302(lagfx_a64_rexec_t *x, uint32_t tag, const uint8_t *r) {
     box_t bx;
     if (tag == 300) {   /* buffer to texture: {buf, tex, srcOff, srcRow, srcImage, size[3], origin[3], slice u16, level u16, options} */
         lagfx_a64_obj_t *b = lagfx_a64_res_object(x, lagfx_le32(r)), *t = lagfx_a64_res_object(x, lagfx_le32(r + 4));
-        if (!b || !t) return false;
+        if (!b) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
+        if (!t) return bw_obj(x, BW_OBJ_B, lagfx_le32(r + 4));
         rd_box(r, 0x38, 0x20, 0x50, 0x52, &bx);
         return buf_tex_copy(x, b, t, u64at(r, 8), u64at(r, 0x10), u64at(r, 0x18), &bx, true);
     }
     /* 302 texture to buffer: {tex, buf, origin[3], size[3], slice, level, dstOff, dstRow, dstImage} */
     lagfx_a64_obj_t *t = lagfx_a64_res_object(x, lagfx_le32(r)), *b = lagfx_a64_res_object(x, lagfx_le32(r + 4));
-    if (!b || !t) return false;
+    if (!t) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
+    if (!b) return bw_obj(x, BW_OBJ_B, lagfx_le32(r + 4));
     rd_box(r, 8, 0x20, 0x50, 0x52, &bx);
     return buf_tex_copy(x, b, t, u64at(r, 0x38), u64at(r, 0x40), u64at(r, 0x48), &bx, false);
 }
@@ -1332,10 +1348,12 @@ static bool blit_300_302(lagfx_a64_rexec_t *x, uint32_t tag, const uint8_t *r) {
 static bool blit_301(lagfx_a64_rexec_t *x, const uint8_t *r) {
     lagfx_a64_obj_t *a = lagfx_a64_res_object(x, lagfx_le32(r)), *b = lagfx_a64_res_object(x, lagfx_le32(r + 4));
     uint64_t so = u64at(r, 8), dof = u64at(r, 0x10), n = u64at(r, 0x18);
-    if (!a || !b || a->kind != LAGFX_A64_BUFFER || b->kind != LAGFX_A64_BUFFER) return false;
-    if (so > a->length || n > a->length - so || dof > b->length || n > b->length - dof) return false;
+    if (!a) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
+    if (!b) return bw_obj(x, BW_OBJ_B, lagfx_le32(r + 4));
+    if (a->kind != LAGFX_A64_BUFFER || b->kind != LAGFX_A64_BUFFER) return bw(BW_KIND);
+    if (so > a->length || n > a->length - so || dof > b->length || n > b->length - dof) return bw(BW_RANGE);
     if (!n) return true;
-    if (a == b && so < dof + n && dof < so + n) return false;   /* overlapping copy within one buffer */
+    if (a == b && so < dof + n && dof < so + n) return bw(BW_OVERLAP);   /* overlapping copy within one buffer */
     VkBufferCopy c = { so, dof, n };
     lagfx_translate_blit_cmd_buffer_buffer(x->cb, a->buf, b->buf, &c);
     gpu_wrote(x, b);
@@ -1344,18 +1362,21 @@ static bool blit_301(lagfx_a64_rexec_t *x, const uint8_t *r) {
 
 static bool blit_303(lagfx_a64_rexec_t *x, const uint8_t *r) {
     lagfx_a64_obj_t *a = lagfx_a64_res_object(x, lagfx_le32(r)), *b = lagfx_a64_res_object(x, lagfx_le32(r + 4));
-    if (!a || !b || a->kind != LAGFX_A64_TEXTURE || b->kind != LAGFX_A64_TEXTURE || a->format != b->format || a->img_type != b->img_type) return false;
-    if (a->samples_req > 1u || b->samples_req > 1u) { x->p->diag2.exec.msaa.blit_ms_refused++; return false; }   /* a multisampled texture takes part in no blit */
+    if (!a) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
+    if (!b) return bw_obj(x, BW_OBJ_B, lagfx_le32(r + 4));
+    if (a->kind != LAGFX_A64_TEXTURE || b->kind != LAGFX_A64_TEXTURE) return bw(BW_KIND);
+    if (a->format != b->format || a->img_type != b->img_type) return bw(BW_FORMAT);
+    if (a->samples_req > 1u || b->samples_req > 1u) { x->p->diag2.exec.msaa.blit_ms_refused++; return bw(BW_MS); }   /* a multisampled texture takes part in no blit */
     box_t s, d;
     rd_box(r, 8, 0x20, 0x50, 0x52, &s);
     d.x = u64at(r, 0x38), d.y = u64at(r, 0x40), d.z = u64at(r, 0x48), d.w = s.w, d.h = s.h, d.d = s.d;
     d.slice = lagfx_le16(r + 0x54), d.level = lagfx_le16(r + 0x56);
-    if (!box_ok(a, &s) || !box_ok(b, &d)) return false;
-    if (a == b && s.slice == d.slice && s.level == d.level && s.x < d.x + d.w && d.x < s.x + s.w && s.y < d.y + d.h && d.y < s.y + s.h && s.z < d.z + d.d && d.z < s.z + s.d) return false;
+    if (!box_ok(a, &s) || !box_ok(b, &d)) return bw(BW_BOX);
+    if (a == b && s.slice == d.slice && s.level == d.level && s.x < d.x + d.w && d.x < s.x + s.w && s.y < d.y + d.h && d.y < s.y + s.h && s.z < d.z + d.d && d.z < s.z + s.d) return bw(BW_OVERLAP);
     VkImageCopy c = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.slice, 1 }, .srcOffset = { (int32_t)s.x, (int32_t)s.y, (int32_t)s.z },
                       .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, d.level, d.slice, 1 }, .dstOffset = { (int32_t)d.x, (int32_t)d.y, (int32_t)d.z },
                       .extent = { (uint32_t)s.w, (uint32_t)s.h, (uint32_t)s.d } };
-    if (!lin_pull_x(x, a)) return false;
+    if (!lin_pull_x(x, a)) return bw(BW_LIN);
     lagfx_translate_blit_cmd_image_image(x->cb, a->img, b->img, &c);
     lin_push_x(x, b);
     return true;
@@ -1366,7 +1387,9 @@ static bool blit_306(lagfx_a64_rexec_t *x, const uint8_t *r) {
     lagfx_a64_obj_t *b = lagfx_a64_res_object(x, lagfx_le32(r));
     uint64_t loc = u64at(r, 4), n = u64at(r, 12);
     uint8_t v = r[20];
-    if (!b || b->kind != LAGFX_A64_BUFFER || loc > b->length || n > b->length - loc) return false;
+    if (!b) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
+    if (b->kind != LAGFX_A64_BUFFER) return bw(BW_KIND);
+    if (loc > b->length || n > b->length - loc) return bw(BW_RANGE);
     if (!n) return true;
     uint64_t end = loc + n, a0 = (loc + 3) & ~3ull, a1 = end & ~3ull;
     if (a0 >= a1) a0 = a1 = end;   /* no aligned middle: everything goes through the staging copy (n < 8 then) */
@@ -1374,8 +1397,8 @@ static bool blit_306(lagfx_a64_rexec_t *x, const uint8_t *r) {
     /* reserve everything first: a rejected fill records nothing (no partial middle part) */
     uint8_t *mp = NULL; VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE;
     if (head || tail) {
-        if (x->ntmp >= MAX_TMP) return false;
-        if (!make_buf(x->vk, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm, &mp)) return false;
+        if (x->ntmp >= MAX_TMP) return bw(BW_SCRATCH);
+        if (!make_buf(x->vk, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm, &mp)) return bw(BW_SCRATCH);
         memset(mp, v, 8);
         x->tmp_b[x->ntmp] = sb, x->tmp_m[x->ntmp] = sm, x->ntmp++;
     }
@@ -1393,14 +1416,16 @@ static bool blit_319(lagfx_a64_rexec_t *x, const uint8_t *r) {
     lagfx_a64_obj_t *b = lagfx_a64_res_object(x, lagfx_le32(r));
     uint64_t loc = u64at(r, 4), n = u64at(r, 12);
     uint32_t pat = lagfx_le32(r + 20);
-    if (!b || b->kind != LAGFX_A64_BUFFER || loc % 4u || loc > b->length || n > b->length - loc) return false;
+    if (!b) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
+    if (b->kind != LAGFX_A64_BUFFER) return bw(BW_KIND);
+    if (loc % 4u || loc > b->length || n > b->length - loc) return bw(BW_RANGE);
     if (!n) return true;
     uint64_t mid = n & ~3ull, tail = n & 3ull;
     /* reserve everything first: a rejected fill records nothing */
     uint8_t *mp = NULL; VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE;
     if (tail) {
-        if (x->ntmp >= MAX_TMP) return false;
-        if (!make_buf(x->vk, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm, &mp)) return false;
+        if (x->ntmp >= MAX_TMP) return bw(BW_SCRATCH);
+        if (!make_buf(x->vk, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm, &mp)) return bw(BW_SCRATCH);
         for (int i = 0; i < 4; i++) mp[i] = (uint8_t)(pat >> (8 * i));
         x->tmp_b[x->ntmp] = sb, x->tmp_m[x->ntmp] = sm, x->ntmp++;
     }
@@ -1426,6 +1451,7 @@ int lagfx_a64_blit_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *r, size_
     default: return 0;
     }
     bool ok = false;
+    t_bw = pl < need ? BW_SHORT : BW_OTHER;
     if (pl >= need) {
         switch (tag) {
         case 300: case 302: ok = blit_300_302(x, tag, r); break;
@@ -1436,7 +1462,15 @@ int lagfx_a64_blit_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *r, size_
         }
     }
     if (ok) { m->st.blit_done++; if (tag - 300u < 16u) m->st.blit_tag[tag - 300]++; barrier(x->cb); }
-    else { m->st.blit_rejected++; if (tag - 300u < 32u) m->st.blit_rej_tag[tag - 300u]++; }
+    else {
+        m->st.blit_rejected++; if (tag - 300u < 32u) m->st.blit_rej_tag[tag - 300u]++;
+        m->st.blit_rej_why[t_bw < BW_COUNT ? t_bw : 0]++;
+        if (t_bw == BW_SHORT || t_bw == BW_KIND || t_bw == BW_BOX || t_bw == BW_PITCH || t_bw == BW_FIT) {   /* the first rejects of the shape reasons: what the guest asked for (words 0..), so the layout can be checked against a real record */
+            static unsigned nlog; char hex[16 * 9 + 1]; size_t hl = 0;
+            for (uint32_t w = 0; w < 16u && w * 4u + 4u <= pl && hl + 9u < sizeof hex; w++) hl += (size_t)snprintf(hex + hl, sizeof hex - hl, "%x ", lagfx_le32(r + 4u * w));
+            if (__atomic_add_fetch(&nlog, 1, __ATOMIC_RELAXED) <= 8u) LAGFX_WARN("g7-blit-reject: tag %u why=%u payload %zu bytes words: %s", tag, t_bw, pl, hl ? hex : "-");
+        }
+    }
     return ok;
 }
 

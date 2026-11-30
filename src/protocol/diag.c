@@ -370,6 +370,10 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                     if (B->blit_unsup_tag[i]) n += (size_t)snprintf(bl + n, sizeof bl - n, " unsup[%u]=%llu", 300u + i, (unsigned long long)B->blit_unsup_tag[i]);
                     if (B->blit_rej_tag[i] && n < sizeof bl) n += (size_t)snprintf(bl + n, sizeof bl - n, " rej[%u]=%llu", 300u + i, (unsigned long long)B->blit_rej_tag[i]);
                 }
+                { static const char *const wn[14] = { "other", "short", "obj_a", "obj_b", "kind", "box", "pitch", "fit", "lin", "overlap", "format", "ms", "scratch", "range" };
+                  if (n < sizeof bl) n += (size_t)snprintf(bl + n, sizeof bl - n, " | rej_why[");
+                  for (unsigned i = 0; i < 14u && n < sizeof bl; i++) if (B->blit_rej_why[i]) n += (size_t)snprintf(bl + n, sizeof bl - n, "%s=%llu ", wn[i], (unsigned long long)B->blit_rej_why[i]);
+                  if (n < sizeof bl) n += (size_t)snprintf(bl + n, sizeof bl - n, "]"); }
                 fprintf(stderr, "%s\n", bl);
                 LAGFX_LOG("%s", bl);
             }

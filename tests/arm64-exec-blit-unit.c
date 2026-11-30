@@ -413,6 +413,9 @@ static void test_bad_inputs(void) {
     CHECK(S()->blit_unsupported >= s0.blit_unsupported + 2, "307 / unknown tags counted unsupported");
     CHECK(S()->blit_unsup_tag[307 - 300] >= s0.blit_unsup_tag[307 - 300] + 1, "307 counted in the per-tag unsupported census");
     CHECK(S()->blit_rej_tag[303 - 300] >= s0.blit_rej_tag[303 - 300] + 4, "refused 303 commands counted per tag (65-wide, destination outside, overlap, 2D->3D, buffer as texture)");
+    { uint64_t sw = 0; for (unsigned i = 0; i < 16u; i++) sw += S()->blit_rej_why[i];
+      CHECK(sw == S()->blit_rejected, "every rejected blit has a named reason (rej_why sums to rejected)");
+      CHECK(S()->blit_rej_why[1] >= 1 && S()->blit_rej_why[5] >= 1 && S()->blit_rej_why[7] + S()->blit_rej_why[13] >= 1, "short payload / box / fit-or-range reasons seen"); }
     uint8_t got[2 * PG]; va_read((uint64_t)VPN_B << 14, got, sizeof got);
     {   /* the periodic / final diag prints the census line the Android export carries (g7-gpu-blit) */
         char path[] = "/tmp/lagfx-blitdiagXXXXXX"; int fd = mkstemp(path); CHECK(fd >= 0, "mkstemp");
