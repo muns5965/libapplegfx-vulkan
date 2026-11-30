@@ -41,6 +41,7 @@ bool lagfx_replay_dir_has_capture(const char *dir) {
 void lagfx_replay_free(lagfx_replay_t *r) {
     if (!r) return;
     for (uint32_t i = 0; i < r->nbind; i++) free(r->bind[i].data);
+    for (uint32_t i = 0; i < r->natt; i++) free(r->att[i].data);
     free(r->bind), free(r->vtx), free(r->idx);
     lagfx_cap_free(r->cap);
     memset(r, 0, sizeof *r);
@@ -49,6 +50,12 @@ void lagfx_replay_free(lagfx_replay_t *r) {
 const lagfx_replay_bind_t *lagfx_replay_find_bind(const lagfx_replay_t *r, uint32_t binding) {
     if (!r || !r->ok) return NULL;
     for (uint32_t i = 0; i < r->nbind; i++) if (r->bind[i].binding == binding) return &r->bind[i];
+    return NULL;
+}
+
+const lagfx_replay_att_t *lagfx_replay_find_att(const lagfx_replay_t *r, uint32_t slot) {
+    if (!r || !r->ok) return NULL;
+    for (uint32_t i = 0; i < r->natt; i++) if (r->att[i].slot == slot) return &r->att[i];
     return NULL;
 }
 
@@ -86,6 +93,52 @@ static void why_set(lagfx_replay_t *r, const char *fmt, ...) {
     va_end(ap);
 }
 
+/* Restores the texels of a snapshot into o->data / len / vkfmt / w / h / bpp / nmip / mip_*: level 0 of a plain 2D image, plus every mip level when want_mips and the snapshot is layout=mirror with a
+ * complete miptab. Levels are packed tightly (w*h*bpp each), level 0 first. false + why when anything is missing (the object is then not REAL). */
+static bool restore_img(const lagfx_cap_t *c, const lagfx_cap_img_t *im, bool want_mips, lagfx_replay_bind_t *o, char *why, size_t wn) {
+    if (!im || !im->blob) { snprintf(why, wn, "no texture snapshot"); return false; }
+    if (im->layers > 1 || im->d > 1) { snprintf(why, wn, "%u layers / depth %u: only a plain 2D texture (with mips) is restored", im->layers, im->d); return false; }
+    if (im->mips > 1 && !want_mips) { snprintf(why, wn, "%u mips: only level 0 is restored here", im->mips); return false; }
+    if (im->block_h > 1) { snprintf(why, wn, "block-compressed format"); return false; }
+    uint32_t bpp = lagfx_replay_fmt_bpp(im->vkfmt);
+    if (!bpp || bpp != im->bpp) { snprintf(why, wn, "VkFormat %u (bpp %u) not restored", im->vkfmt, im->bpp); return false; }
+    if (!im->w || !im->h || im->w > LIM_DIM || im->h > LIM_DIM) { snprintf(why, wn, "size %ux%u", im->w, im->h); return false; }
+    uint32_t nl = 1;
+    if (im->mips > 1) {
+        if (!im->mirror || im->nmip_tab < im->mips || im->mips > 16) { snprintf(why, wn, "%u mips but the snapshot holds level 0 only (layout=tight / no miptab)", im->mips); return false; }
+        nl = im->mips;
+    }
+    uint32_t lw[16], lh[16];
+    size_t total = 0;
+    for (uint32_t l = 0; l < nl; l++) {
+        lw[l] = l ? (im->mip[l].w ? im->mip[l].w : 1u) : im->w, lh[l] = l ? (im->mip[l].h ? im->mip[l].h : 1u) : im->h;
+        uint32_t ew = im->w >> l ? im->w >> l : 1u, eh = im->h >> l ? im->h >> l : 1u;
+        if (lw[l] != ew || lh[l] != eh) { snprintf(why, wn, "mip %u is %ux%u, a Vulkan chain needs %ux%u", l, lw[l], lh[l], ew, eh); return false; }
+        total += (size_t)lw[l] * lh[l] * bpp;
+    }
+    if (total > LIM_BYTES) { snprintf(why, wn, "texture needs %zu bytes", total); return false; }
+    size_t n = 0;
+    uint8_t *blob = lagfx_cap_read_blob(c, im->blob, &n);
+    o->data = calloc(1, total);
+    o->len = total, o->vkfmt = im->vkfmt, o->w = im->w, o->h = im->h, o->bpp = bpp, o->nmip = nl;
+    bool full = blob && o->data;
+    size_t acc = 0;
+    for (uint32_t l = 0; l < nl; l++) {
+        const size_t rowb = (size_t)lw[l] * bpp;
+        o->mip_off[l] = acc, o->mip_w[l] = lw[l], o->mip_h[l] = lh[l];
+        for (uint32_t y = 0; full && y < lh[l]; y++) {
+            uint64_t off = im->mirror ? im->tex_base + im->mip[l].off + (uint64_t)y * im->mip[l].row : (uint64_t)y * rowb;
+            if (im->mirror && im->mip[l].row < rowb) { full = false; break; }
+            if (off + rowb <= n) memcpy(o->data + acc + (size_t)y * rowb, blob + off, rowb);
+            else full = false;
+        }
+        acc += rowb * lh[l];
+    }
+    free(blob);
+    if (!full) { snprintf(why, wn, "snapshot does not cover every row (cut by the capture cap)"); return false; }
+    return true;
+}
+
 static void load_bind(const lagfx_cap_t *c, const lagfx_cap_bind_t *bd, lagfx_replay_bind_t *o) {
     memset(o, 0, sizeof *o);
     o->binding = bd->binding, o->stage = !strcmp(bd->stage, "fs") ? 1u : 0u;
@@ -105,27 +158,7 @@ static void load_bind(const lagfx_cap_t *c, const lagfx_cap_bind_t *bd, lagfx_re
     } else if (!strcmp(bd->kind, "image")) {
         o->kind = LAGFX_RB_IMAGE;
         const lagfx_cap_img_t *im = lagfx_cap_find_img(c, bd->img);
-        if (!im || !im->blob) { snprintf(o->why, sizeof o->why, "no texture snapshot"); return; }
-        if (im->mips > 1 || im->layers > 1 || im->d > 1) { snprintf(o->why, sizeof o->why, "%u mips / %u layers / depth %u: only level 0 of a plain 2D texture is restored", im->mips, im->layers, im->d); return; }
-        if (im->block_h > 1) { snprintf(o->why, sizeof o->why, "block-compressed format"); return; }
-        uint32_t bpp = lagfx_replay_fmt_bpp(im->vkfmt);
-        if (!bpp || bpp != im->bpp) { snprintf(o->why, sizeof o->why, "VkFormat %u (bpp %u) not restored", im->vkfmt, im->bpp); return; }
-        if (!im->w || !im->h || im->w > LIM_DIM || im->h > LIM_DIM) { snprintf(o->why, sizeof o->why, "size %ux%u", im->w, im->h); return; }
-        size_t n = 0;
-        uint8_t *blob = lagfx_cap_read_blob(c, im->blob, &n);
-        size_t tl = (size_t)im->w * im->h * bpp;
-        o->data = calloc(1, tl);
-        o->len = tl, o->vkfmt = im->vkfmt, o->w = im->w, o->h = im->h, o->bpp = bpp;
-        size_t rowb = (size_t)im->w * bpp;
-        bool full = blob && o->data;
-        for (uint32_t y = 0; full && y < im->h; y++) {
-            uint64_t off = im->mirror ? im->tex_base + im->mip[0].off + (uint64_t)y * im->mip[0].row : (uint64_t)y * rowb;
-            if (off + rowb <= n) memcpy(o->data + (size_t)y * rowb, blob + off, rowb);
-            else full = false;
-        }
-        free(blob);
-        if (!full) snprintf(o->why, sizeof o->why, "snapshot does not cover every row (cut by the capture cap)");
-        else o->ok = true;
+        o->ok = restore_img(c, im, true, o, o->why, sizeof o->why);
     } else if (!strcmp(bd->kind, "sampler")) {
         o->kind = LAGFX_RB_SAMPLER;
         const lagfx_cap_samp_t *sp = bd->samp ? lagfx_cap_find_samp(c, bd->samp) : NULL;
@@ -205,6 +238,29 @@ bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_dr
             r->vtx_ok = present == r->vtx_need;
             free(blob);
         }
+    }
+    r->pass = *ps;
+    for (size_t i = 0; i < c->natts && r->natt < 4; i++) {
+        const lagfx_cap_att_t *ca = &c->atts[i];
+        if (ca->pass != d->pass || ca->slot >= 4) continue;
+        lagfx_replay_att_t *a = &r->att[r->natt++];
+        a->slot = ca->slot, a->load = ca->load, a->vkfmt = ca->vkfmt, a->w = ca->w, a->h = ca->h, a->bpp = ca->bpp;
+        memcpy(a->clear, ca->clear, sizeof a->clear);
+        if (ca->load == 2u) { a->use_clear = true, a->ok = true; continue; }
+        lagfx_replay_bind_t tmp;
+        memset(&tmp, 0, sizeof tmp);
+        const lagfx_cap_img_t *im = ca->pre ? lagfx_cap_find_img(c, ca->pre) : NULL;
+        if (!ca->pre) snprintf(a->why, sizeof a->why, "pre= image not captured (load action %u keeps the old contents)", ca->load);
+        else if (im && im->mips > 1) snprintf(a->why, sizeof a->why, "pre image has %u mips", im->mips);
+        else if (restore_img(c, im, false, &tmp, a->why, sizeof a->why)) {
+            if (tmp.w != ca->w || tmp.h != ca->h || tmp.vkfmt != ca->vkfmt) snprintf(a->why, sizeof a->why, "pre image %ux%u fmt %u differs from the attachment %ux%u fmt %u", tmp.w, tmp.h, tmp.vkfmt, ca->w, ca->h, ca->vkfmt);
+            else { a->data = tmp.data, a->len = tmp.len, a->ok = true; tmp.data = NULL; }
+        }
+        free(tmp.data);
+    }
+    for (size_t i = 0; i < c->ndraws; i++) {
+        const lagfx_cap_draw_t *e = &c->draws[i];
+        if (!e->skip[0] && e->pass == d->pass && e->seq < d->seq) r->earlier_draws++;
     }
     r->bind = calloc(d->nbind ? d->nbind : 1u, sizeof *r->bind);
     if (!r->bind) { why_set(r, "out of memory"); return false; }

@@ -9,8 +9,11 @@
  *
  * Which draw: bundle exec.pipe_ref (+ the SPIR-V of the capture draw must be byte-identical to the bundle's; otherwise the binding table could differ and nothing is restored),
  * the smallest process-wide draw number >= exec.first_draw; or an explicit draw number. Build-failure bundles (no exec.*) match by SPIR-V alone.
- * NOT restored (stays SYNTHETIC in lagfx_repro_inputs): push constants (the capture does not record any; Metal constant data arrives as buffer bindings), attachment initial contents
- * (cap_att pre= exists but is not used yet), depth / stencil state, blend constant, storage images / input attachments, textures with mips / layers / 3D / block formats (level 0 only here).
+ * Also restored: the initial contents of every colour attachment (cap_att: load=Clear -> the captured clear value, else the `pre=` image; input attachments / framebuffer fetch read these),
+ * the depth / stencil encoder state and depth bias (cap_draw), the depth / stencil clear values of the pass, and 2D textures with a full mip chain (layout=mirror snapshots).
+ * NOT restored (stays SYNTHETIC in lagfx_repro_inputs): push constants (the capture format does not record any; Metal constant data arrives as buffer bindings), the blend constant and the
+ * stencil operations / masks / compare (not in cap_draw), depth / stencil CONTENTS of a pass that loads them, storage images (kind recorded, no blob), textures with layers / 3D / block formats,
+ * tight snapshots with mips (level 0 only). The initial contents are the state BEFORE the pass: draws of the same pass that ran earlier are not replayed (reported via earlier_draws).
  */
 #ifndef LAGFX_VULKAN_REPRO_REPLAY_H
 #define LAGFX_VULKAN_REPRO_REPLAY_H
@@ -30,7 +33,17 @@ typedef struct {
     uint8_t *data; size_t len;        /* BUFFER: the bytes the draw bound ([off, off+range) of the object); IMAGE: tight level 0 pixels (w*h*bpp) */
     uint32_t vkfmt, w, h, bpp;        /* IMAGE */
     lagfx_cap_samp_t samp;            /* SAMPLER */
+    uint32_t nmip;                    /* IMAGE: levels held in data (tightly packed, level 0 first); 1 for a plain texture */
+    uint64_t mip_off[16]; uint32_t mip_w[16], mip_h[16];
 } lagfx_replay_bind_t;
+
+/* Initial contents of colour attachment `slot` as the draw's pass started. ok: usable. use_clear: the pass cleared it (load action 2): the contents are `clear`, data is NULL. Otherwise data =
+ * tight w*h*bpp pixels of the `pre=` image (load 0 DontCare also takes it: undefined in Metal, the old content here). */
+typedef struct {
+    uint32_t slot; bool ok; char why[96];
+    uint32_t load; bool use_clear; float clear[4];
+    uint32_t vkfmt, w, h, bpp; uint8_t *data; size_t len;
+} lagfx_replay_att_t;
 
 typedef struct lagfx_replay {
     bool ok;                          /* a capture draw was found and matches the bundle */
@@ -41,12 +54,16 @@ typedef struct lagfx_replay {
     uint8_t *vtx; size_t vtx_len, vtx_need; bool vtx_ok;   /* bytes from the bound vertex offset; need = what the draw reads (0 = unknown / not applicable) */
     uint8_t *idx; size_t idx_len, idx_need; bool idx_ok;   /* from index_off + index_start * size */
     lagfx_replay_bind_t *bind; uint32_t nbind;
+    lagfx_cap_pass_t pass;            /* copy of the draw's pass (load actions / depth + stencil clear values) */
+    lagfx_replay_att_t att[4]; uint32_t natt;   /* colour attachments of the pass (slot < 4), in capture order */
+    uint32_t earlier_draws;           /* captured executed draws of the same pass that ran BEFORE this one (their output is part of the real initial contents, NOT replayed) */
 } lagfx_replay_t;
 
 /* want_draw < 0 = automatic. Always fills *r (ok=false + why on failure). Free with lagfx_replay_free. */
 bool lagfx_replay_load(const char *capture_dir, const lagfx_bundle_t *b, int64_t want_draw, lagfx_replay_t *r);
 void lagfx_replay_free(lagfx_replay_t *r);
 const lagfx_replay_bind_t *lagfx_replay_find_bind(const lagfx_replay_t *r, uint32_t binding);
+const lagfx_replay_att_t *lagfx_replay_find_att(const lagfx_replay_t *r, uint32_t slot);
 /* Bytes per texel of the VkFormats this module restores (0 = not restored). */
 uint32_t lagfx_replay_fmt_bpp(uint32_t vkfmt);
 /* true when `dir` holds a capture index (index.txt with a cap_header line). */
