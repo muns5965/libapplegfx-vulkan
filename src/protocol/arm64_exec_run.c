@@ -2129,6 +2129,10 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
         lagfx_seg_census_note(s->type, s->prot_skipped, s->body_len, s->cont, buf, avail, getenv("LAGFX_AIR_CAPTURE_DIR"));
         if (r->cmp) { lagfx_a64_cmp_segment(r->cmp, p, r->x, task, buf + hl, s->body_len < have_c ? s->body_len : have_c); return; }
     }
+    if (s->type == 1u) {   /* compute not executed: still say what kernels the guest asks for (log only, src/protocol/arm64_compute.c) */
+        uint32_t hl = s->prot_skipped ? 24u : 8u, have_c = avail > hl ? avail - hl : 0;
+        lagfx_a64_cmp_probe_segment(p, task, buf + hl, s->body_len < have_c ? s->body_len : have_c);
+    }
     if (s->type != 0u) {   /* compute (1) and the rest: counted, not executed */
         CNT(p).seg_unsupported++; CNT(p).seg_unsup_type[s->type < 7u ? s->type : 7u]++;   /* 7 = type 7 and above */
         lagfx_seg_census_note(s->type, s->prot_skipped, s->body_len, s->cont, buf, avail, getenv("LAGFX_AIR_CAPTURE_DIR"));
