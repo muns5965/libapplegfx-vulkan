@@ -334,6 +334,7 @@ static float ref_srgb_decode(float v) { return v <= 0.04045f ? v / 12.92f : powf
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     setenv("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT", 0);   /* the validation layer reads it at instance creation */
+    setenv("LAGFX_PRESENT_IDLE", "0", 1);   /* the idle present has its own case below (3d-idle); the older cases count display commands only */
     g_dev = make_device();
     assert(g_dev);
     if (!g_dev->vk || !g_dev->vk->initialized) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
@@ -536,6 +537,7 @@ int main(void) {
       unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK");
       assert(lagfx_a64_res_display_swap(p) == 0); }
     printf("PASS: MAPPED_WRITEBACK=swap: two execs owe, ONE display swap pays, an empty swap writes nothing, off = no-op\n");
+
 
     /* (3d2) display-op counters (diag2.disp): op seen -> surface resolved -> GPU content -> written back, each counted on its own. */
     { const uint32_t res[1][2] = { { REF_M1, 2 } };
@@ -1065,6 +1067,31 @@ int main(void) {
         printf("PASS: untracked timed-out one-shot on a really blocked queue: flag held, forgotten object parked and not freed, released only after the queue drained\n");
       } else printf("SKIP: event / cmdbuf unavailable for the blocked-queue untracked test\n"); }
 
+    /* (3d-idle) IDLE PRESENT: =swap only owes the surface; with NO later display command the guest never saw the last frame. The shell's completion timer
+       (lagfx_arm64_poll_completions) now pays it: one idle flush, nothing owed afterwards, LAGFX_PRESENT_IDLE=0 keeps the old behaviour, and the timer is told to keep running while a
+       surface is owed. */
+    { const uint32_t res[1][2] = { { REF_M1, 2 } };
+      uint64_t wbx = CNT(p).mapped_written_back, idl = CNT(p).swap_idle_flushes;
+      surf_fill(SENT);
+      setenv("LAGFX_ARM64_MAPPED_WRITEBACK", "swap", 1);
+      setenv("LAGFX_PRESENT_IDLE_MS", "1", 1);
+      run_exec(p, 341, REF_M1, 2, blue, false, res, 1, true);
+      { void *ps = g_dev->protocol_state; g_dev->protocol_state = p;   /* the test's hand-built protocol is not the device's: borrow it for the device-level call */
+        assert(lagfx_a64_res_owed_or_parked(p) && lagfx_device_pending_completions(g_dev) != 0); g_dev->protocol_state = ps; }   /* owed: the timer must keep running */
+      setenv("LAGFX_PRESENT_IDLE", "0", 1);
+      usleep(3000); lagfx_arm64_poll_completions(p);
+      assert(CNT(p).mapped_written_back == wbx && *surf_px(32, 40) == 0xabababab && CNT(p).swap_idle_flushes == idl);   /* kill switch: still owed, guest untouched */
+      setenv("LAGFX_PRESENT_IDLE", "1", 1);   /* the other cases of this file run with the idle present off (their counters count display commands only) */
+      for (int k = 0; k < 50 && CNT(p).mapped_written_back == wbx; k++) { usleep(3000); lagfx_arm64_poll_completions(p); }   /* no display command anywhere in this case; a copy that is not finished at once is parked and finished by a later poll */
+      assert(CNT(p).mapped_written_back == wbx + 1 && CNT(p).swap_idle_flushes == idl + 1 && *surf_px(32, 40) == 0xff0000ffu && *surf_px(63, 79) == 0xff0000ffu);
+      for (int k = 0; k < 100 && lagfx_a64_res_owed_or_parked(p); k++) { usleep(3000); lagfx_arm64_poll_completions(p); }   /* a debt an earlier case left on another surface is retried at most WB_RETRY_MAX times, then given up: the idle timer does not run for ever */
+      assert(!lagfx_a64_res_owed_or_parked(p));
+      surf_fill(SENT);
+      usleep(3000); lagfx_arm64_poll_completions(p);
+      assert(*surf_px(32, 40) == 0xabababab && CNT(p).swap_idle_flushes == idl + 1);   /* nothing owed: an idle poll writes nothing */
+      unsetenv("LAGFX_PRESENT_IDLE_MS"); setenv("LAGFX_PRESENT_IDLE", "0", 1);
+      unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK"); }
+    printf("PASS: idle present: the last owed frame reaches the guest from the completion timer without a display command; kill switch; timer kept alive while owed\n");
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
     lagfx_arm64_cq_shutdown(p, 0);

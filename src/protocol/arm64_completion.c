@@ -4,6 +4,7 @@
  */
 #include "arm64_completion.h"
 #include "arm64_hold.h"
+#include "arm64_resources.h"
 #include "../device.h"
 #include "../common/le.h"
 #include "../common/log.h"
@@ -336,6 +337,7 @@ size_t lagfx_arm64_poll_completions(lagfx_protocol_t *p) {
         p->a64_redrive(p);
         if (p->a64cq && pthread_mutex_trylock(&p->a64cq->lock) == 0) { n += p->a64cq->pending ? retire_locked(p, p->a64cq) : 0; pthread_mutex_unlock(&p->a64cq->lock); }
     }
+    if (!p->a64_drain_depth) (void)lagfx_a64_res_present_idle(p);   /* pay the display surfaces still owed to the guest (the last frame before the guest goes quiet); never waits */
     lagfx_hold_note(LAGFX_HOLD_POLL, hold_t0, 0);
     lagfx_a64_exec_unlock(p);
     return n;

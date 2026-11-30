@@ -63,6 +63,8 @@ bool lagfx_a64_test_hung_untracked(lagfx_protocol_t *p) { (void)p; return false;
 uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_test_hung_release(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_res_display_swap(lagfx_protocol_t *p) { (void)p; return 0; }
+uint32_t lagfx_a64_res_present_idle(lagfx_protocol_t *p) { (void)p; return 0; }
+bool lagfx_a64_res_owed_or_parked(lagfx_protocol_t *p) { (void)p; return false; }
 uint32_t lagfx_a64_res_display_note(lagfx_protocol_t *p, uint64_t mapping) { (void)p; (void)mapping; return 0; }
 bool lagfx_a64_res_display_owner(lagfx_protocol_t *p, uint64_t mapping, uint32_t *task) { (void)p; (void)mapping; (void)task; return false; }
 bool lagfx_a64_res_display_info(lagfx_protocol_t *p, uint64_t mapping, uint32_t *w, uint32_t *h, uint32_t *fourcc, uint32_t *mtl_format, int32_t *vk_format) { (void)p; (void)mapping; (void)w; (void)h; (void)fourcc; (void)mtl_format; (void)vk_format; return false; }
@@ -99,6 +101,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     struct lagfx_a64_msurf **ms; uint32_t nms;   /* shared surface images of type 11 mapped textures, newest last (not owning: an entry leaves when its last object is freed) */
     VkFence *hung; uint32_t nhung, caphung; bool hung_untracked;   /* fences of one-shot submits (object creation, sync_to_guest, readback) whose bounded wait TIMED OUT: the work may still run on the objects it touched, so nothing is freed until they signalled (hung_busy probes) */
     uint64_t sw_gen;   /* write-back generation of the parked swap copy */
+    uint64_t idle_last_ns;   /* CLOCK_MONOTONIC ns of the last idle flush attempt (lagfx_a64_res_present_idle rate limit) */
     VkCommandBuffer sw_cb; VkFence sw_fence; struct lagfx_a64_msurf *sw_sel[256]; uint32_t sw_n;   /* a display-swap write-back whose GPU copy has not been seen finished: its images / staging buffers are in use */
     uint64_t down_gen_seq;       /* last write-back generation handed out: one per exec / sync / swap copy (a mapped surface's down_gen names the recording its staging bytes belong to) */
     uint64_t epoch;              /* bumped by every exec begin / sync: a mapped surface is uploaded / read back at most once per epoch */
@@ -1791,14 +1794,14 @@ static lagfx_a64_status_t swap_poll(lagfx_protocol_t *p, mgr2_t *m, uint32_t wai
  * Returns the number written now. An exec in flight is waited for (bounded, LAGFX_GPU_WAIT_MS); if the GPU is still not done the surfaces stay owed
  * (swap_deferred) and the next display command pays them: the command itself is still forwarded (the shell owns it), so a late frame shows one swap later. A swap copy
  * that times out is parked in the manager (sw_*) like a pending exec: nothing it touches is freed or reused until its fence signalled. */
-uint32_t lagfx_a64_res_display_swap(lagfx_protocol_t *p) {
+static uint32_t display_swap_impl(lagfx_protocol_t *p, bool idle, uint32_t wait_ms) {
     mgr2_t *m = p ? p->a64_res : NULL;
     if (!m) return 0;
     if (!mapped_wb_on_swap()) { bool any = false; for (uint32_t i = 0; i < m->nms && !any; i++) any = m->ms[i] && m->ms[i]->owed; if (!any) return 0; }   /* immediate mode owes nothing unless a write-back failed: then this pays the retry */
-    MRUN(p).swap_events++;
+    if (!idle) MRUN(p).swap_events++;
     struct lagfx_vk_state *vk = vk_of(p);
     if (!vk || m->cur) { for (uint32_t i = 0; i < m->nms; i++) if (m->ms[i] && m->ms[i]->owed) MRUN(p).swap_deferred++; return 0; }
-    if (m->pending || m->sw_fence) lagfx_a64_res_poll(p, (uint32_t)(wait_ns() / 1000000ull));   /* bounded (LAGFX_GPU_WAIT_MS); 0 would be a status poll only */
+    if (m->pending || m->sw_fence) lagfx_a64_res_poll(p, wait_ms);   /* bounded (LAGFX_GPU_WAIT_MS); 0 would be a status poll only */
     uint32_t nowed = 0;
     for (uint32_t i = 0; i < m->nms; i++) if (m->ms[i] && m->ms[i]->owed) nowed++;
     if (!nowed) return 0;
@@ -1822,10 +1825,49 @@ uint32_t lagfx_a64_res_display_swap(lagfx_protocol_t *p) {
     memcpy(m->sw_sel, sel, ns * sizeof *sel);
     m->sw_n = ns, m->sw_cb = cb, m->sw_fence = f, m->sw_gen = gen;
     uint64_t f0 = MRUN(p).swap_flushed;
-    swap_poll(p, m, (uint32_t)(wait_ns() / 1000000ull));   /* done: paid now; timeout: stays parked (sw_fence set) and is finished by the next poll / swap */
+    swap_poll(p, m, wait_ms);   /* done: paid now; timeout: stays parked (sw_fence set) and is finished by the next poll / swap */
     if (m->sw_fence) MRUN(p).swap_deferred += ns;
     return (uint32_t)(MRUN(p).swap_flushed - f0);
 }
+
+uint32_t lagfx_a64_res_display_swap(lagfx_protocol_t *p) { return display_swap_impl(p, false, (uint32_t)(wait_ns() / 1000000ull)); }
+
+/* IDLE PRESENT (default ON for the ARM64 exec path, LAGFX_PRESENT_IDLE=0 turns it off). The =swap mode (and a write-back that failed in any mode) only OWES a rendered display surface
+ * to the guest; the debt used to be paid only when the NEXT display command arrived, so the LAST frame before the guest went quiet (a static desktop, a long wait) stayed on the
+ * GPU and the guest's pages kept the previous frame for good. Called from the shell's completion timer (lagfx_arm64_poll_completions, exec lock held): pays what is owed when no
+ * exec is recording or in flight, never waits (0 ms: a copy that is not finished is parked and finished by a later call), and at most once per LAGFX_PRESENT_IDLE_MS (default 16).
+ * Returns the number of surfaces written now. Counted in swap_idle_flushes. */
+uint32_t lagfx_a64_res_present_idle(lagfx_protocol_t *p) {
+    mgr2_t *m = p ? p->a64_res : NULL;
+    if (!m) return 0;
+    const char *off = getenv("LAGFX_PRESENT_IDLE");
+    if (off && off[0] == '0' && !off[1]) return 0;
+    if (!lagfx_a64_res_owed_or_parked(p)) return 0;
+    if (m->cur) return 0;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    const char *ms_e = getenv("LAGFX_PRESENT_IDLE_MS"); long gap_ms = ms_e ? strtol(ms_e, NULL, 10) : 16;
+    if (gap_ms < 1) gap_ms = 16;
+    if (m->idle_last_ns && now - m->idle_last_ns < (uint64_t)gap_ms * 1000000ull) return 0;
+    m->idle_last_ns = now;
+    uint64_t f0 = MRUN(p).swap_flushed;
+    if (m->sw_fence) { lagfx_a64_res_poll(p, 0); uint32_t k = (uint32_t)(MRUN(p).swap_flushed - f0); MRUN(p).swap_idle_flushes += k; return k; }   /* a parked copy: only look at its fence */
+    if (m->pending) { lagfx_a64_res_poll(p, 0); return 0; }   /* an exec is in flight: its completion owes the surface, a later call pays */
+    uint32_t n = display_swap_impl(p, true, 0);
+    MRUN(p).swap_idle_flushes += n;
+    return n;
+}
+
+/* true while a mapped surface is owed to the guest or a swap copy is parked: the shell's timer must keep calling lagfx_device_poll_completions() */
+bool lagfx_a64_res_owed_or_parked(lagfx_protocol_t *p) {
+    mgr2_t *m = p ? p->a64_res : NULL;
+    if (!m) return false;
+    if (m->sw_fence) return true;
+    for (uint32_t i = 0; i < m->nms; i++) if (m->ms[i] && m->ms[i]->owed) return true;
+    return false;
+}
+
+
 
 uint32_t lagfx_a64_res_display_note(lagfx_protocol_t *p, uint64_t mapping) {
     mgr2_t *m = p ? p->a64_res : NULL;
