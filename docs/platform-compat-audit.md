@@ -9,3 +9,8 @@ Base: tree of `origin/main` (shallow, grafted; no merge-base available). 780 fil
 * `src/display.c` (+130/-64) was reorganised on the default path and was not reviewed line by line.
 * Host result: `meson setup` + `ninja -j2` (609 targets) + `meson test --num-processes 2` on x86_64 with lavapipe: 227 OK, 0 FAIL, 2 SKIP (tests that skip without `LAGFX_PIPEFAIL_CHECK_DIR` / `LAGFX_DCE_SAMPLE`).
 * Not verified: any mos-qemu run, any device.
+
+## G3 (2026-11-30): dynamicRendering mask seam, fallback report
+* `src/vulkan/instance.c`: new test seam `LAGFX_VK_NO_DYNAMIC_RENDERING=1` (default OFF; only the string "1" counts): `dynamicRendering` is masked in `vk_init`, so the feature bit and `VK_KHR_dynamic_rendering` are not enabled on the VkDevice and init is refused unless `LAGFX_VK_LEGACY_RENDERPASS_GPU=1`. With the variable unset the code path is unchanged on every platform (Apple/Linux/Android).
+* `src/vulkan/instance.c`: the init-refusal path (no dynamicRendering, no opt-in) now destroys the debug messenger before the instance (it leaked a child object, `VUID-vkDestroyInstance-instance-00629`, only visible with `LAGFX_VK_VALIDATION=1`).
+* Tests/tools only otherwise: `tests/vulkan-render-desc-unit.c`, `tests/meson.build`, `tools/caps-verdict.py` (+ test).

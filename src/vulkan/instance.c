@@ -425,6 +425,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     bool want_eds3 =
         has_ext(dext, dext_n, "VK_EXT_extended_dynamic_state3");
 
+    if (lagfx_env_is_one("LAGFX_VK_NO_DYNAMIC_RENDERING")) want_dyn_rendering = false;   /* test seam: see the mask below */
     if (want_dyn_rendering) {
         wanted_dev_exts[wanted_dev_n++] = "VK_KHR_dynamic_rendering";
     } else {
@@ -560,6 +561,13 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
      * remaining features (vkCreateDevice will report which one
      * actually fails). */
     bool have_dyn_rendering_feature   = (probe13.dynamicRendering   == VK_TRUE);
+    /* Test seam, default OFF: LAGFX_VK_NO_DYNAMIC_RENDERING=1 masks dynamicRendering the way a stock Adreno 730 (Vulkan 1.1.128, feature 0/0) lacks it: the feature bit is not
+     * enabled on the VkDevice (so a vkCmdBeginRendering / VkPipelineRenderingCreateInfo that slipped past the legacy path is a validation error on lavapipe, not a silent success),
+     * VK_KHR_dynamic_rendering is not enabled, and init is refused unless LAGFX_VK_LEGACY_RENDERPASS_GPU=1. LAGFX_VK_FORCE_LEGACY_RENDERPASS only picks the backend and leaves the feature on. */
+    if (lagfx_env_is_one("LAGFX_VK_NO_DYNAMIC_RENDERING")) {
+        have_dyn_rendering_feature = false;
+        LAGFX_WARN("vk_init: LAGFX_VK_NO_DYNAMIC_RENDERING=1: dynamicRendering masked (test seam)");
+    }
     bool have_synchronization2        = (probe13.synchronization2   == VK_TRUE);
     bool have_timeline_semaphore_feat = (probe12.timelineSemaphore  == VK_TRUE);
     bool have_descriptor_indexing     = (probe12.descriptorIndexing == VK_TRUE);
@@ -1089,6 +1097,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
         LAGFX_ERR("vk_init: dynamicRendering unsupported; refusing init so "
                   "the host can fall back to its built-in gfx device");
         vkDestroyDevice(s->device, NULL);
+        if (s->debug_messenger != VK_NULL_HANDLE && s->destroy_debug_messenger_fn) s->destroy_debug_messenger_fn(s->instance, s->debug_messenger, NULL);   /* a child of the instance (validation on): else VUID-vkDestroyInstance-instance-00629 */
         vkDestroyInstance(s->instance, NULL);
         free(s);
         return LAGFX_ERR_VULKAN_INIT;

@@ -13,6 +13,7 @@ Verdicts:
   LEGACY_ONLY       dynamicRendering absent: init is REFUSED unless LAGFX_VK_LEGACY_RENDERPASS_GPU=1; with it the VkRenderPass path (render_pass.c) is used
                     (limited shapes: no framebuffer fetch, no resolve, 1x samples) - device-verified once on a Galaxy Tab S8 (docs/g7-adreno7xx-compat.md).
   UNSUPPORTED       no Vulkan device / no graphics queue / profile too incomplete to decide (reason says which).
+Every report ends with `fallback[area]: path` lines (and a "fallbacks" list in --json): the code path lagfx takes on that profile (render backend, framebuffer fetch, MSAA resolve, Int64, subgroup, ...).
 The ONLY hard requirement is dynamicRendering (instance.c vk_init); everything below it is capability-gated (reported as consequences, never as failure).
 
 Profile JSON keys (all optional except api or an extension list): name, device_id, api ("1.1.128"), driver_id, driver, graphics_queue (bool, default true),
@@ -129,8 +130,51 @@ def evaluate(p):
         if sg.get("min") is not None and sg.get("max") is not None and not (sg["min"] <= 32 <= sg["max"]): c.append("32-lane subgroup cannot be pinned (min=%s max=%s): lane-mapped tile kernels are emulated or skipped" % (sg["min"], sg["max"]))
         elif not tri(p, "subgroupSizeControl"): c.append("subgroupSizeControl absent: 32 lanes cannot be pinned")
     if (p.get("formats") or {}).get("b8g8r8a8_storage") == 0: c.append("B8G8R8A8 storage image unsupported: R8G8B8A8 view of the same memory is used")
+    res["_lr"] = bool(lr) if lr is not None else False
+    res["fallbacks"] = [dict(area=a, path=b, detail=d) for a, b, d in fallbacks(p, res)]
+    del res["_lr"]
     if api and api >= (1, 3, 0) and not dyn: res["notes"].append("api >= 1.3 but the dynamicRendering feature bit is 0: the driver exposes the version without enabling the feature")
     return res
+
+
+def fallbacks(p, res):
+    """-> [(area, path, detail)]: which code path lagfx takes on this profile, from the same rules as instance.c / render_pass.c / pipeline_build.c.  UNKNOWN is printed where the profile cannot decide."""
+    api = ver(p.get("api")); ext = set(p.get("device_extensions") or []); out = []
+    legacy = res.get("verdict") == "LEGACY_ONLY"
+    if res.get("verdict") == "UNSUPPORTED": return [("init", "REFUSED", res.get("reason", ""))]
+    if legacy:
+        out.append(("render backend", "LEGACY VkRenderPass + VkFramebuffer (render_pass.c)", "init needs LAGFX_VK_LEGACY_RENDERPASS_GPU=1, else refused; pipelines use lagfx_vk_render_pass_compat, framebuffers are cached and forgotten with their views"))
+    else:
+        out.append(("render backend", "DYNAMIC vkCmdBeginRendering", "default; LAGFX_VK_FORCE_LEGACY_RENDERPASS=1 would pick the legacy backend (test seam)"))
+    lr = res.get("_lr")
+    if legacy:
+        out.append(("framebuffer fetch", "LEGACY input attachments of the one subpass (fetch_mask, GENERAL layout)", "single-sample only, no rasterization-order guarantee: overlapping draws are split (fbf_split_plan); LAGFX_VK_LEGACY_FETCH=0 refuses them instead"))
+        out.append(("MSAA colour resolve", "LEGACY subpass pResolveAttachments (implicit: average for float/normalised, sample 0 for integer)", "other requested resolve modes are refused (LAGFX_LR_RESOLVE)"))
+        if api is not None and api >= (1, 2, 0): ds = "core vkCreateRenderPass2 (VkSubpassDescriptionDepthStencilResolve)"
+        elif {"VK_KHR_depth_stencil_resolve", "VK_KHR_create_renderpass2"} <= ext: ds = "VK_KHR_depth_stencil_resolve + VK_KHR_create_renderpass2 (KHR entry points)"
+        elif ext: ds = "NOT AVAILABLE: depth/stencil resolve refused (extensions not both listed)"
+        else: ds = "UNKNOWN (no extension list in the profile)"
+        out.append(("MSAA depth/stencil resolve", ds, "device must also list the requested modes (lagfx_vk_ds_resolve_ok)"))
+    else:
+        if lr: out.append(("framebuffer fetch", "DYNAMIC rendering local read", "attachments in the RENDERING_LOCAL_READ layout; multisampled fetch only where the device reports it"))
+        else: out.append(("framebuffer fetch", "NONE on the dynamic backend", "fetch pipelines refused (no_local_read) or split per primitive (fbf_split_plan)"))
+        out.append(("MSAA colour resolve", "DYNAMIC resolveImageView", "resolve mode as requested"))
+    i64 = tri(p, "shaderInt64")
+    out.append(("Int64", "native" if i64 else ("NARROWING (t_narrow64; shaders that cannot narrow are refused: 'Int64 narrowing refusal')" if i64 is False else "UNKNOWN"), "atomic64 gated off when shaderInt64 is absent"))
+    for key, nm in (("shaderInt16", "Int16"), ("shaderInt8", "Int8"), ("shaderFloat16", "Float16")):
+        v = tri(p, key); out.append((nm, "native" if v else ("REFUSED per pipeline (stub_missing_cap_*)" if v is False else "UNKNOWN"), "no narrowing fallback"))
+    sg = p.get("subgroup") or {}
+    if sg and sg.get("min") is not None and sg.get("max") is not None:
+        pin = sg["min"] <= 32 <= sg["max"] and bool(tri(p, "subgroupSizeControl"))
+        out.append(("subgroup 32 lanes", "pinned via VK_EXT_subgroup_size_control" if pin else "EMULATED at the native width, or tile kernel skipped (tile-simd-plan)", "size=%s min=%s max=%s" % (sg.get("size"), sg["min"], sg["max"])))
+    else: out.append(("subgroup 32 lanes", "UNKNOWN (no subgroup data in the profile)", ""))
+    ro = tri(p, "rasterizationOrderColorAttachmentAccess")
+    if ro is None: ro = bool({"VK_EXT_rasterization_order_attachment_access", "VK_ARM_rasterization_order_attachment_access"} & ext) or None
+    out.append(("raster order (fetch)", "hardware ordering (EXT/ARM)" if ro and not legacy else "SPLIT overlapping draws (no ordering guarantee)", "legacy backend never has the EXT ordering" if legacy else ""))
+    if api is not None and api < (1, 3, 0): out.append(("dynamic depth/stencil/cull state", "VK_EXT_extended_dynamic_state (EDS1 table)" if "VK_EXT_extended_dynamic_state" in ext else "STATIC pipeline state", "pipelines are rebuilt per state"))
+    b = (p.get("formats") or {}).get("b8g8r8a8_storage")
+    out.append(("BGRA8 storage image", "native" if b == 1 else ("R8G8B8A8 view of the same memory" if b == 0 else "UNKNOWN"), ""))
+    return out
 
 
 def profile_from_log(text):
@@ -202,6 +246,7 @@ def main(argv):
         if r.get(k): print("  %s: %s" % (k, r[k]))
     for n in r["notes"]: print("  note: " + n)
     for c in r["consequences"]: print("  - " + c)
+    for f in r.get("fallbacks", []): print("  fallback[%s]: %s%s" % (f["area"], f["path"], " (%s)" % f["detail"] if f["detail"] else ""))
     return 0 if r["verdict"] != "UNSUPPORTED" else 2
 
 
