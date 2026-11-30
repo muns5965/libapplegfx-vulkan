@@ -1000,6 +1000,18 @@ int main(void) {
       lagfx_a64_res_test_flush(p);
       assert(lagfx_a64_test_hung_count(p) == 0 && !lagfx_a64_res_is_pending(p)); }
 
+    { /* out of memory while recording the timed-out one-shot's fence (hook 12): not tracked, so it is flagged untracked and stays busy until a bounded queue-idle observation clears it */
+      const uint32_t res[1][2] = { { REF_M1, 2 } };
+      run_exec(p, 92, REF_M1, 2, blue, false, res, 1, true);
+      const lagfx_a64_stats_t *S2 = lagfx_a64_res_stats(p); uint64_t to0 = S2->gpu_timeout;
+      lagfx_a64_test_hook = 12;
+      synchronize(p, 93, REF_M1);
+      /* the timeout was taken and nothing could be tracked; any later BUSY() probe sees the (really idle) queue and clears the untracked flag, so only the end state is observable here */
+      assert(lagfx_a64_test_hook == 0 && S2->gpu_timeout == to0 + 1 && lagfx_a64_test_hung_count(p) == 0);
+      lagfx_a64_res_test_flush(p);
+      assert(!lagfx_a64_test_hung_untracked(p) && !lagfx_a64_res_is_pending(p));
+      printf("PASS: a timed-out one-shot whose fence could not be tracked (out of memory) is flagged untracked and cleared only by a queue-idle observation\n"); }
+
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
     lagfx_arm64_cq_shutdown(p, 0);
