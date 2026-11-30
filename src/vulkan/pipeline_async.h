@@ -30,6 +30,12 @@ typedef struct lagfx_pipe_async lagfx_pipe_async_t;
 typedef lagfx_status_t (*lagfx_pipe_async_build_fn)(VkDevice device, const lagfx_pipeline_desc_t *desc, VkPipeline *out, uint32_t *variant);
 /* TEST HOOK (NULL in production): replaces the builder of every job started after it is set (a fake slow / failing builder). */
 extern lagfx_pipe_async_build_fn lagfx_pipe_async_test_builder;
+/* TEST HOOKS (NULL / 0 in production). _sync_builder: replaces lagfx_pipeline_build_fallback in the SYNCHRONOUS build of arm64_exec_run.c (a fake slow compile on the exec thread).
+ * _test_vr (thread-local, set by a fake builder on the thread that runs it): the VkResult lagfx_pipe_build_vr() reports instead of lagfx_pipeline_build_last_result() (0 = not set). */
+extern lagfx_pipe_async_build_fn lagfx_pipe_test_sync_builder;
+extern _Thread_local int32_t lagfx_pipe_async_test_vr;
+/* VkResult of the vkCreateGraphicsPipelines call this thread just made (lagfx_pipeline_build_last_result), or the test override. VK_ERROR_DEVICE_LOST = the driver lost the device. */
+int32_t lagfx_pipe_build_vr(void);
 
 typedef enum {
     LAGFX_PA_PENDING = 0,   /* queued or running: ask again later (the exec is deferred) */
@@ -38,7 +44,7 @@ typedef enum {
     LAGFX_PA_REFUSED        /* no worker / table full: the caller builds synchronously as before */
 } lagfx_pa_result_t;
 
-typedef struct { uint64_t build_ns; uint32_t variant; } lagfx_pa_info_t;   /* wall time of the builder call, builder's *variant (READY / FAILED only) */
+typedef struct { uint64_t build_ns; uint32_t variant; bool device_lost; } lagfx_pa_info_t;   /* wall time of the builder call, builder's *variant, FAILED only: the driver answered VK_ERROR_DEVICE_LOST (or the build was skipped because the device was already latched lost) */
 
 typedef struct {
     uint64_t requested;      /* distinct builds started */
@@ -49,6 +55,8 @@ typedef struct {
     uint64_t refused;
     uint64_t max_build_ns;   /* longest single builder call seen */
     uint64_t slow_builds;    /* builder calls of >= 1 s (the Turnip Uber builds: 20-34 s) */
+    uint64_t lost_builds;    /* builder calls that ended with VK_ERROR_DEVICE_LOST */
+    uint64_t skipped_lost;   /* queued builds NOT started because the device was latched lost (completed as FAILED at once, the driver is not called) */
 } lagfx_pa_stats_t;
 
 #define LAGFX_PA_KEY_MAX 160u
@@ -58,6 +66,11 @@ bool lagfx_pipe_async_enabled(void);
 
 /* Threads are started lazily by the first request. workers 0 = lagfx_pipe_async default. */
 lagfx_pipe_async_t *lagfx_pipe_async_new(VkDevice device, uint32_t workers);
+/* The Vulkan state whose sticky 'device lost' latch (lagfx_vk_device_lost / lagfx_vk_mark_device_lost) the workers use; must outlive pa (NULL = none). (1) A build that ends with VK_ERROR_DEVICE_LOST
+ * latches the device from the worker thread at once. (2) While the latch is set a queued build is not handed to the driver: it completes as FAILED (info.device_lost) immediately, so a lost device never
+ * costs another 20-34 s compile per queued pipeline and the channels that wait for those builds are released. */
+struct lagfx_vk_state;
+void lagfx_pipe_async_set_vk(lagfx_pipe_async_t *pa, struct lagfx_vk_state *vk);
 
 lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen, const lagfx_pipeline_desc_t *desc,
                                            VkPipeline *out, lagfx_pa_info_t *info);

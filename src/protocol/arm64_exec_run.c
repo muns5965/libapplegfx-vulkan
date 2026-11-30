@@ -171,6 +171,10 @@ typedef struct {
      * begun undoable). defer_exec: a draw met a pipeline that is still compiling. committed: something with an effect outside the mirror ran (an Info segment wrote the guest's reply, compute):
      * from then on a missing pipeline is built synchronously as before. defer_streak: consecutive deferrals (a cap makes the next run synchronous, so a command can never starve). */
     lagfx_pipe_async_t *pa; bool async_ok, defer_exec, committed, leak_pipes, force_sync; uint32_t defer_streak;
+    /* Pipeline objects whose release has to wait for a compile worker that is still inside the driver (the exec thread must not block on it with the exec lock held: a Turnip compile is 20-34 s). They are
+     * out of the object table already; flush_deferred retries them, lagfx_a64_exec_free releases them after the workers were joined. */
+    void **zomb; uint32_t nzomb, capzomb;
+    bool announced;   /* the one-line effective-setting log was written */
     /* Per-channel hold (LAGFX_PIPE_CHAN_HOLD=1): what each deferred channel waits for. A deferred command keeps its own channel's ring position; other channels keep executing unless
      * their exec names a resource of an EARLIER deferred command of the same task (conflict -> they wait behind it, order kept). cw[ch].live: a command of channel ch is deferred; seq: its age (kept
      * across re-deferrals, so a re-run only waits for older ones: no cycle); refs / task: its resource list (overflow = names too many, conflicts with everything of the task);
@@ -206,14 +210,40 @@ static bool vk_core13(const struct lagfx_vk_state *vk) { return vk->have_eds; }
 /* ---- destruction (parked while the GPU may still use the object: a command buffer being recorded or a submission in flight) ---- */
 
 static void destroy_pipeline_vk(struct lagfx_vk_state *vk, VkPipeline pl) { if (vk && pl) vkDestroyPipeline(vk->device, pl, NULL); }
+static bool zomb_park(a64_run_t *r, void *obj) {
+    if (r->nzomb == r->capzomb) {
+        uint32_t nc = r->capzomb ? r->capzomb * 2u : 16u;
+        void **n = realloc(r->zomb, nc * sizeof *n);
+        if (!n) return false;
+        r->zomb = n, r->capzomb = nc;
+    }
+    r->zomb[r->nzomb++] = obj;
+    return true;
+}
+static void destroy_obj_now(a64_run_t *r, void *obj);
+/* Parked pipeline objects whose compile has returned are released now (never blocks). */
+static void zomb_retry(a64_run_t *r) {
+    for (uint32_t i = 0; i < r->nzomb; ) {
+        void *z = r->zomb[i];
+        if (r->pa && !lagfx_pipe_async_forget_owner(r->pa, z, 0u)) { i++; continue; }
+        r->zomb[i] = r->zomb[--r->nzomb];
+        CNT(r->p).pipe_destroy_retired++;
+        destroy_obj_now(r, z);
+    }
+}
 static void destroy_obj_now(a64_run_t *r, void *obj) {
     objhdr_t *h = obj;
     if (h->kind == K_PIPE) {
         a64_pipe_t *pp = obj;
         if (r->leak_pipes) return;   /* a compile worker may still be inside a driver call that uses this object's shader modules: leaked at shutdown */
         if (r->pa) {
-            const char *e = getenv("LAGFX_PIPE_JOIN_MS");
-            if (!lagfx_pipe_async_forget_owner(r->pa, pp, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) { LAGFX_WARN("pipeline-async: pipeline object %u still compiling: leaked, not released", pp->ref); return; }
+            /* NEVER block here: this runs on the exec thread under the exec lock (guest released / rewrote a pipeline object while its build runs), and a blocked exec thread stalls every channel and every
+             * vCPU that rings the doorbell for the whole compile (up to the 40 s join bound). Queued builds are cancelled and finished ones destroyed at once (wait 0); a RUNNING one parks the object. */
+            if (!lagfx_pipe_async_forget_owner(r->pa, pp, 0u)) {
+                if (zomb_park(r, pp)) { CNT(r->p).pipe_destroy_parked++; return; }
+                LAGFX_WARN("pipeline-async: pipeline object %u still compiling and cannot be parked: leaked, not released", pp->ref);
+                return;
+            }
         }
         for (uint32_t i = 0; i < pp->ncache; i++) destroy_pipeline_vk(r->vk, pp->cache[i].pl);
         for (uint32_t i = 0; r->vk && i < pp->nfv; i++) { if (pp->fv[i].vm) vkDestroyShaderModule(r->vk->device, pp->fv[i].vm, NULL); if (pp->fv[i].fm) vkDestroyShaderModule(r->vk->device, pp->fv[i].fm, NULL); }
@@ -243,6 +273,7 @@ static void obj_destroy_cb(void *ctx, void *obj) {
 }
 /* Only once no exec records and none is in flight (its fence signalled). */
 static void flush_deferred(a64_run_t *r) {
+    zomb_retry(r);   /* a parked pipeline object does not depend on the GPU (it left the table before any new exec could name it) */
     if (lagfx_a64_res_busy(r->p)) return;
     lagfx_a64_cmp_flush(r->cmp);
     lagfx_a64_tile_flush(r->tile);   /* its descriptor sets are no longer referenced */
@@ -401,6 +432,12 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
     if (r && r->pa) {   /* queued builds are cancelled, a running driver call is waited for (bounded): before anything it uses is destroyed */
         const char *e = getenv("LAGFX_PIPE_JOIN_MS");
         lagfx_pipe_async_t *pa = r->pa; r->pa = NULL;
+        { lagfx_pa_stats_t st; lagfx_pipe_async_stats(pa, &st);
+          LAGFX_WARN("g7-pipe-async-stats: requested=%llu dedup=%llu ok=%llu fail=%llu consumed=%llu dropped=%llu refused=%llu slow(>=1s)=%llu max_build_ms=%llu lost_builds=%llu skipped_lost=%llu destroy_parked=%llu destroy_retired=%llu",
+                     (unsigned long long)st.requested, (unsigned long long)st.dedup_hits, (unsigned long long)st.built_ok, (unsigned long long)st.built_fail, (unsigned long long)st.consumed, (unsigned long long)st.dropped,
+                     (unsigned long long)st.refused, (unsigned long long)st.slow_builds, (unsigned long long)(st.max_build_ns / 1000000ull), (unsigned long long)st.lost_builds, (unsigned long long)st.skipped_lost,
+                     (unsigned long long)CNT(p).pipe_destroy_parked, (unsigned long long)CNT(p).pipe_destroy_retired); }
+        lagfx_pipe_async_set_vk(pa, NULL);
         if (!lagfx_pipe_async_free(pa, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) {   /* a driver call cannot be cancelled: the detached worker keeps using the VkDevice, so the device must outlive it */
             if (r->vk) r->vk->leak_device = true;
             r->leak_pipes = true, r->vk = NULL;
@@ -412,6 +449,8 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
     if (gpu_busy || r->leak_pipes) r->vk = NULL;               /* the Vulkan pipelines may still be in use: leak them */
     p->a64_exec = NULL;                       /* res busy state is gone: the table frees its objects at once */
     lagfx_a64_objects_free(r->objs);
+    while (r->nzomb) destroy_obj_now(r, r->zomb[--r->nzomb]);   /* the workers were joined above (r->pa is NULL), or r->leak_pipes keeps them */
+    free(r->zomb);
     for (uint32_t i = 0; i < r->ndef; i++) {
         if (r->def[i].kind == 2) { if (r->vk && r->dpool) vkFreeDescriptorSets(r->vk->device, r->dpool, 1, &r->def[i].ds); }
         else if (r->def[i].kind) destroy_pipeline_vk(r->vk, r->def[i].pipe);
@@ -475,12 +514,24 @@ static void tag_done(lagfx_protocol_t *p, uint32_t tag) { if (tag < 512u) CNT(p)
 static void tag_partial(lagfx_protocol_t *p, uint32_t tag) { if (tag < 512u) CNT(p).tag_partial[tag]++; else CNT(p).tag_over++; }
 static void tag_unsup(lagfx_protocol_t *p, uint32_t tag) { if (tag < 512u) CNT(p).tag_unsup[tag]++; else CNT(p).tag_over++; }
 
+/* ONE line per run: which pipeline-compile mode is really in effect (read from the environment the same way the code reads it), so a log answers "was async / chan-hold on" without guessing. */
+static void announce_pipe_settings(lagfx_protocol_t *p, a64_run_t *r) {
+    r->announced = true;
+    const char *w = getenv("LAGFX_PIPE_WORKERS"), *dm = getenv("LAGFX_PIPE_DEFER_MS"), *jm = getenv("LAGFX_PIPE_JOIN_MS");
+    const bool async = lagfx_pipe_async_enabled();
+    LAGFX_WARN("g7-pipe-mode: pipe_async=%d chan_hold=%d%s workers=%s defer_ms=%s join_ms=%s (compile on the exec thread under the exec lock: %s)", (int)async, (int)(async && lagfx_a64_exec_chan_hold_enabled()),
+               !async && lagfx_a64_exec_chan_hold_enabled() ? " (requested, ignored without pipe_async)" : "", async ? (w && *w ? w : "2") : "-", async ? (dm && *dm ? dm : "120000") : "-", async ? (jm && *jm ? jm : "40000") : "-",
+               async ? "only when the command cannot be deferred (Info/compute already ran, capture, direct caller, 8 deferrals in a row, deferral bound)" : "EVERY missing pipeline");
+    (void)p;
+}
+
 bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const uint8_t *res, uint32_t nres) {
     if (!p || !lagfx_a64_exec_enabled(p)) return false;
     a64_run_t *r = run_get(p, true);
     if (!r) return false;
     CNT(p).execs++;
     r->vk = get_vk(p);
+    if (!r->announced) announce_pipe_settings(p, r);
     r->x = NULL, r->cap = NULL, r->cap_pass = false;
     r->pass_open = r->rendering = r->wrote_storage = false, r->rt = NULL, r->pipe = NULL, r->pipe_set = false, r->pipe_failed = false;
     memset(r->rts, 0, sizeof r->rts), r->nslots = 0;
@@ -500,7 +551,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     if (!task || (nres && !res)) return false;
     /* ONE exec context + ONE command buffer for Render and Blit segments; the resource-flag rules (0x01 / 0x02 uploads, stale guard) are applied inside */
     if (lagfx_pipe_async_enabled() && p->a64cq && p->a64_drain_depth > 0 && r->defer_streak < 8u && !r->force_sync) {   /* only where the command stays in the ring if it is deferred */
-        if (!r->pa) r->pa = lagfx_pipe_async_new(r->vk->device, 0);
+        if (!r->pa) { r->pa = lagfx_pipe_async_new(r->vk->device, 0); if (r->pa) lagfx_pipe_async_set_vk(r->pa, r->vk); }
         r->async_ok = r->pa != NULL;
     } else if (r->defer_streak >= 8u && lagfx_pipe_async_enabled()) CNT(p).pipe_defer_sync_fallback++;
     r->x = r->async_ok ? lagfx_a64_res_begin_undoable(p, task->id, res, nres) : lagfx_a64_res_begin(p, task->id, res, nres);
@@ -700,12 +751,16 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     struct { uint32_t ref; VkFormat fmts[4], dfm[2]; uint32_t key, samples, fmask; uint64_t lkey; } k;
     memset(&k, 0, sizeof k);
     k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
-    bool orphan_running = false;
+    bool orphan_running = false, res_lost = false;
+    if (lagfx_vk_device_lost(r->vk)) {   /* the device is latched lost: a new compile can only cost another 20-34 s (Turnip) and its pipeline could never run. Not cached (nothing was learnt about this pipeline); the exec ends FAILED at submit */
+        CNT(p).pipe_lost_skipped++;
+        return VK_NULL_HANDLE;
+    }
     if (r->force_sync && r->pa) {   /* the deferral bound ran out: do not build the same pipeline a second time if the worker has just finished it; if it is still inside the driver, build here and orphan it */
         lagfx_pa_info_t info = { 0, 0 };
         switch (lagfx_pipe_async_take_finished(r->pa, pp, &k, sizeof k, &pl, &info)) {
         case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
-        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_fail++; break;
+        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns, res_lost |= info.device_lost; p->diag2.exec.run.pipe_async_fail++; break;
         case LAGFX_PA_PENDING: orphan_running = true; break;
         case LAGFX_PA_REFUSED: break;
         }
@@ -720,11 +775,19 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
             if (pending) *pending = true;
             return VK_NULL_HANDLE;   /* not cached, not a failure */
         case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
-        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_fail++; break;
+        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns, res_lost |= info.device_lost; p->diag2.exec.run.pipe_async_fail++; break;
         case LAGFX_PA_REFUSED: break;
         }
     }
-    if (!have_result) built = lagfx_pipeline_build_fallback(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h) */
+    if (!have_result) {
+        built = (lagfx_pipe_test_sync_builder ? lagfx_pipe_test_sync_builder : lagfx_pipeline_build_fallback)(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h); the hook is a test seam */
+        if (!built && lagfx_pipe_build_vr() == VK_ERROR_DEVICE_LOST) res_lost = true;
+        lagfx_pipe_async_test_vr = 0;
+    }
+    if (res_lost && !lagfx_vk_device_lost(r->vk)) {   /* the driver itself reported the loss, during (or right after) the compile: latch it HERE, before the next draw / exec starts another compile on a dead device */
+        LAGFX_ERR("g7-gpu-lost: the driver reported VK_ERROR_DEVICE_LOST while compiling pipeline_ref=%u (async=%d): no GPU work is submitted from now on, pipeline builds are skipped, guest commands that need the GPU complete as failed, the guest keeps running without it", pp->ref, (int)have_result);
+        lagfx_vk_mark_device_lost(r->vk);
+    } else if (res_lost) lagfx_vk_mark_device_lost(r->vk);
     if (orphan_running) lagfx_pipe_async_abandon(r->pa, pp, &k, sizeof k);   /* the worker's late result is destroyed by the worker: one pipeline in the cache, none dangling in the table */
     const uint64_t build_ns = have_result ? async_ns : lagfx_hold_now_ns() - hold_t0;
     if (built && pvar) p->diag2.exec.pipe.pipe_fallback_built++;

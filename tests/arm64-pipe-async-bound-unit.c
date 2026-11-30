@@ -33,6 +33,7 @@ static void arm(int delay_ms, int fail) { atomic_store(&g_calls, 0); atomic_stor
 
 /* ---- two compute channels (1 and 2), own ring + write pointer each ---- */
 static uint32_t g_wpc[3];
+static bool g_stage_only;
 static void setup_ch2(void) {
     uint64_t d = ((uint64_t)SHARED_PFN << 14) + LAGFX_RING_FIFO_DESC_BASE_OFFSET + LAGFX_RING_FIFO_DESC_BYTES;
     put32(d + 0x0c, 2); put32(d + 0x10, TABLE2_PFN);
@@ -52,6 +53,7 @@ static void submit_ch(lagfx_protocol_t *p, uint32_t ch, uint16_t op, const uint3
     memcpy(g_mem + ring + (g_wpc[ch] % 0x10000u), cmd, len);
     g_wpc[ch] += len;
     put32(desc_of(ch) + 0x00, g_wpc[ch]);
+    if (g_stage_only) return;   /* arm64-pipe-stall-unit.c: the command is in the ring, the drain (the doorbell) is rung from another thread */
     p->current_chan_id = (uint8_t)ch;
     channel_compute_dispatcher_drain(p, ch);
 }
