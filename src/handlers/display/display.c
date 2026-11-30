@@ -342,8 +342,12 @@ lagfx_handler_status_t lagfx_display_vchan_setup_shared_state(
     uint32_t display_index = lagfx_le32(hdr->payload + 0);
     uint32_t ss_pfn        = lagfx_le32(hdr->payload + 4);
 
+    /* The geometry the page announces is the display's own mode (default 1920x1080 when the device has no such display / no mode): the render target is sized the same way. */
+    uint32_t w = LAGFX_DISPLAY_DEFAULT_W, h = LAGFX_DISPLAY_DEFAULT_H;
+    if (p->dev && display_index < LAGFX_MAX_DISPLAYS && ((lagfx_device_t *)p->dev)->displays[display_index])
+        lagfx_display_scanout_size(&((lagfx_device_t *)p->dev)->displays[display_index]->desc, &w, &h);
     LAGFX_LOG("vchan_setup_shared_state: display[%u] ss_pfn=0x%x stamp=0x%08x publishing %ux%u BGRA",
-              display_index, ss_pfn, hdr->stamp, LAGFX_DISPLAY_DEFAULT_W, LAGFX_DISPLAY_DEFAULT_H);
+              display_index, ss_pfn, hdr->stamp, w, h);
 
     if (ss_pfn == 0u) {
         LAGFX_WARN("vchan_setup_shared_state: ss_pfn=0 for display[%u]", display_index);
@@ -403,10 +407,8 @@ lagfx_handler_status_t lagfx_display_vchan_setup_shared_state(
      */
     enum { SS_BLOB_BYTES = 0x220u };
     uint8_t blob[SS_BLOB_BYTES] = { 0 };
-    static const char mode_name[10] = "1920x1080";  /* +NUL */
-
-    const uint32_t w  = LAGFX_DISPLAY_DEFAULT_W;
-    const uint32_t h  = LAGFX_DISPLAY_DEFAULT_H;
+    char mode_name[10] = { 0 };   /* "WxH" + NUL: at most 4 + 1 + 4 digits fit (modes are limited to 4096) */
+    snprintf(mode_name, sizeof mode_name, "%ux%u", w, h);
     const uint32_t bpp = LAGFX_DISPLAY_DEFAULT_BYTES_PER_PIXEL;
 
     lagfx_put_le32(blob + 0x000, 1u);                 /* conn_id */

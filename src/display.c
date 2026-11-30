@@ -74,6 +74,21 @@ lagfx_device_last_cursor_glyph(const lagfx_device_t *dev) {
     return dev ? &dev->cursor_glyph : &empty;
 }
 
+/* Scanout geometry of a display: its first mode when both sides are 1..4096 pixels, else the default (1920x1080). Single source for the render target
+ * (display_rt_create) and for the shared-state page the x86 guest reads (handlers/display/display.c): before this, the page always said 1920x1080
+ * while the render target followed the mode, so a 3840x2160 mode was a 4K render target announced to the guest as 1080p. */
+void lagfx_display_scanout_size(const lagfx_display_descriptor_t *desc, uint32_t *w, uint32_t *h) {
+    uint32_t ww = LAGFX_DISPLAY_DEFAULT_W, hh = LAGFX_DISPLAY_DEFAULT_H;
+    if (desc && desc->modes && desc->mode_count > 0u
+        && desc->modes[0].width_px > 0u && desc->modes[0].width_px <= 4096u
+        && desc->modes[0].height_px > 0u && desc->modes[0].height_px <= 4096u) {
+        ww = desc->modes[0].width_px;
+        hh = desc->modes[0].height_px;
+    }
+    if (w) *w = ww;
+    if (h) *h = hh;
+}
+
 /* Phase 2.B render-target lifecycle helpers. Factored so the no-vulkan
  * build can stub them cleanly. */
 #ifdef LAGFX_HAVE_VULKAN
@@ -135,16 +150,8 @@ static void display_rt_create(lagfx_display_t *disp) {
         return;
     }
     struct lagfx_vk_state *vk = disp->device->vk;
-    uint32_t w = LAGFX_DISPLAY_DEFAULT_W;
-    uint32_t h = LAGFX_DISPLAY_DEFAULT_H;
-    if (disp->desc.modes && disp->desc.mode_count > 0u
-        && disp->desc.modes[0].width_px > 0u
-        && disp->desc.modes[0].height_px > 0u
-        && disp->desc.modes[0].width_px <= 4096u
-        && disp->desc.modes[0].height_px <= 4096u) {
-        w = disp->desc.modes[0].width_px;
-        h = disp->desc.modes[0].height_px;
-    }
+    uint32_t w, h;
+    lagfx_display_scanout_size(&disp->desc, &w, &h);
     if (w == 0u || h == 0u) {
         w = LAGFX_DISPLAY_DEFAULT_W;
         h = LAGFX_DISPLAY_DEFAULT_H;
