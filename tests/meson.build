@@ -2840,6 +2840,16 @@ if fs.is_file(meson.current_source_dir() / 'repro-draw-inputs-unit.c') and vulka
 endif
 
 # pipeline-repro --draw with REAL inputs restored from a Render Replay capture (host memory + lavapipe draw).
+if fs.is_file(meson.current_source_dir() / 'repro-caplist-unit.c') and vulkan_dep.found()
+  rcl_test = executable('repro-caplist-unit',
+    'repro-caplist-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('pipeline-repro capture draw list (unit)', rcl_test, timeout : 60)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'repro-replay-unit.c') and vulkan_dep.found()
   rrp_test = executable('repro-replay-unit',
     'repro-replay-unit.c',

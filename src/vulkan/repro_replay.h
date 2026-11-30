@@ -68,5 +68,14 @@ const lagfx_replay_att_t *lagfx_replay_find_att(const lagfx_replay_t *r, uint32_
 uint32_t lagfx_replay_fmt_bpp(uint32_t vkfmt);
 /* true when `dir` holds a capture index (index.txt with a cap_header line). */
 bool lagfx_replay_dir_has_capture(const char *dir);
+/* Capture draw list (pipeline-repro --list-capture-draws; no Vulkan, no blob beyond the SPIR-V compare). emit() gets one line at a time (no newline):
+ *   CAPLIST: capture= draws= executed= skipped= vs_fn= fs_fn= pipe_ref= first_draw= spirv_match= same_ref= same_ref_other_spirv= fetch_bundle=<0|1|-1 no exec> fetch_spirv=<0|1> auto=<n|none>
+ *   CAPDRAW n= pass= pipe_ref= target=WxH count= instances= match=SPIRV fetch=<0|1: fs SPIR-V has an input attachment, or the draw binds one> ref=<1 same pipe_ref|0 other|-1 bundle has none> vs_fn= fs_fn=   (every executed draw whose vs+fs SPIR-V equal the bundle's; at most LAGFX_REPLAY_LIST_MAX)
+ *   CAPDRAW (+N more)
+ *   CAPAUTO: draw=<n>  |  CAPAUTO: none reason=...      (the draw lagfx_replay_load picks without a draw number)
+ * Returns false (after a `CAPLIST: error=` line) when the capture cannot be loaded. */
+#define LAGFX_REPLAY_LIST_MAX 64u
+typedef void (*lagfx_replay_emit_fn)(void *user, const char *line);
+bool lagfx_replay_list_draws(const char *capture_dir, const lagfx_bundle_t *b, lagfx_replay_emit_fn emit, void *user);
 #endif
 #endif

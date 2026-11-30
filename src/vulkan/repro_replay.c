@@ -170,12 +170,8 @@ static void load_bind(const lagfx_cap_t *c, const lagfx_cap_bind_t *bd, lagfx_re
     }
 }
 
-bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_draw, lagfx_replay_t *r) {
-    memset(r, 0, sizeof *r);
-    const char *err = NULL;
-    r->cap = lagfx_cap_load(dir, &err);
-    if (!r->cap) { why_set(r, "cannot load the capture %s: %s", dir, err ? err : "?"); return false; }
-    const lagfx_cap_t *c = r->cap;
+/* The automatic / explicit draw choice, shared by lagfx_replay_load and the capture list (so the list names exactly the draw the load takes). */
+static const lagfx_cap_draw_t *select_draw(const lagfx_cap_t *c, const lagfx_bundle_t *b, int64_t want_draw, uint32_t *pnref, uint32_t *pnspv) {
     const lagfx_cap_draw_t *best = NULL;
     uint32_t nref = 0, nspv = 0;
     const bool by_ref = b->have_exec && b->exec.pipe_ref;
@@ -193,6 +189,19 @@ bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_dr
         const bool cur_ge = best->n >= fd, new_ge = d->n >= fd;
         if ((new_ge && !cur_ge) || (new_ge == cur_ge && d->n < best->n)) best = d;
     }
+    *pnref = nref, *pnspv = nspv;
+    return best;
+}
+
+bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_draw, lagfx_replay_t *r) {
+    memset(r, 0, sizeof *r);
+    const char *err = NULL;
+    r->cap = lagfx_cap_load(dir, &err);
+    if (!r->cap) { why_set(r, "cannot load the capture %s: %s", dir, err ? err : "?"); return false; }
+    const lagfx_cap_t *c = r->cap;
+    uint32_t nref = 0, nspv = 0;
+    const bool by_ref = b->have_exec && b->exec.pipe_ref;
+    const lagfx_cap_draw_t *best = select_draw(c, b, want_draw, &nref, &nspv);
     if (!best) {
         if (!nref) why_set(r, "no executed capture draw %s", want_draw >= 0 ? "with that draw number" : by_ref ? "with the bundle's exec.pipe_ref" : "at all");
         else why_set(r, "%u candidate draw(s) but none has the bundle's exact vertex + fragment SPIR-V (the pipeline differs from the captured one)", nref);
@@ -268,6 +277,83 @@ bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_dr
     r->ok = true;
     why_set(r, "capture draw n=%u (pass %u, pipe_ref %u, %llu %s, %llu instance(s)) from %s%s", d->n, d->pass, d->pipe_ref, (unsigned long long)d->count, d->indexed ? "indices" : "vertices",
             (unsigned long long)d->instances, dir, nspv > 1 ? "; several draws use this pipeline, the first at/after exec.first_draw was taken (--capture-draw N selects another)" : "");
+    return true;
+}
+
+/* ---- capture draw list (pipeline-repro --list-capture-draws): no Vulkan object is created ---- */
+typedef struct { uint32_t vs, fs; bool same; } pair_cache_t;
+
+static bool pair_same(const lagfx_cap_t *c, const lagfx_bundle_t *b, const lagfx_cap_draw_t *d, pair_cache_t **pc, size_t *n, size_t *cap) {
+    for (size_t i = 0; i < *n; i++) if ((*pc)[i].vs == d->vs_spv && (*pc)[i].fs == d->fs_spv) return (*pc)[i].same;
+    bool same = blob_equals(c, d->vs_spv, b->vs_spv, b->vs_bytes) && blob_equals(c, d->fs_spv, b->fs_spv, b->fs_bytes);
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 16;
+        pair_cache_t *t = realloc(*pc, nc * sizeof **pc);
+        if (!t) return same;
+        *pc = t, *cap = nc;
+    }
+    (*pc)[*n] = (pair_cache_t){ d->vs_spv, d->fs_spv, same };
+    (*n)++;
+    return same;
+}
+
+/* true when the module declares an input attachment (OpDecorate ... InputAttachmentIndex = decoration 43): framebuffer fetch */
+static bool spv_has_input_att(const uint8_t *p, size_t n) {
+    if (!p || n < 20 || (n & 3u)) return false;
+    for (size_t w = 5; w < n / 4;) {
+        uint32_t h, op, wc;
+        memcpy(&h, p + w * 4, 4);
+        op = h & 0xffffu, wc = h >> 16;
+        if (!wc || w + wc > n / 4) return false;
+        if (op == 71 && wc >= 3) { uint32_t dec; memcpy(&dec, p + (w + 2) * 4, 4); if (dec == 43) return true; }   /* OpDecorate target decoration */
+        w += wc;
+    }
+    return false;
+}
+
+bool lagfx_replay_list_draws(const char *dir, const lagfx_bundle_t *b, lagfx_replay_emit_fn emit, void *user) {
+    char l[800], autos[24];
+    const char *err = NULL;
+    lagfx_cap_t *c = lagfx_cap_load(dir, &err);
+    if (!c) { snprintf(l, sizeof l, "CAPLIST: error=cannot-load capture=%s why=%s", dir, err ? err : "?"); emit(user, l); return false; }
+    const bool by_ref = b->have_exec && b->exec.pipe_ref;
+    const bool fetch_spv = spv_has_input_att(b->fs_spv, b->fs_bytes), fetch_exec = b->have_exec && b->exec.fetch;
+    pair_cache_t *pc = NULL;
+    size_t npc = 0, cpc = 0;
+    uint32_t nexec = 0, nskip = 0, nmatch = 0, nsame_ref = 0, nref_other = 0;
+    for (size_t i = 0; i < c->ndraws; i++) {
+        const lagfx_cap_draw_t *d = &c->draws[i];
+        if (d->skip[0]) { nskip++; continue; }
+        nexec++;
+        const bool same = pair_same(c, b, d, &pc, &npc, &cpc);
+        if (same) nmatch++;
+        if (by_ref && d->pipe_ref == b->exec.pipe_ref) { nsame_ref++; if (!same) nref_other++; }
+    }
+    uint32_t nref = 0, nspv = 0;
+    const lagfx_cap_draw_t *best = select_draw(c, b, -1, &nref, &nspv);
+    if (best) snprintf(autos, sizeof autos, "%u", best->n); else snprintf(autos, sizeof autos, "none");
+    snprintf(l, sizeof l, "CAPLIST: capture=%s draws=%u executed=%u skipped=%u vs_fn=%s fs_fn=%s pipe_ref=%u first_draw=%u spirv_match=%u same_ref=%u same_ref_other_spirv=%u fetch_bundle=%d fetch_spirv=%d auto=%s",
+             dir, (unsigned)c->ndraws, nexec, nskip, b->vs_fn[0] ? b->vs_fn : "-", b->fs_fn[0] ? b->fs_fn : "-", by_ref ? b->exec.pipe_ref : 0u, b->have_exec ? b->exec.first_draw : 0u, nmatch, nsame_ref, nref_other, b->have_exec ? (int)fetch_exec : -1, (int)fetch_spv, autos);
+    emit(user, l);
+    uint32_t shown = 0, more = 0;
+    for (size_t i = 0; i < c->ndraws; i++) {
+        const lagfx_cap_draw_t *d = &c->draws[i];
+        if (d->skip[0] || !pair_same(c, b, d, &pc, &npc, &cpc)) continue;
+        if (shown >= LAGFX_REPLAY_LIST_MAX) { more++; continue; }
+        const lagfx_cap_pass_t *ps = lagfx_cap_find_pass(c, d->pass);
+        bool fetch = fetch_spv || fetch_exec;
+        for (uint32_t k = 0; !fetch && k < d->nbind && d->first_bind + k < c->nbinds; k++) fetch = !strcmp(c->binds[d->first_bind + k].kind, "input");
+        snprintf(l, sizeof l, "CAPDRAW n=%u pass=%u pipe_ref=%u target=%ux%u count=%llu instances=%llu match=SPIRV fetch=%d ref=%d vs_fn=%s fs_fn=%s", d->n, d->pass, d->pipe_ref, ps ? ps->w : 0u, ps ? ps->h : 0u,
+                 (unsigned long long)d->count, (unsigned long long)d->instances, (int)fetch, by_ref ? (d->pipe_ref == b->exec.pipe_ref) : -1, b->vs_fn[0] ? b->vs_fn : "-", b->fs_fn[0] ? b->fs_fn : "-");
+        emit(user, l);
+        shown++;
+    }
+    if (more) { snprintf(l, sizeof l, "CAPDRAW (+%u more)", more); emit(user, l); }
+    if (!best) snprintf(l, sizeof l, "CAPAUTO: none reason=%s", !nexec ? "no-executed-draw" : !nmatch ? "no-draw-with-the-bundle-spirv" : "spirv-match-but-other-pipe_ref");
+    else snprintf(l, sizeof l, "CAPAUTO: draw=%u", best->n);
+    emit(user, l);
+    free(pc);
+    lagfx_cap_free(c);
     return true;
 }
 

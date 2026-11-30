@@ -459,6 +459,8 @@ LAGFX_EXPORT const char *lagfx_build_info(void);  /* short build/ident string */
 #define LAGFX_PIPELINE_REPRO_DRAW    0x10u  /* after the as-is rebuild: a SYNTHETIC draw of the pipeline (64x64 target, covering triangle, dummy descriptors): submit, bounded fence wait, readback (src/vulkan/repro_draw.h). Reports DRAW: COMPLETED / FENCE NOT SIGNALLED / DEVICE_LOST / SKIPPED separately from the build result; also on with env LAGFX_REPRO_DRAW=1. */
 #define LAGFX_PIPELINE_REPRO_ISOLATE 0x8u   /* with REDUCE: every row runs in a forked child that opens its OWN Vulkan instance (the parent never creates one: Vulkan after fork is not safe), 20 s timeout, so a compiler crash costs one row. */
 
+#define LAGFX_PIPELINE_REPRO_LIST_CAPTURE 0x20u  /* LIST MODE (handled before any Vulkan object exists; every other flag is ignored): read the bundle and the Render Replay capture (opts.capture_dir / env LAGFX_REPRO_CAPTURE_DIR / the bundle's parent dir) and report, as report lines, `CAPLIST:` (summary: shader names, pipe_ref, counts, framebuffer fetch, auto=<draw>), one `CAPDRAW n= pass= pipe_ref= target=WxH count= instances= match=SPIRV fetch= ref= vs_fn= fs_fn=` per executed draw whose SPIR-V equals the bundle's (max 64, then `CAPDRAW (+N more)`) and `CAPAUTO:` (the draw a run without a draw number would use). result.reproduced stays 0. */
+
 typedef struct {
     uint32_t struct_size;   /* sizeof(lagfx_pipeline_repro_opts_t); 0 = defaults. Older (smaller) sizes stay valid: the fields below are read only when struct_size covers them */
     uint32_t flags;         /* LAGFX_PIPELINE_REPRO_* */

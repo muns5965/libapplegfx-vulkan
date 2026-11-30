@@ -180,6 +180,26 @@ static void reduce_cfg_from(lagfx_reduce_cfg_t *cfg, const lagfx_pipeline_repro_
 }
 
 
+/* The capture directory: explicit option, env, else the bundle's parent directory when it holds a capture. NULL = none. `parent` is scratch (>= 1100 bytes). */
+static const char *resolve_capture_dir(const lagfx_pipeline_repro_opts_t *opts, const char *bundle_dir, char *parent) {
+    const bool full = opts && opts->struct_size >= sizeof *opts;
+    const char *cd = full && opts->capture_dir && opts->capture_dir[0] ? opts->capture_dir : NULL;
+    const char *ed = getenv("LAGFX_REPRO_CAPTURE_DIR");
+    parent[0] = 0;
+    if (!cd && ed && ed[0]) cd = ed;
+    if (!cd) {
+        snprintf(parent, 1100, "%s", bundle_dir);
+        size_t pl = strlen(parent);
+        while (pl > 1 && parent[pl - 1] == '/') parent[--pl] = 0;
+        char *sl = strrchr(parent, '/');
+        if (sl) *(sl == parent ? sl + 1 : sl) = 0; else snprintf(parent, 1100, ".");
+        if (lagfx_replay_dir_has_capture(parent)) cd = parent;
+    }
+    return cd;
+}
+
+static void list_emit(void *u, const char *l) { rp((rep_t *)u, "%s\n", l); }
+
 lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipeline_repro_opts_t *opts, lagfx_pipeline_repro_result_t *result, char **report) {
     lagfx_pipeline_repro_result_t res;
     memset(&res, 0, sizeof res);
@@ -198,6 +218,14 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
     if (!lagfx_bundle_load(bundle_dir, &b, err, sizeof err)) {
         rp(&rep, "cannot load the bundle: %s\n", err);
         status = LAGFX_ERR_NOT_FOUND;
+        goto out;
+    }
+    if (flags & LAGFX_PIPELINE_REPRO_LIST_CAPTURE) {   /* list mode: no Vulkan object, no build */
+        char parent[1100];
+        const char *cd = resolve_capture_dir(opts, bundle_dir, parent);
+        if (!cd) rp(&rep, "CAPLIST: error=no-capture capture=- why=no Render Replay capture (opts.capture_dir / LAGFX_REPRO_CAPTURE_DIR; none next to the bundle)\n");
+        else lagfx_replay_list_draws(cd, &b, list_emit, &rep);
+        lagfx_bundle_free(&b);
         goto out;
     }
     if ((flags & LAGFX_PIPELINE_REPRO_REDUCE) && (flags & LAGFX_PIPELINE_REPRO_ISOLATE)) {   /* the parent creates NO Vulkan object: every row runs in a forked child with its own instance */
@@ -327,18 +355,9 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
             memset(&replay, 0, sizeof replay);
             {
                 const bool full = opts && opts->struct_size >= sizeof *opts;
-                const char *cd = full && opts->capture_dir && opts->capture_dir[0] ? opts->capture_dir : NULL;
-                const char *ed = getenv("LAGFX_REPRO_CAPTURE_DIR"), *ew = getenv("LAGFX_REPRO_CAPTURE_DRAW");
-                char parent[1100] = "";
-                if (!cd && ed && ed[0]) cd = ed;
-                if (!cd) {
-                    snprintf(parent, sizeof parent, "%s", bundle_dir);
-                    size_t pl = strlen(parent);
-                    while (pl > 1 && parent[pl - 1] == '/') parent[--pl] = 0;
-                    char *sl = strrchr(parent, '/');
-                    if (sl) *(sl == parent ? sl + 1 : sl) = 0; else snprintf(parent, sizeof parent, ".");
-                    if (lagfx_replay_dir_has_capture(parent)) cd = parent;
-                }
+                char parent[1100];
+                const char *cd = resolve_capture_dir(opts, bundle_dir, parent);
+                const char *ew = getenv("LAGFX_REPRO_CAPTURE_DRAW");
                 int64_t want = full && opts->capture_draw_set ? (int64_t)opts->capture_draw : ew && ew[0] ? (int64_t)atoll(ew) : -1;
                 if (cd) {
                     lagfx_replay_load(cd, &b, want, &replay);
