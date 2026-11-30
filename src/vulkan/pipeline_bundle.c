@@ -223,7 +223,7 @@ bool lagfx_pipeline_bundle_write_exec_ctx(const lagfx_pipeline_desc_t *desc, con
     const char *base = lagfx_pipeline_bundle_dir();
     if (g_suppress || !base) return false;
     char derived[384];
-    snprintf(derived, sizeof derived, "exec-failure bundle: this pipeline was used by an exec that failed (the descriptor is the pipeline object's own); the cause is in exec-failure.txt");
+    snprintf(derived, sizeof derived, "exec-failure bundle: this pipeline was used by an exec that failed (the descriptor is the one the pipeline was last built from; the object's base descriptor when no build was recorded); the cause is in exec-failure.txt");
     size_t n = 0;
     uint64_t key = 0;
     char *st = compose_state(desc, VK_SUCCESS, derived, ctx, &n, &key);

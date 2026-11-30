@@ -2896,3 +2896,13 @@ if fs.is_file(meson.current_source_dir() / 'run-id-log-unit.c')
   )
   test('log first line g7-run-id (unit)', run_id_log_test)
 endif
+
+# LAGFX_DISPATCH_MAX_ITERS: the diagnostic knob of the block-dispatch termination guard (A2Xghfc: 14 guard loops), structure + spirv-val.
+dispatch_cap_test = executable('dispatch-cap-unit',
+  'dispatch-cap-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  c_args : ['-D_GNU_SOURCE', '-DSRCDIR="' + meson.current_source_dir() + '"'],
+  build_by_default : true,
+)
+test('dispatch loop guard cap knob (uber fixture, spirv-val)', dispatch_cap_test, timeout : 300)

@@ -9404,6 +9404,19 @@ static void dispatch_precreate_spills(xlate_ctx_t *c, uint32_t nbb) {
     free(ity); free(blanes);
 }
 
+/* The termination guard of the block-dispatch loop (see translate_body_dispatch). Default 65536. LAGFX_DISPATCH_MAX_ITERS=<1..65536> lowers it: a DIAGNOSTIC to tell "the dispatched
+ * CFG ran to its guard (data-dependent spin / very long loop)" from "the driver hangs on the shader shape regardless of how long the loop runs": with a small value a spinning
+ * invocation returns after that many header iterations instead of 65536 (a loop that legitimately needs more iterations then stops early and draws a wrong picture).
+ * Read at every translation (not cached), so a test can switch it; a value outside 1..65536 or non-numeric keeps the default. */
+static uint32_t dispatch_max_iters(void) {
+    const char *v = getenv("LAGFX_DISPATCH_MAX_ITERS");
+    if (!v || !*v) return 65536u;
+    char *end = NULL;
+    unsigned long n = strtoul(v, &end, 10);
+    if (!end || *end || n < 1ul || n > 65536ul) return 65536u;
+    return (uint32_t)n;
+}
+
 /* The dispatch driver. Returns false when the body isn't partitionable
  * (caller falls to the linear path). */
 static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
@@ -9515,7 +9528,7 @@ static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
       lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_STORE, so, 2); }
     uint32_t inbound = lagfx_spv_builder_alloc_id(c->b);
     { uint32_t o[] = { emit_type_bool(c), inbound, itp,
-                       emit_const_uint32(c, 65536u) };
+                       emit_const_uint32(c, dispatch_max_iters()) };
       lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_ULESS_THAN, o, 4); }
     { uint32_t o[] = { lbl_exit, lbl_cont, 0u /* LoopControl None */ };
       lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOOP_MERGE, o, 3); }

@@ -38,7 +38,7 @@ const char *lagfx_pipeline_bundle_dir(void);
  * the SPIR-V exactly as lagfx_build_pipeline_layout_from_spv() does. Returns true and the directory name when a NEW bundle was written. */
 bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr, const char *derived, char *out_dir, size_t out_cap);
 void lagfx_pipeline_bundle_reset(void);
-/* Capture on a GPU EXECUTION failure (fence timeout / DEVICE_LOST): writes the bundle of a pipeline the FAILED exec drew with (the pipeline object's own descriptor), plus
+/* Capture on a GPU EXECUTION failure (fence timeout / DEVICE_LOST): writes the bundle of a pipeline the FAILED exec drew with (the descriptor the pipeline was last BUILT from, else the object's base descriptor), plus
  * exec-failure.txt naming `why`. Own budget, same pipeline state once; false when nothing new was written (option off, duplicate, budget, I/O error). */
 bool lagfx_pipeline_bundle_write_exec(const lagfx_pipeline_desc_t *desc, const char *why, char *out_dir, size_t out_cap);
 /* What the executor knew about the failed exec when this pipeline was bound (arm64_exec_run.c, xd.log). w == 0 = target unknown. */
