@@ -60,6 +60,13 @@ lagfx_pipe_async_t *lagfx_pipe_async_new(VkDevice device, uint32_t workers);
 lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen, const lagfx_pipeline_desc_t *desc,
                                            VkPipeline *out, lagfx_pa_info_t *info);
 
+/* Forced synchronous build (the deferral bound ran out, arm64_exec_run.c): take the result of this (owner, key) when the worker has FINISHED in the meantime (READY / FAILED, as
+ * request does), PENDING when it is queued / running, REFUSED when there is no entry. Never queues anything. */
+lagfx_pa_result_t lagfx_pipe_async_take_finished(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen, VkPipeline *out, lagfx_pa_info_t *info);
+/* The caller built this (owner, key) itself: a queued entry is cancelled, a finished one destroyed, a RUNNING one is marked so its worker destroys the result and frees the entry
+ * when the driver call returns (the entry stays linked until then: forget_owner / free still wait for it). A later request for the same key is REFUSED while it runs. */
+void lagfx_pipe_async_abandon(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen);
+
 /* queued + running builds (results not yet consumed are NOT in flight). */
 uint32_t lagfx_pipe_async_inflight(lagfx_pipe_async_t *pa);
 /* Waits until nothing is in flight, at most ms. True when idle. */

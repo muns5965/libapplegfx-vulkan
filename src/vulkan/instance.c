@@ -1156,6 +1156,19 @@ void lagfx_vk_shutdown(struct lagfx_vk_state *state) {
         vkEndCommandBuffer(state->frame_cmdbuf);
         state->frame_in_progress = false;
     }
+    /* Work submitted earlier (a fence that was given up on, a one-shot whose caller timed out) may still be executing on the queue (lavapipe: its own thread): the command pool
+     * and the device must not be destroyed under it. Bounded (LAGFX_VK_SHUTDOWN_IDLE_MS, default 2000): a hung / lost device must not hang the shutdown; if it is still busy
+     * afterwards, everything Vulkan is leaked (destroying it would be undefined behaviour) and only the host state is freed. */
+    if (state->device != VK_NULL_HANDLE) {
+        const char *we = getenv("LAGFX_VK_SHUTDOWN_IDLE_MS");
+        const uint32_t wms = we && *we ? (uint32_t)strtoul(we, NULL, 10) : 2000u;
+        if (!lagfx_vk_wait_idle_bounded(state, wms)) {
+            LAGFX_ERR("vk_shutdown: queue still busy after %u ms: the Vulkan device, pool and instance are leaked, not destroyed under running work", (unsigned)wms);
+            memset(state, 0, sizeof(*state));
+            free(state);
+            return;
+        }
+    }
     if (state->frame_fence != VK_NULL_HANDLE && state->device != VK_NULL_HANDLE) {
         vkDestroyFence(state->device, state->frame_fence, NULL);
         state->frame_fence = VK_NULL_HANDLE;

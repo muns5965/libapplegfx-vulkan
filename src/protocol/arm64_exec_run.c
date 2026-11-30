@@ -632,10 +632,20 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     const uint64_t hold_t0 = lagfx_hold_now_ns();
     uint32_t pvar = 0;
     bool built = false; bool have_result = false; uint64_t async_ns = 0;
+    struct { uint32_t ref; VkFormat fmts[4], dfm[2]; uint32_t key, samples, fmask; uint64_t lkey; } k;
+    memset(&k, 0, sizeof k);
+    k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
+    bool orphan_running = false;
+    if (r->force_sync && r->pa) {   /* the deferral bound ran out: do not build the same pipeline a second time if the worker has just finished it; if it is still inside the driver, build here and orphan it */
+        lagfx_pa_info_t info = { 0, 0 };
+        switch (lagfx_pipe_async_take_finished(r->pa, pp, &k, sizeof k, &pl, &info)) {
+        case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
+        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_fail++; break;
+        case LAGFX_PA_PENDING: orphan_running = true; break;
+        case LAGFX_PA_REFUSED: break;
+        }
+    }
     if (r->async_ok && !r->committed && r->pa) {   /* the build runs on a worker: ask, and either take the result or defer this exec (see lagfx_a64_exec_end) */
-        struct { uint32_t ref; VkFormat fmts[4], dfm[2]; uint32_t key, samples, fmask; uint64_t lkey; } k;
-        memset(&k, 0, sizeof k);
-        k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
         lagfx_pa_info_t info = { 0, 0 };
         switch (lagfx_pipe_async_request(r->pa, pp, &k, sizeof k, &d, &pl, &info)) {
         case LAGFX_PA_PENDING:
@@ -648,6 +658,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         }
     }
     if (!have_result) built = lagfx_pipeline_build_fallback(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h) */
+    if (orphan_running) lagfx_pipe_async_abandon(r->pa, pp, &k, sizeof k);   /* the worker's late result is destroyed by the worker: one pipeline in the cache, none dangling in the table */
     const uint64_t build_ns = have_result ? async_ns : lagfx_hold_now_ns() - hold_t0;
     if (built && pvar) p->diag2.exec.pipe.pipe_fallback_built++;
     lagfx_hold_note(built ? LAGFX_HOLD_PIPE_BUILD : LAGFX_HOLD_PIPE_FAIL, hold_t0, 0);

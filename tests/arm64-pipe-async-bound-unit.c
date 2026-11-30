@@ -299,6 +299,75 @@ static void test_worker_rss(void) {
     puts("PASS: worker threads bounded, RSS flat over 3840 builds, joined at free");
 }
 
+/* (D) FORCED SYNC vs the STILL RUNNING builder: the expired command builds synchronously while the worker is inside the (fake) driver call for the SAME key. The forced build must
+ * not be blocked by it, the pipeline must exist once in the cache (the worker's late result is never installed: no second cache entry / double use), the orphaned entry must be
+ * reaped by the worker when the call returns (no table slot / VkPipeline kept for ever), and a later identical draw must hit the cache without a new build. */
+static void test_forced_sync_orphan(void) {
+    setenv("LAGFX_PIPE_DEFER_MS", "150", 1);
+    lagfx_task_entry_t *t; lagfx_protocol_t *p = start(900, 0, &t);
+    __typeof__(p->diag2.exec.run) *R = &p->diag2.exec.run;
+    draw_ch(p, 1, 2, 2, (double[4]){0, 1, 0, 1}, 1);
+    assert((p->a64_pipe_wait_mask & CH1) && lagfx_a64_exec_pipe_inflight(p) == 1); usleep(30000);
+    uint64_t t0 = now_ms();
+    timer_until_idle(p, 800);                                       /* released by the bound, long before the 900 ms builder returns */
+    assert(now_ms() - t0 < 800 && R->pipe_wait_timeouts == 1 && R->submits == 1);
+    assert(lagfx_a64_exec_pipe_inflight(p) == 1);                   /* the worker is STILL inside its call: the forced build did not wait for it, nor did it share a lock with it */
+    assert(atomic_load(&g_calls) == 1);                             /* the fake builder ran once: the synchronous build goes through lagfx_pipeline_build_fallback directly */
+    for (int i = 0; i < 300 && lagfx_a64_exec_pipe_inflight(p); i++) usleep(10000);
+    assert(lagfx_a64_exec_pipe_inflight(p) == 0);                   /* the worker finished and (orphaned entry) reaped it */
+    draw_ch(p, 1, 2, 2, (double[4]){0, 1, 0, 1}, 1);
+    assert(R->exec_deferred_pipe == 1 && R->submits == 2 && R->pipe_async_ok == 0 && atomic_load(&g_calls) == 1);   /* cache hit: no new build, the late worker result was not installed */
+    finish(p);                                                      /* exec free: must not find / destroy a leftover entry twice (ASAN / lavapipe would show it) */
+    unsetenv("LAGFX_PIPE_DEFER_MS");
+    puts("PASS: forced sync build with the worker still running: one cached pipeline, orphan reaped, no block");
+}
+
+/* pipe_async level: take_finished / abandon (fake builder, no Vulkan objects) */
+static _Atomic int g_pa_delay_ms;
+static lagfx_status_t pa_fake(VkDevice d, const lagfx_pipeline_desc_t *desc, VkPipeline *out, uint32_t *var) {
+    (void)d; (void)desc; usleep((useconds_t)atomic_load(&g_pa_delay_ms) * 1000u); *out = VK_NULL_HANDLE; if (var) *var = 0; return LAGFX_ERR_BACKEND;
+}
+static void test_pipe_async_take_abandon(void) {
+    lagfx_pipe_async_build_fn saved = lagfx_pipe_async_test_builder;
+    lagfx_pipe_async_test_builder = pa_fake;
+    lagfx_pipe_async_t *pa = lagfx_pipe_async_new(VK_NULL_HANDLE, 1);
+    lagfx_pipeline_desc_t d; memset(&d, 0, sizeof d);
+    const int owner = 0; const char key[] = "k1"; VkPipeline pl = VK_NULL_HANDLE; lagfx_pa_info_t info;
+    assert(lagfx_pipe_async_take_finished(pa, &owner, key, sizeof key, &pl, &info) == LAGFX_PA_REFUSED);   /* no entry: nothing queued by take */
+    assert(lagfx_pipe_async_inflight(pa) == 0);
+    /* finished build is taken exactly once */
+    atomic_store(&g_pa_delay_ms, 10);
+    assert(lagfx_pipe_async_request(pa, &owner, key, sizeof key, &d, &pl, &info) == LAGFX_PA_PENDING);
+    assert(lagfx_pipe_async_wait_idle(pa, 3000));
+    assert(lagfx_pipe_async_take_finished(pa, &owner, key, sizeof key, &pl, &info) == LAGFX_PA_FAILED);
+    assert(lagfx_pipe_async_take_finished(pa, &owner, key, sizeof key, &pl, &info) == LAGFX_PA_REFUSED);
+    /* running build: take says PENDING, abandon marks it, a request for the key is REFUSED meanwhile, the worker reaps it */
+    atomic_store(&g_pa_delay_ms, 400);
+    assert(lagfx_pipe_async_request(pa, &owner, key, sizeof key, &d, &pl, &info) == LAGFX_PA_PENDING);
+    usleep(100000);
+    assert(lagfx_pipe_async_take_finished(pa, &owner, key, sizeof key, &pl, &info) == LAGFX_PA_PENDING);
+    lagfx_pipe_async_abandon(pa, &owner, key, sizeof key);
+    assert(lagfx_pipe_async_request(pa, &owner, key, sizeof key, &d, &pl, &info) == LAGFX_PA_REFUSED);   /* never a second concurrent build of the same key */
+    uint64_t t0 = now_ms();
+    assert(lagfx_pipe_async_forget_owner(pa, &owner, 5000));          /* still waits for the running call (owner resources must outlive it), then nothing is left */
+    assert(now_ms() - t0 >= 150);
+    lagfx_pa_stats_t st; lagfx_pipe_async_stats(pa, &st);
+    assert(st.dropped == 1 && st.consumed == 1 && lagfx_pipe_async_inflight(pa) == 0);
+    assert(lagfx_pipe_async_take_finished(pa, &owner, key, sizeof key, &pl, &info) == LAGFX_PA_REFUSED);
+    /* queued build: abandon cancels it */
+    atomic_store(&g_pa_delay_ms, 300);
+    const char k2[] = "k2", k3[] = "k3";
+    assert(lagfx_pipe_async_request(pa, &owner, k2, sizeof k2, &d, &pl, &info) == LAGFX_PA_PENDING);   /* occupies the single worker */
+    assert(lagfx_pipe_async_request(pa, &owner, k3, sizeof k3, &d, &pl, &info) == LAGFX_PA_PENDING);   /* queued behind it */
+    usleep(50000);
+    lagfx_pipe_async_abandon(pa, &owner, k3, sizeof k3);
+    assert(lagfx_pipe_async_take_finished(pa, &owner, k3, sizeof k3, &pl, &info) == LAGFX_PA_REFUSED);
+    assert(lagfx_pipe_async_wait_idle(pa, 3000));
+    assert(lagfx_pipe_async_free(pa, 5000));
+    lagfx_pipe_async_test_builder = saved;
+    puts("PASS: pipe_async take_finished / abandon (running, queued, finished)");
+}
+
 int main(void) {
     lagfx_test_validation_allow("Undefined-Value-ShaderOutputNotConsumed");
     g_mem = calloc(1, MEM_SIZE);
@@ -315,6 +384,8 @@ int main(void) {
     test_writeback_rollback();
     test_render_info_compute_mix();
     test_worker_rss();
+    test_forced_sync_orphan();
+    test_pipe_async_take_abandon();
     lagfx_pipe_async_test_builder = NULL;
     if (g_vs) vkDestroyShaderModule(g_dev->vk->device, g_vs, NULL);
     if (g_fs) vkDestroyShaderModule(g_dev->vk->device, g_fs, NULL);
