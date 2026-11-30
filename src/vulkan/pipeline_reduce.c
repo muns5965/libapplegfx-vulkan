@@ -8,6 +8,7 @@
 #include "descriptor_layout.h"
 #include "instance.h"
 #include "pipeline_bundle.h"
+#include "spv_cause.h"
 #include "spv_iface.h"
 #include "spv_variants.h"
 
@@ -75,12 +76,39 @@ static const char *vkname(int r) {
     }
 }
 
-typedef struct { const uint32_t *vs, *fs; size_t vsn, fsn; uint32_t flags; } cand_t;
-enum { CF_NOFRAG = 1, CF_OPT_OFF = 2, CF_FAILCR = 4 };
+typedef struct { const uint32_t *vs, *fs; size_t vsn, fsn; uint32_t flags; const lagfx_reduce_target_t *tg; } cand_t;
+/* CF_IA_SAMPLED / CF_IA_LDROP / CF_NO_ROA (group w, framebuffer-fetch removal rows): the row builds against a PER-ROW layout (INPUT_ATTACHMENT bindings turned into SAMPLED_IMAGE / dropped) and / or without
+ * the rasterization-order attachment access flag. DIAGNOSTIC: they change the state the driver is asked to compile. */
+enum { CF_NOFRAG = 1, CF_OPT_OFF = 2, CF_FAILCR = 4, CF_IA_SAMPLED = 8, CF_IA_LDROP = 16, CF_NO_ROA = 32 };
+#define CF_LAYOUT_MASK (CF_IA_SAMPLED | CF_IA_LDROP)
+#define CF_STATE_MASK (CF_NOFRAG | CF_OPT_OFF | CF_FAILCR | CF_IA_SAMPLED | CF_IA_LDROP | CF_NO_ROA)
 
 static VkResult build_cand(VkDevice dev, const lagfx_pipeline_desc_t *dsrc, VkPipelineLayout layout, const cand_t *c, const char *fe) {
     lagfx_pipeline_desc_t d = *dsrc;
     VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    VkDescriptorSetLayout xdsl = VK_NULL_HANDLE;
+    VkPipelineLayout xpl = VK_NULL_HANDLE;
+    if (c->flags & CF_NO_ROA) d.raster_order_access = 0;
+    if (c->flags & CF_LAYOUT_MASK) {   /* a per-row layout: the target's bindings with the input attachments turned into sampled images / removed */
+        if (!c->tg || !c->tg->nbind || !c->tg->bind) return VK_ERROR_INITIALIZATION_FAILED;
+        VkDescriptorSetLayoutBinding *nb = malloc((size_t)c->tg->nbind * sizeof *nb);
+        if (!nb) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        uint32_t nn = 0;
+        for (uint32_t k = 0; k < c->tg->nbind; k++) {
+            VkDescriptorSetLayoutBinding bd = c->tg->bind[k];
+            if (bd.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) { if (c->flags & CF_IA_LDROP) continue; bd.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; }
+            nb[nn++] = bd;
+        }
+        VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = nn, .pBindings = nn ? nb : NULL };
+        VkResult lr = vkCreateDescriptorSetLayout(dev, &dl, NULL, &xdsl);
+        free(nb);
+        if (lr == VK_SUCCESS) {
+            VkPipelineLayoutCreateInfo pi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &xdsl, .pushConstantRangeCount = c->tg->npush, .pPushConstantRanges = c->tg->push };
+            lr = vkCreatePipelineLayout(dev, &pi, NULL, &xpl);
+        }
+        if (lr != VK_SUCCESS) { if (xdsl) vkDestroyDescriptorSetLayout(dev, xdsl, NULL); return lr; }
+        layout = xpl;
+    }
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = c->vsn, .pCode = c->vs };
     VkResult r = vkCreateShaderModule(dev, &ci, NULL, &vm);
     if (r == VK_SUCCESS && !(c->flags & CF_NOFRAG)) { ci.codeSize = c->fsn, ci.pCode = c->fs; r = vkCreateShaderModule(dev, &ci, NULL, &fm); }
@@ -101,6 +129,8 @@ static VkResult build_cand(VkDevice dev, const lagfx_pipeline_desc_t *dsrc, VkPi
     }
     if (vm) vkDestroyShaderModule(dev, vm, NULL);
     if (fm) vkDestroyShaderModule(dev, fm, NULL);
+    if (xpl) vkDestroyPipelineLayout(dev, xpl, NULL);
+    if (xdsl) vkDestroyDescriptorSetLayout(dev, xdsl, NULL);
     return r;
 }
 
@@ -257,16 +287,22 @@ static int do_row(L_t *l, const char *id, const char *what, const char *meaning,
         emit_line(l, "pipeline-reduce: row=%s result=n/a vk=- ms=0 bytes=- inst=- sha=- orig=%s val=- [%s] %s: %s", id, l->sha_orig, meaning, what, why ? why : "not applicable");
         return LRS_NA;
     }
+    if ((flags & CF_LAYOUT_MASK) && (!cfg->target || !cfg->target->nbind || !cfg->target->bind)) {
+        l->na++;
+        add_id(l->ids[4], sizeof l->ids[0], id);
+        emit_line(l, "pipeline-reduce: row=%s result=n/a vk=- ms=0 bytes=%zu inst=- sha=- orig=%s val=- [%s] %s: the target has no descriptor layout to rewrite (no bundle layout.* lines)", id, fsn, l->sha_orig, meaning, what);
+        return LRS_NA;
+    }
     lagfx_reduce_sha16(fs, fsn, sha);
     char vsha[17] = "stub";
     if (vs) lagfx_reduce_sha16(vs, vsn, vsha);
-    if (l->dedupe) for (uint32_t q = 0; q < l->nseen; q++) if (!strcmp(l->seen[q].fs, sha) && !strcmp(l->seen[q].vs, vsha) && !(flags & (CF_NOFRAG | CF_OPT_OFF | CF_FAILCR))) {
+    if (l->dedupe) for (uint32_t q = 0; q < l->nseen; q++) if (!strcmp(l->seen[q].fs, sha) && !strcmp(l->seen[q].vs, vsha) && !(flags & CF_STATE_MASK)) {
         l->na++;
         add_id(l->ids[4], sizeof l->ids[0], id);
         emit_line(l, "pipeline-reduce: row=%s result=n/a vk=- ms=0 bytes=%zu inst=%u sha=%s orig=%s val=- [%s] %s: identical fragment module and vertex stage (%s) to row %s, not run again", id, fsn, lagfx_red_count_inst(fs, fsn / 4), sha, l->sha_orig, meaning, what, vs ? "real/generated VS" : "stub VS", l->seen[q].id);
         return LRS_NA;
     }
-    if (l->nseen < 512 && !(flags & (CF_NOFRAG | CF_OPT_OFF | CF_FAILCR))) { snprintf(l->seen[l->nseen].fs, 17, "%s", sha), snprintf(l->seen[l->nseen].vs, 17, "%s", vsha), snprintf(l->seen[l->nseen].id, 48, "%s", id), l->nseen++; }
+    if (l->nseen < 512 && !(flags & CF_STATE_MASK)) { snprintf(l->seen[l->nseen].fs, 17, "%s", sha), snprintf(l->seen[l->nseen].vs, 17, "%s", vsha), snprintf(l->seen[l->nseen].id, 48, "%s", id), l->nseen++; }
     uint32_t ninst = lagfx_red_count_inst(fs, fsn / 4);
     int status;
     int32_t vk = 0;
@@ -288,7 +324,7 @@ static int do_row(L_t *l, const char *id, const char *what, const char *meaning,
         f = fopen(path, "ab");
         if (f) { fprintf(f, "%016llx\t%s\t%s\t%zu\t%u\t%s\t%s\t%s\n", (unsigned long long)l->fh, id, sha, fsn, ninst, meaning, what, flags ? "stage-flags" : "-"); fclose(f); }
     }
-    cand_t c = { .vs = vs ? vs : lagfx_stub_vs_spv, .vsn = vs ? vsn : sizeof lagfx_stub_vs_spv, .fs = fs, .fsn = fsn, .flags = flags };
+    cand_t c = { .vs = vs ? vs : lagfx_stub_vs_spv, .vsn = vs ? vsn : sizeof lagfx_stub_vs_spv, .fs = fs, .fsn = fsn, .flags = flags, .tg = cfg->target };
     if (cfg->dry) { status = LRS_FAIL, vk = -13, ms = 0; }
     else if (cfg->isolate) status = eval_isolated(cfg, id, &c, &vk, &ms);
     else {
@@ -469,6 +505,44 @@ static uint32_t *slurp(const char *path, size_t *bytes) {
     fclose(f);
     if (w) *bytes = (size_t)n;
     return w;
+}
+
+
+/* ---- groups v / w: cause-isolation rows built from src/vulkan/spv_cause.c (control-flow reduction) and the framebuffer-fetch removal variants. Every row is DIAGNOSTIC. ---- */
+static const uint64_t CAUSE_POST = LRD_PRUNE_BLK | LRD_PRUNE_VAR | LRD_PRUNE_WOVAR | LRD_MEM_STORE | LRD_MEM_LOAD;   /* the meaning-preserving prune passes: delete what the rewrite made unreachable */
+
+/* control-flow reduction row: rewrite, then the prune passes; `what` gets the counts and the size before / after the prune */
+static int row_cf(L_t *l, const char *id, const char *what, const lagfx_cause_cf_t *o, const uint32_t *vs, size_t vsn) {
+    if (l->cfg->list_only || !selected(l, id)) { if (l->cfg->list_only) do_row(l, id, what, "", NULL, 0, 0, NULL, 0, NULL, 0); return LRS_NA; }
+    uint32_t *o1 = NULL, *o2 = NULL;
+    size_t n1 = 0, n2 = 0;
+    char info[300] = "", pinfo[200] = "", what2[900];
+    int rc = lagfx_cause_cf(l->cfg->fs, l->cfg->fs_bytes / 4, o, &o1, &n1, NULL, info, sizeof info), st;
+    if (rc == 1) {
+        lagfx_red_recipe_t r;
+        memset(&r, 0, sizeof r);
+        r.bits = CAUSE_POST;
+        int pr = lagfx_red_apply(o1, n1, &r, &o2, &n2, pinfo, sizeof pinfo);
+        const uint32_t *fw = pr == 1 ? o2 : o1;
+        size_t fn = pr == 1 ? n2 : n1;
+        snprintf(what2, sizeof what2, "%s | %s | %s: %zu -> %zu B", what, info, pr == 1 ? "then unreachable blocks / dead locals pruned (meaning-preserving)" : "prune not applicable, unreachable blocks kept", n1 * 4, fn * 4);
+        st = do_row(l, id, what2, MEAN_D, vs, vsn, 0, fw, fn * 4, NULL, 0);
+    } else st = do_row(l, id, what, MEAN_D, vs, vsn, 0, NULL, 0, rc == 0 ? info : "rewrite failed (out of memory / malformed)", 0);
+    free(o1), free(o2);
+    return st;
+}
+
+/* framebuffer-fetch row: rewrite (mode / read_mask) + the state flags (layout / rasterization-order) */
+static int row_fetch(L_t *l, const char *id, const char *what, int mode, uint32_t read_mask, uint32_t flags, const uint32_t *vs, size_t vsn) {
+    if (l->cfg->list_only || !selected(l, id)) { if (l->cfg->list_only) do_row(l, id, what, "", NULL, 0, 0, NULL, 0, NULL, 0); return LRS_NA; }
+    uint32_t *o1 = NULL;
+    size_t n1 = 0;
+    char info[300] = "", what2[900];
+    int rc = lagfx_cause_fetch(l->cfg->fs, l->cfg->fs_bytes / 4, mode, read_mask, &o1, &n1, NULL, info, sizeof info), st;
+    if (rc == 1) { snprintf(what2, sizeof what2, "%s | %s", what, info); st = do_row(l, id, what2, MEAN_D, vs, vsn, flags, o1, n1 * 4, NULL, 0); }
+    else st = do_row(l, id, what, MEAN_D, vs, vsn, flags, NULL, 0, rc == 0 ? info : "rewrite failed (out of memory / malformed)", 0);
+    free(o1);
+    return st;
 }
 
 void lagfx_pipeline_reduce_run(const lagfx_reduce_cfg_t *cfg, lagfx_reduce_result_t *res) {
@@ -772,6 +846,104 @@ void lagfx_pipeline_reduce_run(const lagfx_reduce_cfg_t *cfg, lagfx_reduce_resul
         recipe_from_mask(l, 0x3ffu, &r);
         r.bits |= LRD_NANMAX;
         row_recipe(l, "NANMAX.CH10", "CH10 (all reductions, inputs live) + the D2 NaN min/max candidate", &r, NULL, 0, 0);
+    }
+    if (group_on(l, 'v')) {   /* (a) UberShader reduction at the SPIR-V level: callee bodies and switch / loop constructs removed in steps (cause isolation; see spv_cause.h) */
+        uint32_t nsw = 0, nlp = 0, nrd = 0, ord[LAGFX_RED_MAXFN], nh = 0;
+        lagfx_cause_count(cfg->fs, cfg->fs_bytes / 4, &nsw, &nlp, &nrd);
+        for (uint32_t k = 0; k < nfn; k++) if (k != ent) ord[nh++] = k;
+        for (uint32_t a = 0; a < nh; a++) { uint32_t b = a; for (uint32_t c = a + 1; c < nh; c++) if (info->fn[ord[c]].ninst > info->fn[ord[b]].ninst) b = c; uint32_t t = ord[a]; ord[a] = ord[b]; ord[b] = t; }   /* largest first */
+        const char *vw = rvs ? "REAL VS" : "STUB VS";
+        for (uint32_t a = 0; a < nh && a < 12; a++) {   /* one callee body at a time */
+            char id[24];
+            memset(&r, 0, sizeof r);
+            r.stub[ord[a]] = 1;
+            snprintf(id, sizeof id, "HF%u", ord[a]);
+            snprintf(what, sizeof what, "callee fn %u (id %u, %u instructions, #%u by size) body -> return OpConstantNull, all others intact; %s", ord[a], info->fn[ord[a]].id, info->fn[ord[a]].ninst, a + 1, vw);
+            row_recipe(l, id, what, &r, rvs, rvsn, 0);
+        }
+        static const uint32_t htn[4] = { 2, 4, 8, 16 };
+        for (int q = 0; q < 4; q++) {   /* the n largest callees at once: the size ladder by function */
+            char id[24];
+            if (htn[q] > nh) continue;
+            memset(&r, 0, sizeof r);
+            uint32_t tot = 0;
+            for (uint32_t a = 0; a < htn[q]; a++) r.stub[ord[a]] = 1, tot += info->fn[ord[a]].ninst;
+            snprintf(id, sizeof id, "HT%u", htn[q]);
+            snprintf(what, sizeof what, "the %u largest callee bodies stubbed (%u instructions of them), the rest intact; %s", htn[q], tot, vw);
+            row_recipe(l, id, what, &r, rvs, rvsn, 0);
+        }
+        for (uint32_t a = 0; a < nh && a < 6; a++) {   /* every callee EXCEPT one stubbed (the inverse of HF) */
+            char id[24];
+            memset(&r, 0, sizeof r);
+            for (uint32_t c = 0; c < nh; c++) if (c != a) r.stub[ord[c]] = 1;
+            snprintf(id, sizeof id, "HO%u", ord[a]);
+            snprintf(what, sizeof what, "ONLY callee fn %u (id %u, %u instructions) kept, every other callee body stubbed; %s", ord[a], info->fn[ord[a]].id, info->fn[ord[a]].ninst, vw);
+            row_recipe(l, id, what, &r, rvs, rvsn, 0);
+        }
+        lagfx_cause_cf_t o;
+        for (uint32_t j = 0; j < nsw && j < 16; j++) {   /* one switch at a time -> its default */
+            char id[24];
+            memset(&o, 0, sizeof o);
+            o.sw_collapse_mask = 1u << j;
+            snprintf(id, sizeof id, "SWK%u", j);
+            snprintf(what, sizeof what, "switch #%u of %u -> OpBranch default (the other switches intact); %s", j, nsw, vw);
+            row_cf(l, id, what, &o, rvs, rvsn);
+        }
+        if (nsw > 1) {
+            memset(&o, 0, sizeof o);
+            for (uint32_t j = 0; j < nsw / 2 && j < 32; j++) o.sw_collapse_mask |= 1u << j;
+            row_cf(l, "SWH1", "first half of the switches -> default", &o, rvs, rvsn);
+            memset(&o, 0, sizeof o);
+            for (uint32_t j = nsw / 2; j < nsw && j < 32; j++) o.sw_collapse_mask |= 1u << j;
+            row_cf(l, "SWH2", "second half of the switches -> default", &o, rvs, rvsn);
+        }
+        for (uint32_t n = 1; n <= 3; n++) {   /* every switch keeps only its first n cases */
+            char id[24];
+            memset(&o, 0, sizeof o);
+            o.sw_max_cases = n;
+            snprintf(id, sizeof id, "SWN%u", n);
+            snprintf(what, sizeof what, "every switch truncated to its first %u case(s) (default kept)", n);
+            row_cf(l, id, what, &o, rvs, rvsn);
+        }
+        for (uint32_t j = 0; j < nlp && j < 16; j++) {   /* one loop at a time: the body is never entered */
+            char id[24];
+            memset(&o, 0, sizeof o);
+            o.loop_skip_mask = 1u << j;
+            snprintf(id, sizeof id, "LK%u", j);
+            snprintf(what, sizeof what, "loop #%u of %u: header test -> branch to the merge block (body never entered, the other loops intact); %s", j, nlp, vw);
+            row_cf(l, id, what, &o, rvs, rvsn);
+        }
+        if (nlp > 1) {
+            memset(&o, 0, sizeof o);
+            for (uint32_t j = 0; j < nlp / 2 && j < 32; j++) o.loop_skip_mask |= 1u << j;
+            row_cf(l, "LKH1", "first half of the loops skipped", &o, rvs, rvsn);
+            memset(&o, 0, sizeof o);
+            for (uint32_t j = nlp / 2; j < nlp && j < 32; j++) o.loop_skip_mask |= 1u << j;
+            row_cf(l, "LKH2", "second half of the loops skipped", &o, rvs, rvsn);
+        }
+        if (nlp) {
+            memset(&o, 0, sizeof o);
+            o.loop_skip_mask = 0xffffffffu;
+            row_cf(l, "LKALL", "every loop skipped (their bodies, and the switches inside them, become unreachable and are pruned)", &o, rvs, rvsn);
+        }
+    }
+    if (group_on(l, 'w')) {   /* (b) framebuffer-fetch removal: the SubpassData OpImageRead replaced by constants / plain sampled-image reads, with the matching layout / state */
+        const char *vw = rvs ? "REAL VS" : "STUB VS";
+        char w2[600];
+        snprintf(w2, sizeof w2, "every SubpassData OpImageRead -> constant (0.5,0.5,0.5,1.0) (not null: no zero-folding); the input attachment variables / bindings / interface stay; %s", vw);
+        row_fetch(l, "FBK", w2, LAGFX_CAUSE_FETCH_CONST, 0, 0, rvs, rvsn);
+        snprintf(w2, sizeof w2, "ONLY the 1st SubpassData read -> constant, the 2nd still fetches; %s", vw);
+        row_fetch(l, "FBK0", w2, LAGFX_CAUSE_FETCH_CONST, 1u, 0, rvs, rvsn);
+        snprintf(w2, sizeof w2, "ONLY the 2nd SubpassData read -> constant, the 1st still fetches; %s", vw);
+        row_fetch(l, "FBK1", w2, LAGFX_CAUSE_FETCH_CONST, 2u, 0, rvs, rvsn);
+        snprintf(w2, sizeof w2, "reads -> constant AND the input attachments removed from the module (variables, loads, decorations, interface entries, SubpassData types, capability); the layout still lists the bindings; %s", vw);
+        row_fetch(l, "FBKD", w2, LAGFX_CAUSE_FETCH_CONST_DROP, 0, 0, rvs, rvsn);
+        snprintf(w2, sizeof w2, "FBKD + the layout WITHOUT the INPUT_ATTACHMENT bindings + no rasterization-order access flag: nothing about framebuffer fetch is left anywhere; %s", vw);
+        row_fetch(l, "FBKDL", w2, LAGFX_CAUSE_FETCH_CONST_DROP, 0, CF_IA_LDROP | CF_NO_ROA, rvs, rvsn);
+        snprintf(w2, sizeof w2, "the SubpassData images become plain 2D sampled images and the reads OpImageFetch(Lod 0, same coordinate); the layout lists them as SAMPLED_IMAGE; %s", vw);
+        row_fetch(l, "FBS", w2, LAGFX_CAUSE_FETCH_SAMPLED, 0, CF_IA_SAMPLED, rvs, rvsn);
+        snprintf(w2, sizeof w2, "FBS + no rasterization-order access flag; %s", vw);
+        row_fetch(l, "FBSR", w2, LAGFX_CAUSE_FETCH_SAMPLED, 0, CF_IA_SAMPLED | CF_NO_ROA, rvs, rvsn);
     }
     if (group_on(l, 'x')) {   /* second round: rows that separate "size / structure" from "live input loads" (see docs/ in the Henge repo: reduce-round2). Offline-designed; all diagnostic. */
         static const uint32_t CH10 = 0x3ffu, CH11 = 0x7ffu;   /* the cumulative-chain masks of CH10 / CH11 */
