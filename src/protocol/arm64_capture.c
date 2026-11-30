@@ -514,20 +514,20 @@ static void write_all(lagfx_a64_cap_t *c) {
             }
             uint32_t vs = d->vs_spv >= 0 ? put_blob(c->p, c->spv[d->vs_spv].w, c->spv[d->vs_spv].bytes, c->spv[d->vs_spv].bytes) : 0;
             uint32_t fs = d->fs_spv >= 0 ? put_blob(c->p, c->spv[d->fs_spv].w, c->spv[d->fs_spv].bytes, c->spv[d->fs_spv].bytes) : 0;
-            char vi[160], at[160], vp[200], bias[100], cf[80];
+            char vi[160], at[160], vp[200], bias[100], cf[80], bcs[100];
             size_t o1 = 0, o2 = 0;
             vi[0] = at[0] = 0;
             for (uint32_t i = 0; i < in->n_vtx_in; i++) o1 += (size_t)snprintf(vi + o1, sizeof vi - o1, "%s%u:%u", i ? "," : "", in->vtx_in_loc[i], in->vtx_in_comp[i]);
             for (uint32_t i = 0; i < in->n_attr; i++) o2 += (size_t)snprintf(at + o2, sizeof at - o2, "%s%u:%u", i ? "," : "", in->attr_fmt[i], in->attr_off[i]);
-            floats(vp, sizeof vp, in->vp, 6), floats(bias, sizeof bias, in->bias, 3);
+            floats(vp, sizeof vp, in->vp, 6), floats(bias, sizeof bias, in->bias, 3), floats(bcs, sizeof bcs, in->blend_color, 4);
             snprintf(cf, sizeof cf, "%u,%u,%u,%u", in->color_fmts[0], in->color_fmts[1], in->color_fmts[2], in->color_fmts[3]);
             iline("cap_draw n=%u seq=%u skip=%s pass=%u task=%u tag=%u prim=%u indexed=%u count=%llu instances=%llu first_vertex=%llu base_vertex=%lld base_instance=%llu index_start=%u index_type=%u index_off=%llu index_buf=%u "
                   "pipe_ref=%u pipe_gen=%llu pipe_hash=%016llx vs_spv=%u fs_spv=%u vtx_buf_slot=%u vtx_buf=%u vtx_off=%llu vtx_stride=%u vtx_in=%s vtx_attrs=%s vp=%s sc=%u,%u,%u,%u cull=%u winding=%u bias=%s "
-                  "blend_set=%u blend=%u blend_rgb=%u,%u,%u blend_a=%u,%u,%u write_mask=%u ncolor_fmts=%u color_fmts=%s depth_test=%u depth_write=%u depth_cmp=%u stencil_test=%u sref=%u,%u nbind=%u",
+                  "blend_set=%u blend=%u blend_rgb=%u,%u,%u blend_a=%u,%u,%u write_mask=%u ncolor_fmts=%u color_fmts=%s depth_test=%u depth_write=%u depth_cmp=%u stencil_test=%u sref=%u,%u nbind=%u blend_const=%s stencil_f=%u,%u,%u,%u,%u,%u stencil_b=%u,%u,%u,%u,%u,%u",
                   d->n, d->seq, d->skip, q->id, c->task, in->tag, in->prim, in->indexed, (unsigned long long)in->count, (unsigned long long)in->instances, (unsigned long long)in->first_vertex, (long long)in->base_vertex,
                   (unsigned long long)in->base_instance, in->index_start, in->index_type, (unsigned long long)in->index_off, ib, in->pipe_ref, (unsigned long long)in->pipe_gen, (unsigned long long)in->pipe_hash, vs, fs,
                   in->vtx_slot, vb, (unsigned long long)in->vb_off, in->vtx_stride, vi, at, vp, in->sc[0], in->sc[1], in->sc[2], in->sc[3], in->cull, in->winding, bias, in->blend_set, in->blend, in->blend_rgb[0], in->blend_rgb[1],
-                  in->blend_rgb[2], in->blend_a[0], in->blend_a[1], in->blend_a[2], in->write_mask, in->ncolor_fmts, cf, in->depth_test, in->depth_write, in->depth_cmp, in->stencil_test, in->sref[0], in->sref[1], in->nbind);
+                  in->blend_rgb[2], in->blend_a[0], in->blend_a[1], in->blend_a[2], in->write_mask, in->ncolor_fmts, cf, in->depth_test, in->depth_write, in->depth_cmp, in->stencil_test, in->sref[0], in->sref[1], in->nbind, bcs, in->stencil_f[0], in->stencil_f[1], in->stencil_f[2], in->stencil_f[3], in->stencil_f[4], in->stencil_f[5], in->stencil_b[0], in->stencil_b[1], in->stencil_b[2], in->stencil_b[3], in->stencil_b[4], in->stencil_b[5]);
             for (uint32_t b = 0; b < in->nbind; b++) {
                 const lagfx_a64_cap_bind_in_t *bi = &in->binds[b];
                 bool buf = bi->kind == LAGFX_A64_BIND_BUFFER;

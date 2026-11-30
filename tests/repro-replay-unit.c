@@ -218,7 +218,8 @@ int main(void) {
         n = lagfx_repro_inputs_ex(&bd, &ra, in, &ns);
         CHECK(kind(in, n, "dynamic encoder state") == LAGFX_RI_REAL && strstr(find(in, n, "dynamic encoder state")->detail, "depth test"), "depth state REAL (%s)", find(in, n, "dynamic encoder state")->detail);
         CHECK(kind(in, n, "depth/stencil contents") == LAGFX_RI_REAL, "depth clear value REAL");
-        CHECK(kind(in, n, "blend constant") == LAGFX_RI_SYNTHETIC && strstr(find(in, n, "blend constant")->detail, "does not record"), "blend constant stays SYNTHETIC");
+        CHECK(kind(in, n, "blend constant") == LAGFX_RI_SYNTHETIC && strstr(find(in, n, "blend constant")->detail, "before cap_draw recorded"), "blend constant of an OLD capture stays SYNTHETIC");
+        CHECK(!ra.draw.has_blend_color && !ra.draw.has_stencil_ops, "old capture: no blend_const / stencil_f flags");
         lagfx_replay_free(&ra);
         g_pass_x = "depth_load=1 depth_clear=1 stencil_load=2", g_draw_x = "depth_test=1 depth_write=0 depth_cmp=3 stencil_test=1 sref=3,3";
         write_capture(tri_cover, 3, false, NULL, 0, false, 32, 24, "0,0,0,0");
@@ -226,6 +227,15 @@ int main(void) {
         n = lagfx_repro_inputs_ex(&bd, &ra, in, &ns);
         CHECK(kind(in, n, "dynamic encoder state") == LAGFX_RI_SYNTHETIC && strstr(find(in, n, "dynamic encoder state")->detail, "stencil"), "stencil test on -> SYNTHETIC");
         CHECK(kind(in, n, "depth/stencil contents") == LAGFX_RI_SYNTHETIC, "depth loaded by the pass -> SYNTHETIC contents");
+        lagfx_replay_free(&ra);
+        /* a NEW capture: blend_const= and stencil_f= / stencil_b= make the blend constant and the stencil state REAL (older captures above stay SYNTHETIC) */
+        g_pass_x = "depth_load=2 depth_clear=1 stencil_load=2 stencil_clear=0", g_draw_x = "depth_test=1 depth_write=0 depth_cmp=3 stencil_test=1 sref=3,4 blend_const=0.25,0.5,0.75,1 stencil_f=2,1,3,2,255,15 stencil_b=7,0,0,5,127,240";
+        write_capture(tri_cover, 3, false, NULL, 0, false, 32, 24, "0,0,0,0");
+        CHECK(lagfx_replay_load(g_dir, &bd, -1, &ra) && ra.ok && ra.draw.has_blend_color && ra.draw.blend_color[0] == 0.25f && ra.draw.blend_color[2] == 0.75f && ra.draw.blend_color[3] == 1.0f, "blend_const parsed");
+        CHECK(ra.draw.has_stencil_ops && ra.draw.stencil_f[0] == 2 && ra.draw.stencil_f[3] == 2 && ra.draw.stencil_f[4] == 255 && ra.draw.stencil_f[5] == 15 && ra.draw.stencil_b[0] == 7 && ra.draw.stencil_b[3] == 5 && ra.draw.stencil_b[4] == 127 && ra.draw.stencil_b[5] == 240 && ra.draw.sref[0] == 3 && ra.draw.sref[1] == 4, "stencil_f / stencil_b parsed");
+        n = lagfx_repro_inputs_ex(&bd, &ra, in, &ns);
+        CHECK(kind(in, n, "blend constant") == LAGFX_RI_REAL && strstr(find(in, n, "blend constant")->detail, "0.25 0.5 0.75 1"), "blend constant REAL (%s)", find(in, n, "blend constant")->detail);
+        CHECK(kind(in, n, "dynamic encoder state") == LAGFX_RI_REAL && strstr(find(in, n, "dynamic encoder state")->detail, "stencil test on"), "stencil state REAL (%s)", find(in, n, "dynamic encoder state")->detail);
         lagfx_replay_free(&ra);
         g_pass_x = g_draw_x = "";
         /* mip chain of a mirror-layout texture */
