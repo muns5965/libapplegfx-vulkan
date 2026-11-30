@@ -120,10 +120,10 @@ static lagfx_device_t *make_device(void) {
     d.shell.opaque = (void *)0xfeedu;
     d.shell.create_task = cb_create_task; d.shell.destroy_task = cb_destroy_task; d.shell.map_memory = cb_map; d.shell.unmap_memory = cb_unmap;
     d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq;
-    static lagfx_device_ext_t ext; memset(&ext, 0, sizeof ext); ext.struct_size = sizeof ext; ext.get_surface_desc = get_desc; d.ext = &ext;
+    static lagfx_device_ext_t ext = LAGFX_DEVICE_EXT_INIT; ext.get_surface_desc = get_desc;
     d.thread_count = 2;
     char *err = NULL;
-    return lagfx_device_new(&d, &err);
+    return lagfx_device_new_v2(&d, &ext, &err);
 }
 
 static void submit(lagfx_protocol_t *p, uint16_t op, uint32_t stamp, const uint32_t *words, uint32_t nwords) {

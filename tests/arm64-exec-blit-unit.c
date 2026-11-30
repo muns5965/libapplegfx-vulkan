@@ -518,9 +518,9 @@ int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     lagfx_device_descriptor_t dd; memset(&dd, 0, sizeof dd);
     dd.shell.read_memory = rd; dd.shell.write_memory = wr; dd.shell.raise_interrupt = irq; dd.thread_count = 2;
-    lagfx_device_ext_t dext; memset(&dext, 0, sizeof dext); dext.struct_size = sizeof dext; dext.protocol_mode = LAGFX_PROTO_ARM64_VMAPPLE; dext.ring_page_shift = 14; dd.ext = &dext;
+    lagfx_device_ext_t dext = LAGFX_DEVICE_EXT_INIT; dext.protocol_mode = LAGFX_PROTO_ARM64_VMAPPLE; dext.ring_page_shift = 14;
     char *err = NULL;
-    g_dev = lagfx_device_new(&dd, &err);
+    g_dev = lagfx_device_new_v2(&dd, &dext, &err);
     if (!g_dev || !g_dev->vk || !g_dev->vk->initialized) { printf("SKIP: no Vulkan device (%s)\n", err ? err : "?"); return 0; }
     g_p = g_dev->protocol_state;
     setup_guest(); def_task(1);

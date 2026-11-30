@@ -231,21 +231,31 @@ typedef struct {
     lagfx_display_callbacks_t callbacks;
 } lagfx_display_descriptor_t;
 
-/* === Device descriptor extension (versioned) ===================
+/* === Device settings extension (versioned, explicit entry point) ===
  *
- * Everything added after the original public ABI lives here, behind the single pointer lagfx_device_descriptor_t.ext (reserved[0]).
- * lagfx_device_new reads a field only when `struct_size` covers it (so an older, smaller ext struct stays valid; fields it does not cover read as 0 =
- * the default). Set struct_size = sizeof(lagfx_device_ext_t). A struct_size smaller than LAGFX_DEVICE_EXT_V1_MIN_SIZE (the first 3 fields,
- * i.e. struct_size .. protocol_mode), an unknown protocol_mode or an unknown ring_page_shift makes lagfx_device_new fail with *errp_out set.
- * A struct_size LARGER than this header's struct is accepted (a newer caller): the trailing bytes are ignored.
+ * Everything added after the original public ABI is passed to lagfx_device_new_v2(desc, ext, errp) (declared below), NOT through the descriptor:
+ * lagfx_device_descriptor_t and lagfx_shell_callbacks_t are bit-identical to the original header, and lagfx_device_new (the original entry point) reads
+ * no `reserved` field at all, exactly like the original library. So a caller built against the original header can never have an uninitialised
+ * field misread as new-API input, and a caller built against this header that links against a library without lagfx_device_new_v2 fails to link / dlsym
+ * instead of silently getting the x86 defaults (detect with dlsym("lagfx_device_new_v2") or a weak reference; lagfx_abi_version() is the second check).
+ *
+ * lagfx_device_new_v2 reads a field of `ext` only when `struct_size` covers it (an older, smaller ext struct stays valid; fields it does not cover read as 0 =
+ * the default). Set struct_size = sizeof(lagfx_device_ext_t) and magic = LAGFX_EXT_MAGIC (LAGFX_DEVICE_EXT_INIT does both). A struct_size smaller than
+ * LAGFX_DEVICE_EXT_V1_MIN_SIZE (the first 4 fields, i.e. struct_size .. protocol_mode), a wrong magic, an unknown protocol_mode or an unknown ring_page_shift
+ * makes lagfx_device_new_v2 fail with *errp_out set (the magic catches a zeroed or wrong struct, e.g. a forgotten struct_size). A struct_size LARGER than this
+ * header's struct is accepted (a newer caller): the trailing bytes are ignored. ext == NULL is the same as lagfx_device_new.
+ * The library copies the values it needs during the call and keeps no pointer to the struct: the caller may free or reuse it afterwards.
  */
 #define LAGFX_PROTO_X86 0u
 #define LAGFX_PROTO_ARM64_VMAPPLE 1u
 
 #define LAGFX_API_VERSION 1u   /* version of this extension API (lagfx_abi_version() returns the value the library was built with) */
 
+#define LAGFX_EXT_MAGIC 0x5845474Cu   /* 'L' 'G' 'E' 'X' as little-endian bytes */
+
 struct lagfx_device_ext {
-    uint32_t struct_size;      /* sizeof(lagfx_device_ext_t) the caller was built with; must cover at least ring_page_shift and protocol_mode */
+    uint32_t struct_size;      /* sizeof(lagfx_device_ext_t) the caller was built with; must cover at least struct_size .. protocol_mode */
+    uint32_t magic;            /* must be LAGFX_EXT_MAGIC */
 
     /* Guest PFN -> address shift. 0 = default (12, 4 KiB pages). 14 = the guest hands over 16 KiB page numbers. Any other value makes lagfx_device_new fail. */
     uint32_t ring_page_shift;
@@ -254,7 +264,8 @@ struct lagfx_device_ext {
      * implements for an arm64 vmapple guest. Independent of ring_page_shift. Any other value makes lagfx_device_new fail. */
     uint32_t protocol_mode;
 
-    uint32_t flags;            /* reserved, must be 0 (also pads the pointers below to 8 bytes) */
+    uint32_t flags;            /* reserved, must be 0 */
+    uint32_t reserved0;        /* reserved, must be 0 (pads the pointers below to 8 bytes) */
 
     /* Callbacks added after the original lagfx_shell_callbacks_t. They receive the SAME `opaque` as lagfx_shell_callbacks_t.opaque. */
     /* OPTIONAL, protocol_mode == LAGFX_PROTO_ARM64_VMAPPLE only. Called for the Display ops (1 set-page, 2 ack, 8 swap) found on any child
@@ -277,7 +288,9 @@ struct lagfx_device_ext {
 typedef struct lagfx_device_ext lagfx_device_ext_t;
 
 /* Smallest struct_size lagfx_device_new accepts: through protocol_mode (offsetof(flags)). */
-#define LAGFX_DEVICE_EXT_V1_MIN_SIZE 12u
+#define LAGFX_DEVICE_EXT_V1_MIN_SIZE 16u
+/* Initialiser: lagfx_device_ext_t e = LAGFX_DEVICE_EXT_INIT; (zeroes the rest, sets struct_size and magic) */
+#define LAGFX_DEVICE_EXT_INIT { .struct_size = (uint32_t)sizeof(struct lagfx_device_ext), .magic = LAGFX_EXT_MAGIC }
 
 /* === Device descriptor ========================================
  * Parameters for creating a paravirt GPU device.
@@ -313,13 +326,9 @@ typedef struct {
      * See libapplegfx-vulkan/README.md + gpu-cores spec. */
     uint32_t thread_count;
 
-    /* Reserved for future expansion.
-     *   reserved[0] is the ONE defined use: `const lagfx_device_ext_t *ext` (see lagfx_device_ext_t above), same slot as
-     *   the original reserved[0]. NULL = the original behaviour (protocol x86, 4 KiB ring pages, no display_command / get_surface_desc callbacks). A caller built
-     *   against the original header memsets the struct to 0, so it can never select anything new by accident.
-     *   reserved[1], reserved[2] must still be NULL. The size and every offset of this struct are unchanged since the original header. */
-    const struct lagfx_device_ext *ext;   /* was: void *reserved[0] (same size, same offset) */
-    void *reserved[2];
+    /* Reserved for future expansion — must be NULL for now. (Unchanged from the original header. The library does not read it; new settings are passed
+     * to lagfx_device_new_v2, see lagfx_device_ext_t.) */
+    void *reserved[3];
 } lagfx_device_descriptor_t;
 
 /* === Device lifecycle ========================================= */
@@ -334,6 +343,11 @@ typedef struct {
  * come in 1.A.2+. */
 LAGFX_EXPORT lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc,
                                   char **errp_out);
+
+/* Same as lagfx_device_new, plus the settings of lagfx_device_ext_t (protocol_mode, ring_page_shift, display_command, get_surface_desc). ext == NULL is exactly
+ * lagfx_device_new. Present only in libraries whose lagfx_abi_version() >= 1; a caller that needs the ext must refuse to run against a library without it. */
+LAGFX_EXPORT lagfx_device_t *lagfx_device_new_v2(const lagfx_device_descriptor_t *desc,
+                                  const lagfx_device_ext_t *ext, char **errp_out);
 
 /* ARM64 only, env LAGFX_ARM64_EXEC=1 only (otherwise both return 0): the library completes a command's stamp cell and raises the interrupt only
  * after the GPU work recorded for it finished. Nothing wakes the library when a GPU fence signals, so the shell calls
@@ -473,7 +487,7 @@ LAGFX_EXPORT int lagfx_version_major(void);
 LAGFX_EXPORT int lagfx_version_minor(void);
 LAGFX_EXPORT int lagfx_version_patch(void);
 LAGFX_EXPORT const char *lagfx_build_info(void);
-/* Version of the lagfx_device_ext_t API this library implements (LAGFX_API_VERSION at build time). A caller can compare it with the header it compiled against. */
+/* Version of the lagfx_device_ext_t / lagfx_device_new_v2 API this library implements (LAGFX_API_VERSION at build time). A caller can compare it with the header it compiled against. */
 LAGFX_EXPORT unsigned lagfx_abi_version(void);  /* short build/ident string */
 
 /* === Pipeline failure repro ===================================

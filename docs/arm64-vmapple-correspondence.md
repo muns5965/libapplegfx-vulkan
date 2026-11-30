@@ -1,7 +1,7 @@
 # ARM64 vmapple (Apple Henge) vs LAGFX correspondence
 
 Baselines: Apple Henge `research/android-port` 53f0d72 (devices/pvg_lite.c, pvg_metal.m); LAGFX `research/android-pfn-shift`
-c53dcb5 (the APK build), 32ea2c3 (0x25/0x20 change, not in any APK), this commit. Select with `lagfx_device_ext_t.protocol_mode` (`lagfx_device_descriptor_t.ext`).
+c53dcb5 (the APK build), 32ea2c3 (0x25/0x20 change, not in any APK), this commit. Select with `lagfx_device_ext_t.protocol_mode` (passed to `lagfx_device_new_v2`).
 
 ## MMIO (gfx BAR)
 | offset | Apple Henge gfx_read/gfx_write | LAGFX doorbell.c | status |
