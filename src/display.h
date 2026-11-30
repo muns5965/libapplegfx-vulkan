@@ -24,6 +24,9 @@
 #define LAGFX_DISPLAY_DEFAULT_H 1080u
 #define LAGFX_DISPLAY_DEFAULT_BYTES_PER_PIXEL 4u
 
+/* Scanout geometry of a display descriptor: modes[0] when 1..4096 x 1..4096, else LAGFX_DISPLAY_DEFAULT_W x _H. NULL desc / outputs are tolerated. */
+void lagfx_display_scanout_size(const lagfx_display_descriptor_t *desc, uint32_t *w, uint32_t *h);
+
 #include <pthread.h>
 #include <stdint.h>
 

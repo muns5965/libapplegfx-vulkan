@@ -2663,6 +2663,15 @@ surface_4k_test = executable('surface-4k-unit',
 )
 test('guest surface 1080p / 4K decode + transfer (BGRA8, RGBA16F, padding)', surface_4k_test)
 
+# x86 shared-state page announces the display's own mode (4K), not a fixed 1920x1080 (CPU only, mock shell).
+display_ss_size_test = executable('display-shared-state-size-unit',
+  'display-shared-state-size-unit.c',
+  include_directories : [include_dir, internal_include_dir],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('display shared-state page: mode size (4K), default, cap', display_ss_size_test)
+
 # '422f' planes as guest-surface transfers (CPU only): plane decode + page-shuffled xfer, plane independence, padding, refusals.
 surface_422f_test = executable('surface-422f-unit',
   'surface-422f-unit.c',
