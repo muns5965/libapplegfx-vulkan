@@ -104,6 +104,16 @@ int main(void) {
         assert(lagfx_gamma_apply_present_fmt(c, 1, 50) == LAGFX_GAMMA_APPLIED);
         assert(lagfx_gamma_apply_present_fmt(d, 1, 97 /* R16G16B16A16_SFLOAT */) == LAGFX_GAMMA_BAD_ARGS && !memcmp(d, (uint8_t[4]){ 10, 20, 30, 99 }, 4));
         lagfx_gamma_stats_get(&st); assert(st.applied == 3 && st.applied_srgb == 1 && st.bad_format == 1); }
+      /* the public entry point for a shell that scans out itself (BGRA, in place): 1 changed, 0 nothing to do, -1 bad */
+      { int k5[3] = { 0, 1, 2 }; fill(k5); lagfx_gd_test_reset(); lagfx_gd_set_reader(fake); free(p); p = select_table(); lagfx_gamma_test_reset();
+        uint8_t bg[8] = { 40, 128, 200, 77, 10, 10, 10, 5 };   /* B,G,R,A x 2 */
+        assert(lagfx_display_gamma_apply_bgra8(bg, 2) == 1);
+        assert(near(bg[2], 200, 1) && near(bg[1], (int)(0.5019608 * 0.5019608 * 255.0 + 0.5), 1) && near(bg[0], 255 - 40, 1) && bg[3] == 77 && bg[7] == 5);   /* R plane 0 identity, G x^2, B inverted; alpha kept */
+        assert(lagfx_display_gamma_apply_bgra8(NULL, 0) == 0 && lagfx_display_gamma_apply_bgra8(NULL, 4) == -1 && lagfx_display_gamma_apply_bgra8(bg, 0) == 0);
+        unsetenv("LAGFX_GAMMA_APPLY"); uint8_t keep[4] = { 1, 2, 3, 4 };
+        assert(lagfx_display_gamma_apply_bgra8(keep, 1) == 0 && keep[0] == 1 && keep[1] == 2 && keep[2] == 3 && keep[3] == 4);   /* switch off */
+        setenv("LAGFX_GAMMA_APPLY", "1", 1); int k6[3] = { 0, 0, 0 }; fill(k6); lagfx_gd_test_reset(); lagfx_gd_set_reader(fake); free(p); p = select_table(); lagfx_gamma_test_reset();
+        assert(lagfx_display_gamma_apply_bgra8(keep, 1) == 0 && keep[0] == 1);   /* exact identity table: nothing to do */ }
       /* no accepted selection (reset): counted, pixels untouched */
       lagfx_gd_test_reset(); memcpy(px, orig, 4); lagfx_gamma_test_reset();
       lagfx_gamma_apply_present(px, 1, 0); assert(!memcmp(px, orig, 4)); lagfx_gamma_stats_get(&st); assert(st.not_selected == 1 && st.applied == 0);

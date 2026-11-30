@@ -324,6 +324,13 @@ LAGFX_EXPORT void lagfx_device_diag_tick(lagfx_device_t *device);
 /* Prints the cumulative g7-gpu-final statistics now (idempotent apart from the extra print; no teardown). For a host whose exit path never frees the device. */
 LAGFX_EXPORT void lagfx_device_diag_final(lagfx_device_t *device);
 
+/* Display gamma for a shell that scans the guest surface out itself (the ARM64 vmapple path: the library only writes the finished surface back into guest pages and
+ * counts the swap; it never presents). Applies the op 0x08 gamma table the library has ACCEPTED (checksum-validated, see docs/g7-gamma-select.md) to `npixels` 4-byte
+ * B,G,R,A pixels, alpha untouched, in place. Does nothing unless the environment variable LAGFX_GAMMA_APPLY is exactly "1" in the process that loaded the library.
+ * Returns 1 if the pixels were changed, 0 if there was nothing to do (switch off, no accepted table, exact or near identity), -1 on a table that could not be built or on
+ * NULL arguments. Not device-verified: no non-identity table has ever been captured, plane order R,G,B and the colour space are ASSUMED (see gamma_apply.h). */
+LAGFX_EXPORT int lagfx_display_gamma_apply_bgra8(uint8_t *pixels, size_t npixels);
+
 /* Destroy the device and all associated displays. Safe on NULL. */
 LAGFX_EXPORT void lagfx_device_free(lagfx_device_t *device);
 
