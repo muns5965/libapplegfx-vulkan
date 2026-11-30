@@ -411,13 +411,37 @@ static void test_ds_resolve(struct lagfx_vk_state *vk, const char *bn, bool comb
     if (vs) vkDestroyShaderModule(dev, vs, NULL);
 }
 
-static void run_backend(int legacy) {
-    const char *bn = legacy ? "legacy" : "dynamic";
+/* FNV-1a over a readback: the triangle scene must come out byte-identical on the dynamic backend, the forced legacy backend and the MASKED device (no dynamicRendering feature). */
+static uint64_t g_tri_hash[3];
+static uint64_t fnv64(const uint8_t *p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
+
+/* mode 0 = dynamic, 1 = legacy backend forced on a device that has dynamic rendering, 2 = legacy backend on a device with the dynamicRendering feature MASKED (LAGFX_VK_NO_DYNAMIC_RENDERING: the
+ * stock Adreno 730 situation: feature 0, extension not enabled, init refused without the LAGFX_VK_LEGACY_RENDERPASS_GPU opt-in). */
+static void run_backend(int mode) {
+    const int legacy = mode != 0;
+    const char *bn = mode == 2 ? "legacy, dynamicRendering masked" : legacy ? "legacy" : "dynamic";
     char m[160];
     if (legacy) setenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS", "1", 1); else unsetenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS");
+    unsetenv("LAGFX_VK_NO_DYNAMIC_RENDERING"); unsetenv("LAGFX_VK_LEGACY_RENDERPASS_GPU");
     struct lagfx_vk_state *vk = NULL; lagfx_device_descriptor_t dd; memset(&dd, 0, sizeof dd);
+    if (mode == 2) {
+        setenv("LAGFX_VK_NO_DYNAMIC_RENDERING", "1", 1);
+        /* without the opt-in the masked device is refused exactly like the S8 (the host then falls back to its built-in gfx device) */
+        lagfx_status_t rs = lagfx_vk_init(&vk, &dd);
+        CHECK(rs == LAGFX_ERR_VULKAN_INIT && (!vk || !vk->initialized), "masked dynamicRendering without LAGFX_VK_LEGACY_RENDERPASS_GPU: init refused (LAGFX_ERR_VULKAN_INIT)");
+        if (rs == LAGFX_OK && vk) lagfx_vk_shutdown(vk);
+        vk = NULL; memset(&dd, 0, sizeof dd);
+        setenv("LAGFX_VK_LEGACY_RENDERPASS_GPU", "1", 1);
+        unsetenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS");   /* the backend must come from the missing feature alone, not from the force knob */
+    }
     if (lagfx_vk_init(&vk, &dd) != LAGFX_OK || !vk || !vk->initialized) { snprintf(m, sizeof m, "init (%s)", bn); CHECK(0, m); return; }
     CHECK(lagfx_vk_render_backend(vk) == (legacy ? LAGFX_RENDER_LEGACY : LAGFX_RENDER_DYNAMIC), "backend as requested");
+    if (mode == 2) {
+        CHECK(!vk->have_dynamic_rendering, "masked: have_dynamic_rendering is false");
+        { const char *e = strstr(vk->dev_exts, "VK_KHR_dynamic_rendering"); while (e && (e[24] == '_')) e = strstr(e + 24, "VK_KHR_dynamic_rendering");   /* _local_read is a different extension */
+      CHECK(!e, "masked: VK_KHR_dynamic_rendering is not enabled on the device"); }
+        CHECK(!vk->have_local_read && !vk->have_local_read_ms, "masked: no dynamic local read on the legacy backend");
+    }
 
     /* A. two colours + depth in one pass */
     {
@@ -492,6 +516,8 @@ static void run_backend(int legacy) {
             snprintf(m, sizeof m, "draw_record_and_submit_bound OK (%s)", bn); CHECK(st == LAGFX_OK, m);
             snprintf(m, sizeof m, "covered pixel has the shader colour (red) (%s)", bn); CHECK(px_is(vk, &rt, 8, 8, 0, 0, 255), m);
             snprintf(m, sizeof m, "uncovered corner keeps the previous contents (blue: LOAD) (%s)", bn); CHECK(px_is(vk, &rt, 0, 0, 255, 0, 0), m);
+            { uint8_t all[16 * 16 * 4]; size_t stride = 0;
+              if (lagfx_vk_render_target_readback(vk, &rt, all, sizeof all, &stride) == LAGFX_OK && stride == 16u * 4u) g_tri_hash[mode] = fnv64(all, sizeof all); }
         }
         if (pipe) vkDestroyPipeline(vk->device, pipe, NULL);
         if (vb) vkDestroyBuffer(vk->device, vb, NULL);
@@ -780,6 +806,11 @@ int main(void) {
     lagfx_vk_shutdown(vk);
     run_backend(0);
     run_backend(1);
+    run_backend(2);
+    CHECK(g_tri_hash[0] != 0 && g_tri_hash[0] == g_tri_hash[1] && g_tri_hash[0] == g_tri_hash[2],
+          "triangle scene: identical pixel hash on the dynamic backend, the forced legacy backend and the masked-dynamicRendering device");
+    printf("INFO triangle hash dynamic=%016llx legacy=%016llx masked=%016llx\n", (unsigned long long)g_tri_hash[0], (unsigned long long)g_tri_hash[1], (unsigned long long)g_tri_hash[2]);
+    unsetenv("LAGFX_VK_NO_DYNAMIC_RENDERING"); unsetenv("LAGFX_VK_LEGACY_RENDERPASS_GPU");
     test_lost_layer();
     unsetenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS");
     printf(g_fail ? "FAILED: %d\n" : "OK\n", g_fail);

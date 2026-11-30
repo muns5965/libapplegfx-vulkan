@@ -1602,6 +1602,8 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c')
   # A device WITHOUT dynamic rendering (the feature is not enabled at vkCreateDevice: any stray vkCmdBeginRendering is invalid): the closest host stand-in for a Vulkan 1.1 phone GPU. Needs the opt-in.
   test('arm64 exec render, device without dynamic rendering (unit, lavapipe + validation)', er_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_FEATURES=1', 'LAGFX_VK_LEGACY_RENDERPASS_GPU=1'])
   # Depth / stencil / depth-bias PIXEL checks through the Vulkan 1.1 path: simulated 1.1 + legacy VkRenderPass + VK_EXT_extended_dynamic_state (what S8 uses once the EDS1 feature chain reaches the device); validation clean.
+  # dynamicRendering feature MASKED (not enabled on the VkDevice; backend comes from the missing feature, not from the force knob): the same pixel checks as the dynamic run.
+  test('arm64 exec render, dynamicRendering masked (unit, lavapipe + validation)', er_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_NO_DYNAMIC_RENDERING=1', 'LAGFX_VK_LEGACY_RENDERPASS_GPU=1'])
   test('arm64 exec render depth/stencil, simulated Vulkan 1.1 + legacy render pass + EDS1 (unit, lavapipe + validation)', er_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_TEST_API_MINOR=1', 'LAGFX_VK_LEGACY_RENDERPASS_GPU=1'])
 endif
 
@@ -2292,6 +2294,7 @@ vulkan_render_desc_test = executable('vulkan-render-desc-unit',
 )
 test('vulkan render desc + draw path, both backends (unit, lavapipe)', vulkan_render_desc_test)
 test('vulkan render desc + draw path, both backends (unit, lavapipe + validation)', vulkan_render_desc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+# The device WITHOUT the dynamicRendering feature (LAGFX_VK_NO_DYNAMIC_RENDERING=1, the stock Adreno 730 situation) is run inside this test as a third backend: refused without the opt-in, legacy backend with it, same pixel hash as dynamic.
 test('vulkan depth/stencil resolve, simulated Vulkan 1.1 legacy path (unit, lavapipe + validation)', vulkan_render_desc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_TEST_API_MINOR=1', 'LAGFX_REQUIRE_DEMOTE_EXT=1'])
 
 # Read-only device diagnostic g7-vkdev (identity, full extension list, feature summary): structure checks on the available ICD, skip (77) without one.
@@ -2464,6 +2467,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-render-compat-unit.c') and vul
   )
   test('arm64 render compat (unit, lavapipe)', rc_test, env : ['LAGFX_VK_VALIDATION=1'])
   test('arm64 render compat, legacy render pass forced (unit, lavapipe + validation)', rc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+  test('arm64 render compat, dynamicRendering masked (unit, lavapipe + validation)', rc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_NO_DYNAMIC_RENDERING=1', 'LAGFX_VK_LEGACY_RENDERPASS_GPU=1'])
   test('arm64 render compat, raster order forced off (unit, lavapipe)', rc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1'])
 endif
 
@@ -2536,6 +2540,8 @@ if fs.is_file(meson.current_source_dir() / 'arm64-msaa-guest-unit.c') and vulkan
   # Regression (S8 device log: 'framebuffer cache full (1024)', 749 draws refused): destroyed mirror views must leave the render-pass framebuffer cache. A cache of 6 makes the leak fatal within the run.
   test('arm64 msaa guest path, legacy VkRenderPass with a 6-entry framebuffer cache (views must be forgotten when mirror objects die)', msaa_guest_test,
        env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1', 'LAGFX_VK_LEGACY_RENDERPASS_GPU=1', 'LAGFX_RENDER_CACHE_MAX_FB=6'])
+  test('arm64 msaa guest path, dynamicRendering masked (unit, legacy VkRenderPass from the missing feature, validation required)', msaa_guest_test,
+       env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_NO_DYNAMIC_RENDERING=1', 'LAGFX_VK_LEGACY_RENDERPASS_GPU=1'])
   test('arm64 msaa guest path, simulated Vulkan 1.1 + VK_EXT_extended_dynamic_state (unit, legacy VkRenderPass, validation required)', msaa_guest_test,
        env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_TEST_API_MINOR=1', 'LAGFX_VK_LEGACY_RENDERPASS_GPU=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
 endif

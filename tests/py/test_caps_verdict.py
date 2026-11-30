@@ -8,6 +8,15 @@ class T(unittest.TestCase):
         r = cv.evaluate(prof("s8-adreno730-stock"))
         self.assertEqual(r["verdict"], "LEGACY_ONLY"); self.assertEqual(r["required_env"], "LAGFX_VK_LEGACY_RENDERPASS_GPU=1")
         t = " ".join(r["consequences"]); self.assertIn("shaderInt64 absent", t); self.assertIn("32-lane", t); self.assertIn("dynamicRenderingLocalRead", t)
+    def test_fallbacks_per_profile(self):
+        fb = lambda n: {f["area"]: f["path"] for f in cv.evaluate(prof(n))["fallbacks"]}
+        a = fb("s8-adreno730-stock")
+        self.assertIn("LEGACY VkRenderPass", a["render backend"]); self.assertIn("input attachments", a["framebuffer fetch"]); self.assertIn("subpass pResolveAttachments", a["MSAA colour resolve"])
+        self.assertIn("NARROWING", a["Int64"]); self.assertIn("EMULATED", a["subgroup 32 lanes"]); self.assertIn("EDS1", a["dynamic depth/stencil/cull state"])
+        self.assertTrue(any(k in a["MSAA depth/stencil resolve"] for k in ("VK_KHR_depth_stencil_resolve", "NOT AVAILABLE", "UNKNOWN")))
+        for n in ("s8-adreno730-turnip", "adreno7030002-turnip-a8"):
+            b = fb(n); self.assertIn("DYNAMIC vkCmdBeginRendering", b["render backend"], n); self.assertIn("MSAA colour resolve", b)
+        code, out = self.run_cli(os.path.join(R, "tools", "caps-profiles", "s8-adreno730-stock.json")); self.assertIn("fallback[render backend]: LEGACY VkRenderPass", out)
     def test_turnip_native(self):
         for n in ("s8-adreno730-turnip", "adreno7030002-turnip-a8", "a840-stock"):
             self.assertEqual(cv.evaluate(prof(n))["verdict"], "NATIVE", n)
