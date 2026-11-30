@@ -431,11 +431,12 @@ lagfx_forget_t lagfx_vk_render_forget_view(struct lagfx_vk_state *vk, VkImageVie
                     if (c->idle_pending != VK_NULL_HANDLE) { vkDestroyFence(vk->device, c->idle_pending, NULL); c->idle_pending = VK_NULL_HANDLE; }
                     VkFence f = VK_NULL_HANDLE; VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
                     vr = vkCreateFence(vk->device, &fci, NULL, &f);
-                    if (vr == VK_SUCCESS) vr = vkQueueSubmit(vk->graphics_queue, 1, &si, f);   /* an empty submit behind everything already queued (one graphics queue, serial) */
+                    bool submitted = false;
+                    if (vr == VK_SUCCESS) { vr = vkQueueSubmit(vk->graphics_queue, 1, &si, f); submitted = vr == VK_SUCCESS; }   /* an empty submit behind everything already queued (one graphics queue, serial) */
                     if (vr == VK_SUCCESS) vr = vkWaitForFences(vk->device, 1, &f, VK_TRUE, (uint64_t)wait_ms * 1000000ull);
                     if (vr == VK_SUCCESS || vr == VK_ERROR_DEVICE_LOST) { if (f) vkDestroyFence(vk->device, f, NULL); }
-                    else if (vr == VK_TIMEOUT && f) c->idle_pending = f;   /* kept: destroying a fence the queue may still signal is invalid */
-                    else if (f && vr != VK_SUCCESS) { /* submit refused: nothing in flight on it */ vkDestroyFence(vk->device, f, NULL); }
+                    else if (submitted && f) c->idle_pending = f;   /* submitted but the wait did not return SUCCESS (timeout OR a wait error such as OUT_OF_HOST_MEMORY): the queue may still signal it, so it is kept, never destroyed; the next forget probes it */
+                    else if (f) { /* the fence was not created / the submit itself was refused: nothing in flight on it */ vkDestroyFence(vk->device, f, NULL); }
                 }
                 clock_gettime(CLOCK_MONOTONIC, &t1);
                 uint64_t us = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000ll);

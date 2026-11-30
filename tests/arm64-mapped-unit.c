@@ -1012,6 +1012,37 @@ int main(void) {
       assert(!lagfx_a64_test_hung_untracked(p) && !lagfx_a64_res_is_pending(p));
       printf("PASS: a timed-out one-shot whose fence could not be tracked (out of memory) is flagged untracked and cleared only by a queue-idle observation\n"); }
 
+    { /* hook 12 on a REALLY blocked queue (a command buffer waiting on a host event): the timed-out one-shot cannot be tracked (out of memory), so hung_untracked stays set and the parked object is NOT
+       * freed while the GPU may still use it; after the queue drains the next probe clears the flag and the object is destroyed */
+      struct lagfx_vk_state *vk = g_dev->vk;
+      VkEvent ev; VkEventCreateInfo eci = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO }; VkCommandBuffer bcb = VK_NULL_HANDLE; VkFence bf;
+      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+      if (vkCreateEvent(vk->device, &eci, NULL, &ev) == VK_SUCCESS && lagfx_vk_cmdbuf_alloc(vk, &bcb) == LAGFX_OK && vkCreateFence(vk->device, &fci, NULL, &bf) == VK_SUCCESS) {
+        const uint32_t res[1][2] = { { REF_M1, 2 } };
+        run_exec(p, 94, REF_M1, 2, blue, false, res, 1, true);
+        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        vkBeginCommandBuffer(bcb, &bi);
+        vkCmdWaitEvents(bcb, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, NULL, 0, NULL, 0, NULL);
+        vkEndCommandBuffer(bcb);
+        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &bcb };
+        assert(vkQueueSubmit(vk->graphics_queue, 1, &si, bf) == VK_SUCCESS);
+        setenv("LAGFX_GPU_WAIT_MS", "150", 1);
+        const lagfx_a64_stats_t *S3 = lagfx_a64_res_stats(p); uint64_t def0 = S3->deferred_frees;
+        lagfx_a64_test_hook = 12;
+        synchronize(p, 95, REF_M1);   /* queued behind the blocker: its bounded wait really times out */
+        unsetenv("LAGFX_GPU_WAIT_MS");
+        assert(lagfx_a64_test_hook == 0 && lagfx_a64_test_hung_count(p) == 0 && lagfx_a64_test_hung_untracked(p));
+        lagfx_a64_res_forget(p, 1, REF_M1);
+        assert(S3->deferred_frees == def0 + 1 && lagfx_a64_test_hung_untracked(p));   /* parked, not destroyed, flag still set */
+        lagfx_a64_res_test_flush(p);
+        assert(lagfx_a64_test_hung_untracked(p) && S3->deferred_frees == def0 + 1);   /* still blocked: a flush frees nothing */
+        vkSetEvent(vk->device, ev);
+        assert(lagfx_vk_wait_idle_bounded(vk, 5000));
+        lagfx_a64_res_test_flush(p);
+        assert(!lagfx_a64_test_hung_untracked(p) && !lagfx_a64_res_is_pending(p));
+        printf("PASS: untracked timed-out one-shot on a really blocked queue: flag held, forgotten object parked and not freed, released only after the queue drained\n");
+      } else printf("SKIP: event / cmdbuf unavailable for the blocked-queue untracked test\n"); }
+
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
     lagfx_arm64_cq_shutdown(p, 0);

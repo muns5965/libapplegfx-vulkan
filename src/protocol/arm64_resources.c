@@ -223,6 +223,7 @@ static lagfx_a64_status_t submit_wait(struct lagfx_vk_state *vk, mgr2_t *m, VkCo
     VkResult r = lagfx_vk_wait_fences(vk, 1, &f, VK_TRUE, wait_ns());
     if (t0) lagfx_rb_note_wait(lagfx_wbv_now_ns() - t0, r == VK_SUCCESS);
     const bool oom_hook = lagfx_a64_test_hook == 12;   /* test: like 11, and the tracking array cannot grow */
+    if (oom_hook && r != VK_SUCCESS) lagfx_a64_test_hook = 0;   /* a REAL timeout (blocked queue): consume the hook here */
     if ((lagfx_a64_test_hook == 11 || oom_hook) && r == VK_SUCCESS) {   /* test: a hung one-shot = a timeout whose tracked fence is NOT signalled until lagfx_a64_test_hung_release */
         VkFenceCreateInfo f2i = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkFence f2;
         lagfx_a64_test_hook = 0;
