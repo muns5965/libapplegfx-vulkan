@@ -2550,6 +2550,16 @@ if vulkan_dep.found()
   endif
 endif
 
+# src/common/lagfx_progress.h: stage timing, heartbeat, resumable journal + blobs for the long host tools; includes a real SIGKILL / resume run.
+progress_test = executable('progress-unit',
+  'progress-unit.c',
+  include_directories : [include_dir, internal_include_dir],
+  dependencies : [dependency('threads')],
+  c_args : ['-D_GNU_SOURCE'],
+  build_by_default : true,
+)
+test('progress journal / resume (unit)', progress_test, timeout : 60)
+
 # Opt-in SSA promotion of translated SPIR-V (LAGFX_SPV_SSA, src/vulkan/spv_ssa.c): structure + spirv-val checks, and a bit-exact comparison against the unreduced shaders on lavapipe
 # (compute stress shader, translated fragment fixtures incl. the A2Xghfc uber shader), with a negative control. Part 2 skips without a Vulkan 1.3 device.
 if vulkan_dep.found()

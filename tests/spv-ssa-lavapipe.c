@@ -22,6 +22,7 @@
 #include "vulkan/spv_ssa.h"
 #include "vulkan/spv_reduce.h"
 #include "spv-ssa-stress.h"
+#include "common/lagfx_progress.h"
 
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -30,6 +31,7 @@
 #include <unistd.h>
 
 static int g_fail, g_notrun;
+static lprog_t g_pr;   /* stage timing, heartbeat and the resume journal (LAGFX_RESUME_FILE): src/common/lagfx_progress.h */
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); g_fail++; } } while (0)
 
 static uint8_t *slurp(const char *name, size_t *n) {
@@ -786,7 +788,16 @@ static void part2(void) {
         uint8_t *ref = NULL, *ref2 = NULL;
         size_t rn = 0, rn2 = 0;
         const char *why;
-        int rr = run_fs(&v, w, n, &fi, vs, vn, SEEDS, NSEEDS, &ref, &rn, &why);
+        char refkey[160], rv[64];
+        snprintf(refkey, sizeof refkey, "ref:%s:%016llx:%016llx", fx[k], (unsigned long long)lprog_fnv(w, n * 4), (unsigned long long)lprog_fnv(vs, vn * 4));   /* the reference colour output of THIS shader and vertex stage on this machine */
+        int rr;
+        if (isbig && lprog_blob_load(&g_pr, refkey, (void **)&ref, &rn)) { g_pr.resumed++; rr = 0; lprog_say(&g_pr, "%s: reference run taken from the journal (%zu bytes)", fx[k], rn); }
+        else {
+            lprog_begin(&g_pr, "%s reference run (unreduced shader, %u seeds)", fx[k], NSEEDS);
+            rr = run_fs(&v, w, n, &fi, vs, vn, SEEDS, NSEEDS, &ref, &rn, &why);
+            lprog_end(&g_pr);
+            if (!rr && isbig && lprog_blob_save(&g_pr, refkey, ref, rn) == 0) g_pr.recorded++;
+        }
         if (rr) { printf("  %s: NOT RUN (%s)\n", fx[k], why); g_notrun++; free(w), free(vs); continue; }
         if (!isbig) {
             int rr2 = run_fs(&v, w, n, &fi, vs, vn, SEEDS, NSEEDS, &ref2, &rn2, &why);
@@ -806,11 +817,21 @@ static void part2(void) {
             fsinfo_t fo;
             reflect_fs(o, on, &fo);
             uint8_t *got = NULL; size_t gn = 0;
+            char mkey[200];
+            snprintf(mkey, sizeof mkey, "mode:%s:%u:%016llx:%016llx", fx[k], mode, (unsigned long long)lprog_fnv(o, on * 4), (unsigned long long)lprog_fnv(ref, rn));   /* the promoted module's own hash: a changed promotion never matches an old result */
+            if (isbig && lprog_get(&g_pr, mkey, rv, sizeof rv) && !strcmp(rv, "same")) {
+                printf("    mode %u (locals %u->%u, phis %u): bit-identical over %u seeds = yes (taken from the journal: an earlier run of the same promoted module already matched)\n", mode, st.vars, st.vars - st.promoted, st.phis_kept, NSEEDS);
+                free(o);
+                continue;
+            }
+            lprog_begin(&g_pr, "%s mode %u run (%zu bytes of SPIR-V)", fx[k], mode, on * 4);
             int g = run_fs(&v, o, on, &fo, vs, vn, SEEDS, NSEEDS, &got, &gn, &why);
+            lprog_end(&g_pr);
             CHECK(!g, "%s mode %u: promoted shader could not run: %s", fx[k], mode, why);
             if (!g) {
                 int same = gn == rn && !memcmp(got, ref, rn);
                 CHECK(same, "%s mode %u: colour output differs from the unreduced shader", fx[k], mode);
+                if (same && isbig) lprog_put(&g_pr, mkey, "same");
                 printf("    mode %u (locals %u->%u, phis %u): bit-identical over %u seeds = %s\n", mode, st.vars, st.vars - st.promoted, st.phis_kept, NSEEDS, same ? "yes" : "NO");
             }
             free(got), free(o);
@@ -842,8 +863,15 @@ static void part2(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    lprog_init(&g_pr, "spv-ssa-lavapipe", NULL, -1);
+    if (getenv("LAGFX_SSA_TEST_BIG") && !g_pr.journal[0]) lprog_say(&g_pr, "big run without LAGFX_RESUME_FILE: nothing is saved if it is killed; set LAGFX_RESUME_FILE=<file> to be able to continue");
+    lprog_begin(&g_pr, "part 1 (structure checks)");
     part1();
+    lprog_end(&g_pr);
+    lprog_begin(&g_pr, "part 2 (lavapipe equivalence)");
     part2();
+    lprog_end(&g_pr);
+    lprog_close(&g_pr);
     printf("%s (failures=%d, fixtures not run=%d)\n", g_fail ? "FAILED" : "OK", g_fail, g_notrun);
     return g_fail ? 1 : 0;
 }

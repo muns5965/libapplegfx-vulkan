@@ -224,6 +224,7 @@ typedef struct {
     struct { char fs[17], vs[17], id[48]; } seen[512];   /* fragment + vertex module of every row built so far in this run; rows of the second-round group (x) that repeat one are reported n/a, not run */
     uint32_t nseen;
     int dedupe;
+    double t_begin;
 } L_t;
 
 static void add_id(char *list, size_t cap, const char *id) {
@@ -269,6 +270,29 @@ static void sanitize(const char *id, char *o, size_t cap) {
     size_t n = 0;
     for (; *id && n + 1 < cap; id++) o[n++] = (char)(((*id >= '0' && *id <= '9') || (*id >= 'a' && *id <= 'z') || (*id >= 'A' && *id <= 'Z') || *id == '-') ? *id : '_');
     o[n] = 0;
+}
+
+/* ---- row journal (resume): "J1 <fh> <id> <fssha> <vssha> <flags> <status> <vk> <ms>\n", one line per evaluated row. A line without its newline (the run was killed while writing) is ignored. ---- */
+static int journal_find(const char *path, uint64_t fh, const char *id, const char *sha, const char *vsha, uint32_t flags, int *status, int32_t *vk, double *ms) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        if (!n || line[n - 1] != '\n') continue;
+        char tag[4], jid[96], jsha[40], jvsha[40]; unsigned long long jfh; unsigned jfl; int jst, jvk; double jms;
+        if (sscanf(line, "%3s %llx %95s %39s %39s %x %d %d %lf", tag, &jfh, jid, jsha, jvsha, &jfl, &jst, &jvk, &jms) != 9 || strcmp(tag, "J1")) continue;
+        if (jfh == fh && !strcmp(jid, id) && !strcmp(jsha, sha) && !strcmp(jvsha, vsha) && jfl == flags) { *status = jst; *vk = jvk; *ms = jms; found = 1; }
+    }
+    fclose(f);
+    return found;
+}
+static void journal_add(const char *path, uint64_t fh, const char *id, const char *sha, const char *vsha, uint32_t flags, int status, int32_t vk, double ms) {
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "J1 %016llx %s %s %s %x %d %d %.3f\n", (unsigned long long)fh, id, sha, vsha, flags, status, vk, ms);
+    fflush(f); fsync(fileno(f)); fclose(f);
 }
 
 /* One row. Returns LRS_*. fs/fsn = the candidate module (NULL = not applicable, `why` says why). vs: NULL = stub. */
@@ -325,7 +349,11 @@ static int do_row(L_t *l, const char *id, const char *what, const char *meaning,
         if (f) { fprintf(f, "%016llx\t%s\t%s\t%zu\t%u\t%s\t%s\t%s\n", (unsigned long long)l->fh, id, sha, fsn, ninst, meaning, what, flags ? "stage-flags" : "-"); fclose(f); }
     }
     cand_t c = { .vs = vs ? vs : lagfx_stub_vs_spv, .vsn = vs ? vsn : sizeof lagfx_stub_vs_spv, .fs = fs, .fsn = fsn, .flags = flags, .tg = cfg->target };
-    if (cfg->dry) { status = LRS_FAIL, vk = -13, ms = 0; }
+    int resumed = 0;
+    if (!cfg->dry && cfg->resume_file && cfg->resume_file[0] && journal_find(cfg->resume_file, l->fh, id, sha, vsha, flags, &status, &vk, &ms)) resumed = 1;
+    if (!resumed && !cfg->dry) emit_line(l, "pipeline-reduce: start-row %s (%u rows evaluated or skipped so far, +%.1f s since the ladder began; if the run dies here this is the row)", id, l->rows - 1, (now_ms() - l->t_begin) / 1000.0);
+    if (resumed) { }
+    else if (cfg->dry) { status = LRS_FAIL, vk = -13, ms = 0; }
     else if (cfg->isolate) status = eval_isolated(cfg, id, &c, &vk, &ms);
     else {
         double t0 = now_ms();
@@ -333,10 +361,11 @@ static int do_row(L_t *l, const char *id, const char *what, const char *meaning,
         ms = now_ms() - t0;
         vk = (int32_t)r, status = r == VK_SUCCESS ? LRS_BUILT : LRS_FAIL;
     }
-    if (cfg->test_override && (status == LRS_BUILT || status == LRS_FAIL)) {
+    if (!resumed && cfg->test_override && (status == LRS_BUILT || status == LRS_FAIL)) {
         VkResult r = cfg->test_override(cfg->user, id, fs, fsn, (VkResult)vk);
         vk = (int32_t)r, status = r == VK_SUCCESS ? LRS_BUILT : LRS_FAIL;
     }
+    if (!resumed && !cfg->dry && cfg->resume_file && cfg->resume_file[0]) journal_add(cfg->resume_file, l->fh, id, sha, vsha, flags, status, vk, ms);
     const char *sn = status == LRS_BUILT ? "BUILT" : status == LRS_FAIL ? "FAIL" : status == LRS_CRASH ? "CRASH" : "TIMEOUT";
     char vkb[96];
     if (status == LRS_CRASH) snprintf(vkb, sizeof vkb, "signal=%d", vk);
@@ -345,7 +374,7 @@ static int do_row(L_t *l, const char *id, const char *what, const char *meaning,
     l->built += status == LRS_BUILT, l->fail += status == LRS_FAIL, l->crash += status == LRS_CRASH, l->timeout += status == LRS_TIMEOUT;
     add_id(l->ids[status == LRS_BUILT ? 0 : status == LRS_FAIL ? 1 : status == LRS_CRASH ? 2 : 3], sizeof l->ids[0], id);
     if (status == LRS_FAIL && (!l->smallest || fsn < l->smallest)) l->smallest = (uint32_t)fsn, snprintf(l->smallest_id, sizeof l->smallest_id, "%s", id);
-    emit_line(l, "pipeline-reduce: row=%s result=%s vk=%s ms=%.1f bytes=%zu inst=%u sha=%s orig=%s val=offline [%s] %s", id, sn, vkb, ms, fsn, ninst, sha, l->sha_orig, meaning, what);
+    emit_line(l, "pipeline-reduce: row=%s result=%s vk=%s ms=%.1f bytes=%zu inst=%u sha=%s orig=%s val=offline [%s] %s%s", id, sn, vkb, ms, fsn, ninst, sha, l->sha_orig, meaning, what, resumed ? " (resumed from journal: not evaluated again, status/vk/ms as recorded by the earlier run)" : "");
     return status;
 }
 
@@ -356,6 +385,7 @@ void lagfx_pipeline_reduce_cfg_env(lagfx_reduce_cfg_t *cfg) {
     if (!cfg->groups && (e = getenv("LAGFX_PIPELINE_REDUCE_GROUPS")) && e[0]) cfg->groups = e;
     if (!cfg->max_rows && (e = getenv("LAGFX_PIPELINE_REDUCE_MAX")) && e[0]) cfg->max_rows = (uint32_t)atoi(e);
     if (!cfg->timeout_ms && (e = getenv("LAGFX_PIPELINE_REDUCE_TIMEOUT_MS")) && e[0]) cfg->timeout_ms = (uint32_t)atoi(e);
+    if (!cfg->resume_file && (e = getenv("LAGFX_PIPELINE_REDUCE_RESUME")) && e[0]) cfg->resume_file = e;
 }
 
 static const char *MEAN_P = "meaning-preserving";
@@ -553,7 +583,7 @@ void lagfx_pipeline_reduce_run(const lagfx_reduce_cfg_t *cfg, lagfx_reduce_resul
     L_t *l = calloc(1, sizeof *l);
     lagfx_red_info_t *info = calloc(1, sizeof *info);
     if (!l || !info) { free(l); free(info); return; }
-    l->cfg = cfg, l->info = info, l->fd_log = -1;
+    l->cfg = cfg, l->info = info, l->fd_log = -1, l->t_begin = now_ms();
     l->fh = lagfx_pipeline_spv_hash(cfg->fs, cfg->fs_bytes);
     lagfx_reduce_sha16(cfg->fs, cfg->fs_bytes, l->sha_orig);
     const char *lp = getenv("LAGFX_PIPELINE_REDUCE_LOG");
