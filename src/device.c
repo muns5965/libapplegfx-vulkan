@@ -311,8 +311,17 @@ static void lagfx_apply_thread_count_env(uint32_t n) {
     LAGFX_LOG("thread_count: LP_NUM_THREADS=%s", buf);
 }
 
-lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc,
-                                  char **errp_out) {
+static lagfx_device_t *device_new_impl(const lagfx_device_descriptor_t *desc, const lagfx_device_ext_t *ext, char **errp_out);
+
+lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc, char **errp_out) {
+    return device_new_impl(desc, NULL, errp_out);   /* reads no reserved field, like the original library */
+}
+
+lagfx_device_t *lagfx_device_new_v2(const lagfx_device_descriptor_t *desc, const lagfx_device_ext_t *ext, char **errp_out) {
+    return device_new_impl(desc, ext, errp_out);
+}
+
+static lagfx_device_t *device_new_impl(const lagfx_device_descriptor_t *desc, const lagfx_device_ext_t *ext, char **errp_out) {
     if (!desc) {
         set_err(errp_out, "lagfx_device_new: desc is NULL");
         return NULL;
@@ -335,21 +344,25 @@ lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc,
      * and leave later devices stuck on whatever the first one picked. */
     lagfx_apply_thread_count_env(desc->thread_count);
 
-    /* The extension (desc->ext, the original reserved[0]): NULL = original behaviour. Only the fields its struct_size covers are read. */
+    /* The extension (lagfx_device_new_v2): NULL = original behaviour. Only the fields its struct_size covers are read. */
     uint32_t ext_ring_shift = 0, ext_proto = 0;
     void (*ext_display_command)(void *, uint32_t, const uint8_t *, uint32_t) = NULL;
     bool (*ext_get_surface_desc)(void *, uint32_t, uint8_t *, size_t, size_t *) = NULL;
-    if (desc->ext) {
-        const lagfx_device_ext_t *e = desc->ext;
+    if (ext) {
+        const lagfx_device_ext_t *e = ext;
         const uint32_t sz = e->struct_size;
+        if (e->magic != LAGFX_EXT_MAGIC) {
+            set_err(errp_out, "lagfx_device_new_v2: ext->magic is not LAGFX_EXT_MAGIC (zeroed or wrong struct; use LAGFX_DEVICE_EXT_INIT)");
+            return NULL;
+        }
         if (sz < LAGFX_DEVICE_EXT_V1_MIN_SIZE) {
-            set_err(errp_out, "lagfx_device_new: ext->struct_size is too small (an ext struct must cover at least protocol_mode; did the caller forget to set struct_size?)");
+            set_err(errp_out, "lagfx_device_new_v2: ext->struct_size is too small (an ext struct must cover at least protocol_mode)");
             return NULL;
         }
         ext_ring_shift = e->ring_page_shift;
         ext_proto = e->protocol_mode;
-        if (e->flags != 0u && sz >= offsetof(lagfx_device_ext_t, flags) + sizeof(e->flags)) {
-            set_err(errp_out, "lagfx_device_new: ext->flags must be 0");
+        if (sz >= offsetof(lagfx_device_ext_t, flags) + sizeof(e->flags) && e->flags != 0u) {   /* never read a field beyond struct_size */
+            set_err(errp_out, "lagfx_device_new_v2: ext->flags must be 0");
             return NULL;
         }
         if (sz >= offsetof(lagfx_device_ext_t, display_command) + sizeof(e->display_command)) ext_display_command = e->display_command;
@@ -372,7 +385,6 @@ lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc,
 
     dev->magic = LAGFX_DEVICE_MAGIC;
     dev->desc  = *desc;  /* shallow copy; callbacks are function pointers */
-    dev->desc.ext = NULL; /* the caller's ext struct is not kept; its values are copied below */
     dev->shell_ext.display_command = ext_display_command;
     dev->shell_ext.get_surface_desc = ext_get_surface_desc;
 

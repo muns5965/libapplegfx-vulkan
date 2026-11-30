@@ -2921,3 +2921,9 @@ abi_old_unit = executable('abi-old-caller-unit',
   ['abi/abi-old-caller-unit.c', 'abi/old_caller.c'],
   include_directories : abi_incs, dependencies : abi_deps, build_by_default : true)
 test('ABI: caller built against the original header gets protocol x86 default; ext rejection / short / long ext', abi_old_unit)
+
+# Device settings chosen through lagfx_device_ext_t (display_command ops 1/2/8, ring_page_shift 14/12/0, protocol_mode, ext lifetime / NULL / short ext). The same source builds against the pre-restore header.
+abi_ext_unit = executable('abi-ext-path-unit',
+  ['abi/ext-path-unit.c'],
+  include_directories : abi_incs, dependencies : abi_deps, build_by_default : true)
+test('ABI: settings through the ext reach the dispatchers (display ops, ring shift, protocol mode, ext lifetime, NULL / short ext)', abi_ext_unit)

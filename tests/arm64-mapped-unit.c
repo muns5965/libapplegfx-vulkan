@@ -75,6 +75,7 @@ enum { MAP_OK = 7, MAP_OK2 = 17, MAP_RGHA = 8, MAP_HALF = 12, MAP_HOLE = 9, MAP_
 #define S422ROW 96u        /* 422f: Y row pitch (64 payload bytes + 32 padding); CbCr rows are 32 samples * 2 bytes = 64 payload bytes at the same pitch */
 #define S422FIRST 0x1000u  /* first-byte offset: Y at 0x1000, CbCr at 0x1000 + 96 * 80; 0x1000 + 2 * 96 * 80 spans two 16 KiB pages */
 static int g_get_calls;
+static void *g_last_opaque; static uint32_t g_seen_ids_mask;   /* ext path: the opaque the library passes and the mapping ids it asked for */
 static void mkdesc(uint8_t *d, uint32_t list_gpa, uint32_t fourcc, uint64_t row, uint32_t first) {
     memset(d, 0, 0x70);
     uint32_t l = (list_gpa >> 12) | 1u; uint64_t alloc = row * SH, w = SW, h = SH;
@@ -84,7 +85,7 @@ static void mkdesc(uint8_t *d, uint32_t list_gpa, uint32_t fourcc, uint64_t row,
 static int g_desc_fail_n;   /* the next n descriptor lookups fail (fault injection) */
 static uint64_t g_remap_list;   /* nonzero: MAP_OK / MAP_HALF are served with this page list (the guest re-mapped the surface) */
 static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len) {
-    (void)o; g_get_calls++;
+    g_get_calls++; g_last_opaque = o; if (id < 32u) g_seen_ids_mask |= 1u << id;
     if (g_desc_fail_n > 0) { g_desc_fail_n--; return false; }
     uint8_t d[0x70];
     switch (id) {
@@ -123,10 +124,10 @@ static lagfx_device_t *make_device(void) {
     d.shell.opaque = (void *)0xfeedu;
     d.shell.create_task = cb_create_task; d.shell.destroy_task = cb_destroy_task; d.shell.map_memory = cb_map; d.shell.unmap_memory = cb_unmap;
     d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq;
-    static lagfx_device_ext_t ext; memset(&ext, 0, sizeof ext); ext.struct_size = sizeof ext; ext.get_surface_desc = get_desc; d.ext = &ext;
+    static lagfx_device_ext_t ext = LAGFX_DEVICE_EXT_INIT; ext.get_surface_desc = get_desc;
     d.thread_count = 2;
     char *err = NULL;
-    return lagfx_device_new(&d, &err);
+    return lagfx_device_new_v2(&d, &ext, &err);
 }
 
 static void submit(lagfx_protocol_t *p, uint16_t op, uint32_t stamp, const uint32_t *words, uint32_t nwords) {
@@ -348,6 +349,9 @@ int main(void) {
     lagfx_hold_reset();
     { const uint32_t res[1][2] = { { REF_M1, 2 | 4 } };
       run_exec(p, 1, REF_M1, 2, green, true, res, 1, true); }
+    /* the shell callback registered through desc.ext is the one invoked for the type-11 texture, with shell.opaque and the mapping id the object names (MAP_OK) */
+    assert(g_get_calls > 0 && g_last_opaque == (void *)0xfeedu && (g_seen_ids_mask & (1u << MAP_OK)));
+    printf("PASS: ext get_surface_desc invoked for the type-11 texture (opaque + mapping id)\n");
     { lagfx_hold_stats_t hs;   /* the hold ledger saw this exec: drain (outermost only), the fence wait + write-back with its byte count, the pipeline creation + build */
       lagfx_hold_get(&hs);
       assert(hs.ph[LAGFX_HOLD_DRAIN].n == 1 && hs.ph[LAGFX_HOLD_DRAIN].total_ns >= hs.ph[LAGFX_HOLD_EXEC_END].total_ns);
