@@ -246,6 +246,8 @@ int  lagfx_a64_test_ms_rb_allocated(lagfx_protocol_t *p, uint32_t mapping);   /*
 void lagfx_a64_test_ms_force_pending(lagfx_protocol_t *p, uint32_t mapping);  /* tests only */
 uint32_t          lagfx_a64_res_display_swap(lagfx_protocol_t *p);   /* LAGFX_ARM64_MAPPED_WRITEBACK=swap: pay the owed mapped surfaces (before a display command is forwarded) */
 bool              lagfx_a64_res_is_pending(lagfx_protocol_t *p);
+uint32_t          lagfx_a64_res_present_idle(lagfx_protocol_t *p);   /* from the shell's completion timer: pays surfaces still owed to the guest (the last frame before the guest goes quiet); never waits; LAGFX_PRESENT_IDLE=0 off */
+bool              lagfx_a64_res_owed_or_parked(lagfx_protocol_t *p);   /* a mapped surface is owed to the guest or a swap copy is parked */
 /* Classifies the surface a display swap names (call after lagfx_a64_res_display_swap, before the command is forwarded). Returns a mask of LAGFX_A64_DSP_*; no side effects. */
 #define LAGFX_A64_DSP_RESOLVED 1u   /* the mapping id has a mirror surface */
 #define LAGFX_A64_DSP_GPU      2u   /* ... that holds meaningful pixels (host_valid) */

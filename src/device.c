@@ -21,6 +21,7 @@
 #include "protocol/state.h"  /* lagfx_protocol_t typedef */
 #include "protocol/diag.h"
 #include "protocol/arm64_completion.h"
+#include "protocol/arm64_resources.h"
 #include "dispatchers/channel_compute_dispatcher.h"
 #include "vulkan/instance.h"
 #include "vulkan/iosurface.h"   /* white_fb teardown */
@@ -501,6 +502,7 @@ size_t lagfx_device_pending_completions(lagfx_device_t *device) {
     lagfx_protocol_t *p = (lagfx_protocol_t *)device->protocol_state;
     if (!lagfx_a64_exec_trylock(p)) return 1;   /* a drain / retire / teardown is running right now: keep the timer going */
     size_t n = lagfx_arm64_cq_pending(p) + (size_t)__builtin_popcount(lagfx_arm64_held_channels(p)) + (p->a64_held_chan_mask ? 1u : 0u);   /* barrier-held channels and a held exec command both need the shell's timer */
+    if (!n && lagfx_a64_res_owed_or_parked(p)) n = 1;   /* a rendered display surface is still owed to the guest: keep the timer going so lagfx_a64_res_present_idle() pays it */
     lagfx_a64_exec_unlock(p);
     return n;
 }
