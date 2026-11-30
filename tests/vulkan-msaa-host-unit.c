@@ -22,6 +22,7 @@
 #include "vulkan/msaa_host.h"
 #include "vulkan/pipeline_build.h"
 #include "vulkan/command.h"
+#include "vk-test-backend.h"
 #include <math.h>
 
 #define W 16u
@@ -113,6 +114,7 @@ static void run_scene(struct lagfx_vk_state *vk, VkFormat fmt, unsigned N, const
     d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8;
     d.blend_set = 1, d.color_write_mask = 0xf, d.blend_src_rgb = d.blend_src_a = VK_BLEND_FACTOR_ONE, d.blend_dst_rgb = d.blend_dst_a = VK_BLEND_FACTOR_ZERO;
     d.raster_samples = (uint8_t)N, d.alpha_to_coverage = sc->a2c, d.sample_shading = sc->sample_shading, d.min_sample_shading_permille = sc->min_ss_permille;
+    assert(tvb_pipeline_pass(vk, &d));   /* legacy backend: the VkRenderPass compatible with this pipeline's format / sample count */
     VkPipeline pipe; assert(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK);
     size_t cb_bytes; uint32_t *cw = lagfx_msaa_spv_fetch_cs(W, H, N, false, &cb_bytes); assert(cw);
     snprintf(nm, sizeof nm, "fetch_cs_%u", N);
@@ -141,13 +143,13 @@ static void run_scene(struct lagfx_vk_state *vk, VkFormat fmt, unsigned N, const
     vkBeginCommandBuffer(cb, &bg);
     barrier(cb, ms, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     VkRenderingAttachmentInfo ca = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = msv, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
-    vkCmdBeginRendering(cb, &ri);
+    lagfx_translate_render_state_t rpst;
+    assert(tvb_begin(vk, &rpst, cb, ms, W, H, &ca, fmt, N));
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkViewport vp = { 0, 0, W, H, 0, 1 }; VkRect2D sc2 = { { 0, 0 }, { W, H } }; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc2);
     VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, &off);
     vkCmdDraw(cb, 3, 1, 0, 0);
-    vkCmdEndRendering(cb);
+    tvb_end(vk, &rpst, cb);
     barrier(cb, ms, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cpipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cpl, 0, 1, &dset, 0, NULL);
@@ -163,6 +165,7 @@ static void run_scene(struct lagfx_vk_state *vk, VkFormat fmt, unsigned N, const
     vkDestroyPipeline(dev, cpipe, NULL); vkDestroyPipelineLayout(dev, cpl, NULL); vkDestroyDescriptorPool(dev, dpool, NULL); vkDestroyDescriptorSetLayout(dev, dsl, NULL); vkDestroyShaderModule(dev, cs, NULL);
     hbuf_free(vk, &ob); hbuf_free(vk, &vb);
     vkDestroyPipeline(dev, pipe, NULL); vkDestroyShaderModule(dev, vs, NULL); vkDestroyShaderModule(dev, fs, NULL);
+    lagfx_vk_render_forget_view(vk, msv);   /* legacy backend: cached framebuffers name this view */
     vkDestroyImageView(dev, sv, NULL); vkDestroyImageView(dev, msv, NULL); vkDestroyImage(dev, ms, NULL); vkFreeMemory(dev, msm, NULL);
 }
 #define SMP(r, p, s) ((r)->v[(unsigned)(p) * N + (s)])
@@ -333,6 +336,7 @@ static void test_dsres_run(struct lagfx_vk_state *vk, unsigned N) {
         lagfx_pipeline_desc_t d; memset(&d, 0, sizeof d);
         d.vertex_shader = vs, d.fragment_shader = fs, d.layout = vk->empty_layout, d.color_format = VK_FORMAT_UNDEFINED, d.no_color = 1, d.dyn_state = 1, d.ds_depth_format = DF;
         d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8, d.raster_samples = (uint8_t)N;
+        assert(tvb_pipeline_pass(vk, &d));   /* legacy backend: depth-only compatible pass (no colour slot) at N samples */
         VkPipeline pipe; assert(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK);
         hbuf_t vb, ob; hbuf_make(vk, 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb); memcpy(vb.map, TRI3, sizeof TRI3); hbuf_make(vk, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ob);
         VkCommandBuffer cb; assert(lagfx_vk_cmdbuf_alloc(vk, &cb) == LAGFX_OK);
@@ -342,15 +346,23 @@ static void test_dsres_run(struct lagfx_vk_state *vk, unsigned N) {
         barrier(cb, rs, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, dw, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ds);
         VkRenderingAttachmentInfo da = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = msv, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .clearValue = { .depthStencil = { 1.0f, 0 } } }, sa = da;
         assert(lagfx_msaa_dsres_attachments(&c, true, modes[mi].filter, false, 0, rsv, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, &da, &sa, NULL) == LAGFX_MSAA_DSRES_OK && da.resolveMode == modes[mi].bit);
-        VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1, .pDepthAttachment = &da };
-        vkCmdBeginRendering(cb, &ri);
+        lagfx_translate_render_state_t rpst; memset(&rpst, 0, sizeof rpst);
+        if (tvb_legacy(vk)) {   /* legacy backend: a depth-only pass is ONE colour entry without a view; the depth resolve goes through the VkRenderPass2 path (VkSubpassDescriptionDepthStencilResolve) */
+            VkRenderingAttachmentInfo nc = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE };
+            const VkFormat cf[1] = { VK_FORMAT_UNDEFINED };
+            assert(lagfx_translate_render_begin_fmt(vk, &rpst, cb, ms, W, H, &nc, 1, &da, NULL, cf, DF, N) == LAGFX_OK);
+        } else {
+            VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1, .pDepthAttachment = &da };
+            vkCmdBeginRendering(cb, &ri);
+        }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         VkViewport vp = { 0, 0, W, H, 0, 1 }; VkRect2D sc2 = { { 0, 0 }, { W, H } }; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc2);
-        vkCmdSetCullMode(cb, VK_CULL_MODE_NONE); vkCmdSetFrontFace(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE); vkCmdSetDepthBias(cb, 0, 0, 0);
-        vkCmdSetDepthTestEnable(cb, VK_TRUE); vkCmdSetDepthWriteEnable(cb, VK_TRUE); vkCmdSetDepthCompareOp(cb, VK_COMPARE_OP_ALWAYS); vkCmdSetStencilTestEnable(cb, VK_FALSE);
+        assert(vk->have_eds);   /* the library's own dynamic-state entry points (core 1.3 names, or the EXT ones on a < 1.3 device), as the ARM64 executor uses them */
+        vk->eds.cull(cb, VK_CULL_MODE_NONE); vk->eds.front_face(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE); vkCmdSetDepthBias(cb, 0, 0, 0);
+        vk->eds.depth_test(cb, VK_TRUE); vk->eds.depth_write(cb, VK_TRUE); vk->eds.depth_compare(cb, VK_COMPARE_OP_ALWAYS); vk->eds.stencil_test(cb, VK_FALSE);
         VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb.b, &off);
         vkCmdDraw(cb, 3, 1, 0, 0);
-        vkCmdEndRendering(cb);
+        if (tvb_legacy(vk)) (void)lagfx_translate_render_end(&rpst); else vkCmdEndRendering(cb);
         barrier(cb, rs, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dw, VK_ACCESS_TRANSFER_READ_BIT, ds, VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy cp = { .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { W, H, 1 } };
         vkCmdCopyImageToBuffer(cb, rs, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ob.b, 1, &cp);
@@ -364,8 +376,9 @@ static void test_dsres_run(struct lagfx_vk_state *vk, unsigned N) {
             if (any && !all) partial++;
         }
         assert(bad == 0 && partial >= 6);
-        printf("  PASS (D) %ux depth resolve %s via dynamic rendering == CPU reduction of the per-sample depth over %u pixels (%u edge pixels)\n", N, modes[mi].name, W * H, partial);
+        printf("  PASS (D) %ux depth resolve %s via %s == CPU reduction of the per-sample depth over %u pixels (%u edge pixels)\n", N, modes[mi].name, tvb_name(vk), W * H, partial);
         lagfx_vk_cmdbuf_free(vk, cb); hbuf_free(vk, &vb); hbuf_free(vk, &ob); vkDestroyPipeline(dev, pipe, NULL); vkDestroyShaderModule(dev, vs, NULL); vkDestroyShaderModule(dev, fs, NULL);
+        lagfx_vk_render_forget_view(vk, msv); lagfx_vk_render_forget_view(vk, rsv);
         vkDestroyImageView(dev, msv, NULL); vkDestroyImageView(dev, rsv, NULL); vkDestroyImage(dev, ms, NULL); vkDestroyImage(dev, rs, NULL); vkFreeMemory(dev, msm, NULL); vkFreeMemory(dev, rsm, NULL);
     }
 }
@@ -374,7 +387,7 @@ int main(void) {
     struct lagfx_vk_state *vk = NULL;
     lagfx_device_descriptor_t dd; memset(&dd, 0, sizeof dd);
     if (lagfx_vk_init(&vk, &dd) != LAGFX_OK || !vk || !vk->initialized) { puts("no usable Vulkan device: skip"); return 77; }
-    if (!vk->have_dynamic_rendering) { puts("SKIP: no dynamic rendering"); return 77; }
+    printf("render backend: %s\n", tvb_name(vk));   /* both backends run the same scenes (the legacy one through the compatible VkRenderPass + implicit / VkRenderPass2 resolve) */
     VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(vk->phys_device, &pr);
     if (!pr.limits.standardSampleLocations) { puts("SKIP: the device does not use the standard sample locations"); return 77; }
     lagfx_fmtcap_backend_t st0; const lagfx_fmtcap_backend_t *be = lagfx_fmtcap_device_backend(vk->phys_device, &st0);

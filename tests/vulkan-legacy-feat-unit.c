@@ -187,8 +187,54 @@ int main(void) {
             CHECK(vk->passthrough_pipeline != VK_NULL_HANDLE && vk->cursor_pipeline != VK_NULL_HANDLE, "feature path + opt-in: default pipelines built against a VkRenderPass");
             lagfx_vk_shutdown(vk);
         }
-        free(gpu_saved);
     }
+    {   /* Vulkan < 1.2 feature path, behaviour parity with the >= 1.2 path where the extension gives the same thing (stock Adreno 730 lists VK_KHR_sampler_mirror_clamp_to_edge and
+         * has subgroup properties; the unified Vulkan12 / Vulkan11 structs are not what such a driver answers): (1) subgroup capabilities / size are read through the core 1.1 struct,
+         * so both paths must agree; (2) MIRROR_CLAMP_TO_EDGE addressing is available through the extension alone (have_sampler_mirror_clamp) and the sampler really is valid;
+         * with the extension withheld (LAGFX_VK_NO_MIRROR_CLAMP_EXT=1) the flag is false and a validation layer flags the sampler (negative control). Run on the legacy backend (opt-in). */
+        extern uint64_t lagfx_vk_validation_msg_count;
+        setenv("LAGFX_VK_LEGACY_RENDERPASS_GPU", "1", 1);
+        setenv("LAGFX_VK_VALIDATION", "1", 1);
+        struct lagfx_vk_state *ref = NULL, *leg = NULL, *noext = NULL;
+        lagfx_status_t sr = lagfx_vk_init(&ref, &dd);
+        setenv("LAGFX_VK_FORCE_LEGACY_FEATURES", "1", 1);
+        lagfx_status_t sl = lagfx_vk_init(&leg, &dd);
+        setenv("LAGFX_VK_NO_MIRROR_CLAMP_EXT", "1", 1);
+        lagfx_status_t sn = lagfx_vk_init(&noext, &dd);
+        unsetenv("LAGFX_VK_NO_MIRROR_CLAMP_EXT"); unsetenv("LAGFX_VK_FORCE_LEGACY_FEATURES"); unsetenv("LAGFX_VK_VALIDATION");
+        CHECK(sr == LAGFX_OK && sl == LAGFX_OK && sn == LAGFX_OK && ref && leg && noext && ref->initialized && leg->initialized && noext->initialized, "parity: three devices (reference, legacy feature path, legacy path without the mirror-clamp extension)");
+        if (sr == LAGFX_OK && sl == LAGFX_OK && sn == LAGFX_OK && ref && leg && noext) {
+            const uint32_t sgbits = LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP) | LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP_SHUFFLE) | LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP_SHUFFLE_RELATIVE);
+            CHECK((ref->caps_enabled & sgbits) == (leg->caps_enabled & sgbits), "legacy feature path: subgroup capabilities equal the >= 1.2 path (core 1.1 subgroup struct)");
+            CHECK(ref->sg_size == leg->sg_size && leg->sg_size != 0, "legacy feature path: subgroup size equals the >= 1.2 path");
+            uint32_t ne = 0; bool has_mc = false;
+            vkEnumerateDeviceExtensionProperties(leg->phys_device, NULL, &ne, NULL);
+            VkExtensionProperties *ex = ne ? calloc(ne, sizeof *ex) : NULL;
+            if (ex) { vkEnumerateDeviceExtensionProperties(leg->phys_device, NULL, &ne, ex); for (uint32_t i = 0; i < ne; i++) if (!strcmp(ex[i].extensionName, "VK_KHR_sampler_mirror_clamp_to_edge")) has_mc = true; free(ex); }
+            CHECK(leg->have_sampler_mirror_clamp == has_mc, "legacy feature path: mirror clamp follows VK_KHR_sampler_mirror_clamp_to_edge");
+            CHECK(!noext->have_sampler_mirror_clamp, "legacy feature path with the extension withheld: no mirror clamp (mirrored-repeat approximation)");
+            if (has_mc) {
+                VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
+                    .addressModeV = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE };
+                VkSampler smp = VK_NULL_HANDLE;
+                const uint64_t v0 = lagfx_vk_validation_msg_count;
+                CHECK(vkCreateSampler(leg->device, &sci, NULL, &smp) == VK_SUCCESS && smp, "mirror-clamp sampler created through the extension");
+                CHECK(lagfx_vk_validation_msg_count == v0, "mirror-clamp sampler through the extension: no validation message");
+                if (smp) vkDestroySampler(leg->device, smp, NULL);
+                if (noext->debug_messenger) {   /* negative control: without the extension / feature the layer must object to the same sampler */
+                    const uint64_t w0 = lagfx_vk_validation_msg_count; VkSampler sb = VK_NULL_HANDLE;
+                    (void)vkCreateSampler(noext->device, &sci, NULL, &sb);
+                    CHECK(lagfx_vk_validation_msg_count > w0, "negative control: the same sampler without the extension is flagged by the validation layer");
+                    if (sb) vkDestroySampler(noext->device, sb, NULL);
+                } else printf("note: no validation layer: mirror-clamp negative control skipped\n");
+            } else printf("note: device lacks VK_KHR_sampler_mirror_clamp_to_edge: mirror-clamp checks skipped\n");
+        }
+        if (noext) lagfx_vk_shutdown(noext);
+        if (leg) lagfx_vk_shutdown(leg);
+        if (ref) lagfx_vk_shutdown(ref);
+        if (gpu_saved) setenv("LAGFX_VK_LEGACY_RENDERPASS_GPU", gpu_saved, 1); else unsetenv("LAGFX_VK_LEGACY_RENDERPASS_GPU");
+    }
+    free(gpu_saved);
     if (g_fail) { printf("FAILED (%d)\n", g_fail); return 1; }
     printf("OK\n"); return 0;
 #endif

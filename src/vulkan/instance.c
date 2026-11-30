@@ -451,6 +451,17 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
         for (size_t i = 0; i < sizeof khr11 / sizeof khr11[0]; i++)
             if (has_ext(dext, dext_n, khr11[i]) && wanted_dev_n < 20) wanted_dev_exts[wanted_dev_n++] = khr11[i];
     }
+    /* MTLSamplerAddressModeMirrorClampToEdge: core 1.2 has it as the feature samplerMirrorClampToEdge (probed through the Vulkan12 struct, which a < 1.2 driver does not fill), but
+     * VK_KHR_sampler_mirror_clamp_to_edge gives the same address mode with NO feature struct: enabling the extension is enough. The stock Adreno 730 (Vulkan 1.1.128) lists it
+     * (tools/caps-profiles/s8-adreno730-stock.json), yet the sampler decode fell back to mirrored repeat there (LAGFX_A64_SAMP_MIRROR_CLAMP_APPROX) because the 1.2 feature reads 0.
+     * Only on the individual-struct (legacy feature) path (a < 1.2 device, or LAGFX_VK_FORCE_LEGACY_FEATURES=1): a >= 1.2 device keeps its previous behaviour. On that path the unified Vulkan12 struct is
+     * not given to vkCreateDevice at all, so the feature value there never says anything about what the device has enabled: the flag follows the extension alone. */
+    bool mirror_ext_on = false;
+    const char *lf_env = getenv("LAGFX_VK_FORCE_LEGACY_FEATURES");   /* the same decision as legacy_feat below (it is made after the extension list is freed) */
+    if ((s->phys_props.apiVersion < VK_API_VERSION_1_2 || (lf_env && !strcmp(lf_env, "1"))) && has_ext(dext, dext_n, "VK_KHR_sampler_mirror_clamp_to_edge") && wanted_dev_n < 20 && !getenv("LAGFX_VK_NO_MIRROR_CLAMP_EXT")) {
+        wanted_dev_exts[wanted_dev_n++] = "VK_KHR_sampler_mirror_clamp_to_edge";
+        mirror_ext_on = true;
+    }
     /* Depth / stencil resolve below Vulkan 1.2 needs both extensions enabled (their dependencies, multiview and maintenance2, are core 1.1). Properties only: no feature struct. */
     bool dsres_ext_on = false;
     if (s->phys_props.apiVersion < VK_API_VERSION_1_2 && has_ext(dext, dext_n, "VK_KHR_depth_stencil_resolve") && has_ext(dext, dext_n, "VK_KHR_create_renderpass2")
@@ -704,15 +715,15 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     bool sgc_ext_ok = false;
     {   /* simd-group (subgroup) operations a compute shader may use: Metal's simd_* intrinsics map to GroupNonUniform*; the device must offer them in the COMPUTE stage */
         VkPhysicalDeviceVulkan13Properties sgp13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
-        VkPhysicalDeviceVulkan11Properties sgp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES };
+        VkPhysicalDeviceSubgroupProperties sgp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };   /* core 1.1 struct: valid on every device (VkPhysicalDeviceVulkan11Properties is only defined from Vulkan 1.2 on, a 1.1.x driver may ignore it) */
         const bool core13p = VK_VERSION_MAJOR(s->phys_props.apiVersion) > 1u || (VK_VERSION_MAJOR(s->phys_props.apiVersion) == 1u && VK_VERSION_MINOR(s->phys_props.apiVersion) >= 3u);
         if (core13p) sgp.pNext = &sgp13;
         VkPhysicalDeviceProperties2 pp2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp };
         vkGetPhysicalDeviceProperties2(s->phys_device, &pp2);
-        if ((sgp.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sgp.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT)) {
+        if ((sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sgp.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT)) {
             caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP);
-            if (sgp.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP_SHUFFLE);
-            if (sgp.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP_SHUFFLE_RELATIVE);
+            if (sgp.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP_SHUFFLE);
+            if (sgp.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP_SHUFFLE_RELATIVE);
         }
         s->sg_size = sgp.subgroupSize, s->sg_min = s->sg_max = sgp.subgroupSize;
         if (core13p) {   /* VK_EXT_subgroup_size_control (core 1.3): a compute pipeline may pin the subgroup size inside [min, max] when the feature + stage allow it */
@@ -827,7 +838,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT ro_en = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT, .rasterizationOrderColorAttachmentAccess = VK_TRUE };
     feat2.features.samplerAnisotropy = probe2.features.samplerAnisotropy ? VK_TRUE : VK_FALSE;   /* sampler anisotropy (Metal maxAnisotropy) */
     s->have_sampler_anisotropy = feat2.features.samplerAnisotropy == VK_TRUE;
-    s->have_sampler_mirror_clamp = feat12.samplerMirrorClampToEdge == VK_TRUE;
+    s->have_sampler_mirror_clamp = legacy_feat ? mirror_ext_on : feat12.samplerMirrorClampToEdge == VK_TRUE;
     /* Shader stores: storage-image writes without a format (texture2d<T, access::write>) and buffer/image writes from the fragment and vertex stages. */
     feat2.features.shaderStorageImageWriteWithoutFormat = probe2.features.shaderStorageImageWriteWithoutFormat ? VK_TRUE : VK_FALSE;
     feat2.features.fragmentStoresAndAtomics = probe2.features.fragmentStoresAndAtomics ? VK_TRUE : VK_FALSE;

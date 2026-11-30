@@ -17,6 +17,7 @@ Companion: `docs/metal-vulkan-compatibility.md` (API-level mapping). This file i
 | B | Independent compute segment (type 1) | missing | 0/153 run; record format unknown → census (`seg_census.c`) in the pending APK |
 | B | Information segment (type 4) | not analysed | 153 seen, not executed; semantics unknown |
 | B | Threadgroup-memory *arguments* `[[threadgroup(n)]]` | translator done (host-verified), dispatcher not wired | Workgroup T[N], N = SpecConstant (SpecId 3 + the Metal [[threadgroup(n)]] index, elements); i32/i64/float elements, indexed access only; a bare dereference refuses the kernel. The metadata key `air.threadgroup_buffer` is unverified against a captured module; no guest compute path calls it yet |
+| C | Sampler MirrorClampToEdge on a Vulkan 1.1 driver | fallback done (VK_KHR_sampler_mirror_clamp_to_edge enabled when listed; was mirrored repeat), host-verified (lavapipe, simulated legacy feature path), device-pending | `instance.c` `mirror_ext_on`; the stock 730 profile lists the extension (attribution of that profile to a tablet is NOT recorded) |
 | C Resource | Usage trimming per format | fallback done, device-verified (counted) | `format_caps.c`, `fmt.dropped[]` (storage usage removed 333) |
 | C | Storage image write | partial | 18 refusals; cause split (linear / format unsupported / usage not requested / view) in the pending APK; no substitute path yet |
 | C | Linear (buffer-backed) texture as storage image | missing | `t->linear` returns no view |
