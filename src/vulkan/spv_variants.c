@@ -449,3 +449,74 @@ int lagfx_spv_variant_nanmax(const uint32_t *in, size_t words, uint32_t **out, s
     if (info && cap) snprintf(info, cap, "FMin->NMin %d, FMax->NMax %d, FClamp->NClamp %d", n37, n40, n43);
     return changes;
 }
+
+/* (o) Input-variable OpLoads sunk to their use. Every OpLoad of an Input-class variable whose result is used only inside ONE other block of the same function (and never by an OpPhi) is moved to just before its first
+ * use there. An Input variable is read-only, so the load can happen anywhere the variable is visible; the moved definition still dominates its uses (same block, earlier). Value-preserving. Operand scan is by
+ * raw word equality (no per-opcode operand tables), so a literal that happens to equal the id can only keep a load where it is (two "blocks") or place it before a harmless earlier word in the same block. */
+int lagfx_spv_variant_sink_input_loads(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (!walk_ok(in, words)) return -1;
+    uint32_t nin = 0, *inputs = NULL;
+    for (size_t w = 5; w < words; w += in[w] >> 16)
+        if ((in[w] & 0xffffu) == 59u && (in[w] >> 16) >= 4 && in[w + 3] == 1u) nin++;   /* OpVariable with storage class Input */
+    if (!nin) { if (info && cap) snprintf(info, cap, "no Input variable"); return 0; }
+    inputs = malloc(nin * sizeof *inputs);
+    size_t nmv = 0, mvcap = 64;
+    size_t *mv_from = malloc(mvcap * sizeof(size_t)), *mv_to = malloc(mvcap * sizeof(size_t));
+    if (!inputs || !mv_from || !mv_to) { free(inputs); free(mv_from); free(mv_to); return -1; }
+    nin = 0;
+    for (size_t w = 5; w < words; w += in[w] >> 16)
+        if ((in[w] & 0xffffu) == 59u && (in[w] >> 16) >= 4 && in[w + 3] == 1u) inputs[nin++] = in[w + 2];
+    int rc = 0;
+    for (size_t w = first_function(in, words); w < words && rc == 0;) {
+        if ((in[w] & 0xffffu) != OP_FUNCTION) { w += in[w] >> 16; continue; }
+        size_t fend = w;
+        while (fend < words && (in[fend] & 0xffffu) != OP_FUNCTION_END) fend += in[fend] >> 16;
+        uint32_t blk = 0;
+        for (size_t p = w; p < fend; p += in[p] >> 16) {
+            const uint32_t op = in[p] & 0xffffu, wc = in[p] >> 16;
+            if (op == 248u) { blk++; continue; }
+            if (op != 61u || wc < 4) continue;   /* OpLoad: type, result, pointer */
+            int isin = 0;
+            for (uint32_t k = 0; k < nin; k++) if (inputs[k] == in[p + 3]) { isin = 1; break; }
+            if (!isin) continue;
+            const uint32_t res = in[p + 2];
+            uint32_t ub = 0, cb = blk;   /* ub = the single using block (0 = none yet), cb = running block while scanning */
+            size_t first = 0;
+            int bad = 0;
+            for (size_t q = p + wc; q < fend && !bad; q += in[q] >> 16) {
+                const uint32_t qop = in[q] & 0xffffu, qwc = in[q] >> 16;
+                if (qop == 248u) { cb++; continue; }
+                for (uint32_t k = 1; k < qwc; k++) if (in[q + k] == res) {
+                    if (qop == 245u) { bad = 1; break; }   /* OpPhi use */
+                    if (!ub) ub = cb, first = q; else if (ub != cb) bad = 1;
+                    break;
+                }
+            }
+            if (bad || !ub || ub == blk) continue;
+            if (nmv == mvcap) {
+                mvcap *= 2;
+                size_t *a = realloc(mv_from, mvcap * sizeof(size_t)), *b2 = realloc(mv_to, mvcap * sizeof(size_t));
+                if (!a || !b2) { free(a ? a : mv_from); free(b2 ? b2 : mv_to); free(inputs); return -1; }
+                mv_from = a, mv_to = b2;
+            }
+            mv_from[nmv] = p, mv_to[nmv] = first, nmv++;
+        }
+        w = fend + (in[fend] >> 16 ? (in[fend] >> 16) : 1);
+    }
+    free(inputs);
+    if (!nmv) { free(mv_from); free(mv_to); if (info && cap) snprintf(info, cap, "no Input load with all uses in one other block"); return 0; }
+    wbuf_t b = { 0 };
+    for (size_t w = 0; w < 5; w++) if (wput(&b, &in[w], 1) < 0) rc = -1;
+    for (size_t w = 5; w < words && rc == 0; w += in[w] >> 16) {
+        int skip = 0;
+        for (size_t m = 0; m < nmv; m++) if (mv_to[m] == w && wput(&b, &in[mv_from[m]], in[mv_from[m]] >> 16) < 0) rc = -1;
+        for (size_t m = 0; m < nmv; m++) if (mv_from[m] == w) skip = 1;
+        if (!skip && wput(&b, &in[w], in[w] >> 16) < 0) rc = -1;
+    }
+    free(mv_from); free(mv_to);
+    if (rc < 0) { free(b.w); return -1; }
+    *out = b.w, *out_words = b.n;
+    if (info && cap) snprintf(info, cap, "%zu Input load(s) moved to their use", nmv);
+    return (int)nmv;
+}

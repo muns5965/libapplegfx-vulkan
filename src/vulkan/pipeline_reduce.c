@@ -975,6 +975,19 @@ void lagfx_pipeline_reduce_run(const lagfx_reduce_cfg_t *cfg, lagfx_reduce_resul
         snprintf(w2, sizeof w2, "FBS + no rasterization-order access flag; %s", vw);
         row_fetch(l, "FBSR", w2, LAGFX_CAUSE_FETCH_SAMPLED, 0, CF_IA_SAMPLED | CF_NO_ROA, rvs, rvsn);
     }
+    if (group_explicit(l, 'y')) {   /* opt-in group y (host-analysis follow-up): the Input-load live range. Value-preserving rewrites, DIAGNOSTIC rows. */
+        uint32_t *o1 = NULL;
+        size_t n1 = 0;
+        char yi[200] = "", yw[700];
+        if (!l->cfg->list_only && selected(l, "YSINK")) {
+            int rc = lagfx_spv_variant_sink_input_loads(cfg->fs, cfg->fs_bytes / 4, &o1, &n1, yi, sizeof yi), st;
+            snprintf(yw, sizeof yw, "Input (varying / builtin) OpLoads moved from the entry block to just before their use (same value, shorter live range); original FS otherwise intact; %s", rvs ? "REAL VS" : "STUB VS");
+            if (rc > 0) { char y2[900]; snprintf(y2, sizeof y2, "%s | %s", yw, yi); st = do_row(l, "YSINK", y2, MEAN_P, rvs, rvsn, 0, o1, n1 * 4, NULL, 0); }
+            else st = do_row(l, "YSINK", yw, MEAN_P, rvs, rvsn, 0, NULL, 0, rc == 0 ? yi : "rewrite failed (out of memory / malformed)", 0);
+            (void)st;
+            free(o1);
+        } else if (l->cfg->list_only) do_row(l, "YSINK", "Input OpLoads sunk to their use blocks", "", NULL, 0, 0, NULL, 0, NULL, 0);
+    }
     if (group_on(l, 'x')) {   /* second round: rows that separate "size / structure" from "live input loads" (see docs/ in the Henge repo: reduce-round2). Offline-designed; all diagnostic. */
         static const uint32_t CH10 = 0x3ffu, CH11 = 0x7ffu;   /* the cumulative-chain masks of CH10 / CH11 */
         l->dedupe = 1;

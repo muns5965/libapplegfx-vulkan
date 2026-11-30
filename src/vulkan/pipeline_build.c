@@ -790,11 +790,17 @@ lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeli
     uint32_t *vo = NULL, *fo = NULL; size_t von = 0, fon = 0; char vi[200] = "", fi[200] = "";
     int a = lagfx_spv_variant_strip_caps(desc->vertex_spv, desc->vertex_spv_bytes / 4u, &vo, &von, vi, sizeof vi);
     int b = lagfx_spv_variant_strip_caps(desc->fragment_spv, desc->fragment_spv_bytes / 4u, &fo, &fon, fi, sizeof fi);
-    if (a <= 0 && b <= 0) { free(vo); free(fo); return st; }   /* nothing to strip (or the rewrite failed): the original failure stands */
+    /* variant 2 (OPT-IN, default OFF: LAGFX_PIPE_FALLBACK_SINK_INPUT=1): the fragment module's Input loads moved to their use block, on top of variant 1. Value-preserving; whether it helps Adreno is NOT
+     * established (needs a device). */
+    const char *sink_env = getenv("LAGFX_PIPE_FALLBACK_SINK_INPUT");
+    uint32_t *so = NULL; size_t son = 0; char si[100] = "";
+    int c = 0;
+    if (sink_env && sink_env[0] == '1') c = lagfx_spv_variant_sink_input_loads(b > 0 ? fo : desc->fragment_spv, b > 0 ? fon : desc->fragment_spv_bytes / 4u, &so, &son, si, sizeof si);
+    if (a <= 0 && b <= 0 && c <= 0) { free(vo); free(fo); free(so); return st; }   /* nothing to strip / sink (or the rewrite failed): the original failure stands */
     atomic_fetch_add(&lagfx_pipeline_fallback_tries, 1u);
     lagfx_pipeline_desc_t d = *desc;
-    const uint32_t *vs = a > 0 ? vo : desc->vertex_spv, *fs = b > 0 ? fo : desc->fragment_spv;
-    size_t vsn = a > 0 ? von * 4u : desc->vertex_spv_bytes, fsn = b > 0 ? fon * 4u : desc->fragment_spv_bytes;
+    const uint32_t *vs = a > 0 ? vo : desc->vertex_spv, *fs = c > 0 ? so : (b > 0 ? fo : desc->fragment_spv);
+    size_t vsn = a > 0 ? von * 4u : desc->vertex_spv_bytes, fsn = c > 0 ? son * 4u : (b > 0 ? fon * 4u : desc->fragment_spv_bytes);
     VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vsn, .pCode = vs };
     VkResult r = vkCreateShaderModule(device, &ci, NULL, &vm);
@@ -808,13 +814,13 @@ lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeli
         lagfx_pipeline_bundle_suppress(0);
         if (st2 == LAGFX_OK) {
             if (variant) *variant = 1;
-            LAGFX_WARN("pipeline-fallback: the original failed; BUILT with unused capability declarations removed (vs: %s | fs: %s)", vi[0] ? vi : "unchanged", fi[0] ? fi : "unchanged");
+            LAGFX_WARN("pipeline-fallback: the original failed; BUILT with unused capability declarations removed (vs: %s | fs: %s) / input loads sunk: %s", vi[0] ? vi : "unchanged", fi[0] ? fi : "unchanged", c > 0 ? si : "no");
             st = LAGFX_OK;
         }
     }
     if (vm) vkDestroyShaderModule(device, vm, NULL);
     if (fm) vkDestroyShaderModule(device, fm, NULL);
-    free(vo); free(fo);
+    free(vo); free(fo); free(so);
     return st;
 }
 
