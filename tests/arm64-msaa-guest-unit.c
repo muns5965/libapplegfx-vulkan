@@ -717,6 +717,11 @@ int main(void) {
       }
       puts("PASS exact: depth resolve that cannot be recorded (no / missing / colour / other-format / self resolve texture, a filter the device lacks, an unknown filter): whole pass rejected with the specific reason, no draw"); }
 
+    /* every printed field is paired with its own counter (the line once had 39 conversions for 40 arguments: the tail fields printed their neighbours' values) */
+    { lagfx_msaa_stats_t z; memset(&z, 0, sizeof z); z.ms_fetch_views = 11, z.ms_fetch_refused = 12, z.ds_resolve_refused = 13, z.ds_resolves = 14, z.fbfetch_ms_variants = 15, z.fbfetch_ms_reads = 16, z.fbfetch_ms_no_local_read_ms = 17;
+      char l[1100]; lagfx_msaa_stats_line(&z, l, sizeof l);
+      assert(strstr(l, "msfetch_views=11 msfetch_refused=12 dsres_refused=13 ds_resolves=14] fbfetch_ms[variants=15 reads=16 no_local_read_ms=17]"));
+      puts("PASS g7-gpu-msaa line: tail fields (ds_resolves, fbfetch_ms variants/reads/no_local_read_ms) carry their own counters"); }
     /* the unsupported[] group names every unimplemented multisample feature */
     { lagfx_msaa_stats_t z; memset(&z, 0, sizeof z); z.ds_resolve_unsupported = 1, z.sampled_ms_refused = 2, z.air_ms_ops = 3, z.air_sample_builtins = 4, z.fbfetch_ms_refused = 5, z.tile_ms_refused = 6, z.blit_ms_refused = 7, z.capture_ms_skipped = 8;
       char l[1100]; lagfx_msaa_stats_line(&z, l, sizeof l);
