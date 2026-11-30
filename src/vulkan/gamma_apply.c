@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* libapplegfx-vulkan — display gamma LUT application. See gamma_apply.h. */
+#include "libapplegfx-vulkan.h"
 #include "vulkan/gamma_apply.h"
 #include "protocol/gamma_diag.h"
 
@@ -76,6 +77,16 @@ lagfx_gamma_result_t lagfx_gamma_apply_present_fmt(uint8_t *px, size_t npx, int 
     int bgra, srgb;
     switch (vkfmt) { case 37: bgra = 0, srgb = 0; break; case 43: bgra = 0, srgb = 1; break; case 44: bgra = 1, srgb = 0; break; case 50: bgra = 1, srgb = 1; break; default: INC(bad_format); return LAGFX_GAMMA_BAD_ARGS; }
     return apply_bytes(px, npx, bgra, srgb);
+}
+
+int lagfx_display_gamma_apply_bgra8(uint8_t *pixels, size_t npixels) {
+    if (!pixels && npixels) return -1;
+    if (!npixels) return 0;
+    switch (apply_bytes(pixels, npixels, 1, 0)) {
+    case LAGFX_GAMMA_APPLIED: return 1;
+    case LAGFX_GAMMA_BAD_TABLE: return -1;
+    default: return 0;   /* identity / near identity / switch off / no accepted table: counted in the stats, pixels untouched */
+    }
 }
 
 void lagfx_gamma_stats_get(lagfx_gamma_stats_t *s) {
