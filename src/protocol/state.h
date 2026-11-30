@@ -746,8 +746,8 @@ typedef struct lagfx_protocol {
      * stays in the ring (a64_pipe_wait_mask = channels holding it; a64_held_chan_mask too, so the shell timer keeps polling). Exec / sync commands of the OTHER channels wait
      * behind it (order); the channel itself re-runs once nothing is compiling. a64_exec_deferred: set by the exec decode, consumed by the drain right after the dispatch. */
     uint32_t  a64_pipe_wait_mask;
-    uint64_t  a64_pipe_wait_t0_ns[32];   /* when each channel's bit in a64_pipe_wait_mask was set (CLOCK_MONOTONIC): the wait is bounded by LAGFX_PIPE_DEFER_MS (default 120000), then the channel re-runs with a SYNCHRONOUS build */
-    uint32_t  a64_pipe_force_sync_mask;  /* channels whose deferred command must now run with a synchronous build (the bound ran out) */
+    uint64_t  a64_pipe_wait_t0_ns[32];   /* when each channel's bit in a64_pipe_wait_mask was set (CLOCK_MONOTONIC): the wait is bounded by LAGFX_PIPE_DEFER_MS (default 120000), then the channel re-runs once and the command FAILS if the build is still not finished (no synchronous compile) */
+    uint32_t  a64_pipe_force_sync_mask;  /* channels whose deferred command re-runs once as the last attempt: it uses a finished build or FAILS, never compiles synchronously (the bound ran out) */
     bool      a64_exec_deferred;
     void    (*a64_redrive)(struct lagfx_protocol *p);   /* set by the compute dispatcher when it holds a command: runs the held channels (exec lock held) */
 
