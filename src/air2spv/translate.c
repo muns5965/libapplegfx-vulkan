@@ -15,6 +15,7 @@
 
 #include "translate.h"
 #include "spv_dce.h"
+#include "spv_normalize.h"
 #include "msaa_air_scan.h"
 #include "spv_lower_int64.h"
 #include <string.h>
@@ -337,6 +338,9 @@ static void dce_module(uint8_t **blob, size_t *bytes) {
     size_t before = *bytes;
     int r = lagfx_spv_dce(blob, bytes, &st);
     if (r == 1) LAGFX_LOG("air2spv: dce %zu -> %zu bytes (vars=%u stores=%u pure=%u blocks=%u stubs=%u funcs=%u globals=%u)", before, *bytes, st.vars, st.stores, st.pure, st.blocks, st.block_stubs, st.funcs, st.globals);
+    /* Then the net under every identity / same-width integer / float conversion that any emit site may still produce (spv_normalize.h; LAGFX_NO_SPV_NORMALIZE=1 disables). */
+    lagfx_spv_normalize_stats_t ns;
+    if (lagfx_spv_normalize(*blob, *bytes, &ns) == 1) LAGFX_WARN("air2spv: normalised %u same-type int / %u same-width int / %u same-type float conversion(s) (spirv-val-invalid; the Qualcomm stock driver rejects the pipeline with -13)", ns.same_type_int, ns.same_width_int, ns.same_type_float);
 }
 
 static uint32_t pick_body_fn(const lagfx_air_module_t *m) {
