@@ -111,5 +111,9 @@
  "name": "Adreno (TM) 730",
  "device_id": "0x7030001",
  "api": "1.1.128",
- "driver": "Qualcomm Technologies Inc. Adreno Vulkan Driver"
+ "driver": "Qualcomm Technologies Inc. Adreno Vulkan Driver",
+ "vendor_id": "0x5143",
+ "driver_info": "Driver Build: 0c393b63cf, I94e2bd5684, 1746191168_Date: 05/02/25_Compiler Version: EV031.36.08.33_Driver Branch: _",
+ "attribution": "NOT_RECORDED",
+ "attribution_note": "the file name is a convention, not a record: the source g7 logs carry no export-info device line, so the physical tablet is NOT recorded (chip id and Vulkan name are the only identity). Set android_device from an export-info.txt / g7-run-config device= line to record it."
 }

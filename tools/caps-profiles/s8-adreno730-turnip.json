@@ -165,5 +165,9 @@
  "name": "Turnip Adreno (TM) 730",
  "device_id": "0x7030001",
  "api": "1.4.335",
- "driver": "turnip Mesa driver"
+ "driver": "turnip Mesa driver",
+ "vendor_id": "0x5143",
+ "driver_info": "Mesa 26.0.0 (git-c10cba7efa)",
+ "attribution": "NOT_RECORDED",
+ "attribution_note": "the file name is a convention, not a record: the source g7 logs carry no export-info device line, so the physical tablet is NOT recorded (chip id and Vulkan name are the only identity). Set android_device from an export-info.txt / g7-run-config device= line to record it."
 }
