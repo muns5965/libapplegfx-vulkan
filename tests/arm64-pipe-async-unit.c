@@ -153,6 +153,8 @@ static void test_shutdown_during_build(void) {
         lagfx_a64_exec_free(p);
         uint64_t dt = now_ms() - t0;
         assert(pass ? dt < 400 : (dt < 1500));
+        assert(g_dev->vk->leak_device == (pass == 1));   /* the worker is still in the driver only in the short-bound pass: the VkDevice must then be kept alive at device shutdown */
+        g_dev->vk->leak_device = false;                    /* this device is shared with the other tests: the flag is only asserted here */
         p->a64_pipe_wait_mask = 0, p->a64_held_chan_mask = 0;
         free(p);
         if (pass) usleep(700000);                                      /* the detached worker ends and frees itself */

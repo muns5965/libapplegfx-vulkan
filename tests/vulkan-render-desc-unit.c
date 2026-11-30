@@ -578,6 +578,17 @@ static void run_backend(int legacy) {
                 CHECK((b2.tv_sec - a.tv_sec) * 1000 + (b2.tv_nsec - a.tv_nsec) / 1000000 < 100, "hang: a second forget while the first probe is still stuck answers at once (DEFERRED)");
                 vkSetEvent(vk->device, ev);
                 vkWaitForFences(vk->device, 1, &hf, VK_TRUE, 5000000000ull);
+                vkQueueWaitIdle(vk->graphics_queue);
+                {   /* (queue drained, so the kept probe fence is really signalled and may be destroyed) the kept probe fence reports VK_ERROR_DEVICE_LOST (injected status): every path that sees DEVICE_LOST sets the latch, this one included */
+                    lagfx_vk_render_target_t rt5; memset(&rt5, 0, sizeof rt5);
+                    CHECK(lagfx_vk_render_target_create(vk, 8u, 8u, VK_FORMAT_B8G8R8A8_UNORM, &rt5) == LAGFX_OK && one_shot(vk, rec_load_pass, &rt5), "hang: a fifth target for the DEVICE_LOST probe");
+                    CHECK(!lagfx_vk_device_lost(vk), "hang: latch clear before the injected status");
+                    lagfx_vk_test_inject_fence_result(VK_ERROR_DEVICE_LOST);
+                    lagfx_vk_render_target_destroy(vk, &rt5);
+                    lagfx_vk_test_inject_fence_result(0x7fffffff);
+                    CHECK(lagfx_vk_device_lost(vk), "hang: DEVICE_LOST seen on the kept probe fence sets the latch");
+                    vk->device_lost = false;   /* the injected loss was not real */
+                }
                 lagfx_vk_render_target_t rt4; memset(&rt4, 0, sizeof rt4);
                 const unsigned d1 = lagfx_vk_render_deferred_count(vk);
                 CHECK(lagfx_vk_render_target_create(vk, 8u, 8u, VK_FORMAT_B8G8R8A8_UNORM, &rt4) == LAGFX_OK && one_shot(vk, rec_load_pass, &rt4), "hang: device usable once the queue drained");

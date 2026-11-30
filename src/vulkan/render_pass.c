@@ -426,7 +426,8 @@ lagfx_forget_t lagfx_vk_render_forget_view(struct lagfx_vk_state *vk, VkImageVie
                  * while it is unsignalled every forget answers DEFERRED at once instead of paying the bound for every forgotten view. LAGFX_VK_FORGET_IDLE_MS (default 10000) is the bound. */
                 const char *we = getenv("LAGFX_VK_FORGET_IDLE_MS");
                 const uint32_t wait_ms = we && *we ? (uint32_t)strtoul(we, NULL, 10) : 10000u;
-                VkResult ps = c->idle_pending != VK_NULL_HANDLE ? vkGetFenceStatus(vk->device, c->idle_pending) : VK_SUCCESS;
+                VkResult ps = c->idle_pending != VK_NULL_HANDLE ? lagfx_vk_fence_status_raw(vk, c->idle_pending, 0) : VK_SUCCESS;   /* (the raw status poll honours the test seam) */
+                if (ps == VK_ERROR_DEVICE_LOST) lagfx_vk_mark_device_lost(vk);   /* the kept probe fence reports a lost device: latch it here too (the retry below may not be reached with that result) */
                 if (c->idle_pending != VK_NULL_HANDLE && ps != VK_SUCCESS && ps != VK_ERROR_DEVICE_LOST) vr = VK_TIMEOUT;   /* NOT_READY or a status ERROR (e.g. OUT_OF_HOST_MEMORY): not known finished, so the kept fence stays and no other probe is queued */
                 else {
                     if (c->idle_pending != VK_NULL_HANDLE) { vkDestroyFence(vk->device, c->idle_pending, NULL); c->idle_pending = VK_NULL_HANDLE; }   /* only SUCCESS / DEVICE_LOST prove it finished */

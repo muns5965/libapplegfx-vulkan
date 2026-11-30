@@ -1000,6 +1000,23 @@ int main(void) {
       lagfx_a64_res_test_flush(p);
       assert(lagfx_a64_test_hung_count(p) == 0 && !lagfx_a64_res_is_pending(p)); }
 
+    { /* the tracked hung fence reports VK_ERROR_DEVICE_LOST when probed (injected status): nothing runs any more, so the parked object is released AND the device-lost latch is set (it was
+       * only set by the wait paths; this probe retired the fence silently and later GPU work was still submitted) */
+      const uint32_t res[1][2] = { { REF_M1, 2 } };
+      run_exec(p, 94, REF_M1, 2, blue, false, res, 1, true);
+      lagfx_a64_test_hook = 11;
+      synchronize(p, 95, REF_M1);
+      assert(lagfx_a64_test_hook == 0 && lagfx_a64_test_hung_count(p) == 1);
+      lagfx_a64_res_forget(p, 1, REF_M1);
+      assert(!lagfx_vk_device_lost(g_dev->vk));
+      lagfx_vk_test_inject_fence_result(VK_ERROR_DEVICE_LOST);
+      lagfx_a64_res_test_flush(p);
+      lagfx_vk_test_inject_fence_result(0x7fffffff);
+      assert(lagfx_a64_test_hung_count(p) == 0 && lagfx_vk_device_lost(g_dev->vk));
+      g_dev->vk->device_lost = false;   /* the injected loss was not real: the rest of the test goes on */
+      lagfx_a64_test_hung_release(p);
+      printf("PASS: a hung fence probed as DEVICE_LOST is retired and sets the device-lost latch\n"); }
+
     { /* out of memory while recording the timed-out one-shot's fence (hook 12): not tracked, so it is flagged untracked and stays busy until a bounded queue-idle observation clears it */
       const uint32_t res[1][2] = { { REF_M1, 2 } };
       run_exec(p, 92, REF_M1, 2, blue, false, res, 1, true);
