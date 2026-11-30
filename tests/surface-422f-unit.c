@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT */
 #include "libapplegfx-vulkan.h"
 #include "vulkan/surface_writeback.h"
+#include "vulkan/planar422.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,6 +91,31 @@ int main(void) {
     run(512, 512, 512, 0);        /* the S8 log's surface: 512x512, row 512, alloc 524288 */
     run(7, 5, 16, 0x40);          /* odd width, padded rows, a first-page offset */
     run(1920, 1080, 2048, 0x100);
+    /* CbCr plane offset hypotheses (planar422.h): the S8 surface cannot discriminate (every candidate coincides), 1280x720 can */
+    {
+        uint32_t m = 0; uint64_t o;
+        o = lagfx_p422_cbcr_offset(LAGFX_P422_CBCR_PACKED, 0, 512, 512, 512, 524288, &m);
+        assert(o == 262144 && m == 7u);                                        /* 512x512: packed = align4k = align16k, all end exactly at the surface end */
+        assert(lagfx_p422_cbcr_offset(LAGFX_P422_CBCR_EXACT, 0, 512, 512, 512, 524288, NULL) == 262144);
+        /* 1280x720, row 1280: Y = 921600 (4 KiB multiple, not a 16 KiB one) */
+        assert(lagfx_p422_cbcr_offset(LAGFX_P422_CBCR_PACKED, 0, 1280, 1280, 720, 1843200, &m) == 921600 && m == 3u);   /* packed + align4k fit exactly, align16k (933888) does not */
+        assert(lagfx_p422_cbcr_offset(LAGFX_P422_CBCR_PACKED, 0, 1280, 1280, 720, 1855488, &m) == 921600 && m == 4u);   /* a 16 KiB-aligned surface end: only align16k is exact */
+        assert(lagfx_p422_cbcr_offset(LAGFX_P422_CBCR_EXACT, 0, 1280, 1280, 720, 1855488, NULL) == 933888);              /* exact picks it; packed stays the default */
+        assert(lagfx_p422_cbcr_offset(LAGFX_P422_CBCR_ALIGN16K, 0, 1280, 1280, 720, 1843200, NULL) == 933888);
+        assert(lagfx_p422_cbcr_offset(LAGFX_P422_CBCR_EXACT, 0, 1280, 1280, 720, 999, NULL) == 921600);                   /* nothing fits exactly: packed */
+        /* through the descriptor decoder: default unchanged, env selects, a plane that does not fit is still refused */
+        uint8_t d2[LAGFX_SURF_DESC_BYTES]; lagfx_guest_surface_t c2;
+        unsetenv("LAGFX_422F_CBCR_OFFSET");
+        mkdesc(d2, LAGFX_FOURCC_422F, 1280, 720, 1280, 1855488, 0);
+        assert(lagfx_guest_surface_decode_422f_plane(d2, sizeof d2, 2, &c2) == LAGFX_OK && c2.first_offset == 921600);
+        setenv("LAGFX_422F_CBCR_OFFSET", "exact", 1);
+        assert(lagfx_guest_surface_decode_422f_plane(d2, sizeof d2, 2, &c2) == LAGFX_OK && c2.first_offset == 933888);
+        setenv("LAGFX_422F_CBCR_OFFSET", "align16k", 1);
+        mkdesc(d2, LAGFX_FOURCC_422F, 1280, 720, 1280, 1843200, 0);       /* alloc too small for the aligned CbCr plane: refused, not clipped */
+        assert(lagfx_guest_surface_decode_422f_plane(d2, sizeof d2, 2, &c2) != LAGFX_OK);
+        unsetenv("LAGFX_422F_CBCR_OFFSET");
+        puts("ok: CbCr offset candidates (512x512 cannot discriminate; 1280x720 can; default packed unchanged)");
+    }
     /* refusals */
     uint8_t d[LAGFX_SURF_DESC_BYTES]; lagfx_guest_surface_t o;
     mkdesc(d, LAGFX_FOURCC_422F, 512, 512, 512, 524288 - 512, 0);     /* alloc one row short: the CbCr plane does not fit */

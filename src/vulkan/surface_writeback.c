@@ -202,7 +202,12 @@ lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t
     if (!(list & 1u) || !sw || !sh || sw > 8192 || sh > 8192 || row > 0x10000 || alloc > 64ull * 1024 * 1024) return LAGFX_ERR_INVALID_ARG;
     uint64_t length = (alloc + first + 0x3fffull) & ~0x3fffull, npages = length >> LAGFX_SURF_PAGE_SHIFT;
     if (!npages || npages > 4096) return LAGFX_ERR_INVALID_ARG;
-    lagfx_p422_layout_t l = { .width = (uint32_t)sw, .height = (uint32_t)sh, .y_off = first, .y_pitch = row, .c_off = (uint64_t)first + row * sh, .c_pitch = row, .alloc = (uint64_t)first + alloc };   /* ASSUMED, see the header */
+    lagfx_p422_layout_t l = { .width = (uint32_t)sw, .height = (uint32_t)sh, .y_off = first, .y_pitch = row, .c_off = 0, .c_pitch = row, .alloc = (uint64_t)first + alloc };   /* ASSUMED, see the header */
+    { uint32_t xm = 0; lagfx_p422_cbcr_mode_t md = lagfx_p422_cbcr_mode_from_env();
+      l.c_off = lagfx_p422_cbcr_offset(md, first, row, (uint32_t)sw, (uint32_t)sh, l.alloc, &xm);
+      static uint64_t seen[8]; static unsigned nseen; uint64_t key = sw << 40 ^ sh << 24 ^ row << 8 ^ alloc * 0x9e3779b97f4a7c15ull; bool known = false;
+      for (unsigned i = 0; i < nseen; i++) known |= seen[i] == key;
+      if (!known && nseen < 8u) { seen[nseen++] = key; LAGFX_WARN("g7-422f-layout: %llux%llu row %llu first %u alloc %llu: CbCr offset candidates packed=%llu(exact=%u) align4k=%llu(exact=%u) align16k=%llu(exact=%u); mode=%d used=%llu (the descriptor's own plane field is unknown)", (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)row, first, (unsigned long long)alloc, (unsigned long long)lagfx_p422_cbcr_candidate(0, first, row, (uint32_t)sw, (uint32_t)sh, NULL), xm & 1u, (unsigned long long)lagfx_p422_cbcr_candidate(1, first, row, (uint32_t)sw, (uint32_t)sh, NULL), (xm >> 1) & 1u, (unsigned long long)lagfx_p422_cbcr_candidate(2, first, row, (uint32_t)sw, (uint32_t)sh, NULL), (xm >> 2) & 1u, (int)md, (unsigned long long)l.c_off); } }
     if (lagfx_p422_layout_check(&l, NULL, 0) != LAGFX_P422_OK) return LAGFX_ERR_INVALID_ARG;
     const bool y = plane == 1u;
     out->fourcc = LAGFX_P422_FOURCC; out->plane = plane;
