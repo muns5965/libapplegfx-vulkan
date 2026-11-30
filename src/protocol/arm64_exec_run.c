@@ -433,10 +433,10 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
         const char *e = getenv("LAGFX_PIPE_JOIN_MS");
         lagfx_pipe_async_t *pa = r->pa; r->pa = NULL;
         { lagfx_pa_stats_t st; lagfx_pipe_async_stats(pa, &st);
-          LAGFX_WARN("g7-pipe-async-stats: requested=%llu dedup=%llu ok=%llu fail=%llu consumed=%llu dropped=%llu refused=%llu slow(>=1s)=%llu max_build_ms=%llu lost_builds=%llu skipped_lost=%llu destroy_parked=%llu destroy_retired=%llu",
+          LAGFX_WARN("g7-pipe-async-stats: requested=%llu dedup=%llu ok=%llu fail=%llu consumed=%llu dropped=%llu refused=%llu slow(>=1s)=%llu max_build_ms=%llu lost_builds=%llu skipped_lost=%llu destroy_parked=%llu destroy_retired=%llu deadline_failed=%llu",
                      (unsigned long long)st.requested, (unsigned long long)st.dedup_hits, (unsigned long long)st.built_ok, (unsigned long long)st.built_fail, (unsigned long long)st.consumed, (unsigned long long)st.dropped,
                      (unsigned long long)st.refused, (unsigned long long)st.slow_builds, (unsigned long long)(st.max_build_ns / 1000000ull), (unsigned long long)st.lost_builds, (unsigned long long)st.skipped_lost,
-                     (unsigned long long)CNT(p).pipe_destroy_parked, (unsigned long long)CNT(p).pipe_destroy_retired); }
+                     (unsigned long long)CNT(p).pipe_destroy_parked, (unsigned long long)CNT(p).pipe_destroy_retired, (unsigned long long)CNT(p).pipe_deadline_failed); }
         lagfx_pipe_async_set_vk(pa, NULL);
         if (!lagfx_pipe_async_free(pa, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) {   /* a driver call cannot be cancelled: the detached worker keeps using the VkDevice, so the device must outlive it */
             if (r->vk) r->vk->leak_device = true;
@@ -756,13 +756,23 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     memset(&k, 0, sizeof k);
     k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
     bool orphan_running = false, res_lost = false;
-    if (r->force_sync && r->pa) {   /* the deferral bound ran out: do not build the same pipeline a second time if the worker has just finished it; if it is still inside the driver, build here and orphan it */
+    if (r->force_sync && r->pa) {   /* the deferral bound (LAGFX_PIPE_DEFER_MS) ran out. A result that is ready is used; otherwise NO synchronous build is started: a compile that has not returned in that time would only stall the exec lock again (and could never be bounded).
+                                     * The command FAILS at once (counted as a failed pipeline build, never as a normal completion), the worker's late result is destroyed by the worker, and the failure is cached so the same pipeline is not asked for again */
         lagfx_pa_info_t info = { 0, 0 };
+        bool deadline = false;
         switch (lagfx_pipe_async_take_finished(r->pa, pp, &k, sizeof k, &pl, &info)) {
         case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
         case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns, res_lost |= info.device_lost; p->diag2.exec.run.pipe_async_fail++; break;
-        case LAGFX_PA_PENDING: orphan_running = true; break;
-        case LAGFX_PA_REFUSED: break;
+        case LAGFX_PA_PENDING: orphan_running = true; deadline = true; break;
+        case LAGFX_PA_REFUSED: deadline = true; break;
+        }
+        if (deadline) {
+            if (orphan_running) lagfx_pipe_async_abandon(r->pa, pp, &k, sizeof k);
+            CNT(p).pipe_deadline_failed++;
+            p->diag2.exec.pipe.pipe_build_failed++;
+            LAGFX_ERR("g7-pipe-deadline: pipeline_ref=%u has no finished build after the deferral bound: the command FAILS (no synchronous compile, nothing blocks); the failure is cached for this pipeline", pp->ref);
+            cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r);
+            return VK_NULL_HANDLE;
         }
     }
     if (r->conflict) { if (pending) *pending = true; return VK_NULL_HANDLE; }   /* this exec is thrown away behind an older deferred command: no build is started for it */

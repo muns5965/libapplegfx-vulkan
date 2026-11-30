@@ -77,7 +77,7 @@ static void test_default_is_global_hold(void) {
     puts("PASS: default keeps the global hold");
 }
 
-/* (4) the bound still works per channel: a build that outlives LAGFX_PIPE_DEFER_MS releases its channel (synchronous re-run), other channels were never held */
+/* (4) the bound still works per channel: a build that outlives LAGFX_PIPE_DEFER_MS releases its channel (the command re-runs once and fails if the build is still not finished), other channels were never held */
 static void test_bound_with_chan_hold(void) {
     setenv("LAGFX_PIPE_CHAN_HOLD", "1", 1); setenv("LAGFX_PIPE_DEFER_MS", "200", 1);
     lagfx_task_entry_t *t; lagfx_protocol_t *p = start(1200, 0, &t);

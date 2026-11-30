@@ -466,7 +466,8 @@ size_t channel_compute_retry_held(lagfx_protocol_t *p) {
 
 /* Async pipeline compile (LAGFX_PIPE_ASYNC=1): bound of a deferred command's wait (LAGFX_PIPE_DEFER_MS, default 120000 = the barrier exemption's bound). A driver compile that never
  * returns must not keep the channel (and, through a64_pipe_wait_mask, every other channel's exec) held for ever: once a channel's bit is older than the bound it is released and its
- * command re-runs with a SYNCHRONOUS build (a64_pipe_force_sync_mask: the exec cannot defer again). Exec lock held. */
+ * command re-runs ONCE more (a64_pipe_force_sync_mask: the exec cannot defer again) and takes the build only if it has finished; otherwise the command FAILS (counted, cached, no
+ * synchronous compile is ever started here). Exec lock held. */
 static void pipe_wait_expire(lagfx_protocol_t *p) {
     const char *e = getenv("LAGFX_PIPE_DEFER_MS");
     const uint64_t max_ns = (e && *e ? strtoull(e, NULL, 10) : 120000ull) * 1000000ull;
@@ -476,7 +477,7 @@ static void pipe_wait_expire(lagfx_protocol_t *p) {
         if (!(p->a64_pipe_wait_mask & b)) continue;
         if (!p->a64_pipe_wait_t0_ns[ch]) { p->a64_pipe_wait_t0_ns[ch] = now; continue; }   /* a bit without a start time (set by a test / older path): the bound starts now */
         if (now - p->a64_pipe_wait_t0_ns[ch] < max_ns) continue;
-        LAGFX_WARN("pipeline-async: channel %u waited %llu ms for a pipeline build: wait released, the command re-runs with a synchronous build", ch, (unsigned long long)((now - p->a64_pipe_wait_t0_ns[ch]) / 1000000ull));
+        LAGFX_WARN("pipeline-async: channel %u waited %llu ms for a pipeline build: wait released, the command re-runs and fails if the build is still not finished", ch, (unsigned long long)((now - p->a64_pipe_wait_t0_ns[ch]) / 1000000ull));
         p->a64_pipe_wait_mask &= ~b, p->a64_pipe_force_sync_mask |= b, p->a64_held_chan_mask |= b;
         p->diag2.exec.run.pipe_wait_timeouts++;
     }

@@ -117,7 +117,7 @@ static void test_failure_releases(void) {
     puts("PASS: failed build releases the wait and the other channel");
 }
 
-/* (B) TIMEOUT: the build outlives LAGFX_PIPE_DEFER_MS (it would take 1500 ms): the wait is released at ~200 ms, the command re-runs with a synchronous build, the other channel runs after it */
+/* (B) TIMEOUT: the build outlives LAGFX_PIPE_DEFER_MS (it would take 1500 ms): the wait is released at ~200 ms, the command re-runs ONCE and, the build still being inside the driver, FAILS (no synchronous compile, nothing blocks, counted, never a normal draw), the other channel runs after it */
 static void test_timeout_releases(void) {
     setenv("LAGFX_PIPE_DEFER_MS", "200", 1);
     lagfx_task_entry_t *t; lagfx_protocol_t *p = start(1500, 0, &t);
@@ -131,12 +131,16 @@ static void test_timeout_releases(void) {
     timer_until_idle(p, 1400);                                      /* bound + slack, well before the 1500 ms build */
     assert(now_ms() - t0 < 1400 && lagfx_a64_exec_pipe_inflight(p) == 1);   /* the build is STILL running: the wait ended without it */
     assert(R->pipe_wait_timeouts == 1 && R->submits == 2 && R->pipe_async_ok == 0);
+    assert(R->pipe_deadline_failed == 1 && p->diag2.exec.pipe.pipe_build_failed >= 1);   /* the deadline is a counted FAILURE, not a success */
     assert(!p->a64_pipe_force_sync_mask && ring_empty(1) && ring_empty(2));
+    assert(lagfx_a64_exec_pipe_inflight(p) == 1);                   /* still no second compile: the worker is the only one in the driver */
     uint8_t img[RT_W * RT_H * 4];
-    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, NULL, NULL) && px(img, 8, 8) == BLUE);   /* order kept: A (synchronous build, drawn) then B */
-    draw_ch(p, 1, 2, 2, (double[4]){0, 1, 0, 1}, 1);               /* the sync-built pipeline is cached: no deferral again */
-    assert(R->exec_deferred_pipe == 1 && R->submits == 3);
-    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, NULL, NULL) && px(img, 8, 8) == RED);
+    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, NULL, NULL) && px(img, 8, 8) == BLUE);   /* order kept: A (failed: its draw is NOT drawn) then B (the clear) */
+    draw_ch(p, 1, 2, 2, (double[4]){0, 1, 0, 1}, 1);               /* the failure is cached: no deferral again, no new compile, the draw is skipped again */
+    assert(R->exec_deferred_pipe == 1 && R->submits == 3 && R->pipe_deadline_failed == 1);
+    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, NULL, NULL) && px(img, 8, 8) == 0xff00ff00u);   /* the pass's clear (green) ran, the draw (red) did not: a failed pipeline never draws */
+    for (int i = 0; i < 300 && lagfx_a64_exec_pipe_inflight(p); i++) usleep(10000);   /* the late worker result is destroyed by the worker (ASan / lavapipe would show a leak or double free) */
+    assert(lagfx_a64_exec_pipe_inflight(p) == 0);
     finish(p);
     unsetenv("LAGFX_PIPE_DEFER_MS");
     puts("PASS: a build that does not finish cannot hold the channel(s) beyond LAGFX_PIPE_DEFER_MS");
@@ -301,9 +305,9 @@ static void test_worker_rss(void) {
     puts("PASS: worker threads bounded, RSS flat over 3840 builds, joined at free");
 }
 
-/* (D) FORCED SYNC vs the STILL RUNNING builder: the expired command builds synchronously while the worker is inside the (fake) driver call for the SAME key. The forced build must
- * not be blocked by it, the pipeline must exist once in the cache (the worker's late result is never installed: no second cache entry / double use), the orphaned entry must be
- * reaped by the worker when the call returns (no table slot / VkPipeline kept for ever), and a later identical draw must hit the cache without a new build. */
+/* (D) DEADLINE vs the STILL RUNNING builder: the expired command does NOT build synchronously (that would stall the exec lock again); it fails at once, counted, with the failure cached.
+ * The worker is still inside the (fake) driver call for the SAME key: nothing waits for it, its late result is never installed (no cache entry / double use), the abandoned entry is
+ * reaped by the worker when the call returns (no table slot / VkPipeline kept for ever), and a later identical draw hits the cached failure without a new build. */
 static void test_forced_sync_orphan(void) {
     setenv("LAGFX_PIPE_DEFER_MS", "150", 1);
     lagfx_task_entry_t *t; lagfx_protocol_t *p = start(900, 0, &t);
@@ -314,14 +318,14 @@ static void test_forced_sync_orphan(void) {
     timer_until_idle(p, 800);                                       /* released by the bound, long before the 900 ms builder returns */
     assert(now_ms() - t0 < 800 && R->pipe_wait_timeouts == 1 && R->submits == 1);
     assert(lagfx_a64_exec_pipe_inflight(p) == 1);                   /* the worker is STILL inside its call: the forced build did not wait for it, nor did it share a lock with it */
-    assert(atomic_load(&g_calls) == 1);                             /* the fake builder ran once: the synchronous build goes through lagfx_pipeline_build_fallback directly */
+    assert(atomic_load(&g_calls) == 1 && R->pipe_deadline_failed == 1);   /* the fake builder ran once (the worker's); no synchronous build was started: the command failed at the deadline */
     for (int i = 0; i < 300 && lagfx_a64_exec_pipe_inflight(p); i++) usleep(10000);
     assert(lagfx_a64_exec_pipe_inflight(p) == 0);                   /* the worker finished and (orphaned entry) reaped it */
     draw_ch(p, 1, 2, 2, (double[4]){0, 1, 0, 1}, 1);
-    assert(R->exec_deferred_pipe == 1 && R->submits == 2 && R->pipe_async_ok == 0 && atomic_load(&g_calls) == 1);   /* cache hit: no new build, the late worker result was not installed */
+    assert(R->exec_deferred_pipe == 1 && R->submits == 2 && R->pipe_async_ok == 0 && atomic_load(&g_calls) == 1);   /* cached failure: no new build, the late worker result was not installed */
     finish(p);                                                      /* exec free: must not find / destroy a leftover entry twice (ASAN / lavapipe would show it) */
     unsetenv("LAGFX_PIPE_DEFER_MS");
-    puts("PASS: forced sync build with the worker still running: one cached pipeline, orphan reaped, no block");
+    puts("PASS: deadline with the worker still running: the command fails (counted), no synchronous build, orphan reaped, no block");
 }
 
 /* pipe_async level: take_finished / abandon (fake builder, no Vulkan objects) */
