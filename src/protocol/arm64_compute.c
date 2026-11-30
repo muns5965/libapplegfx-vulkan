@@ -13,6 +13,10 @@ bool lagfx_a64_cmp_enabled(void) {
     const char *e = getenv("LAGFX_ARM64_COMPUTE");
     return e && e[0] == '1' && !e[1];
 }
+bool lagfx_a64_cmp_tex_enabled(void) {
+    const char *e = getenv("LAGFX_ARM64_COMPUTE_TEX");
+    return e && e[0] == '1' && !e[1];
+}
 
 /* ---- pure decoder ---- */
 
@@ -111,6 +115,8 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 #include "../air2spv/translate.h"
 #include "../air2spv/spv_reflect.h"
 #include "../air2spirv/metallib_extract.h"
+#include "../air2spv/constexpr_sampler.h"
+#include "../vulkan/sampler_cache.h"
 
 #define KCACHE 8u
 #define PCACHE 16u
@@ -193,11 +199,20 @@ bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_t
     uint64_t h = lagfx_a64_hash64(blob, len);
     free(blob);
     if (!found) return false;
+    if (!lagfx_a64_cmp_kernel_finish(vk, spv, spv_n, ab, nab, out)) { free(spv); return false; }
+    out->blob_hash = h;
+    return true;
+}
+
+/* spv (malloc'd; ownership moves into *out on success only) + the arg metadata -> a kernel record: binding map (a storage image needs LAGFX_ARM64_COMPUTE_TEX=1 and the device's
+ * unformatted-store feature), entry name. A kernel whose resource has no Metal argument (a tile kernel's imageblock image) fails the map: it cannot be fed by a compute segment. */
+bool lagfx_a64_cmp_kernel_finish(struct lagfx_vk_state *vk, uint8_t *spv, size_t spv_n, const lagfx_air_arg_binding_t *ab, size_t nab, lagfx_a64_cmp_kernel_t *out) {
     memset(out, 0, sizeof *out);
     int why = 0;
-    if (lagfx_a64_map_stage_bindings(spv, spv_n, 2, ab, nab, false, false, out->bind, &out->n_bind, &why) != LAGFX_A64_MAP_OK) { free(spv); return false; }
+    const bool simg = lagfx_a64_cmp_tex_enabled() && vk && vk->have_storage_img_write;
+    if (lagfx_a64_map_stage_bindings(spv, spv_n, 2, ab, nab, false, simg, out->bind, &out->n_bind, &why) != LAGFX_A64_MAP_OK) return false;
     if (!spv_entry(spv, spv_n, out->entry, sizeof out->entry)) strcpy(out->entry, "main");
-    out->spv = spv, out->spv_len = spv_n, out->blob_hash = h;
+    out->spv = spv, out->spv_len = spv_n;
     return true;
 }
 
@@ -207,7 +222,11 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
     kcache_t *s = &c->kc[c->kn];
     memset(s, 0, sizeof *s);
     if (!c->resolver(c->rctx, p, task, ref, &s->k) || !s->k.spv) { CNTC(p, pipe_failed); return NULL; }
-    for (uint32_t i = 0; i < s->k.n_bind; i++) if (s->k.bind[i].kind != LAGFX_A64_BIND_BUFFER) { free(s->k.spv); CNTC(p, pipe_failed); return NULL; }   /* buffers only */
+    for (uint32_t i = 0; i < s->k.n_bind; i++) {   /* buffers always; images / samplers / storage images only with LAGFX_ARM64_COMPUTE_TEX=1 (checked again at every dispatch, the cache outlives the variable) */
+        uint8_t kd = s->k.bind[i].kind;
+        bool ok = kd == LAGFX_A64_BIND_BUFFER || (lagfx_a64_cmp_tex_enabled() && (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_SAMPLER || kd == LAGFX_A64_BIND_STORAGE_IMAGE));
+        if (!ok) { free(s->k.spv); CNTC(p, pipe_failed); return NULL; }
+    }
     s->used = true, s->task = task->id, s->ref = ref, c->kn++;
     CNTC(p, pipes);
     return &s->k;
@@ -215,11 +234,17 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
 
 typedef struct { lagfx_a64_cmp_t *c; lagfx_protocol_t *p; lagfx_a64_rexec_t *x; const lagfx_task_entry_t *task; } dctx_t;
 
+static VkDescriptorType bind_type(uint8_t kind) {
+    return kind == LAGFX_A64_BIND_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : kind == LAGFX_A64_BIND_SAMPLER ? VK_DESCRIPTOR_TYPE_SAMPLER :
+           kind == LAGFX_A64_BIND_STORAGE_IMAGE ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+}
+
 static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_rec_t *d) {
     dctx_t *k = vctx; lagfx_a64_cmp_t *c = k->c; lagfx_protocol_t *p = k->p; struct lagfx_vk_state *vk = c->vk;
     const VkPhysicalDeviceLimits *lim = &vk->phys_props.limits;
     lagfx_a64_cmp_kernel_t *kn = kernel_get(c, p, k->task, st->pipe_ref);
     if (!kn) { CNTC(p, skip_no_pipe); return false; }
+    if (!lagfx_a64_cmp_tex_enabled()) for (uint32_t i = 0; i < kn->n_bind; i++) if (kn->bind[i].kind != LAGFX_A64_BIND_BUFFER) { CNTC(p, skip_tex); return false; }   /* cached while the variable was set */
     uint32_t tg[3], gr[3];
     for (int i = 0; i < 3; i++) { if (!d->tg[i] || !d->n[i] || d->tg[i] > 0xffffffffull || d->n[i] > 0xffffffffull) { CNTC(p, skip_local); return false; } tg[i] = (uint32_t)d->tg[i]; }
     if (tg[0] > lim->maxComputeWorkGroupSize[0] || tg[1] > lim->maxComputeWorkGroupSize[1] || tg[2] > lim->maxComputeWorkGroupSize[2] || (uint64_t)tg[0] * tg[1] * tg[2] > lim->maxComputeWorkGroupInvocations) { CNTC(p, skip_local); return false; }
@@ -245,7 +270,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
     if (!pc) {
         if (c->pn == PCACHE) { CNTC(p, skip_pipe_build); return false; }
         lagfx_cx_bind_t cb[LAGFX_A64_MAX_BINDINGS];
-        for (uint32_t i = 0; i < kn->n_bind; i++) cb[i] = (lagfx_cx_bind_t){ kn->bind[i].binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER };
+        for (uint32_t i = 0; i < kn->n_bind; i++) cb[i] = (lagfx_cx_bind_t){ kn->bind[i].binding, bind_type(kn->bind[i].kind) };
         lagfx_cx_pipe_t *np = lagfx_cx_pipe_create_ex(vk->device, (const uint32_t *)(const void *)kn->spv, kn->spv_len, kn->entry, cb, kn->n_bind, 0, (const uint32_t (*)[2])spec, nspec, lim);
         if (!np) { CNTC(p, skip_pipe_build); return false; }
         pc = &c->pc[c->pn++];
@@ -254,8 +279,44 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
     /* buffers */
     lagfx_cx_res_t res[LAGFX_A64_MAX_BINDINGS]; lagfx_a64_obj_t *wobj[LAGFX_A64_MAX_BINDINGS]; uint32_t nw = 0;
     VkDeviceSize al = lim->minStorageBufferOffsetAlignment ? lim->minStorageBufferOffsetAlignment : 1;
+    uint32_t nb_tex = 0, nb_samp = 0, nb_simg = 0;
+    lagfx_a64_obj_t *sampled[LAGFX_A64_MAX_BINDINGS], *stored[LAGFX_A64_MAX_BINDINGS]; uint32_t nsm = 0, nst = 0;
     for (uint32_t i = 0; i < kn->n_bind; i++) {
         int mi = kn->bind[i].metal_index;
+        const uint8_t kd = kn->bind[i].kind;
+        if (kd == LAGFX_A64_BIND_SAMPLER) {
+            /* constexpr sampler: its own state; a runtime sampler argument: no sampler table of a compute segment is decoded (tags 204 / 206 are unknown), so the DEFAULT sampler
+             * (LINEAR, clamp-to-edge, as the tile executor) is used: a kernel whose result depends on the runtime sampler's state is not covered. */
+            lagfx_sampler_state_t ss = lagfx_sampler_state_default();
+            if (kn->bind[i].cxs) { lagfx_constexpr_sampler_t cs; if (lagfx_constexpr_sampler_decode(kn->bind[i].cxs_raw, &cs)) ss = lagfx_sampler_state_from_constexpr_norm(&cs); }
+            if (vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy);
+            VkSampler sv = lagfx_sampler_cache_get(&vk->sampler_cache, &ss);
+            if (!sv) { CNTC(p, skip_tex); return false; }
+            res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .sampler = sv };
+            nb_samp++;
+            continue;
+        }
+        if (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_STORAGE_IMAGE) {
+            /* ASSUMED: tag 204 ("table A": {first, count, count x u32 ref}) is the texture table, indexed by the Metal texture index; 206 is not read */
+            if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->aux[0][mi].set) { CNTC(p, skip_unbound); return false; }
+            const uint32_t tref = st->aux[0][mi].ref;
+            if (!lagfx_a64_res_prepare_sampled(k->x, tref)) { CNTC(p, skip_tex); return false; }   /* resolves / creates the texture, takes the guest's bytes on first use */
+            lagfx_a64_obj_t *o = lagfx_a64_res_object(k->x, tref);
+            if (!o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u) { CNTC(p, skip_tex); return false; }
+            VkImageView v;
+            if (kd == LAGFX_A64_BIND_IMAGE) {
+                uint32_t svf = 0;
+                v = lagfx_a64_res_sample_view_for(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, false, &svf);
+                sampled[nsm++] = o; nb_tex++;
+            } else {
+                if (o->linear || o->st_surr) { CNTC(p, skip_tex); return false; }   /* buffer-backed textures and BGRA8 surrogates (shader swizzle needed) cannot be written */
+                v = lagfx_a64_res_storage_view(k->x, o);
+                stored[nst++] = o; nb_simg++;
+            }
+            if (!v) { CNTC(p, skip_tex); return false; }
+            res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .view = v, .layout = VK_IMAGE_LAYOUT_GENERAL };
+            continue;
+        }
         if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->buf[mi].bound) { CNTC(p, skip_unbound); return false; }
         lagfx_a64_obj_t *o = lagfx_a64_res_object(k->x, st->buf[mi].ref);
         uint64_t off = st->buf[mi].off;
@@ -266,9 +327,11 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
         res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .buffer = o->buf, .offset = off, .range = range };
         if (kn->bind[i].writable) wobj[nw++] = o;
     }
+    for (uint32_t a = 0; a < nst; a++) for (uint32_t b = 0; b < nsm; b++) if (stored[a] == sampled[b]) { CNTC(p, skip_tex); return false; }   /* the same texture read and written by one dispatch */
     if (!lagfx_cx_record(pc->pipe, lagfx_a64_res_cmdbuf(k->x), res, kn->n_bind, NULL, 0, gr[0], gr[1], gr[2])) { CNTC(p, skip_desc); return false; }
     for (uint32_t i = 0; i < nw; i++) lagfx_a64_res_buf_written(k->x, wobj[i]);
     CNTC(p, dispatches); CMP(p).groups += (uint64_t)gr[0] * gr[1] * gr[2];
+    if (p) CMP(p).tex_binds += nb_tex, CMP(p).samp_binds += nb_samp, CMP(p).simg_binds += nb_simg;
     return true;
 }
 

@@ -109,6 +109,10 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 
 /* LAGFX_ARM64_COMPUTE=1 (read at every call). */
 bool lagfx_a64_cmp_enabled(void);
+/* LAGFX_ARM64_COMPUTE_TEX=1 (read at every call; default OFF, only meaningful with LAGFX_ARM64_COMPUTE=1): kernels with sampled textures, samplers and written textures (storage images)
+ * are accepted next to buffers. Assumptions (nothing device-verified): textures come from tag 204 (indexed by the Metal texture index), a runtime sampler argument gets the default
+ * sampler, a written texture reaches the guest only through the exec's resource list flag 0x04 (as a render target does). */
+bool lagfx_a64_cmp_tex_enabled(void);
 
 #ifdef LAGFX_HAVE_VULKAN
 #include "arm64_resources.h"
@@ -116,13 +120,18 @@ bool lagfx_a64_cmp_enabled(void);
 
 typedef struct lagfx_a64_cmp lagfx_a64_cmp_t;
 
-/* What a compute pipeline resolver hands back. spv is malloc'd (ownership moves to the cache); every binding must be kind LAGFX_A64_BIND_BUFFER. */
+/* What a compute pipeline resolver hands back. spv is malloc'd (ownership moves to the cache); every binding must be kind LAGFX_A64_BIND_BUFFER (images / samplers / storage images too with LAGFX_ARM64_COMPUTE_TEX=1). */
 typedef struct {
     uint8_t *spv; size_t spv_len; char entry[48];
     uint32_t n_bind; lagfx_a64_bind_t bind[LAGFX_A64_MAX_BINDINGS];
     uint64_t blob_hash;   /* identity of what it was resolved from (0 = never replaced) */
 } lagfx_a64_cmp_kernel_t;
 typedef bool (*lagfx_a64_cmp_resolver_t)(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out);
+
+struct lagfx_vk_state;
+/* spv (malloc'd; ownership moves into *out on success only) + arg metadata -> kernel record (binding map, entry). false = refused (a resource without a Metal argument, e.g. a tile kernel's
+ * imageblock image; a storage image without LAGFX_ARM64_COMPUTE_TEX=1 or the device feature). Shared by the default resolver and tests. */
+bool lagfx_a64_cmp_kernel_finish(struct lagfx_vk_state *vk, uint8_t *spv, size_t spv_n, const lagfx_air_arg_binding_t *ab, size_t nab, lagfx_a64_cmp_kernel_t *out);
 
 /* The default resolver (ASSUMED: a compute pipeline object is a serialized descriptor naming a kernel function; see the header). */
 bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out);

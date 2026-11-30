@@ -205,6 +205,11 @@ lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t
     lagfx_p422_layout_t l = { .width = (uint32_t)sw, .height = (uint32_t)sh, .y_off = first, .y_pitch = row, .c_off = 0, .c_pitch = row, .alloc = (uint64_t)first + alloc };   /* ASSUMED, see the header */
     { uint32_t xm = 0; lagfx_p422_cbcr_mode_t md = lagfx_p422_cbcr_mode_from_env();
       l.c_off = lagfx_p422_cbcr_offset(md, first, row, (uint32_t)sw, (uint32_t)sh, l.alloc, &xm);
+      if (lagfx_p422_layout_mode_from_env() == LAGFX_P422_LAYOUT_CONSISTENT) {   /* LAGFX_422F_LAYOUT=consistent: strict packed Y + full-height CbCr (planar422.h); a surface it cannot place is refused, not guessed */
+          lagfx_p422_layout_t cl;
+          if (!lagfx_p422_layout_build(LAGFX_P422_LAYOUT_CONSISTENT, (uint32_t)sw, (uint32_t)sh, first, row, l.alloc, &cl)) return LAGFX_ERR_INVALID_ARG;
+          l = cl;
+      }
       static uint64_t seen[8]; static unsigned nseen; uint64_t key = sw << 40 ^ sh << 24 ^ row << 8 ^ alloc * 0x9e3779b97f4a7c15ull; bool known = false;
       for (unsigned i = 0; i < nseen; i++) known |= seen[i] == key;
       if (!known && nseen < 8u) {

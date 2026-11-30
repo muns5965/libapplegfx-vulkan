@@ -660,7 +660,8 @@ typedef struct lagfx_protocol {
                 uint64_t segments, records, rec_known, rec_assumed, rec_ignored, rec_unsupported, rec_bad, rec_aux;   /* walked / decoded from a documented layout / decoded from an ASSUMED layout / known no-ops / tags with no executor / short or malformed */
                 uint64_t pipes, pipe_failed;                           /* kernels resolved / refused (no kernel function, translate, unsupported binding kind) */
                 uint64_t dispatches, groups;                           /* dispatches recorded / workgroups in them */
-                uint64_t skip_no_pipe, skip_unbound, skip_unaligned, skip_local, skip_nonuniform, skip_tgmem, skip_pipe_build, skip_desc, skip_bad_rec;
+                uint64_t skip_no_pipe, skip_unbound, skip_unaligned, skip_local, skip_nonuniform, skip_tgmem, skip_pipe_build, skip_desc, skip_bad_rec, skip_tex;
+                uint64_t tex_binds, samp_binds, simg_binds;            /* sampled textures / samplers / storage images bound by dispatched kernels (LAGFX_ARM64_COMPUTE_TEX=1) */
             } cmp;
             /* VK_QCOM_tile_shading opt-in (src/vulkan/qcom_tile.h): the tile dispatches that ran as compute emulation, and how many of them ran on a device that WAS created with the extension (the native path is not implemented: this stays the only path) */
             struct { uint64_t emul_dispatches, emul_while_enabled; } qcomtile;
