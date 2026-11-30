@@ -64,6 +64,7 @@ const char *lagfx_pipeline_bundle_dir(void) {
 }
 
 static struct { uint64_t key[LAGFX_BUNDLE_MAX_FAILURES]; uint32_t n; } g_seen;   /* the writer's bound: process-wide on purpose (it limits disk use); the REPRO keeps no global state */
+static pthread_mutex_t g_seen_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int g_suppress;
 void lagfx_pipeline_bundle_suppress(int on) { g_suppress = on; }
 
@@ -184,9 +185,11 @@ bool lagfx_pipeline_bundle_write(const lagfx_pipeline_desc_t *desc, VkResult vr,
     uint64_t key = 0;
     char *st = compose_state(desc, vr, derived, NULL, &n, &key);
     if (!st) return false;
-    for (uint32_t i = 0; i < g_seen.n; i++) if (g_seen.key[i] == key) { free(st); return false; }
-    if (g_seen.n >= LAGFX_BUNDLE_MAX_FAILURES) { free(st); return false; }
+    pthread_mutex_lock(&g_seen_mu);   /* async workers and the exec thread both get here */
+    for (uint32_t i = 0; i < g_seen.n; i++) if (g_seen.key[i] == key) { pthread_mutex_unlock(&g_seen_mu); free(st); return false; }
+    if (g_seen.n >= LAGFX_BUNDLE_MAX_FAILURES) { pthread_mutex_unlock(&g_seen_mu); free(st); return false; }
     g_seen.key[g_seen.n++] = key;
+    pthread_mutex_unlock(&g_seen_mu);
     const lagfx_pipeline_diag_t *dg = desc->diag;
     bundle_src_t src = { st, n, desc->vertex_spv, desc->fragment_spv, dg ? dg->vs_bc : NULL, dg ? dg->fs_bc : NULL, desc->vertex_spv_bytes, desc->fragment_spv_bytes, dg ? dg->vs_bc_bytes : 0, dg ? dg->fs_bc_bytes : 0 };
     char dir[1300] = "";

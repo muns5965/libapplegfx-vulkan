@@ -22,6 +22,7 @@ typedef struct pa_entry {
     const void *owner;
     uint8_t key[LAGFX_PA_KEY_MAX]; size_t klen;
     estate_t st;
+    bool orphan;   /* abandoned while RUNNING: the worker destroys the result and unlinks the entry when the build returns */
     lagfx_pipeline_desc_t desc;
     VkPipeline pl; uint32_t variant; uint64_t ns;
 } pa_entry_t;
@@ -117,6 +118,16 @@ static void *worker(void *arg) {
         lagfx_status_t s = fn(dev, &desc, &pl, &var);
         const uint64_t dt = now_ns() - t0;
         pthread_mutex_lock(&pa->mu);
+        if (e->orphan) {   /* nobody will ask for this result any more (a synchronous build of the same pipeline replaced it): drop it, do not hold a table slot / VkPipeline until the owner dies */
+            entry_unlink(pa, e);
+            pa->st.dropped++;
+            pthread_cond_broadcast(&pa->changed);
+            pthread_mutex_unlock(&pa->mu);
+            if (pl && !pa->abandoned) vkDestroyPipeline(dev, pl, NULL);
+            free(e);
+            pthread_mutex_lock(&pa->mu);
+            continue;
+        }
         e->pl = pl, e->variant = var, e->ns = dt;
         if (s == LAGFX_OK && pl) { e->st = E_OK; pa->st.built_ok++; }
         else {
@@ -137,6 +148,7 @@ lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *o
     if (!pa || !key || !klen || klen > LAGFX_PA_KEY_MAX || !desc || !out) return LAGFX_PA_REFUSED;
     pthread_mutex_lock(&pa->mu);
     pa_entry_t *e = find(pa, owner, key, klen);
+    if (e && e->orphan) { pa->st.refused++; pthread_mutex_unlock(&pa->mu); return LAGFX_PA_REFUSED; }   /* its build is still running but nobody wants it: build synchronously */
     if (e) {
         if (e->st == E_QUEUED || e->st == E_RUNNING) { pa->st.dedup_hits++; pthread_mutex_unlock(&pa->mu); return LAGFX_PA_PENDING; }
         lagfx_pa_result_t r = e->st == E_OK ? LAGFX_PA_READY : LAGFX_PA_FAILED;
@@ -161,6 +173,32 @@ lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *o
     pthread_cond_signal(&pa->work);
     pthread_mutex_unlock(&pa->mu);
     return LAGFX_PA_PENDING;
+}
+
+lagfx_pa_result_t lagfx_pipe_async_take_finished(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen, VkPipeline *out, lagfx_pa_info_t *info) {
+    if (!pa || !key || !klen || klen > LAGFX_PA_KEY_MAX || !out) return LAGFX_PA_REFUSED;
+    pthread_mutex_lock(&pa->mu);
+    pa_entry_t *e = find(pa, owner, key, klen);
+    if (!e || e->orphan) { pthread_mutex_unlock(&pa->mu); return LAGFX_PA_REFUSED; }
+    if (e->st == E_QUEUED || e->st == E_RUNNING) { pthread_mutex_unlock(&pa->mu); return LAGFX_PA_PENDING; }
+    lagfx_pa_result_t r = e->st == E_OK ? LAGFX_PA_READY : LAGFX_PA_FAILED;
+    *out = e->pl;
+    if (info) info->build_ns = e->ns, info->variant = e->variant;
+    entry_unlink(pa, e);
+    pa->st.consumed++;
+    pthread_mutex_unlock(&pa->mu);
+    free(e);
+    return r;
+}
+
+void lagfx_pipe_async_abandon(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen) {
+    if (!pa || !key || !klen || klen > LAGFX_PA_KEY_MAX) return;
+    pthread_mutex_lock(&pa->mu);
+    pa_entry_t *e = find(pa, owner, key, klen);
+    if (e && e->st == E_QUEUED) { entry_unlink(pa, e); pa->st.dropped++; pthread_mutex_unlock(&pa->mu); free(e); return; }
+    if (e && e->st == E_RUNNING) e->orphan = true;   /* the entry stays linked while the driver call runs: forget_owner / free still wait for it */
+    else if (e) { VkPipeline pl = e->st == E_OK ? e->pl : VK_NULL_HANDLE; entry_unlink(pa, e); pa->st.dropped++; pthread_mutex_unlock(&pa->mu); if (pl && !pa->abandoned) vkDestroyPipeline(pa->dev, pl, NULL); free(e); return; }
+    pthread_mutex_unlock(&pa->mu);
 }
 
 uint32_t lagfx_pipe_async_inflight(lagfx_pipe_async_t *pa) {

@@ -11,6 +11,7 @@
 #include "pipeline_reduce.h"
 #endif
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <time.h>
@@ -45,6 +46,9 @@ static const char *vr_name(VkResult r) {
     }
 }
 
+/* The three "once per distinct key" tables below (spv_stats_once, log_spv_words, log_build_failure) are reached from the exec thread AND the async compile workers (and the forced
+ * synchronous build of an expired deferral runs next to the still-running worker of the same pipeline): the check-and-insert is serialized (an unlocked nseen++ at the limit wrote past the array). */
+static pthread_mutex_t g_dedup_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t fnv64(const void *data, size_t n) { return lagfx_pipeline_spv_hash(data, n); }
 
 /* Structure of a large SPIR-V module, logged once per distinct module the first time it reaches vkCreateGraphicsPipelines (shader modules may already exist by then;
@@ -55,9 +59,11 @@ static void spv_stats_once(const char *stage, const void *spv, size_t bytes) {
     if (!spv || bytes < 64u * 1024u || (bytes & 3u)) return;
     static uint64_t seen[64]; static unsigned nseen; static int said_full;
     const uint64_t h = fnv64(spv, bytes);
-    for (unsigned i = 0; i < nseen; i++) if (seen[i] == h) return;
-    if (nseen >= 64u) { if (!said_full) { said_full = 1; LAGFX_WARN("g7-spv-stats: 64 distinct large modules already listed; no more are printed"); } return; }
+    pthread_mutex_lock(&g_dedup_mu);
+    for (unsigned i = 0; i < nseen; i++) if (seen[i] == h) { pthread_mutex_unlock(&g_dedup_mu); return; }
+    if (nseen >= 64u) { const int say = !said_full; said_full = 1; pthread_mutex_unlock(&g_dedup_mu); if (say) LAGFX_WARN("g7-spv-stats: 64 distinct large modules already listed; no more are printed"); return; }
     seen[nseen++] = h;
+    pthread_mutex_unlock(&g_dedup_mu);
     const uint32_t *w = (const uint32_t *)spv; const size_t nw = bytes / 4u;
     if (nw < 6u || w[0] != 0x07230203u) { LAGFX_WARN("g7-spv-stats: %s: not a SPIR-V module (%zu B)", stage, bytes); return; }
     enum { NOP = 1024 };
@@ -114,9 +120,11 @@ static void log_spv_words(const char *stage, uint64_t h, const uint32_t *spv, si
     static uint64_t done[SPV_LOG_MODULES];
     static unsigned n;
     if (!spv || !bytes || (bytes & 3u) || bytes > SPV_LOG_MAX) return;
-    for (unsigned i = 0; i < n; i++) if (done[i] == h) return;
-    if (n >= SPV_LOG_MODULES) return;
+    pthread_mutex_lock(&g_dedup_mu);
+    for (unsigned i = 0; i < n; i++) if (done[i] == h) { pthread_mutex_unlock(&g_dedup_mu); return; }
+    if (n >= SPV_LOG_MODULES) { pthread_mutex_unlock(&g_dedup_mu); return; }
     done[n++] = h;
+    pthread_mutex_unlock(&g_dedup_mu);
     size_t words = bytes / 4u, lines = (words + 31u) / 32u;
     for (size_t l = 0; l < lines; l++) {
         char buf[32 * 9 + 1];
@@ -144,12 +152,16 @@ static void log_build_failure(VkDevice device, const lagfx_pipeline_desc_t *desc
     key = (key ^ (uint64_t)topo) * 1099511628211ull;
     key = (key ^ fnv64(attrs, strlen(attrs))) * 1099511628211ull;
     key = (key ^ (uint64_t)vin->vertexBindingDescriptionCount ^ ((uint64_t)(desc->vertex_entry_point ? fnv64(desc->vertex_entry_point, strlen(desc->vertex_entry_point)) : 0) << 1)) * 1099511628211ull;
-    for (uint32_t i = 0; i < nseen; i++) if (seen[i].key == key) { seen[i].count++; return; }
+    pthread_mutex_lock(&g_dedup_mu);
+    for (uint32_t i = 0; i < nseen; i++) if (seen[i].key == key) { seen[i].count++; pthread_mutex_unlock(&g_dedup_mu); return; }
     if (nseen >= FAIL_KEYS_MAX) {
-        if (!suppressed++) LAGFX_ERR("pipeline-build-fail: more than %u distinct failure keys; further failures are not logged", FAIL_KEYS_MAX);
+        const bool first = !suppressed++;
+        pthread_mutex_unlock(&g_dedup_mu);
+        if (first) LAGFX_ERR("pipeline-build-fail: more than %u distinct failure keys; further failures are not logged", FAIL_KEYS_MAX);
         return;
     }
     seen[nseen].key = key, seen[nseen].count = 1, nseen++;
+    pthread_mutex_unlock(&g_dedup_mu);
     /* each module on its own */
     const char *vm = "not-checked(no spirv given)", *fm = "not-checked(no spirv given)";
     char vb[48], fb[48];

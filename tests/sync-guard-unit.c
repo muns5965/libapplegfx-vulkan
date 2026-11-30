@@ -182,9 +182,36 @@ static void test_blit_copy(struct lagfx_vk_state *vk) {
     free(buf);
     /* a and b are leaked on purpose after the timeout test: the 'in-flight' command buffer references them */
 }
+
+/* teardown guard: lagfx_vk_wait_idle_bounded is bounded while the queue is blocked (a command buffer waiting on a host event that is set only later), and true once it drains */
+static void test_wait_idle_bounded(struct lagfx_vk_state *vk) {
+    VkEvent ev; VkEventCreateInfo eci = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (vkCreateEvent(vk->device, &eci, NULL, &ev) != VK_SUCCESS || lagfx_vk_cmdbuf_alloc(vk, &cb) != LAGFX_OK) { fprintf(stdout, "SKIP: event / cmdbuf unavailable\n"); return; }
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    vkBeginCommandBuffer(cb, &bi);
+    vkCmdWaitEvents(cb, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, NULL, 0, NULL, 0, NULL);
+    vkEndCommandBuffer(cb);
+    VkFence f; VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    vkCreateFence(vk->device, &fci, NULL, &f);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    CHECK(vkQueueSubmit(vk->graphics_queue, 1, &si, f) == VK_SUCCESS, "blocking submit (waits for a host event)");
+    uint64_t t0 = now_ms();
+    bool idle = lagfx_vk_wait_idle_bounded(vk, 150);
+    uint64_t dt = now_ms() - t0;
+    CHECK(!idle && dt >= 100 && dt < 3000, "wait_idle_bounded: queue blocked -> false after ~the bound (no hang)");
+    vkSetEvent(vk->device, ev);
+    CHECK(lagfx_vk_wait_idle_bounded(vk, 5000), "wait_idle_bounded: true once the queue drained");
+    CHECK(vkGetFenceStatus(vk->device, f) == VK_SUCCESS, "the earlier work really finished");
+    vkDestroyFence(vk->device, f, NULL); lagfx_vk_cmdbuf_free(vk, cb); vkDestroyEvent(vk->device, ev, NULL);
+    lagfx_vk_mark_device_lost(vk);   /* a sticky 'lost' flag (set by a heuristic) must not make the wait skip real work: idle is still established */
+    CHECK(lagfx_vk_wait_idle_bounded(vk, 1000), "wait_idle_bounded ignores the sticky lost flag and still returns true on an idle queue");
+    vk_reset(vk);
+}
 #endif
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: a crash (ledger #24, SIGSEGV under load) shows the last test position */
     fprintf(stdout, "=== sync guard unit ===\n");
 #ifdef LAGFX_HAVE_VULKAN
     test_barrier_recipes();   /* pure, no GPU */
@@ -194,6 +221,8 @@ int main(void) {
     test_retire(dev->vk);
     test_submit_wait(dev->vk);
     test_blit_copy(dev->vk);
+    test_wait_idle_bounded(dev->vk);
+    fprintf(stdout, "teardown: lagfx_device_free with work left in flight by the tests above\n");
     lagfx_device_free(dev);
 #else
     fprintf(stdout, "SKIP: built without Vulkan\n");

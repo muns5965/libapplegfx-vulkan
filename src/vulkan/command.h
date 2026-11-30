@@ -79,6 +79,8 @@ lagfx_status_t lagfx_vk_submit_checked(struct lagfx_vk_state *vk, const VkSubmit
  * stays allowed. The flag is read / written atomically. */
 bool     lagfx_vk_device_lost(const struct lagfx_vk_state *vk);
 void     lagfx_vk_mark_device_lost(struct lagfx_vk_state *vk);
+/* Teardown: bounded wait for all submitted graphics-queue work (see command.c). False = still busy after wait_ms: leak the pool / device, do not destroy them. */
+bool     lagfx_vk_wait_idle_bounded(struct lagfx_vk_state *vk, uint32_t wait_ms);
 VkResult lagfx_vk_queue_submit(struct lagfx_vk_state *vk, const VkSubmitInfo *si, VkFence fence);   /* one submit on the graphics queue */
 VkResult lagfx_vk_wait_fences(struct lagfx_vk_state *vk, uint32_t n, const VkFence *fences, VkBool32 wait_all, uint64_t timeout_ns);
 /* Test seam: make the next lagfx_vk_queue_submit return this VkResult WITHOUT submitting (0x7fffffff = off); VK_ERROR_DEVICE_LOST also sets the sticky flag. */

@@ -462,6 +462,22 @@ void lagfx_vk_mark_device_lost(struct lagfx_vk_state *vk) {
     if (vk && !__atomic_exchange_n(&vk->device_lost, true, __ATOMIC_ACQ_REL)) LAGFX_ERR("vk: VK_ERROR_DEVICE_LOST seen; no new GPU work is submitted from now on (objects can still be destroyed)");
 }
 
+/* Teardown: wait, BOUNDED, until everything already submitted to the graphics queue has finished (an empty submit behind it on the same fence; the queue is serial, so the fence
+ * signals after all earlier work). True: idle, or the device is lost / the submit was refused (nothing runs). False: still busy after wait_ms: the caller must NOT destroy the
+ * command pool / device (leak them). Deliberately bypasses the sticky lost flag and the test injection seams: a device that a heuristic marked hung may still be running work. */
+bool lagfx_vk_wait_idle_bounded(struct lagfx_vk_state *vk, uint32_t wait_ms) {
+    if (!vk || vk->device == VK_NULL_HANDLE || vk->graphics_queue == VK_NULL_HANDLE) return true;
+    VkFence f = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(vk->device, &fci, NULL, &f) != VK_SUCCESS) return false;   /* cannot prove idle: do not destroy under possibly-running work */
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkResult r = vkQueueSubmit(vk->graphics_queue, 1, &si, f);
+    if (r == VK_SUCCESS) r = vkWaitForFences(vk->device, 1, &f, VK_TRUE, (uint64_t)wait_ms * 1000000ull);
+    if (r == VK_SUCCESS) { vkDestroyFence(vk->device, f, NULL); return true; }
+    if (r == VK_ERROR_DEVICE_LOST) { vkDestroyFence(vk->device, f, NULL); return true; }   /* a lost device runs nothing */
+    return false;   /* timeout / out of memory: the fence is leaked with the rest (destroying it while the queue may still signal it is invalid) */
+}
+
 VkResult lagfx_vk_queue_submit(struct lagfx_vk_state *vk, const VkSubmitInfo *si, VkFence fence) {
     if (!vk || !si || vk->graphics_queue == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
     int inj = atomic_load(&g_inject_submit);
