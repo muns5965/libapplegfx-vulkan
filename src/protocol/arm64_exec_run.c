@@ -731,8 +731,11 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     lagfx_hold_note(built ? LAGFX_HOLD_PIPE_BUILD : LAGFX_HOLD_PIPE_FAIL, hold_t0, 0);
     if (built) {   /* one line per pipeline the library builds: its vertex-input shape, to be read next to a "using dummy_vb placeholder" draw (a 256-byte stand-in buffer is only harmless when the pipeline reads nothing from it) */
         bool fbf = false; for (uint32_t bi = 0; bi < pp->src.n_bind; bi++) fbf |= pp->src.bind[bi].kind == LAGFX_A64_BIND_INPUT;
-        LAGFX_WARN("g7-pipe-built: pipe_ref=%u vtx_inputs=%u pso_attrs=%u vtx_stride=%u vertex_reads_buffer=%d framebuffer_fetch=%d n_bind=%u build_ms=%llu async=%d", pp->ref, (unsigned)pp->src.desc.n_vtx_inputs, (unsigned)pp->src.desc.n_pso_attrs, (unsigned)pp->src.desc.vtx_stride,
-                   (int)(pp->src.desc.n_vtx_inputs > 0u), (int)fbf, pp->src.n_bind, (unsigned long long)(build_ns / 1000000ull), (int)have_result);
+        LAGFX_WARN("g7-pipe-built: pipe_ref=%u vtx_inputs=%u pso_attrs=%u vtx_stride=%u vertex_reads_buffer=%d framebuffer_fetch=%d n_bind=%u build_ms=%llu async=%d variant=%u n_color=%u formats=%u,%u,%u,%u masks=%x,%x,%x,%x raster_order=%d", pp->ref, (unsigned)pp->src.desc.n_vtx_inputs, (unsigned)pp->src.desc.n_pso_attrs, (unsigned)pp->src.desc.vtx_stride,
+                   (int)(pp->src.desc.n_vtx_inputs > 0u), (int)fbf, pp->src.n_bind, (unsigned long long)(build_ns / 1000000ull), (int)have_result,
+                   pvar, (unsigned)pp->src.desc.n_color, (unsigned)pp->src.desc.color_formats[0], (unsigned)pp->src.desc.color_formats[1], (unsigned)pp->src.desc.color_formats[2], (unsigned)pp->src.desc.color_formats[3],
+                   (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[0] : 0xfu), (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[1] : 0xfu),
+                   (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[2] : 0xfu), (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[3] : 0xfu), (int)pp->src.desc.raster_order_access);
     }
     {   /* a driver compile of seconds (seen: 26 s on Adreno 840 / 34 s on Adreno 730, each right before an exec whose fence never signalled): say WHICH pipeline it was */
         const uint64_t dt_ms = build_ns / 1000000ull;

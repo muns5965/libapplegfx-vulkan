@@ -1,0 +1,60 @@
+; Hand-written fragment shader with the three spirv-val-invalid conversions the pass N1-N3 removes:
+;   %u2 = OpUConvert %uint %u        (same type, N1)       %i2 = OpSConvert %int %i  (same type, N1)
+;   %s2 = OpSConvert %int %u         (uint -> int, same width, N2: bitcast)
+;   %g  = OpFConvert %float %f       (same type, N3)
+;   %uv2 = OpUConvert %v2uint %uv    (vector, N1)          %iv  = OpSConvert %v2int %uv2 (vector, N2)
+; out = (float(u2)/8, float(i2)/8, float(s2)/8 + g*0, float(iv.x + iv.y)/16)  at pixel centre (px, py): u = px, i = py
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %pos %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %pos Location 0
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+      %v2uint = OpTypeVector %uint 2
+       %v2int = OpTypeVector %int 2
+  %ptr_in_v4 = OpTypePointer Input %v4
+ %ptr_out_v4 = OpTypePointer Output %v4
+        %pos = OpVariable %ptr_in_v4 Input
+        %out = OpVariable %ptr_out_v4 Output
+      %c8f = OpConstant %float 8
+     %c16f = OpConstant %float 16
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+       %main = OpFunction %void None %fn
+        %lbl = OpLabel
+         %p = OpLoad %v4 %pos
+         %x = OpCompositeExtract %float %p 0
+         %y = OpCompositeExtract %float %p 1
+         %u = OpConvertFToU %uint %x
+         %i = OpConvertFToS %int %y
+        %u2 = OpUConvert %uint %u
+        %i2 = OpSConvert %int %i
+        %s2 = OpSConvert %int %u
+         %f = OpFAdd %float %x %c0f
+         %g = OpFConvert %float %f
+        %uv = OpCompositeConstruct %v2uint %u %u
+       %uv2 = OpUConvert %v2uint %uv
+        %iv = OpSConvert %v2int %uv2
+       %iv0 = OpCompositeExtract %int %iv 0
+       %iv1 = OpCompositeExtract %int %iv 1
+       %ivs = OpIAdd %int %iv0 %iv1
+        %fu = OpConvertUToF %float %u2
+        %fi = OpConvertSToF %float %i2
+        %fs = OpConvertSToF %float %s2
+        %fv = OpConvertSToF %float %ivs
+         %r = OpFDiv %float %fu %c8f
+         %gg = OpFDiv %float %fi %c8f
+        %gz = OpFMul %float %g %c0f
+        %b0 = OpFDiv %float %fs %c8f
+         %b = OpFAdd %float %b0 %gz
+         %a = OpFDiv %float %fv %c16f
+        %o = OpCompositeConstruct %v4 %r %gg %b %a
+             OpStore %out %o
+             OpReturn
+             OpFunctionEnd

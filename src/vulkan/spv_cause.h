@@ -28,7 +28,9 @@ int lagfx_cause_cf(const uint32_t *in, size_t words, const lagfx_cause_cf_t *o, 
  *                                 the SubpassData image + pointer types and OpCapability InputAttachment (read_mask must be 0)
  *   LAGFX_CAUSE_FETCH_SAMPLED     the SubpassData image types become plain 2D sampled images (Sampled=1), InputAttachmentIndex decorations and the capability are dropped, every read
  *                                 becomes OpImageFetch (same coordinate, Lod 0): the same shader reads a sampled-image descriptor instead (the pipeline layout row must say SAMPLED_IMAGE) */
-enum { LAGFX_CAUSE_FETCH_CONST = 1, LAGFX_CAUSE_FETCH_CONST_DROP = 2, LAGFX_CAUSE_FETCH_SAMPLED = 3 };
+/*   LAGFX_CAUSE_FETCH_ZERO_DROP   CONST_DROP with the constant (0, 0, 0, 0) (integers 0) instead of (0.5, 0.5, 0.5, 1.0): the value an input attachment that was cleared to transparent black reads. Used by the
+ *                                 default-OFF production retry lagfx_pipeline_build_fallback (LAGFX_PIPE_FALLBACK_FETCH_STRIP=1); equivalent to the original ONLY while the attachment holds 0 at every read. */
+enum { LAGFX_CAUSE_FETCH_CONST = 1, LAGFX_CAUSE_FETCH_CONST_DROP = 2, LAGFX_CAUSE_FETCH_SAMPLED = 3, LAGFX_CAUSE_FETCH_ZERO_DROP = 4 };
 int lagfx_cause_fetch(const uint32_t *in, size_t words, int mode, uint32_t read_mask, uint32_t **out, size_t *out_words, uint32_t *nreads, char *info, size_t cap);
 
 /* counts for the ladder (0 = not a module this code can parse) */

@@ -2,6 +2,7 @@
 #include "pipeline_build.h"
 #include "caps.h"
 #include "spv_variants.h"
+#include "spv_cause.h"
 #include "pipeline_bundle.h"
 #include "pipeline_cache.h"
 #include "render_pass.h"
@@ -14,6 +15,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
 #include <stdio.h>
@@ -776,6 +778,28 @@ _Atomic uint64_t lagfx_pipeline_fallback_tries;
 
 #ifdef LAGFX_HAVE_VULKAN   /* retries ATTEMPTED (a module rewrite applied and a rebuild made) */
 
+/* One quiet rebuild of `desc` with other modules (and optionally without the rasterization-order flag). The modules live only for the call. */
+static lagfx_status_t build_with_modules(VkDevice device, const lagfx_pipeline_desc_t *desc, const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, bool drop_roaa, VkPipeline *out) {
+    VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+    lagfx_status_t st = LAGFX_ERR_BACKEND;
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vsn, .pCode = vs };
+    VkResult r = vkCreateShaderModule(device, &ci, NULL, &vm);
+    if (r == VK_SUCCESS) { ci.codeSize = fsn, ci.pCode = fs; r = vkCreateShaderModule(device, &ci, NULL, &fm); }
+    if (r == VK_SUCCESS) {
+        lagfx_pipeline_desc_t d = *desc;
+        d.vertex_shader = vm, d.fragment_shader = fm, d.vertex_spv = vs, d.vertex_spv_bytes = vsn, d.fragment_spv = fs, d.fragment_spv_bytes = fsn;
+        if (drop_roaa) d.raster_order_access = 0;
+        lagfx_pipeline_bundle_suppress(1);
+        lagfx_pipeline_build_quiet(1);
+        st = lagfx_pipeline_build(device, &d, out);
+        lagfx_pipeline_build_quiet(0);
+        lagfx_pipeline_bundle_suppress(0);
+    }
+    if (vm) vkDestroyShaderModule(device, vm, NULL);
+    if (fm) vkDestroyShaderModule(device, fm, NULL);
+    return st;
+}
+
 lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeline_desc_t *desc, VkPipeline *out, uint32_t *variant) {
     if (variant) *variant = 0;
     lagfx_status_t st;
@@ -798,30 +822,39 @@ lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeli
     uint32_t *so = NULL; size_t son = 0; char si[100] = "";
     int c = 0;
     if (sink_env && sink_env[0] == '1') c = lagfx_spv_variant_sink_input_loads(b > 0 ? fo : desc->fragment_spv, b > 0 ? fon : desc->fragment_spv_bytes / 4u, &so, &son, si, sizeof si);
-    if (a <= 0 && b <= 0 && c <= 0) { free(vo); free(fo); free(so); return st; }   /* nothing to strip / sink (or the rewrite failed): the original failure stands */
-    atomic_fetch_add(&lagfx_pipeline_fallback_tries, 1u);
-    lagfx_pipeline_desc_t d = *desc;
     const uint32_t *vs = a > 0 ? vo : desc->vertex_spv, *fs = c > 0 ? so : (b > 0 ? fo : desc->fragment_spv);
     size_t vsn = a > 0 ? von * 4u : desc->vertex_spv_bytes, fsn = c > 0 ? son * 4u : (b > 0 ? fon * 4u : desc->fragment_spv_bytes);
-    VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
-    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vsn, .pCode = vs };
-    VkResult r = vkCreateShaderModule(device, &ci, NULL, &vm);
-    if (r == VK_SUCCESS) { ci.codeSize = fsn, ci.pCode = fs; r = vkCreateShaderModule(device, &ci, NULL, &fm); }
-    if (r == VK_SUCCESS) {
-        d.vertex_shader = vm, d.fragment_shader = fm, d.vertex_spv = vs, d.vertex_spv_bytes = vsn, d.fragment_spv = fs, d.fragment_spv_bytes = fsn;
-        lagfx_pipeline_bundle_suppress(1);
-        lagfx_pipeline_build_quiet(1);
-        lagfx_status_t st2 = lagfx_pipeline_build(device, &d, out);
-        lagfx_pipeline_build_quiet(0);
-        lagfx_pipeline_bundle_suppress(0);
-        if (st2 == LAGFX_OK) {
+    if (a > 0 || b > 0 || c > 0) {
+        atomic_fetch_add(&lagfx_pipeline_fallback_tries, 1u);
+        if (build_with_modules(device, desc, vs, vsn, fs, fsn, false, out) == LAGFX_OK) {
             if (variant) *variant = 1;
             LAGFX_WARN("pipeline-fallback: the original failed; BUILT with unused capability declarations removed (vs: %s | fs: %s) / input loads sunk: %s", vi[0] ? vi : "unchanged", fi[0] ? fi : "unchanged", c > 0 ? si : "no");
             st = LAGFX_OK;
         }
     }
-    if (vm) vkDestroyShaderModule(device, vm, NULL);
-    if (fm) vkDestroyShaderModule(device, fm, NULL);
+    /* variant 2 (OPT-IN, default OFF: LAGFX_PIPE_FALLBACK_FETCH_STRIP=1; the Henge run option "fetch strip" sets it per run): the fragment module's framebuffer-fetch removed - every SubpassData OpImageRead
+     * becomes the constant (0,0,0,0), the input-attachment variables / decorations / capability leave the module, the rasterization-order flag is not set. The pipeline LAYOUT is the caller's
+     * (unchanged: it still lists the INPUT_ATTACHMENT bindings, which the shader no longer uses), so the draw-time descriptor sets stay compatible. THIS CHANGES WHAT THE SHADER COMPUTES:
+     * it is equal to the original only where the attachment holds 0 at every read (a cleared transparent-black target); for any other content a blend-in-shader result loses its destination term.
+     * Only tried when everything above failed; it is the "reduced variant" of the Adreno 840 stock uber -13 (task #10 / #11); whether the driver builds it is NOT known (needs the device). */
+    if (st != LAGFX_OK) {
+        const char *fs_env = getenv("LAGFX_PIPE_FALLBACK_FETCH_STRIP");
+        if (fs_env && fs_env[0] == '1') {
+            uint32_t *xo = NULL; size_t xon = 0; char xi[160] = "";
+            uint32_t nr32 = 0;
+            const uint32_t *fbase = b > 0 ? fo : desc->fragment_spv; const size_t fbase_n = b > 0 ? fon : desc->fragment_spv_bytes / 4u;
+            int x = lagfx_cause_fetch(fbase, fbase_n, LAGFX_CAUSE_FETCH_ZERO_DROP, 0, &xo, &xon, &nr32, xi, sizeof xi);
+            if (x == 1 && xo) {
+                atomic_fetch_add(&lagfx_pipeline_fallback_tries, 1u);
+                if (build_with_modules(device, desc, a > 0 ? vo : desc->vertex_spv, a > 0 ? von * 4u : desc->vertex_spv_bytes, xo, xon * 4u, true, out) == LAGFX_OK) {
+                    if (variant) *variant = 2;
+                    LAGFX_WARN("pipeline-fallback: the original failed; BUILT as the REDUCED variant fetch-strip: %u framebuffer-fetch read(s) replaced by 0, rasterization-order flag off, input attachments removed from the fragment module (%s). NOT equivalent to the original unless the attachment is 0 at every read", nr32, xi);
+                    st = LAGFX_OK;
+                } else LAGFX_WARN("pipeline-fallback: fetch-strip variant (%u read(s) -> 0) also failed to build", nr32);
+            } else LAGFX_WARN("pipeline-fallback: fetch-strip requested but not applicable (%s)", xi[0] ? xi : "no SubpassData read");
+            free(xo);
+        }
+    }
     free(vo); free(fo); free(so);
     return st;
 }

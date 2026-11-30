@@ -1709,6 +1709,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-pipefail-unit.c') and vulkan_d
   test('pipeline build failure diagnostics + SPIR-V capture (lavapipe)', pf_test, timeout : 120)
 endif
 
+# B3 (Qualcomm stock -13): the translator-output normalisation (spv_normalize.c) and the default-OFF fetch-strip fallback variant, both on lavapipe against a CPU reference.
+if fs.is_file(meson.current_source_dir() / 'spv-normalize-lavapipe.c') and vulkan_dep.found()
+  spv_norm_test = executable('spv-normalize-lavapipe',
+    'spv-normalize-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('spv normalisation + fetch-strip fallback variant vs CPU reference (lavapipe)', spv_norm_test, timeout : 120)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'pipeline-fallback-draw-lavapipe.c') and vulkan_dep.found()
   pfd_test = executable('pipeline-fallback-draw-lavapipe',
     'pipeline-fallback-draw-lavapipe.c',

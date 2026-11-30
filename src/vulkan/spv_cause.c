@@ -168,6 +168,8 @@ int lagfx_cause_fetch(const uint32_t *in, size_t words, int mode, uint32_t read_
     mod_t m;
     int mo = mod_open(&m, in, words);
     if (mo <= 0) return mo;
+    const int zero_const = mode == LAGFX_CAUSE_FETCH_ZERO_DROP;   /* same rewrite as CONST_DROP, constant 0 */
+    if (zero_const) mode = LAGFX_CAUSE_FETCH_CONST_DROP;
     int rc = -1;
     const char *why = NULL;
     wb_t cb = { 0 }, b = { 0 };
@@ -252,6 +254,7 @@ int lagfx_cause_fetch(const uint32_t *in, size_t words, int mode, uint32_t read_
             else if (m.op_of[ct] == 22 && width == 16) half = 0x3800u, one = 0x3c00u;
             else if (m.op_of[ct] == 21 && width == 32) half = 0u, one = 1u;
             else { why = "read component type is not float16/32 or int32"; rc = 0; goto done; }
+            if (zero_const) half = one = 0u;   /* 0.0f / 0.0h / 0 */
             uint32_t sid[2];
             for (int q = 0; q < 2; q++) {
                 uint32_t have = cache_get(cz, ncz, ct, (uint32_t)q);
