@@ -2890,6 +2890,18 @@ if fs.is_file(meson.current_source_dir() / 'repro-draw-verdict-unit.c') and vulk
   test('pipeline-repro draw output judgement (unit)', rdv_test, timeout : 60)
 endif
 
+# pipeline-repro automatic PASS / FAIL verdict (examples/repro-judge.c): pure parts + an end-to-end lavapipe run (bundle -> repro --draw dump -> judge) with negative controls.
+if fs.is_file(meson.current_source_dir() / 'repro-judge-unit.c') and vulkan_dep.found()
+  repro_judge_test = executable('repro-judge-unit',
+    'repro-judge-unit.c', '../examples/repro-judge.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src'), include_directories('../examples')],
+    dependencies : pipeline_bundle_deps,
+    c_args : ['-D_GNU_SOURCE'],
+    build_by_default : true,
+  )
+  test('pipeline-repro automatic verdict PASS/FAIL (unit, lavapipe)', repro_judge_test, timeout : 120)
+endif
+
 # pipeline-repro --draw input provenance (REAL / SYNTHETIC per input). No GPU.
 if fs.is_file(meson.current_source_dir() / 'repro-draw-inputs-unit.c') and vulkan_dep.found()
   rdi_test = executable('repro-draw-inputs-unit',
