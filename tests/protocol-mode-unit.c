@@ -162,7 +162,7 @@ int main(void) {
     /* Display ops (1/2/8): arm64 forwards the raw command (header + barrier slots + args) to the shell; x86 never does; no callback = ignored */
     {
         lagfx_protocol_t *d = mk(LAGFX_PROTO_ARM64_VMAPPLE);
-        ((lagfx_device_t *)d->dev)->desc.shell.display_command = disp_cb;
+        ((lagfx_device_t *)d->dev)->shell_ext.display_command = disp_cb;
         g_disp_n = 0;
         uint32_t w[10] = { 4u, 0u /*barrier ch,stamp*/, 0u, 0x0abcu, 0x55u };   /* arg_count_8b=1: 8 barrier bytes, then {a0, pfn} */
         submit(d, 0x01, 1, w, 5);
@@ -174,11 +174,11 @@ int main(void) {
         assert(g_disp_n == 3);
         submit(d, 0x30, 0, w, 2);                       /* not a display op */
         assert(g_disp_n == 3);
-        ((lagfx_device_t *)d->dev)->desc.shell.display_command = NULL;
+        ((lagfx_device_t *)d->dev)->shell_ext.display_command = NULL;
         submit(d, 0x01, 0, w, 2);                       /* no callback: no crash */
         assert(g_disp_n == 3);
         lagfx_protocol_t *x = mk(LAGFX_PROTO_X86);
-        ((lagfx_device_t *)x->dev)->desc.shell.display_command = disp_cb;
+        ((lagfx_device_t *)x->dev)->shell_ext.display_command = disp_cb;
         submit(x, 0x01, 0, w, 2);
         assert(g_disp_n == 3);
     }
@@ -186,7 +186,7 @@ int main(void) {
     /* Child ring robustness (arm64): bad length drops the rest instead of stalling; partial header waits; absurd pending resyncs; ch5..15 go through the same set */
     {
         lagfx_protocol_t *d = mk(LAGFX_PROTO_ARM64_VMAPPLE);
-        ((lagfx_device_t *)d->dev)->desc.shell.display_command = disp_cb;
+        ((lagfx_device_t *)d->dev)->shell_ext.display_command = disp_cb;
         uint64_t desc = ((uint64_t)SHARED_PFN << 14) + LAGFX_RING_FIFO_DESC_BASE_OFFSET;
         uint32_t w[2] = {0, 0};
         g_disp_n = 0;
@@ -233,7 +233,7 @@ int main(void) {
             assert(g_disp_n == n0 + 1 && g_disp_chan == ch);
         }
         lagfx_protocol_t *x = mk(LAGFX_PROTO_X86);
-        ((lagfx_device_t *)x->dev)->desc.shell.display_command = disp_cb;
+        ((lagfx_device_t *)x->dev)->shell_ext.display_command = disp_cb;
         uint32_t n0 = g_disp_n;
         uint64_t dc5 = desc + 0x14u * 4;
         put32(dc5 + 0x0c, 5); put32(dc5 + 0x10, TABLE_PFN);

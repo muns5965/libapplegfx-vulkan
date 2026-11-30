@@ -30,3 +30,5 @@ int lagfx_version_minor(void) { return LAGFX_VERSION_MINOR; }
 int lagfx_version_patch(void) { return LAGFX_VERSION_PATCH; }
 
 const char *lagfx_build_info(void) { return LAGFX_BUILD_INFO; }
+
+unsigned lagfx_abi_version(void) { return LAGFX_API_VERSION; }

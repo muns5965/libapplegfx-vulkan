@@ -171,7 +171,7 @@ static void gd_map_probe(lagfx_protocol_t *p, uint64_t n, uint64_t mapping) {
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     uint8_t d[256]; size_t dl = 0;
     memset(d, 0, sizeof d);
-    if (!dev || !dev->desc.shell.get_surface_desc || mapping > 0xffffffffull || !dev->desc.shell.get_surface_desc(dev->desc.shell.opaque, (uint32_t)mapping, d, sizeof d, &dl) || dl < 0x64u || dl > sizeof d) {
+    if (!dev || !dev->shell_ext.get_surface_desc || mapping > 0xffffffffull || !dev->shell_ext.get_surface_desc(dev->desc.shell.opaque, (uint32_t)mapping, d, sizeof d, &dl) || dl < 0x64u || dl > sizeof d) {
         gd_say("g7-pvg-gamma: map-probe swap#%llu mapping=%llu no surface descriptor from the shell", (unsigned long long)n, (unsigned long long)mapping);
         return;
     }

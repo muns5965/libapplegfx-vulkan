@@ -119,7 +119,8 @@ static lagfx_device_t *make_device(void) {
     memset(&d, 0, sizeof d);
     d.shell.opaque = (void *)0xfeedu;
     d.shell.create_task = cb_create_task; d.shell.destroy_task = cb_destroy_task; d.shell.map_memory = cb_map; d.shell.unmap_memory = cb_unmap;
-    d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq; d.shell.get_surface_desc = get_desc;
+    d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq;
+    static lagfx_device_ext_t ext; memset(&ext, 0, sizeof ext); ext.struct_size = sizeof ext; ext.get_surface_desc = get_desc; d.ext = &ext;
     d.thread_count = 2;
     char *err = NULL;
     return lagfx_device_new(&d, &err);

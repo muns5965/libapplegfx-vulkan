@@ -134,20 +134,6 @@ typedef struct {
 
     /* Raise an MSI-X interrupt on `vector` back to the guest. */
     void (*raise_interrupt)(void *opaque, uint32_t vector);
-
-    /* OPTIONAL, protocol_mode == LAGFX_PROTO_ARM64_VMAPPLE only. Called for the Display ops (1 set-page, 2 ack, 8 swap) found on any child
-     * channel, with the raw command exactly as the guest wrote it: 12-byte header {u16 op, u16 barrier-slot count, u32 length, u32 stamp},
-     * the barrier slots, then the arguments. `len` is the header's length. The shell owns the shared display page and the swapped-surface state for these
-     * ops. The library still completes the stamp cell and raises the interrupt (raise_interrupt) after the callback returns, as for every command. NULL: the ops are logged and ignored. */
-    void (*display_command)(void *opaque, uint32_t chan_id, const uint8_t *cmd, uint32_t len);
-
-    /* OPTIONAL, protocol_mode == LAGFX_PROTO_ARM64_VMAPPLE with LAGFX_ARM64_EXEC=1 only. Copies the shell's surface descriptor for `mapping_id` (the id a type-11
-     * "mapped texture" object names; the shell learned the descriptor from the Display set-page op, see display_command) into `out` (`cap` bytes) and stores
-     * the number of bytes copied in *len_out. The descriptor must be at least 0x70 bytes: +0 u32 page list (bit 0 present, pfn << 12), +4 u32 fourcc, +0x18 u64 alloc,
-     * +0x20 u64 width, +0x28 u64 height, +0x30 u64 row bytes, +0x3e u8 (>= 2: IOSurface backed), +0x60 u32 first-page byte offset (see vulkan/surface_writeback.h).
-     * Returns true on success, false if the id is unknown (the texture is then unusable and counted, never fatal). Called on the exec thread; must not re-enter
-     * the library. NULL: mapped textures are unsupported. */
-    bool (*get_surface_desc)(void *opaque, uint32_t mapping_id, uint8_t *out, size_t cap, size_t *len_out);
 } lagfx_shell_callbacks_t;
 
 /* === Direct task memory API ===================================
@@ -245,12 +231,57 @@ typedef struct {
     lagfx_display_callbacks_t callbacks;
 } lagfx_display_descriptor_t;
 
+/* === Device descriptor extension (versioned) ===================
+ *
+ * Everything added after the original public ABI lives here, behind the single pointer lagfx_device_descriptor_t.ext (reserved[0]).
+ * lagfx_device_new reads a field only when `struct_size` covers it (so an older, smaller ext struct stays valid; fields it does not cover read as 0 =
+ * the default). Set struct_size = sizeof(lagfx_device_ext_t). A struct_size smaller than LAGFX_DEVICE_EXT_V1_MIN_SIZE (the first 3 fields,
+ * i.e. struct_size .. protocol_mode), an unknown protocol_mode or an unknown ring_page_shift makes lagfx_device_new fail with *errp_out set.
+ * A struct_size LARGER than this header's struct is accepted (a newer caller): the trailing bytes are ignored.
+ */
+#define LAGFX_PROTO_X86 0u
+#define LAGFX_PROTO_ARM64_VMAPPLE 1u
+
+#define LAGFX_API_VERSION 1u   /* version of this extension API (lagfx_abi_version() returns the value the library was built with) */
+
+struct lagfx_device_ext {
+    uint32_t struct_size;      /* sizeof(lagfx_device_ext_t) the caller was built with; must cover at least ring_page_shift and protocol_mode */
+
+    /* Guest PFN -> address shift. 0 = default (12, 4 KiB pages). 14 = the guest hands over 16 KiB page numbers. Any other value makes lagfx_device_new fail. */
+    uint32_t ring_page_shift;
+
+    /* Guest protocol flavour. 0 = LAGFX_PROTO_X86 (default). 1 = LAGFX_PROTO_ARM64_VMAPPLE: the command semantics Apple Henge (pvg_lite.c / pvg_metal.m)
+     * implements for an arm64 vmapple guest. Independent of ring_page_shift. Any other value makes lagfx_device_new fail. */
+    uint32_t protocol_mode;
+
+    uint32_t flags;            /* reserved, must be 0 (also pads the pointers below to 8 bytes) */
+
+    /* Callbacks added after the original lagfx_shell_callbacks_t. They receive the SAME `opaque` as lagfx_shell_callbacks_t.opaque. */
+    /* OPTIONAL, protocol_mode == LAGFX_PROTO_ARM64_VMAPPLE only. Called for the Display ops (1 set-page, 2 ack, 8 swap) found on any child
+     * channel, with the raw command exactly as the guest wrote it: 12-byte header {u16 op, u16 barrier-slot count, u32 length, u32 stamp},
+     * the barrier slots, then the arguments. `len` is the header's length. The shell owns the shared display page and the swapped-surface state for these
+     * ops. The library still completes the stamp cell and raises the interrupt (raise_interrupt) after the callback returns, as for every command. NULL: the ops are logged and ignored. */
+    void (*display_command)(void *opaque, uint32_t chan_id, const uint8_t *cmd, uint32_t len);
+
+    /* OPTIONAL, protocol_mode == LAGFX_PROTO_ARM64_VMAPPLE with LAGFX_ARM64_EXEC=1 only. Copies the shell's surface descriptor for `mapping_id` (the id a type-11
+     * "mapped texture" object names; the shell learned the descriptor from the Display set-page op, see display_command) into `out` (`cap` bytes) and stores
+     * the number of bytes copied in *len_out. The descriptor must be at least 0x70 bytes: +0 u32 page list (bit 0 present, pfn << 12), +4 u32 fourcc, +0x18 u64 alloc,
+     * +0x20 u64 width, +0x28 u64 height, +0x30 u64 row bytes, +0x3e u8 (>= 2: IOSurface backed), +0x60 u32 first-page byte offset (see vulkan/surface_writeback.h).
+     * Returns true on success, false if the id is unknown (the texture is then unusable and counted, never fatal). Called on the exec thread; must not re-enter
+     * the library. NULL: mapped textures are unsupported. */
+    bool (*get_surface_desc)(void *opaque, uint32_t mapping_id, uint8_t *out, size_t cap, size_t *len_out);
+
+    /* room for growth: new fields are appended below and read only when struct_size covers them */
+    void *reserved_ext[4];     /* must be NULL */
+};
+typedef struct lagfx_device_ext lagfx_device_ext_t;
+
+/* Smallest struct_size lagfx_device_new accepts: through protocol_mode (offsetof(flags)). */
+#define LAGFX_DEVICE_EXT_V1_MIN_SIZE 12u
+
 /* === Device descriptor ========================================
  * Parameters for creating a paravirt GPU device.
  * ------------------------------------------------------------- */
-
-#define LAGFX_PROTO_X86 0u
-#define LAGFX_PROTO_ARM64_VMAPPLE 1u
 
 typedef struct {
     /* Callbacks into the QEMU device shell. */
@@ -282,17 +313,13 @@ typedef struct {
      * See libapplegfx-vulkan/README.md + gpu-cores spec. */
     uint32_t thread_count;
 
-    /* Guest PFN -> address shift. 0 = default (12, 4 KiB pages), the value every earlier caller gets. 14 = the guest hands over 16 KiB page
-     * numbers. Any other value makes lagfx_device_new fail. Only the PFN encoding changes. */
-    uint32_t ring_page_shift;
-
-    /* Guest protocol flavour. 0 = LAGFX_PROTO_X86 (default, the behaviour of every earlier caller). 1 = LAGFX_PROTO_ARM64_VMAPPLE: the command
-     * semantics Apple Henge (pvg_lite.c / pvg_metal.m) implements for an arm64 vmapple guest. Independent of ring_page_shift. Any other value
-     * makes lagfx_device_new fail. */
-    uint32_t protocol_mode;
-
-    /* Reserved for future expansion — must be NULL for now. */
-    void *reserved[3];
+    /* Reserved for future expansion.
+     *   reserved[0] is the ONE defined use: `const lagfx_device_ext_t *ext` (see lagfx_device_ext_t above), same slot as
+     *   the original reserved[0]. NULL = the original behaviour (protocol x86, 4 KiB ring pages, no display_command / get_surface_desc callbacks). A caller built
+     *   against the original header memsets the struct to 0, so it can never select anything new by accident.
+     *   reserved[1], reserved[2] must still be NULL. The size and every offset of this struct are unchanged since the original header. */
+    const struct lagfx_device_ext *ext;   /* was: void *reserved[0] (same size, same offset) */
+    void *reserved[2];
 } lagfx_device_descriptor_t;
 
 /* === Device lifecycle ========================================= */
@@ -445,7 +472,9 @@ LAGFX_EXPORT lagfx_status_t lagfx_device_register_shader_catalog(lagfx_device_t 
 LAGFX_EXPORT int lagfx_version_major(void);
 LAGFX_EXPORT int lagfx_version_minor(void);
 LAGFX_EXPORT int lagfx_version_patch(void);
-LAGFX_EXPORT const char *lagfx_build_info(void);  /* short build/ident string */
+LAGFX_EXPORT const char *lagfx_build_info(void);
+/* Version of the lagfx_device_ext_t API this library implements (LAGFX_API_VERSION at build time). A caller can compare it with the header it compiled against. */
+LAGFX_EXPORT unsigned lagfx_abi_version(void);  /* short build/ident string */
 
 /* === Pipeline failure repro ===================================
  *

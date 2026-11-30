@@ -122,7 +122,8 @@ static lagfx_device_t *make_device(void) {
     memset(&d, 0, sizeof d);
     d.shell.opaque = (void *)0xfeedu;
     d.shell.create_task = cb_create_task; d.shell.destroy_task = cb_destroy_task; d.shell.map_memory = cb_map; d.shell.unmap_memory = cb_unmap;
-    d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq; d.shell.get_surface_desc = get_desc;
+    d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq;
+    static lagfx_device_ext_t ext; memset(&ext, 0, sizeof ext); ext.struct_size = sizeof ext; ext.get_surface_desc = get_desc; d.ext = &ext;
     d.thread_count = 2;
     char *err = NULL;
     return lagfx_device_new(&d, &err);
@@ -422,9 +423,9 @@ int main(void) {
 
     /* callback NULL: counted as no_desc, nothing crashes */
     { uint64_t nodesc = CNT(p).mapped_no_desc;
-      g_dev->desc.shell.get_surface_desc = NULL;
+      g_dev->shell_ext.get_surface_desc = NULL;
       { const uint32_t res[1][2] = { { REF_M8, 4 } }; run_exec(p, 11, REF_M8, 2, green, true, res, 1, true); }
-      g_dev->desc.shell.get_surface_desc = get_desc;
+      g_dev->shell_ext.get_surface_desc = get_desc;
       assert(cell(1) == 11 && CNT(p).mapped_no_desc > nodesc && !lagfx_a64_res_lookup(p, 1, REF_M8)); }
     printf("PASS: missing shell callback counted, exec completes\n");
 
@@ -592,9 +593,9 @@ int main(void) {
       uint64_t fa = CNT(p).swap_failed;
       surf_fill(SENT);
       run_exec(p, 40, REF_M1, 2, green, false, res, 1, true);
-      g_dev->desc.shell.get_surface_desc = NULL;
+      g_dev->shell_ext.get_surface_desc = NULL;
       assert(lagfx_a64_res_display_swap(p) == 0 && CNT(p).swap_failed == fa + 1 && *surf_px(32, 40) == 0xabababab);
-      g_dev->desc.shell.get_surface_desc = get_desc;
+      g_dev->shell_ext.get_surface_desc = get_desc;
       assert(lagfx_a64_res_display_swap(p) == 1 && *surf_px(32, 40) == GREEN);   /* still owed: paid by the next swap */
       surf_fill(SENT);
       run_exec(p, 41, REF_M1, 2, blue, false, res, 1, true);
@@ -737,12 +738,12 @@ int main(void) {
       uint64_t ex = CNT(p).wb_retry_exhausted, ro = CNT(p).wb_retry_owed, wbx = CNT(p).mapped_written_back;
       lagfx_a64_test_hook = 4;
       run_exec(p, 87, REF_M1, 2, red4, false, res, 1, true);   /* failure 1: owed */
-      g_dev->desc.shell.get_surface_desc = NULL;
+      g_dev->shell_ext.get_surface_desc = NULL;
       int n = 0;
       while (CNT(p).wb_retry_exhausted == ex && n < 20) { lagfx_a64_res_display_swap(p); n++; }
       assert(n == 8 && CNT(p).wb_retry_owed == ro + 8 && CNT(p).wb_retry_exhausted == ex + 1 && CNT(p).mapped_written_back == wbx);   /* 1 exec failure + 7 display failures = 8 owed, the 8th display failure gives up */
       uint64_t se = CNT(p).swap_events;
-      g_dev->desc.shell.get_surface_desc = get_desc;
+      g_dev->shell_ext.get_surface_desc = get_desc;
       assert(lagfx_a64_res_display_swap(p) == 0 && CNT(p).swap_events == se && *surf_px(32, 40) == 0xabababab);   /* given up: nothing owed, no GPU copy even though the descriptor reads again */
       { static const double g4[4] = { 0, 1, 0, 1 }; run_exec(p, 88, REF_M1, 2, g4, false, res, 1, true); assert(*surf_px(32, 40) == GREEN); } }
     { /* retry is bounded: a surface whose descriptor never reads again stops being owed after WB_RETRY_MAX (8) failures */

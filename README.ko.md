@@ -27,8 +27,9 @@ Matthew Jackson의 [libapplegfx-vulkan](https://github.com/MattJackson/libappleg
 
 원본 `7574eac` 이후 변경(커밋 23개, 앞의 3개는 README만 변경):
 
-- **ARM64 vmapple 프로토콜 모드** — `lagfx_device_descriptor_t.protocol_mode`(`LAGFX_PROTO_X86` = 0 기본값, `LAGFX_PROTO_ARM64_VMAPPLE` = 1, 다른 값은 `lagfx_device_new` 실패). Apple Henge `pvg_lite.c` / `pvg_metal.m`의 동작을 따릅니다.
-- **16 KiB 링 페이지·PFN** — `lagfx_device_descriptor_t.ring_page_shift`(0 또는 12 = 4 KiB 기본값, 14 = 16 KiB, 다른 값은 실패). Root·Shared·Channel PFN, 링 페이지 배열 색인, 페이지 내 오프셋, Stamp 셀에 적용됩니다. PFN을 4 KiB 또는 16 KiB로 읽을 때 링 시작 위치에 무엇이 있는지 한 번 기록하는 진단이 있습니다.
+- **ARM64 vmapple 프로토콜 모드** — `lagfx_device_ext_t.protocol_mode`(`LAGFX_PROTO_X86` = 0 기본값, `LAGFX_PROTO_ARM64_VMAPPLE` = 1, 다른 값은 `lagfx_device_new` 실패). Apple Henge `pvg_lite.c` / `pvg_metal.m`의 동작을 따릅니다.
+- **버전형 확장 `lagfx_device_ext_t`** — 원래 `lagfx_shell_callbacks_t` / `lagfx_device_descriptor_t` 배치는 그대로입니다(기존 바이너리는 NULL = x86, 4 KiB로 계속 동작). 새 설정(`ring_page_shift`, `protocol_mode`, 콜백 `display_command`·`get_surface_desc`)은 `desc.ext`(옛 `reserved[0]`)로 전달하며 `ext.struct_size = sizeof ext`를 설정합니다. `struct_size` 밖의 필드는 읽지 않고, 너무 작은 `struct_size`·0이 아닌 `flags`·알 수 없는 값은 거부합니다. `lagfx_abi_version()`은 `LAGFX_API_VERSION`(1)을 돌려줍니다. 테스트: `tests/abi/`.
+- **16 KiB 링 페이지·PFN** — `lagfx_device_ext_t.ring_page_shift`(0 또는 12 = 4 KiB 기본값, 14 = 16 KiB, 다른 값은 실패). Root·Shared·Channel PFN, 링 페이지 배열 색인, 페이지 내 오프셋, Stamp 셀에 적용됩니다. PFN을 4 KiB 또는 16 KiB로 읽을 때 링 시작 위치에 무엇이 있는지 한 번 기록하는 진단이 있습니다.
 - **MMIO 및 Device Info** — arm64 모드에서 MMIO `0x122c`는 1(x86은 9)을 반환합니다. arm64 모드는 Apple Henge의 `CmdGetDeviceInfo` 표를 그대로 사용합니다.
 - **컴퓨트 채널 opcode** — 컴퓨트 채널에서 `0x38`(호스트 작업 정의)과 `0x44`(객체·배치 목록)를 처리합니다. arm64 모드에서 `0x25`는 `{task, ref}` 객체를 제거하고 `0x20`은 작업의 객체 캐시를 비우며 Command Buffer를 실행하지 않습니다.
 - **진단** — 명령 순번·시간, `0x20`/`0x22`/`0x25` 원본 바이트, 채널별 마지막 `0x44`, Display 제출 사유, 로그 바이트 카운터. 동작은 이에 의존하지 않습니다.

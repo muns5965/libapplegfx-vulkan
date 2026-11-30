@@ -688,7 +688,7 @@ static bool ms_desc_m(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, uin
     uint8_t d[256];
     size_t n = 0;
     memset(d, 0, sizeof d);
-    if (!sh || !sh->get_surface_desc || !sh->get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) || n < LAGFX_SURF_DESC_BYTES || n > sizeof d) { MRUN(p).mapped_no_desc++; return false; }
+    if (!sh || !dev->shell_ext.get_surface_desc || !dev->shell_ext.get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) || n < LAGFX_SURF_DESC_BYTES || n > sizeof d) { MRUN(p).mapped_no_desc++; return false; }
     /* plane != 0: one plane of a '422f' surface (the layout is ASSUMED, surface_writeback.h); 0: a whole BGRA / RGhA surface */
     int rc = plane ? (int)lagfx_guest_surface_decode_422f_plane(d, n, plane, gs) : (int)lagfx_guest_surface_decode_any(d, n, gs);
     if (rc != (int)LAGFX_OK) { ms_desc_undecoded_log(d, n, mapping, mtl, plane, rc); MAPUNS(p, 0); return false; }
@@ -704,7 +704,7 @@ static bool ms_desc_for_fmt(lagfx_protocol_t *p, uint32_t mapping, uint32_t mtl,
     uint8_t d[256];
     size_t n = 0;
     memset(d, 0, sizeof d);
-    if (sh && sh->get_surface_desc && sh->get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) && n >= LAGFX_SURF_DESC_BYTES && n <= sizeof d && lagfx_guest_surface_fourcc(d, n) == LAGFX_FOURCC_422F) {
+    if (sh && dev->shell_ext.get_surface_desc && dev->shell_ext.get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) && n >= LAGFX_SURF_DESC_BYTES && n <= sizeof d && lagfx_guest_surface_fourcc(d, n) == LAGFX_FOURCC_422F) {
         const uint32_t pl = ms_plane_for(mtl);
         if (!pl) { ms_desc_undecoded_log(d, n, mapping, mtl, 0, -1); MAPUNS(p, 0); return false; }
         return ms_desc_m(p, mapping, pl, mtl, gs);
@@ -2225,7 +2225,7 @@ bool lagfx_a64_res_diagnose(lagfx_protocol_t *p, uint32_t task, uint32_t ref, la
         const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
         uint8_t sd[256]; size_t sn = 0; lagfx_guest_surface_t gs;
         memset(sd, 0, sizeof sd);
-        if (sh && sh->get_surface_desc && sh->get_surface_desc(sh->opaque, out->mapping, sd, sizeof sd, &sn) && sn >= LAGFX_SURF_DESC_BYTES && sn <= sizeof sd && lagfx_guest_surface_decode_any(sd, sn, &gs) == LAGFX_OK)
+        if (sh && dev->shell_ext.get_surface_desc && dev->shell_ext.get_surface_desc(sh->opaque, out->mapping, sd, sizeof sd, &sn) && sn >= LAGFX_SURF_DESC_BYTES && sn <= sizeof sd && lagfx_guest_surface_decode_any(sd, sn, &gs) == LAGFX_OK)
             out->width = gs.width, out->height = gs.height;
     }
     if (m) {

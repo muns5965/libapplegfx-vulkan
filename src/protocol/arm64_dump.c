@@ -268,7 +268,7 @@ static void dump_mapped(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uin
     uint8_t d[256];
     size_t dl = 0;
     memset(d, 0, sizeof d);
-    if (dev && dev->desc.shell.get_surface_desc && mapping <= 0xffffffffull && dev->desc.shell.get_surface_desc(dev->desc.shell.opaque, (uint32_t)mapping, d, sizeof d, &dl) && dl >= 0x64 && dl <= sizeof d)
+    if (dev && dev->shell_ext.get_surface_desc && mapping <= 0xffffffffull && dev->shell_ext.get_surface_desc(dev->desc.shell.opaque, (uint32_t)mapping, d, sizeof d, &dl) && dl >= 0x64 && dl <= sizeof d)
         snprintf(surf, sizeof surf, "surface=%llux%llu fourcc=%08x row=%llu first=%u", (unsigned long long)lagfx_le64(d + 0x20), (unsigned long long)lagfx_le64(d + 0x28),
                  lagfx_le32(d + 4), (unsigned long long)lagfx_le64(d + 0x30), lagfx_le32(d + 0x60));
     hexn(hx, sizeof hx, b, n);

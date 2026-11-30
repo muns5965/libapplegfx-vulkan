@@ -336,7 +336,7 @@ int main(void) {
         /* a fake mapping: page list at 0x500000, 1013 entries, entry 0x46 -> page at 0x600000 holding a pattern */
         lagfx_device_t *dev = (lagfx_device_t *)p->dev;
         w32(sd, 0, (0x500000u >> 12) | 1u); w32(sd, 4, 0x42475241u); w32(sd, 0x18, 1013u * 0x4000u); w32(sd, 0x60, 0);
-        dev->desc.shell.get_surface_desc = getdesc;
+        dev->shell_ext.get_surface_desc = getdesc;
         for (uint32_t i = 0; i < 1013; i++) put32(0x500000 + 4u * i, ((0x600000u + i * 0x4000u) >> 12) | 1u);
         for (int i = 0; i < 64; i++) g_mem[0x600000 + 0x46u * 0x4000u + i] = (uint8_t)(0x10 + i);
         /* 200 swaps, descriptor changing on swaps 1..10 (the old code looked at the first 3 only) then constant */

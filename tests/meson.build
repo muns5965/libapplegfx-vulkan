@@ -2906,3 +2906,18 @@ dispatch_cap_test = executable('dispatch-cap-unit',
   build_by_default : true,
 )
 test('dispatch loop guard cap knob (uber fixture, spirv-val)', dispatch_cap_test, timeout : 300)
+
+# ABI compatibility with the ORIGINAL public header (tests/abi/upstream_v1.h = git show origin/main:include/libapplegfx-vulkan.h).
+abi_incs = [include_dir, internal_include_dir, include_directories('abi')]
+abi_deps = [libapplegfx_vulkan_dep]
+if vulkan_dep.found()
+  abi_deps += [vulkan_dep]
+endif
+abi_layout_old = executable('abi-layout-old', 'abi/layout_old.c', include_directories : [include_dir, include_directories('abi')], build_by_default : true)
+abi_layout_new = executable('abi-layout-new', 'abi/layout_new.c', include_directories : [include_dir, include_directories('abi')], build_by_default : true)
+test('ABI: sizeof/offsetof/enums identical to the original header (and ext layout pinned)', find_program('sh'),
+  args : [files('abi/run_layout_diff.sh'), abi_layout_old, abi_layout_new])
+abi_old_unit = executable('abi-old-caller-unit',
+  ['abi/abi-old-caller-unit.c', 'abi/old_caller.c'],
+  include_directories : abi_incs, dependencies : abi_deps, build_by_default : true)
+test('ABI: caller built against the original header gets protocol x86 default; ext rejection / short / long ext', abi_old_unit)

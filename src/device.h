@@ -44,6 +44,13 @@ struct lagfx_device {
     uint32_t magic;                       /* LAGFX_DEVICE_MAGIC */
     lagfx_device_descriptor_t desc;       /* copied from caller */
 
+    /* Values taken from the caller's lagfx_device_ext_t (desc.ext) at lagfx_device_new, only the fields its struct_size covers; zero otherwise.
+     * desc.ext itself is NOT kept (the caller's struct may be gone after lagfx_device_new returns); desc.ext is cleared in the copy. */
+    struct {
+        void (*display_command)(void *opaque, uint32_t chan_id, const uint8_t *cmd, uint32_t len);
+        bool (*get_surface_desc)(void *opaque, uint32_t mapping_id, uint8_t *out, size_t cap, size_t *len_out);
+    } shell_ext;
+
     /* Effective MMIO region size (desc.mmio_region_size or default). */
     size_t mmio_region_size;
 

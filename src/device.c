@@ -12,6 +12,7 @@
  * libapplegfx without crashing.
  */
 
+#include <stddef.h>
 #include <stdatomic.h>
 #include "device.h"
 #include "libapplegfx-vulkan.h"
@@ -334,12 +335,32 @@ lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc,
      * and leave later devices stuck on whatever the first one picked. */
     lagfx_apply_thread_count_env(desc->thread_count);
 
-    if (desc->protocol_mode > 1u) {
-        set_err(errp_out, "lagfx_device_new: protocol_mode must be 0 (x86) or 1 (arm64 vmapple)");
+    /* The extension (desc->ext, the original reserved[0]): NULL = original behaviour. Only the fields its struct_size covers are read. */
+    uint32_t ext_ring_shift = 0, ext_proto = 0;
+    void (*ext_display_command)(void *, uint32_t, const uint8_t *, uint32_t) = NULL;
+    bool (*ext_get_surface_desc)(void *, uint32_t, uint8_t *, size_t, size_t *) = NULL;
+    if (desc->ext) {
+        const lagfx_device_ext_t *e = desc->ext;
+        const uint32_t sz = e->struct_size;
+        if (sz < LAGFX_DEVICE_EXT_V1_MIN_SIZE) {
+            set_err(errp_out, "lagfx_device_new: ext->struct_size is too small (an ext struct must cover at least protocol_mode; did the caller forget to set struct_size?)");
+            return NULL;
+        }
+        ext_ring_shift = e->ring_page_shift;
+        ext_proto = e->protocol_mode;
+        if (e->flags != 0u && sz >= offsetof(lagfx_device_ext_t, flags) + sizeof(e->flags)) {
+            set_err(errp_out, "lagfx_device_new: ext->flags must be 0");
+            return NULL;
+        }
+        if (sz >= offsetof(lagfx_device_ext_t, display_command) + sizeof(e->display_command)) ext_display_command = e->display_command;
+        if (sz >= offsetof(lagfx_device_ext_t, get_surface_desc) + sizeof(e->get_surface_desc)) ext_get_surface_desc = e->get_surface_desc;
+    }
+    if (ext_proto > LAGFX_PROTO_ARM64_VMAPPLE) {
+        set_err(errp_out, "lagfx_device_new: ext->protocol_mode must be 0 (x86) or 1 (arm64 vmapple)");
         return NULL;
     }
-    if (desc->ring_page_shift != 0u && desc->ring_page_shift != 12u && desc->ring_page_shift != 14u) {
-        set_err(errp_out, "lagfx_device_new: ring_page_shift must be 0 (default 12), 12 or 14");
+    if (ext_ring_shift != 0u && ext_ring_shift != 12u && ext_ring_shift != 14u) {
+        set_err(errp_out, "lagfx_device_new: ext->ring_page_shift must be 0 (default 12), 12 or 14");
         return NULL;
     }
 
@@ -351,6 +372,9 @@ lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc,
 
     dev->magic = LAGFX_DEVICE_MAGIC;
     dev->desc  = *desc;  /* shallow copy; callbacks are function pointers */
+    dev->desc.ext = NULL; /* the caller's ext struct is not kept; its values are copied below */
+    dev->shell_ext.display_command = ext_display_command;
+    dev->shell_ext.get_surface_desc = ext_get_surface_desc;
 
     dev->mmio_region_size = desc->mmio_region_size
                               ? desc->mmio_region_size
@@ -365,8 +389,8 @@ lagfx_device_t *lagfx_device_new(const lagfx_device_descriptor_t *desc,
         free(dev);
         return NULL;
     }
-    proto->protocol_mode = desc->protocol_mode;
-    proto->ring_page_shift = desc->ring_page_shift;   /* 0 = default 12 */
+    proto->protocol_mode = ext_proto;
+    proto->ring_page_shift = ext_ring_shift;   /* 0 = default 12 */
     LAGFX_LOG("device_new: ring_page_shift=%u protocol_mode=%s", lagfx_ring_page_shift(proto), proto->protocol_mode ? "arm64-vmapple" : "x86");
     dev->protocol_state = proto;
 
