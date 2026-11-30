@@ -3,6 +3,7 @@
 #include "caps.h"
 #include "spv_variants.h"
 #include "pipeline_bundle.h"
+#include "pipeline_cache.h"
 #include "render_pass.h"
 #include "common/log.h"
 #include "common/policy.h"
@@ -714,11 +715,12 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
     spv_stats_once("vs", desc->vertex_spv, desc->vertex_spv_bytes); spv_stats_once("fs", desc->fragment_spv, desc->fragment_spv_bytes);
     VkPipeline pipe = VK_NULL_HANDLE;
     struct timespec t_vk0; clock_gettime(CLOCK_MONOTONIC, &t_vk0);
-    VkResult vr = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci,
+    VkResult vr = vkCreateGraphicsPipelines(device, lagfx_pcache_for(device), 1, &gpci,   /* VK_NULL_HANDLE unless LAGFX_PIPELINE_CACHE=<file> (pipeline_cache.h) */
                                             NULL, &pipe);
     {   /* the driver's own compile time, separate from everything else in the build (shader modules are made by the caller; the retry variants come later): a multi-second one names the SPIR-V by size and hash */
         struct timespec t_vk1; clock_gettime(CLOCK_MONOTONIC, &t_vk1);
         const long long ms = (long long)(t_vk1.tv_sec - t_vk0.tv_sec) * 1000ll + (t_vk1.tv_nsec - t_vk0.tv_nsec) / 1000000ll;
+        if (vr == VK_SUCCESS) lagfx_pcache_note_build(device, (uint64_t)ms);   /* a long compile is on disk before anything can lose the device */
         if (ms >= 1000ll) {
             uint64_t hv = 1469598103934665603ull, hf = 1469598103934665603ull;
             if (desc->vertex_spv) for (size_t i = 0; i < desc->vertex_spv_bytes; i++) hv = (hv ^ ((const uint8_t *)desc->vertex_spv)[i]) * 1099511628211ull;

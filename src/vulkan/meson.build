@@ -17,6 +17,7 @@ lagfx_sources += files(
   'pipeline.c',
   'pipeline_build.c',
   'pipeline_async.c',
+  'pipeline_cache.c',
   'pipeline_bundle.c',
   'pipeline_repro.c',
   'repro_draw.c',

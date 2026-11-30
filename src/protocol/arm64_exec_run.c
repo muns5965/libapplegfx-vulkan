@@ -108,6 +108,8 @@ typedef struct {
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
     struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; } fv[A64_FS_VARIANTS];   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
     uint32_t ref;
+    uint8_t uber_skipped;   /* LAGFX_SKIP_UBER: this object was counted once in uber_skip_pipes */
+    lagfx_pipeline_desc_t *built_desc;   /* the descriptor the MOST RECENTLY built VkPipeline of this object was made from (colour formats, n_color, raster-order flag, blend, samples as applied at build time); src.desc is only the base. Heap copy, owned; used by the exec-failure bundle so a replay builds the pipeline the exec really ran */
 } a64_pipe_t;
 
 typedef struct { int kind; void *obj; VkPipeline pipe; VkDescriptorSet ds; } deferred_t;   /* kind 0 = whole object, 1 = a VkPipeline, 2 = a descriptor set */
@@ -205,6 +207,7 @@ static void destroy_obj_now(a64_run_t *r, void *obj) {
         for (uint32_t i = 0; i < pp->ncache; i++) destroy_pipeline_vk(r->vk, pp->cache[i].pl);
         for (uint32_t i = 0; r->vk && i < pp->nfv; i++) { if (pp->fv[i].vm) vkDestroyShaderModule(r->vk->device, pp->fv[i].vm, NULL); if (pp->fv[i].fm) vkDestroyShaderModule(r->vk->device, pp->fv[i].fm, NULL); }
         if (pp->src.release) pp->src.release(pp->src.user);
+        free(pp->built_desc);
         free(pp);
     } else if (h->kind == K_SAMP) {
         a64_samp_t *sm = obj;
@@ -518,6 +521,17 @@ static uint32_t run_fetch_mask(const a64_run_t *r) {
     return m;
 }
 
+/* TEMPORARY COMPATIBILITY OPTION (not a fix): LAGFX_SKIP_UBER=1 never builds the Uber pair (AIR vertex VfxXgh + fragment A2Xghfc; AIR hashes b3ff20df / a08c83bf) so the draws that use it are
+ * skipped through the existing no_pipeline path (counted draws_skipped), exactly as on the Qualcomm driver where its build fails with -13. Default OFF. On Turnip A8xx the pair builds in
+ * 17-54 s and the exec using it never signals its fence / the device is lost. Skipped draws leave the pass, fence and write-backs untouched (a draw that is not recorded). Counted in the
+ * g7-uber-skip line (draws = draws dropped, pipes = pipeline objects). Read at every call (tests switch it). */
+static bool is_uber_pair(const a64_pipe_t *pp) {
+    const lagfx_pipeline_diag_t *dg = pp->src.desc.diag;
+    if (dg && dg->vs_fn && dg->fs_fn && !strcmp(dg->vs_fn, "VfxXgh") && !strcmp(dg->fs_fn, "A2Xghfc")) return true;
+    return pp->src.desc.air_vs_hash32 == 0xb3ff20dfu && pp->src.desc.air_fs_hash32 == 0xa08c83bfu;
+}
+static bool skip_uber_on(void) { const char *e = getenv("LAGFX_SKIP_UBER"); return e && e[0] == '1' && !e[1]; }
+
 /* pl == VK_NULL_HANDLE records a failed build (looked up like a hit, returns NULL). */
 static void cache_put(a64_pipe_t *pp, const VkFormat fmts[4], const VkFormat dfm[2], uint32_t topo, VkPipeline pl, a64_run_t *r) {
     if (pp->ncache == A64_PIPE_CACHE) { defer(r, 1, NULL, pp->cache[0].pl); memmove(&pp->cache[0], &pp->cache[1], (A64_PIPE_CACHE - 1u) * sizeof pp->cache[0]); pp->ncache--; }
@@ -573,6 +587,11 @@ static void blend_for_formats(a64_run_t *r, lagfx_protocol_t *p, lagfx_pipeline_
 /* The VkPipeline for (pass colour format, topology): built lazily, cached on the pipeline object (which is per generation). */
 static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, const VkFormat fmts[4], uint32_t nslots, uint32_t topo, bool *pending) {
     const VkFormat dfm[2] = { r->ds_dfmt, r->ds_sfmt };
+    if (skip_uber_on() && is_uber_pair(pp)) {
+        CNT(p).uber_skip_draws++;
+        if (!pp->uber_skipped) { pp->uber_skipped = 1; CNT(p).uber_skip_pipes++; LAGFX_WARN("g7-uber-skip: LAGFX_SKIP_UBER=1 (TEMPORARY compatibility option, not a fix): pipe_ref=%u (Uber pair VfxXgh/A2Xghfc) is not built; its draws are skipped", pp->ref); }
+        return VK_NULL_HANDLE;
+    }
     const uint32_t key = topo; topo &= 15u;   /* bits 4..6 of the key: 1 + index of the unnormalized-sampler shader variant of the pipeline (0 = the shaders as resolved) */
     for (uint32_t i = 0; i < pp->ncache; i++)
         if (!memcmp(pp->cache[i].fmt, fmts, 4 * sizeof(VkFormat)) && !memcmp(pp->cache[i].dfmt, dfm, sizeof dfm) && pp->cache[i].topo == key && pp->cache[i].samples == (r->ms.samples > 1u ? r->ms.samples : 1u) && pp->cache[i].fmask == run_fetch_mask(r) && pp->cache[i].lkey == pp->src.layout_key) return pp->cache[i].pl;
@@ -682,6 +701,8 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         return VK_NULL_HANDLE;
     }
     p->diag2.exec.pipe.pipes_built++;
+    if (!pp->built_desc) pp->built_desc = malloc(sizeof *pp->built_desc);
+    if (pp->built_desc) *pp->built_desc = d;   /* a failed malloc only leaves the bundle on the base descriptor */
     if (r->ms.samples > 1u) p->diag2.exec.msaa.pipes_ms++;
     if (d.alpha_to_coverage) p->diag2.exec.msaa.a2c_pipes++;
     if (d.sample_shading) p->diag2.exec.msaa.sample_shading_pipes++;
@@ -2177,7 +2198,7 @@ static void xd_dump(const a64_run_t *r, const char *why) {
     for (uint32_t i = 0; i < r->xd.nlog; i++)   /* GPU execution failure: a bundle of every pipeline THIS exec drew with (no-op unless AIR capture / bundle dir is on) */
         if (r->xd.log[i].pp) {
             const lagfx_bundle_exec_ctx_t cx = { .pipe_ref = r->xd.log[i].ref, .first_draw = r->xd.log[i].draw, .pass = r->xd.log[i].pass, .w = r->xd.log[i].w, .h = r->xd.log[i].h, .samples = r->xd.log[i].samples, .fetch = r->xd.log[i].fetch != 0 };
-            (void)lagfx_pipeline_bundle_write_exec_ctx(&r->xd.log[i].pp->src.desc, why, &cx, NULL, 0);
+            (void)lagfx_pipeline_bundle_write_exec_ctx(r->xd.log[i].pp->built_desc ? r->xd.log[i].pp->built_desc : &r->xd.log[i].pp->src.desc, why, &cx, NULL, 0);
         }
     LAGFX_WARN("g7-gpu-pending: %s: draws=%u fetch_draws=%u last_pipe_ref=%u target=%ux%u samples=%u listed=%u dropped=%u", why, r->xd.draws, r->xd.fetch, r->xd.ref, r->xd.w, r->xd.h, (unsigned)r->xd.samples, r->xd.nlog, r->xd.nlog_dropped);
     for (uint32_t i = 0; i < r->xd.nlog; i++)   /* the LAST entry is not necessarily the one that hung */

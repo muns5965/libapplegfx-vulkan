@@ -14,6 +14,7 @@ int main(void) {
 
 #include "air2spirv/shader_translate.h"
 #include "vulkan/pipeline_build.h"
+#include "vulkan/pipeline_cache.h"
 #include <vulkan/vulkan.h>
 
 /* The vertex-stage-input SPIR-V pair of arm64-exec-run-unit (glslangValidator -V: pos vec2 at location 0 -> gl_Position, constant red). */
@@ -52,6 +53,7 @@ static int test_validation_layers_and_vuids(void);
 static int test_build_from_triangle(void);
 static int test_build_no_dynamic_rendering(void);
 static int test_build_topologies(void);
+static int test_pipeline_cache(void);
 
 int main(void) {
     fprintf(stdout, "pipeline_build_test: starting\n");
@@ -102,6 +104,16 @@ int main(void) {
         _exit(1);
     } else if (ret == 0) {
         fprintf(stdout, "pipeline_build_test: topology test passed\n");
+    } else {
+        skipped++;
+    }
+
+    ret = test_pipeline_cache();
+    if (ret == 1) {
+        fprintf(stderr, "pipeline_build_test: pipeline cache test failed\n");
+        _exit(1);
+    } else if (ret == 0) {
+        fprintf(stdout, "pipeline_build_test: pipeline cache test passed\n");
     } else {
         skipped++;
     }
@@ -614,6 +626,66 @@ static int test_build_topologies(void) {
     rc = 0;
 out:
     for (int i = 0; i < 6; i++) if (pipes[i]) vkDestroyPipeline(e.dev, pipes[i], NULL);
+    vfix_free(e.dev, &f);
+    venv_close(&e);
+    return rc;
+}
+
+/* LAGFX_PIPELINE_CACHE=<file>: off -> no cache handle; on -> a cache is created, a >= 1 s build saves it (own magic + length + checksum around the driver blob), the next device loads
+ * it, and a damaged file is rejected (empty cache) without breaking the build. Whether the DRIVER answers a repeat build faster is not asserted (it is driver specific). */
+static int build_one(venv_t *e, vfix_t *f) {
+    lagfx_pipeline_desc_t d;
+    memset(&d, 0, sizeof d);
+    d.vertex_shader = f->vs_in, d.fragment_shader = f->fs_in, d.layout = f->layout, d.color_format = VK_FORMAT_B8G8R8A8_UNORM;
+    d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8;
+    VkPipeline p = VK_NULL_HANDLE;
+    if (lagfx_pipeline_build(e->dev, &d, &p) != LAGFX_OK || p == VK_NULL_HANDLE) return 1;
+    vkDestroyPipeline(e->dev, p, NULL);
+    return 0;
+}
+static long file_size_of(const char *path) { FILE *fp = fopen(path, "rb"); if (!fp) return -1; fseek(fp, 0, SEEK_END); long n = ftell(fp); fclose(fp); return n; }
+static int test_pipeline_cache(void) {
+    char path[] = "/tmp/lagfx-pcache-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return 77;
+    close(fd); unlink(path);
+    int rc = 1;
+    venv_t e; vfix_t f;
+    unsetenv("LAGFX_PIPELINE_CACHE");
+    lagfx_pcache_test_reset();
+    int orc = venv_open(&e, 1);
+    if (orc) return orc;
+    if (vfix_make(e.dev, &f) != 0) { venv_close(&e); return 1; }
+    ASSERT_GOTO(lagfx_pcache_for(e.dev) == VK_NULL_HANDLE, "option off: no cache handle");
+    ASSERT_GOTO(build_one(&e, &f) == 0, "option off: build works");
+    setenv("LAGFX_PIPELINE_CACHE", path, 1);
+    ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE, "option on: a cache is created");
+    ASSERT_GOTO(lagfx_pcache_test_last_load() == 0, "no file yet");
+    ASSERT_GOTO(build_one(&e, &f) == 0, "build with the cache");
+    lagfx_pcache_note_build(e.dev, 10);
+    ASSERT_GOTO(file_size_of(path) < 0 && lagfx_pcache_test_saves() == 0, "a fast build does not save");
+    lagfx_pcache_note_build(e.dev, 1500);
+    ASSERT_GOTO(file_size_of(path) > 24 && lagfx_pcache_test_saves() == 1, "a slow build saves the cache file");
+    lagfx_pcache_release(e.dev);   /* saves again, destroys */
+    ASSERT_GOTO(lagfx_pcache_test_saves() == 2, "release saves");
+    { FILE *fp = fopen(path, "rb"); char m[9] = { 0 }; ASSERT_GOTO(fp && fread(m, 1, 8, fp) == 8 && !strcmp(m, "LAGFXPC1"), "file starts with the magic"); fclose(fp); }
+    ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE && lagfx_pcache_test_last_load() == 1, "the next process start loads the file");
+    ASSERT_GOTO(build_one(&e, &f) == 0, "build with the loaded cache");
+    lagfx_pcache_release(e.dev);
+    {   /* damage one payload byte: checksum mismatch -> rejected, empty cache, build still fine */
+        FILE *fp = fopen(path, "r+b"); ASSERT_GOTO(fp != NULL, "reopen file");
+        fseek(fp, 30, SEEK_SET); int c = fgetc(fp); fseek(fp, 30, SEEK_SET); fputc(c ^ 0x5a, fp); fclose(fp);
+    }
+    ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE && lagfx_pcache_test_last_load() == 2, "a damaged file is rejected");
+    ASSERT_GOTO(build_one(&e, &f) == 0, "build after a rejected file");
+    lagfx_pcache_release(e.dev);
+    ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE && lagfx_pcache_test_last_load() == 1, "the rejected file was rewritten valid at release");
+    rc = 0;
+out:
+    lagfx_pcache_release(e.dev);
+    unsetenv("LAGFX_PIPELINE_CACHE");
+    lagfx_pcache_test_reset();
+    unlink(path);
     vfix_free(e.dev, &f);
     venv_close(&e);
     return rc;

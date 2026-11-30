@@ -55,6 +55,7 @@
 #include "pipeline.h"
 #include "composite.h"
 #include "render_pass.h"
+#include "pipeline_cache.h"
 #include "msaa_host.h"
 #include "filter_cubic.h"
 #include "common/log.h"
@@ -1178,6 +1179,7 @@ void lagfx_vk_shutdown(struct lagfx_vk_state *state) {
         state->empty_layout = VK_NULL_HANDLE;
     }
     lagfx_vk_composite_shutdown(state);
+    lagfx_pcache_release(state->device);   /* saves + destroys the optional persistent pipeline cache (LAGFX_PIPELINE_CACHE) before the device goes */
     lagfx_vk_pipeline_shutdown(state);
     lagfx_vk_render_pass_shutdown(state);
     lagfx_vk_command_pool_destroy(state);

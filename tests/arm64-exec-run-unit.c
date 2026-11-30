@@ -24,6 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <dirent.h>
+#include "vulkan/pipeline_bundle.h"
+#include "protocol/arm64_resources.h"
 
 #define MEM_SIZE   (2u << 20)
 #define SHARED_PFN 1u
@@ -290,6 +293,8 @@ static struct { int set, enable, mrt; uint32_t sf, df, op, saf, daf, aop, mask, 
 static VkShaderModule g_fs_fetch2, g_fetch2_unused; static VkDescriptorSetLayout g_fetch2_dsl; static VkPipelineLayout g_fetch2_pl;
 static VkShaderModule g_fs_fetch; static VkDescriptorSetLayout g_fetch_dsl; static VkPipelineLayout g_fetch_pl;   /* desc.blend_* the resolver hands out (set == 0: the fixed state) */
 static int g_released;
+static int g_uber;   /* resolver: label the pipeline as the Uber pair (AIR hashes b3ff20df / a08c83bf) */
+static int g_bundle_spv;   /* resolver: hand out the SPIR-V (exec-failure bundle test) */
 static void rel(void *u) { (void)u; g_released++; }
 static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, uint32_t ref, const uint32_t e[3], lagfx_a64_pipeline_src_t *out) {
     (void)c; (void)t; (void)e;
@@ -362,6 +367,11 @@ static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, 
         out->desc.vertex_shader = g_vs3, out->desc.fragment_shader = ref == REF_PIPE2 ? g_fs_green : g_fs;
         out->desc.vtx_in_comp[0] = 3, out->desc.vtx_stride = 12;
     }
+    if (g_bundle_spv) {   /* the exec-failure bundle needs the modules' SPIR-V (the production resolver keeps it while the capture option is on) */
+        out->desc.vertex_spv = k_vs_spv, out->desc.vertex_spv_bytes = sizeof k_vs_spv;
+        out->desc.fragment_spv = g_blend.mrt ? k_fs_mrt_spv : k_fs_spv, out->desc.fragment_spv_bytes = g_blend.mrt ? sizeof k_fs_mrt_spv : sizeof k_fs_spv;
+    }
+    if (g_uber && ref == REF_PIPE) out->desc.air_vs_hash32 = 0xb3ff20dfu, out->desc.air_fs_hash32 = 0xa08c83bfu;
     out->release = rel;
     return true;
 }
@@ -584,6 +594,83 @@ static void test_exec_fail_cache(void) {
     lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); free(p);
     g_blend.fail = 0;
     puts("PASS: failed pipeline build is cached (one attempt for three draws)");
+}
+
+/* A failed exec writes a bundle of the pipelines it drew with. The descriptor in it must be the one the VkPipeline was BUILT from (two colour attachments, their formats), not the
+ * resolver's base descriptor (which has none of that): a replay of the bundle would otherwise build a different pipeline than the one that hung. */
+static void test_exec_fail_bundle_built_desc(void) {
+    char dir[] = "/tmp/lagfx-execfail-XXXXXX";
+    if (!mkdtemp(dir)) { puts("SKIP: no temp dir"); return; }
+    setenv("LAGFX_PIPEFAIL_BUNDLE_DIR", dir, 1);
+    lagfx_pipeline_bundle_reset();
+    setenv("LAGFX_ARM64_EXEC", "1", 1);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1);
+    build_objects();
+    lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    g_bundle_spv = 1;
+    g_blend.set = 1, g_blend.mrt = 1, g_blend.enable = 0, g_blend.sf = VK_BLEND_FACTOR_ONE, g_blend.df = VK_BLEND_FACTOR_ZERO, g_blend.op = VK_BLEND_OP_ADD;
+    g_blend.saf = g_blend.sf, g_blend.daf = g_blend.df, g_blend.aop = g_blend.op, g_blend.mask = 0xf, g_blend.mask1 = 0xf;
+    g_res_tex2 = true;
+    const uint32_t refs[2] = { REF_TEX, REF_TEX2 };
+    const uint16_t loads[2] = { 2, 2 };
+    const double clr[2][4] = { { 0, 0, 1, 1 }, { 0, 0, 0, 1 } };
+    cb_reset(); cb_pass_n(refs, loads, clr); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3);
+    lagfx_a64_test_hook = 5;   /* the exec's fence wait fails (device lost) */
+    exec(p, 1, cb_finish(), true);
+    lagfx_a64_test_hook = 0;
+    assert(p->diag2.exec.run.submit_failed == 1);
+    char st_path[512] = ""; DIR *dd = opendir(dir); struct dirent *de;
+    while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(st_path, sizeof st_path, "%s/%s/state", dir, de->d_name); break; }
+    if (dd) closedir(dd);
+    assert(st_path[0]);
+    FILE *fp = fopen(st_path, "r"); assert(fp);
+    char line[512]; int n_color = -1; unsigned f0 = 0, f1 = 0; int have_formats = 0;
+    while (fgets(line, sizeof line, fp)) {
+        if (sscanf(line, "desc.n_color %d", &n_color) == 1) continue;
+        if (sscanf(line, "desc.color_formats %u %u", &f0, &f1) == 2) have_formats = 1;
+    }
+    fclose(fp);
+    assert(n_color == 2 && have_formats && f0 != 0 && f1 != 0);   /* built descriptor: two colour slots with their real formats */
+    lagfx_a64_exec_drop_task(p, 1);
+    lagfx_a64_exec_free(p);
+    free(p);
+    g_blend.set = 0, g_blend.mrt = 0, g_res_tex2 = false, g_bundle_spv = 0;
+    unsetenv("LAGFX_PIPEFAIL_BUNDLE_DIR");
+    lagfx_pipeline_bundle_reset();
+    char rm[600]; snprintf(rm, sizeof rm, "rm -rf '%s'", dir); (void)!system(rm);
+    puts("PASS: exec-failure bundle carries the descriptor the pipeline was built from (2 colour slots + formats)");
+}
+
+/* LAGFX_SKIP_UBER=1 (temporary compatibility option): the draws of the Uber pair are dropped through the no_pipeline path, the other draws of the exec run, the exec completes. OFF = unchanged. */
+static void test_exec_skip_uber(void) {
+    static const double blue[4] = { 0, 0, 1, 1 };
+    for (int mode = 0; mode < 3; mode++) {   /* 0: option OFF, Uber pair; 1: ON, Uber pair; 2: ON, an ordinary pipeline */
+        setenv("LAGFX_ARM64_EXEC", "1", 1);
+        if (mode) setenv("LAGFX_SKIP_UBER", "1", 1); else unsetenv("LAGFX_SKIP_UBER");
+        lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+        lagfx_task_entry_t *t = def_task(p, 1);
+        build_objects();
+        lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+        g_uber = mode != 2;
+        cb_reset(); cb_pass(REF_TEX, 2, blue); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); cb_draw(0, 3);
+        exec(p, 1, cb_finish(), true);
+        g_uber = 0;
+        __typeof__(p->diag2.exec.run) *R = &p->diag2.exec.run;
+        uint8_t img[RT_W * RT_H * 4]; uint32_t w, h;
+        assert(R->submit_failed == 0 && R->submit_pending == 0 && R->submits == 1);
+        assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, &w, &h));
+        if (mode == 1) {
+            assert(R->draws == 0 && R->draws_skipped == 2 && R->uber_skip_draws == 2 && R->uber_skip_pipes == 1 && R->no_pipeline == 2);
+            assert(px(img, 8, 8) == 0xff0000ffu);   /* only the clear: pass, submit and fence completed normally */
+        } else {
+            assert(R->draws == 2 && R->uber_skip_draws == 0 && R->uber_skip_pipes == 0);
+            assert(px(img, 8, 8) != 0xff0000ffu);   /* drawn */
+        }
+        lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); free(p);
+    }
+    unsetenv("LAGFX_SKIP_UBER");
+    puts("PASS: LAGFX_SKIP_UBER=1 drops only the Uber pair's draws (counted), the exec completes; ordinary pipelines and OFF unchanged");
 }
 
 static void test_exec_fetch(void) {
@@ -938,6 +1025,8 @@ int main(void) {
         test_exec_blend();
         test_exec_mrt();
         test_exec_fail_cache();
+        test_exec_fail_bundle_built_desc();
+        test_exec_skip_uber();
         test_exec_fetch();
         test_exec_depth_stencil();
         test_exec_depth_unsupported();
