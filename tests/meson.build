@@ -2890,6 +2890,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-pipe-chan-hold-unit.c') and vu
   test('arm64 exec async pipeline compile: per-channel hold (unit, lavapipe)', pach_test, timeout : 240)
 endif
 
+# Who waits while one pipeline compiles: sync stall control, async (+chan hold) no-stall, non-blocking release of a compiling pipeline object, DEVICE_LOST latch / skip / shutdown, drain channel id.
+if fs.is_file(meson.current_source_dir() / 'arm64-pipe-stall-unit.c') and vulkan_dep.found()
+  pst_test = executable('arm64-pipe-stall-unit',
+    'arm64-pipe-stall-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('arm64 exec pipeline compile: stall table, destroy during compile, DEVICE_LOST (unit, lavapipe)', pst_test, timeout : 240)
+endif
+
 # pipeline-repro --draw output judgement (clear-colour comparison per attachment). No GPU.
 if fs.is_file(meson.current_source_dir() / 'repro-draw-verdict-unit.c') and vulkan_dep.found()
   rdv_test = executable('repro-draw-verdict-unit',

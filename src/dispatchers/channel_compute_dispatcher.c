@@ -733,6 +733,9 @@ size_t channel_compute_dispatcher_drain(lagfx_protocol_t *p, uint32_t chan_id) {
     if (!lagfx_protocol_is_valid(p)) return 0;
     bool lk = lagfx_proto_arm64(p) && lagfx_a64_res_enabled();
     if (lk) lagfx_a64_exec_lock(p);
+    /* The door dispatcher stores current_chan_id BEFORE this lock is taken: a second vCPU ringing another channel's doorbell while this drain runs overwrote it, and the exec path reads it (stamp slot,
+     * per-channel hold bookkeeping, display index). Set it from the argument once the lock is ours; nested drains (dependency / redrive) already set the same value. */
+    p->current_chan_id = (uint8_t)chan_id;
     const bool outer = p->a64_drain_depth == 0;   /* hold ledger: only the outermost drain (barrier retries recurse) */
     const uint64_t hold_t0 = outer ? lagfx_hold_now_ns() : 0;
     p->a64_drain_depth++;
