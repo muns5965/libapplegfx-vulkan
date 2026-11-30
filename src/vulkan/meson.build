@@ -22,6 +22,7 @@ lagfx_sources += files(
   'repro_draw.c',
   'repro_replay.c',
   'spv_variants.c',
+  'spv_cause.c',
   'spv_iface.c',
   'pipeline_matrix.c',
   'spv_reduce.c',

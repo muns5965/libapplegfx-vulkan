@@ -2237,6 +2237,18 @@ pipeline_reduce_test = executable('pipeline-reduce-unit',
 )
 test('pipeline reduction ladder (unit, lavapipe)', pipeline_reduce_test, timeout : 300)
 
+# Cause-isolation SPIR-V rewrites (control-flow reduction, framebuffer-fetch removal) of the pipeline-reduce ladder on the uber_a2xghfc fixture: structure + spirv-val, then the v / w rows on lavapipe.
+if vulkan_dep.found()
+  spv_cause_test = executable('spv-cause-unit',
+    'spv-cause-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-D_GNU_SOURCE', '-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('spv cause isolation rewrites + ladder rows (uber fixture, lavapipe)', spv_cause_test, timeout : 900)
+endif
+
 # Atomic device capabilities: separate buffer / shared 64-bit caps, per-feature float caps (VK_EXT_shader_atomic_float), the SPIR-V scan attribution, the gate on fake devices (injectable feature struct),
 # and lagfx_vk_init with injected features on the available ICD (skips with 77 after the pure parts when there is none).
 atomic_caps_test = executable('vulkan-atomic-caps-unit',
