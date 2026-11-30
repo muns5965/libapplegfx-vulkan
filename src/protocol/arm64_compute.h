@@ -45,6 +45,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "state.h"
+#ifdef LAGFX_HAVE_VULKAN
+#include "../air2spv/translate.h"
+#endif
 
 enum {
     LAGFX_A64_CMP_TAG_DISPATCH_TG = 200, LAGFX_A64_CMP_TAG_DISPATCH_TG_IND = 201, LAGFX_A64_CMP_TAG_DISPATCH_THREADS = 202, LAGFX_A64_CMP_TAG_SET_BUFFERS = 203,
@@ -134,6 +137,17 @@ void lagfx_a64_cmp_segment(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, lagfx_a64_re
 
 /* Compute pipeline info (Information tag 0x1c2) for a resolved pipeline: false = not resolvable here (the caller keeps its fixed reply). */
 bool lagfx_a64_cmp_pipeline_info(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint32_t *max_threads, uint32_t *static_tg_bytes);
+
+/* Compute kernel probe (default ON, log only; see arm64_compute.c): what binding kinds do the real compute kernels have, i.e. would the buffers-only executor accept them. */
+typedef struct { uint32_t buffers, textures, textures_written, samplers, other; } lagfx_a64_cmp_probe_counts_t;
+/* Pure. Verdict: "buffers_only" | "needs_texture_or_sampler" | "needs_storage_image" | "unknown_kind" | "no_arg_metadata". */
+const char *lagfx_a64_cmp_probe_classify(const lagfx_air_arg_binding_t *ab, size_t n, lagfx_a64_cmp_probe_counts_t *counts);
+/* Pure. Distinct tag-208 pipeline refs of one segment body (records {tag, size, payload}), in order, up to cap. */
+uint32_t lagfx_a64_cmp_probe_refs(const uint8_t *body, uint64_t len, uint32_t *refs, uint32_t cap);
+void lagfx_a64_cmp_probe_segment(lagfx_protocol_t *p, const lagfx_task_entry_t *task, const uint8_t *body, uint64_t len);   /* once per distinct (task, ref), at most 16 */
+typedef struct { uint32_t pipelines, kernels, buffers_only, no_kernel; } lagfx_a64_cmp_probe_stats_t;   /* pipelines probed / KERNEL-stage functions found / of those buffers_only / pipelines with none */
+const lagfx_a64_cmp_probe_stats_t *lagfx_a64_cmp_probe_stats(void);
+void lagfx_a64_cmp_probe_reset(void);   /* tests */
 
 /* Installs a resolver on the protocol's executor (creates it if needed); tests. */
 void lagfx_a64_exec_set_compute_resolver(lagfx_protocol_t *p, lagfx_a64_cmp_resolver_t fn, void *ctx);

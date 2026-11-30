@@ -207,7 +207,18 @@ lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t
       l.c_off = lagfx_p422_cbcr_offset(md, first, row, (uint32_t)sw, (uint32_t)sh, l.alloc, &xm);
       static uint64_t seen[8]; static unsigned nseen; uint64_t key = sw << 40 ^ sh << 24 ^ row << 8 ^ alloc * 0x9e3779b97f4a7c15ull; bool known = false;
       for (unsigned i = 0; i < nseen; i++) known |= seen[i] == key;
-      if (!known && nseen < 8u) { seen[nseen++] = key; LAGFX_WARN("g7-422f-layout: %llux%llu row %llu first %u alloc %llu: CbCr offset candidates packed=%llu(exact=%u) align4k=%llu(exact=%u) align16k=%llu(exact=%u); mode=%d used=%llu (the descriptor's own plane field is unknown)", (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)row, first, (unsigned long long)alloc, (unsigned long long)lagfx_p422_cbcr_candidate(0, first, row, (uint32_t)sw, (uint32_t)sh, NULL), xm & 1u, (unsigned long long)lagfx_p422_cbcr_candidate(1, first, row, (uint32_t)sw, (uint32_t)sh, NULL), (xm >> 1) & 1u, (unsigned long long)lagfx_p422_cbcr_candidate(2, first, row, (uint32_t)sw, (uint32_t)sh, NULL), (xm >> 2) & 1u, (int)md, (unsigned long long)l.c_off); } }
+      if (!known && nseen < 8u) {
+          seen[nseen++] = key;
+          uint64_t co[3], ce[3];
+          for (uint32_t c = 0; c < 3u; c++) co[c] = lagfx_p422_cbcr_candidate(c, first, row, (uint32_t)sw, (uint32_t)sh, &ce[c]);
+          const bool same = co[0] == co[1] && co[1] == co[2];
+          unsigned nex = (xm & 1u) + ((xm >> 1) & 1u) + ((xm >> 2) & 1u);
+          /* the line that decides the plane offset: alloc_end - candidate end. 0 = that candidate fills the allocation exactly; a candidate end beyond alloc_end cannot be the layout */
+          LAGFX_WARN("g7-422f-layout: %llux%llu row %llu first %u alloc %llu alloc_end %llu: CbCr offset/end/slack(alloc_end-end) packed=%llu/%llu/%lld align4k=%llu/%llu/%lld align16k=%llu/%llu/%lld; exact_mask=%u; %s; mode=%d used=%llu (the descriptor's own plane field is unknown)",
+                     (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)row, first, (unsigned long long)alloc, (unsigned long long)l.alloc,
+                     (unsigned long long)co[0], (unsigned long long)ce[0], (long long)(l.alloc - ce[0]), (unsigned long long)co[1], (unsigned long long)ce[1], (long long)(l.alloc - ce[1]), (unsigned long long)co[2], (unsigned long long)ce[2], (long long)(l.alloc - ce[2]),
+                     xm, same ? "UNDECIDED: the three candidates coincide for this size (this surface cannot tell the rule)" : nex == 1u ? "DECIDES: exactly one candidate ends at alloc_end" : nex ? "ambiguous: several candidates end at alloc_end" : "NO candidate ends at alloc_end (a fourth rule, or a size / padding the candidates do not model)",
+                     (int)md, (unsigned long long)l.c_off); } }
     if (lagfx_p422_layout_check(&l, NULL, 0) != LAGFX_P422_OK) return LAGFX_ERR_INVALID_ARG;
     const bool y = plane == 1u;
     out->fourcc = LAGFX_P422_FOURCC; out->plane = plane;

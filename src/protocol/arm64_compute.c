@@ -2,6 +2,7 @@
 #include "arm64_compute.h"
 #include "../common/le.h"
 #include "../common/log.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -288,5 +289,96 @@ bool lagfx_a64_cmp_pipeline_info(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const 
     if (max_threads) *max_threads = mt > 1024u ? 1024u : mt;
     if (static_tg_bytes) *static_tg_bytes = bytes > 0xffffffffull ? 0xffffffffu : (uint32_t)bytes;
     return true;
+}
+/* ---- compute kernel probe: default ON, log only, executes nothing ----
+ * Real runs carry 51..204 compute segments per boot (g7-seg-census: tag 200 / 203 / 204 / 206 / 208 / 219) and every one is counted seg_unsupported while
+ * LAGFX_ARM64_COMPUTE is off. No log or dump so far names the kernel (only render PSOs are dumped), so nobody knows whether the buffers-only executor would accept
+ * the real kernels. This probe answers exactly that: per distinct (task, tag-208 pipeline ref) it decodes the pipeline object, finds the KERNEL-stage functions and
+ * reads their argument metadata (no SPIR-V translation, no Vulkan call) and logs the binding kinds plus a verdict. */
+const char *lagfx_a64_cmp_probe_classify(const lagfx_air_arg_binding_t *ab, size_t n, lagfx_a64_cmp_probe_counts_t *c) {
+    lagfx_a64_cmp_probe_counts_t z; memset(&z, 0, sizeof z);
+    for (size_t i = 0; ab && i < n; i++) {
+        if (ab[i].kind == 1) z.buffers++;
+        else if (ab[i].kind == 2) { z.textures++; if (ab[i].written) z.textures_written++; }
+        else if (ab[i].kind == 3) z.samplers++;
+        else z.other++;
+    }
+    if (c) *c = z;
+    if (!n) return "no_arg_metadata";
+    if (z.other) return "unknown_kind";
+    if (z.textures_written) return "needs_storage_image";
+    if (z.textures || z.samplers) return "needs_texture_or_sampler";
+    return "buffers_only";
+}
+
+uint32_t lagfx_a64_cmp_probe_refs(const uint8_t *body, uint64_t len, uint32_t *refs, uint32_t cap) {
+    uint32_t n = 0; uint64_t q = 0, guard = 0;
+    while (body && q + 8u <= len && guard++ < 4096u) {
+        uint32_t tag = lagfx_le32(body + q), sz = lagfx_le32(body + q + 4);
+        if (sz < 8u || sz > len - q) break;
+        if (tag == LAGFX_A64_CMP_TAG_SET_PIPELINE && sz >= 12u) {
+            uint32_t ref = lagfx_le32(body + q + 8), i = 0;
+            while (i < n && refs[i] != ref) i++;
+            if (i == n && n < cap) refs[n++] = ref;
+        }
+        q += sz;
+    }
+    return n;
+}
+
+#define PROBE_SEEN 16u
+static struct { uint32_t task, ref; } g_probe_seen[PROBE_SEEN];
+static uint32_t g_probe_n, g_probe_overflow;
+static lagfx_a64_cmp_probe_stats_t g_probe_st;
+void lagfx_a64_cmp_probe_reset(void) { g_probe_n = 0, g_probe_overflow = 0; memset(&g_probe_st, 0, sizeof g_probe_st); }
+const lagfx_a64_cmp_probe_stats_t *lagfx_a64_cmp_probe_stats(void) { return &g_probe_st; }
+
+static void probe_one(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref) {
+    for (uint32_t i = 0; i < g_probe_n; i++) if (g_probe_seen[i].task == task->id && g_probe_seen[i].ref == ref) return;
+    if (g_probe_n >= PROBE_SEEN) { if (!g_probe_overflow++) LAGFX_LOG("g7-cmp-probe: more than %u distinct compute pipelines, the rest are not probed", PROBE_SEEN); return; }
+    g_probe_seen[g_probe_n].task = task->id, g_probe_seen[g_probe_n].ref = ref, g_probe_n++;
+    g_probe_st.pipelines++;
+    uint32_t e[3], len = 0, full = 0;
+    if (!lagfx_a64_objects_read_entry(p, task, ref, e)) { LAGFX_LOG("g7-cmp-probe: task=%u pipe_ref=%u object entry unreadable", task->id, ref); return; }
+    if ((e[0] & 0xffu) != LAGFX_A64_OBJ_SERIALIZED) { LAGFX_LOG("g7-cmp-probe: task=%u pipe_ref=%u object type=%u tag=0x%x is not a serialized pipeline", task->id, ref, e[0] & 0xffu, e[0] >> 8); return; }
+    uint8_t *blob = lagfx_a64_read_payload(p, task, e, &len, &full);
+    if (!blob) { LAGFX_LOG("g7-cmp-probe: task=%u pipe_ref=%u object payload unreadable (size %u)", task->id, ref, e[1]); return; }
+    lagfx_a64_pdesc_t d; lagfx_a64_fnctx_t fc = { p, task };
+    unsigned nk = 0;
+    if (!lagfx_a64_pdesc_decode(blob, len, lagfx_a64_is_function_ref, &fc, &d)) LAGFX_LOG("g7-cmp-probe: task=%u pipe_ref=%u blob %u bytes: descriptor not decodable", task->id, ref, len);
+    else {
+        const uint32_t *refs = d.nrefs ? d.refs : d.scan; uint32_t nr = d.nrefs ? d.nrefs : d.nscan;
+        for (uint32_t i = 0; i < nr; i++) {
+            uint32_t ll = 0; uint8_t *lib = lagfx_a64_read_function_lib(p, task, refs[i], &ll, NULL);
+            if (!lib) continue;
+            lagfx_metallib_function_t fn[8]; size_t nfn = 0;
+            if (lagfx_metallib_extract_functions(lib, ll, fn, 8, &nfn) == LAGFX_OK)
+                for (size_t k = 0; k < nfn && k < 8; k++) {
+                    if (fn[k].stage != LAGFX_METALLIB_STAGE_KERNEL) continue;
+                    nk++;
+                    lagfx_air_arg_binding_t ab[16]; size_t nab = 0; lagfx_air_module_t *m = NULL;
+                    if (fn[k].bitcode && fn[k].bitcode_len && lagfx_air_module_open(fn[k].bitcode, fn[k].bitcode_len, &m) == LAGFX_OK && m) {
+                        nab = lagfx_air_arg_bindings(m, ab, 16); if (nab > 16u) nab = 16u;
+                        lagfx_air_module_free(m);
+                    }
+                    lagfx_a64_cmp_probe_counts_t c; const char *v = lagfx_a64_cmp_probe_classify(ab, nab, &c);
+                    g_probe_st.kernels++; if (!strcmp(v, "buffers_only")) g_probe_st.buffers_only++;
+                    char idx[160]; size_t o = 0; idx[0] = 0;
+                    for (size_t b = 0; b < nab && o + 12u < sizeof idx; b++) o += (size_t)snprintf(idx + o, sizeof idx - o, "%s%u:%d%s", b ? " " : "", ab[b].kind, (int)ab[b].metal_index, ab[b].written ? "w" : "");
+                    LAGFX_LOG("g7-cmp-probe: task=%u pipe_ref=%u kernel_fn='%s' lib_ref=%u args=%zu[buffer=%u texture=%u(written=%u) sampler=%u other=%u] kind:metal_index[%s] verdict=%s (the buffers-only executor accepts buffers_only; this is a metadata read, nothing was translated or run)",
+                              task->id, ref, fn[k].name, refs[i], nab, c.buffers, c.textures, c.textures_written, c.samplers, c.other, idx, v);
+                }
+            free(lib);
+        }
+        if (!nk) g_probe_st.no_kernel++;
+        if (!nk) LAGFX_LOG("g7-cmp-probe: task=%u pipe_ref=%u blob %u bytes: %u function ref(s), none of them a KERNEL-stage function (the ASSUMED pipeline shape does not hold)", task->id, ref, len, nr);
+    }
+    free(blob);
+}
+
+void lagfx_a64_cmp_probe_segment(lagfx_protocol_t *p, const lagfx_task_entry_t *task, const uint8_t *body, uint64_t len) {
+    if (!p || !task || !body) return;
+    uint32_t refs[8], n = lagfx_a64_cmp_probe_refs(body, len, refs, 8);
+    for (uint32_t i = 0; i < n; i++) probe_one(p, task, refs[i]);
 }
 #endif /* LAGFX_HAVE_VULKAN */

@@ -148,6 +148,28 @@ static int cpu_tests(void) {
     uint32_t ref; uint64_t off; lagfx_a64_cmp_buffers_entry(&r, 0, &ref, &off);
     CHECK(ref == 7 && off == 0);
     CHECK(!lagfx_a64_cmp_decode(203, sample, 19, &r) && r.kind == LAGFX_A64_CMP_REC_BAD);                 /* short */
+#ifdef LAGFX_HAVE_VULKAN
+    {   /* kernel probe (log only): classifier + distinct tag-208 refs of a segment body */
+        lagfx_a64_cmp_probe_counts_t pc;
+        lagfx_air_arg_binding_t b1[3] = { {1, 0, 1}, {1, 1, 0}, {1, 2, 0} }, b2[2] = { {1, 0, 0}, {2, 0, 0} }, b3[2] = { {1, 0, 0}, {2, 1, 1} }, b4[2] = { {1, 0, 0}, {3, 0, 0} }, b5[1] = { {9, 0, 0} };
+        CHECK(!strcmp(lagfx_a64_cmp_probe_classify(b1, 3, &pc), "buffers_only") && pc.buffers == 3 && !pc.textures);
+        CHECK(!strcmp(lagfx_a64_cmp_probe_classify(b2, 2, &pc), "needs_texture_or_sampler") && pc.buffers == 1 && pc.textures == 1 && !pc.textures_written);
+        CHECK(!strcmp(lagfx_a64_cmp_probe_classify(b3, 2, &pc), "needs_storage_image") && pc.textures_written == 1);
+        CHECK(!strcmp(lagfx_a64_cmp_probe_classify(b4, 2, &pc), "needs_texture_or_sampler") && pc.samplers == 1);
+        CHECK(!strcmp(lagfx_a64_cmp_probe_classify(b5, 1, &pc), "unknown_kind") && pc.other == 1);
+        CHECK(!strcmp(lagfx_a64_cmp_probe_classify(NULL, 0, &pc), "no_arg_metadata"));
+        uint8_t body[96]; memset(body, 0, sizeof body);
+        w32(body, 208); w32(body + 4, 12); w32(body + 8, 10);              /* the census shape: tag 208 {10} */
+        w32(body + 12, 219); w32(body + 16, 12); w32(body + 20, 0);
+        w32(body + 24, 208); w32(body + 28, 12); w32(body + 32, 10);       /* a repeat */
+        w32(body + 36, 208); w32(body + 40, 12); w32(body + 44, 11);
+        uint32_t refs[4]; uint32_t nr = lagfx_a64_cmp_probe_refs(body, 48, refs, 4);
+        CHECK(nr == 2 && refs[0] == 10 && refs[1] == 11);
+        CHECK(lagfx_a64_cmp_probe_refs(body, 40, refs, 4) == 1);           /* a record running past the body ends the walk */
+        CHECK(lagfx_a64_cmp_probe_refs(body, 48, refs, 1) == 1 && refs[0] == 10);   /* cap */
+        CHECK(lagfx_a64_cmp_probe_refs(NULL, 0, refs, 4) == 0);
+    }
+#endif
     { uint8_t big[20]; memcpy(big, sample, 20); w32(big, 30); w32(big + 4, 2); CHECK(!lagfx_a64_cmp_decode(203, big, 20, &r)); }   /* first+count > 31 */
     { uint8_t t[12]; w64(t, 0x1100); w32(t + 8, 3); CHECK(lagfx_a64_cmp_decode(211, t, 12, &r) && r.kind == LAGFX_A64_CMP_REC_TGMEM && !r.assumed && r.length == 0x1100 && r.index == 3); }
     { uint8_t t[4]; w32(t, 1); CHECK(lagfx_a64_cmp_decode(219, t, 4, &r) && r.kind == LAGFX_A64_CMP_REC_DESCRIPTOR && r.dispatch_type == 1); }

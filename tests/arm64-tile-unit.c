@@ -12,6 +12,7 @@
 #include "protocol/arm64_objects.h"
 #include "protocol/arm64_pipeline.h"
 #include "protocol/arm64_tile.h"
+#include "protocol/arm64_compute.h"
 #include "protocol/arm64_completion.h"
 #include "protocol/diag.h"
 #include <unistd.h>
@@ -723,6 +724,17 @@ int main(void) {
     struct lagfx_vk_state *vk = g_dev->vk;
     uint32_t need = LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP) | LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SUBGROUP_SHUFFLE);
     if ((vk->caps_enabled & need) != need) { puts("SKIP: device has no compute subgroup shuffle"); free(lib); free(bc); lagfx_device_free(g_dev); free(g_mem); return 77; }
+    {   /* compute kernel probe on a REAL kernel (tile_simd_blur_15 in a synthetic MTLB): metadata read only; the kernel has texture / imageblock arguments, so the verdict must NOT be buffers_only */
+        lagfx_task_entry_t *t; lagfx_protocol_t *p = new_task(&t, lib, ln);
+        uint8_t body[12]; memset(body, 0, sizeof body); body[0] = 208; body[4] = 12; body[8] = (uint8_t)REF_TILE;
+        lagfx_a64_cmp_probe_reset();
+        lagfx_a64_cmp_probe_segment(p, t, body, sizeof body);
+        lagfx_a64_cmp_probe_segment(p, t, body, sizeof body);   /* the same (task, ref) is probed once */
+        const lagfx_a64_cmp_probe_stats_t *ps = lagfx_a64_cmp_probe_stats();
+        printf("compute probe on tile_simd_blur_15: pipelines=%u kernels=%u buffers_only=%u no_kernel=%u\n", ps->pipelines, ps->kernels, ps->buffers_only, ps->no_kernel); fflush(stdout);
+        assert(ps->pipelines == 1 && ps->kernels == 1 && ps->buffers_only == 0 && ps->no_kernel == 0);
+        lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); pfree(p);
+    }
     test_translate_widths(bc, bn);
     test_rt_classify();
     test_translate_bgra(bc, bn);
