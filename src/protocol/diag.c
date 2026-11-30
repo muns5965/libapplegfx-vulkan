@@ -299,6 +299,11 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                     (unsigned long long)R->seg_info, (unsigned long long)R->info_replied, (unsigned long long)R->info_noreply, (unsigned long long)R->info_failed, (unsigned long long)R->info_unknown);
                 fprintf(stderr, "%s\n", il); LAGFX_LOG("%s", il);
             }
+            {   /* create_image failures by stage (g7-img-fail lines give the shapes) */
+                char fl[200]; snprintf(fl, sizeof fl, "g7-img-fail-count: create=%llu alloc=%llu bind=%llu init=%llu fmtcap=%llu device_lost=%llu",
+                    (unsigned long long)R->img_fail_stage[0], (unsigned long long)R->img_fail_stage[1], (unsigned long long)R->img_fail_stage[2], (unsigned long long)R->img_fail_stage[3], (unsigned long long)R->img_fail_stage[4], (unsigned long long)R->img_fail_lost);
+                fprintf(stderr, "%s\n", fl); LAGFX_LOG("%s", fl);
+            }
             lagfx_seg_census_summary();
         }
         {   /* mapped write-back host-sync counters (read-only): HOST_READ barriers recorded / failed-exec clears / finishes skipped / unreadable descriptors */

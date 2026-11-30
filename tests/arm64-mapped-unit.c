@@ -901,6 +901,22 @@ int main(void) {
     assert(p->diag2.disp.image_probes >= 1 && p->diag2.disp.image_probe_unavail == 0 && p->diag2.disp.image_probe_nonblack_last == (uint64_t)SW * SH);
     printf("PASS: two surfaces: each exec's colour lands in its OWN guest pages, a swap names the surface whose pages hold its colour, neither rewrites the other\n");
 
+    /* create_image failure report (site 8): inject each stage in turn; the stage cell and site 8 count, the object is not created, the exec still completes, and the next, un-injected exec succeeds */
+    { extern int lagfx_a64_test_img_fail_stage;
+      for (int st = 0; st < 4; st++) {
+          lagfx_a64_res_forget(p, 1, REF_MB);
+          uint64_t s8 = CNT(p).mapped_unsup_site[8], sf = CNT(p).img_fail_stage[st], un = CNT(p).mapped_unsupported;
+          lagfx_a64_test_img_fail_stage = st + 1;
+          { const uint32_t res[1][2] = { { REF_MB, 4 } }; run_exec(p, 150 + st, REF_MB, 2, green, true, res, 1, true); }
+          assert(cell(1) == (uint32_t)(150 + st) && lagfx_a64_test_img_fail_stage == 0);
+          assert(CNT(p).mapped_unsup_site[8] == s8 + 1 && CNT(p).img_fail_stage[st] == sf + 1 && CNT(p).mapped_unsupported == un + 1);
+      }
+      lagfx_a64_res_forget(p, 1, REF_MB);
+      uint64_t cr = CNT(p).mapped_created;
+      { const uint32_t res[1][2] = { { REF_MB, 4 } }; run_exec(p, 160, REF_MB, 2, green, true, res, 1, true); }
+      assert(CNT(p).mapped_created == cr + 1 && lagfx_a64_res_lookup(p, 1, REF_MB));
+      printf("PASS: create_image failure (create / alloc / bind / init injected): per-stage counters + site 8, exec completes, recovery creates it\n"); }
+
     /* diagnostics invariant: every mapped_unsupported increment carries a site, so the by-site cells sum to the total (g7-gpu-unsup line), and the refusal paths above were hit */
     { uint64_t sum = 0; for (int k = 0; k < 12; k++) sum += CNT(p).mapped_unsup_site[k];
       assert(CNT(p).mapped_unsupported > 0 && sum == CNT(p).mapped_unsupported);
