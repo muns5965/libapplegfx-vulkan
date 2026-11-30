@@ -327,6 +327,7 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
         res_str(s0, sizeof s0, rr[0]), res_str(s1, sizeof s1, rr[1]), res_str(s2, sizeof s2, rr[2]);
         rp(&rep, "\nAS-IS REBUILD x3: %s, %s, %s -> %s\n", s0, s1, s2, res.as_is_consistent ? "consistent" : "NOT consistent");
         rp(&rep, "RESULT: %s (recorded %d)\n", res.reproduced ? (b.result == 0 ? "the recorded SUCCESS reproduces (the pipeline builds)" : "the recorded failure REPRODUCES") : rr[2] == VK_SUCCESS ? "the pipeline builds here: does NOT reproduce" : (int32_t)rr[2] == b.result ? "same VkResult but not consistent" : "fails differently from the recorded result", b.result);
+        rp(&rep, "REPRO-OBS-BUILD: reproduced=%u recorded=%d vk=%d consistent=%u\n", res.reproduced, b.result, res.vk_result, res.as_is_consistent);
         if (flags & LAGFX_PIPELINE_REPRO_MATRIX) run_matrix(&c, &b.desc, vs, b.vs_bytes, fs, b.fs_bytes, b.vs_entry, b.fs_entry);
         if (flags & LAGFX_PIPELINE_REPRO_M13) {
             const char *m8 = getenv("LAGFX_PIPELINE_MATRIX_DIR");
@@ -368,6 +369,8 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
             lagfx_repro_draw(vk, &b, c.layout, c.dsl, &io, &dr);
             lagfx_replay_free(&replay);
             rp(&rep, "draw verdict code: %d (0 not run, 1 completed, 2 skipped, 3 build failed, 4 submit failed, 5 fence timeout, 6 device lost)\n", (int)dr.verdict);
+            rp(&rep, "REPRO-OBS-DRAW: verdict=%d build=%d submit=%d known=0x%x changed=0x%x w=%u h=%u ncol=%u off=%u,%u,%u,%u fmt=%d,%d,%d,%d\n", (int)dr.verdict, dr.build_result, dr.submit_result, dr.out_known_mask, dr.out_changed_mask, dr.w, dr.h, dr.ncol,
+               dr.off_px[0], dr.off_px[1], dr.off_px[2], dr.off_px[3], dr.fmt[0], dr.fmt[1], dr.fmt[2], dr.fmt[3]);
         }
         res.variants_ok = c.ok, res.variants_failed = c.fail, res.variants_na = c.na;
         if (flags & LAGFX_PIPELINE_REPRO_MATRIX) rp(&rep, "variant-matrix a..j + n (the OLD variant rows, n = the D2 NaN-min/max candidate; includes the d0/d1 stub-stage CONTROLS that build by design, NOT the -13 matrix M0..M10, whose own line is 'pipeline-matrix: summary'): %u built, %u failed, %u not applicable\n", c.ok, c.fail, c.na);

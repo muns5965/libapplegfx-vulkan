@@ -628,6 +628,26 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
         if (off_each[k]) res->out_changed_mask |= 1u << k;
     }
     res->center_nonclear = res->out_known_mask ? (res->out_changed_mask ? 1u : 0u) : 2u;
+    res->w = W, res->h = H, res->ncol = ncol;
+    for (uint32_t k = 0; k < ncol && k < 4u; k++) res->off_px[k] = off_each[k], res->fmt[k] = (int32_t)col[k].fmt;
+    {   /* LAGFX_REPRO_DRAW_DUMP=<existing dir>: the readback of every attachment as colour<k>.raw (tightly packed, the format's bytes per pixel) + colour<k>.txt ("w h vkformat bytes_per_pixel"), for the repro verdict's image comparison */
+        const char *dd = getenv("LAGFX_REPRO_DRAW_DUMP");
+        for (uint32_t k = 0; dd && dd[0] && k < ncol; k++) {
+            const uint32_t tb = lagfx_replay_fmt_bpp((uint32_t)col[k].fmt);
+            char path[1200];
+            if (!tb) continue;
+            snprintf(path, sizeof path, "%s/colour%u.raw", dd, k);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                const uint8_t *a1 = px + (size_t)k * W * H * 16u;
+                for (size_t i = 0; i < (size_t)W * H; i++) fwrite(a1 + i * tb, 1, tb, f);
+                fclose(f);
+            }
+            snprintf(path, sizeof path, "%s/colour%u.txt", dd, k);
+            f = fopen(path, "w");
+            if (f) { fprintf(f, "%u %u %d %u\n", W, H, (int)col[k].fmt, tb); fclose(f); }
+        }
+    }
     res->verdict = LAGFX_RD_OK;
     say(io, "DRAW: COMPLETED (%s): submit OK, fence signalled, %ux%u readback of colour 0 (VkFormat %d): %u of %u pixels differ from pixel 0, centre pixel bytes %s (initial contents: %s)", nsyn + ndemote ? "NOT a reproduction: SYNTHETIC inputs" : "all inputs REAL", W, H, (int)col[0].fmt, differ, W * H - 1u, hex, n_init == ncol ? "restored from the capture" : n_init ? "partly restored from the capture, the rest the clear colour 0.25 0.5 0.75 1" : "the clear colour 0.25 0.5 0.75 1");
     for (uint32_t k = 0; k < ncol; k++) {
