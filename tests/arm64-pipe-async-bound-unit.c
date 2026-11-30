@@ -368,6 +368,9 @@ static void test_pipe_async_take_abandon(void) {
     puts("PASS: pipe_async take_finished / abandon (running, queued, finished)");
 }
 
+/* LAGFX_TEST_ONLY=<substring of a test name>: run only the matching tests (repeat loops under ASAN/TSAN: scripts/sanitizer-shutdown-loop.sh) */
+#define RUN_TEST(fn) do { const char *only_ = getenv("LAGFX_TEST_ONLY"); if (!only_ || !*only_ || strstr(#fn, only_)) fn(); } while (0)
+
 int main(void) {
     lagfx_test_validation_allow("Undefined-Value-ShaderOutputNotConsumed");
     g_mem = calloc(1, MEM_SIZE);
@@ -375,17 +378,17 @@ int main(void) {
     assert(g_dev);
     if (!(g_dev->vk && g_dev->vk->initialized)) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
     lagfx_pipe_async_test_builder = slow_builder;
-    test_failure_releases();
-    test_timeout_releases();
-    test_ring_reset_clears_stale();
-    test_drop_task_cancels();
-    test_shutdown_clears();
-    test_multichannel_order();
-    test_writeback_rollback();
-    test_render_info_compute_mix();
-    test_worker_rss();
-    test_forced_sync_orphan();
-    test_pipe_async_take_abandon();
+    RUN_TEST(test_failure_releases);
+    RUN_TEST(test_timeout_releases);
+    RUN_TEST(test_ring_reset_clears_stale);
+    RUN_TEST(test_drop_task_cancels);
+    RUN_TEST(test_shutdown_clears);
+    RUN_TEST(test_multichannel_order);
+    RUN_TEST(test_writeback_rollback);
+    RUN_TEST(test_render_info_compute_mix);
+    RUN_TEST(test_worker_rss);
+    RUN_TEST(test_forced_sync_orphan);
+    RUN_TEST(test_pipe_async_take_abandon);
     lagfx_pipe_async_test_builder = NULL;
     if (g_vs) vkDestroyShaderModule(g_dev->vk->device, g_vs, NULL);
     if (g_fs) vkDestroyShaderModule(g_dev->vk->device, g_fs, NULL);

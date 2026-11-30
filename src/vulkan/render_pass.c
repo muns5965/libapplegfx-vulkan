@@ -30,6 +30,7 @@ struct lagfx_render_cache {
     fb_ent_t *fb; unsigned n_fb, cap_fb, max_fb;
     defer_ent_t *def; unsigned n_def, cap_def;
     unsigned fail_waitidle; bool fail_lost;   /* test seam */
+    VkFence idle_pending;                     /* the probe fence of a bounded idle wait that TIMED OUT (queue stuck behind work that never finishes); kept, not leaked: while it is unsignalled every forget answers DEFERRED at once, once it signals it is destroyed and the next forget probes again */
     lagfx_render_cache_stats_t st;            /* framebuffer cache counters (legacy backend) */
 };
 
@@ -419,14 +420,30 @@ lagfx_forget_t lagfx_vk_render_forget_view(struct lagfx_vk_state *vk, VkImageVie
             if (c->fail_waitidle) { c->fail_waitidle--; vr = c->fail_lost ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY; }
             else {
                 struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-                vr = vkDeviceWaitIdle(vk->device);
+                /* BOUNDED (was an unbounded vkDeviceWaitIdle, held under c->mu): a fence that never signals (driver hang, no DEVICE_LOST) would block the dispatcher thread here for ever,
+                 * and with it every guest command behind this one. A timeout answers like any other failed wait: the framebuffers / views are DEFERRED, nothing is destroyed under running work.
+                 * The one graphics queue is the only queue; an idle queue returns at once, so the normal path only gains one empty submit. After a timeout the probe fence is kept (idle_pending):
+                 * while it is unsignalled every forget answers DEFERRED at once instead of paying the bound for every forgotten view. LAGFX_VK_FORGET_IDLE_MS (default 10000) is the bound. */
+                const char *we = getenv("LAGFX_VK_FORGET_IDLE_MS");
+                const uint32_t wait_ms = we && *we ? (uint32_t)strtoul(we, NULL, 10) : 10000u;
+                if (c->idle_pending != VK_NULL_HANDLE && vkGetFenceStatus(vk->device, c->idle_pending) == VK_NOT_READY) vr = VK_TIMEOUT;   /* still stuck: do not queue another probe */
+                else {
+                    if (c->idle_pending != VK_NULL_HANDLE) { vkDestroyFence(vk->device, c->idle_pending, NULL); c->idle_pending = VK_NULL_HANDLE; }
+                    VkFence f = VK_NULL_HANDLE; VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                    vr = vkCreateFence(vk->device, &fci, NULL, &f);
+                    if (vr == VK_SUCCESS) vr = vkQueueSubmit(vk->graphics_queue, 1, &si, f);   /* an empty submit behind everything already queued (one graphics queue, serial) */
+                    if (vr == VK_SUCCESS) vr = vkWaitForFences(vk->device, 1, &f, VK_TRUE, (uint64_t)wait_ms * 1000000ull);
+                    if (vr == VK_SUCCESS || vr == VK_ERROR_DEVICE_LOST) { if (f) vkDestroyFence(vk->device, f, NULL); }
+                    else if (vr == VK_TIMEOUT && f) c->idle_pending = f;   /* kept: destroying a fence the queue may still signal is invalid */
+                    else if (f && vr != VK_SUCCESS) { /* submit refused: nothing in flight on it */ vkDestroyFence(vk->device, f, NULL); }
+                }
                 clock_gettime(CLOCK_MONOTONIC, &t1);
                 uint64_t us = (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000ll);
                 c->st.forget_waits++; c->st.forget_wait_us += us; if (us > c->st.forget_wait_max_us) c->st.forget_wait_max_us = us;
             }
             if (vr == VK_SUCCESS) idle = true;
             else if (vr == VK_ERROR_DEVICE_LOST) { idle = true; lagfx_vk_mark_device_lost(vk); LAGFX_ERR("render_forget_view: device lost; the objects are destroyed (nothing can still run), but no new work is accepted from now on"); }
-            else { out = LAGFX_FORGET_DEFERRED; c->st.forget_deferred++; LAGFX_ERR("render_forget_view: vkDeviceWaitIdle failed (%d); framebuffers and the view's resources are kept whole and retried later", (int)vr); }
+            else { out = LAGFX_FORGET_DEFERRED; c->st.forget_deferred++; LAGFX_ERR("render_forget_view: idle wait failed or timed out (%d); framebuffers and the view's resources are kept whole and retried later", (int)vr); }
         }
         if (out == LAGFX_FORGET_DEFERRED) { i++; continue; }
         vkDestroyFramebuffer(vk->device, c->fb[i].fb, NULL);
@@ -464,7 +481,8 @@ void lagfx_vk_render_pass_shutdown(struct lagfx_vk_state *vk) {
     if (!vk || !vk->render_cache) return;
     struct lagfx_render_cache *c = vk->render_cache;
     if (vk->device != VK_NULL_HANDLE) {
-        if (c->n_fb || c->n_def) (void)vkDeviceWaitIdle(vk->device);   /* the device is going away; a failure here changes nothing */
+        if (c->n_fb || c->n_def) (void)vkDeviceWaitIdle(vk->device);   /* the device is going away (lagfx_vk_shutdown proved the queue idle, bounded, before it got here); a failure here changes nothing */
+        if (c->idle_pending != VK_NULL_HANDLE) vkDestroyFence(vk->device, c->idle_pending, NULL), c->idle_pending = VK_NULL_HANDLE;
         for (unsigned i = 0; i < c->n_fb; i++) vkDestroyFramebuffer(vk->device, c->fb[i].fb, NULL);
         for (unsigned i = 0; i < c->n_rp; i++) vkDestroyRenderPass(vk->device, c->rp[i].rp, NULL);
         for (unsigned i = 0; i < c->n_def; i++) {   /* after the framebuffers that reference the views */

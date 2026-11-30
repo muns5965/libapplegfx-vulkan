@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include "arm64-exec-run-shaders.h"   /* k_vs_spv (vec2 pos at location 0), k_fs_spv (constant red) */
 
 static int g_fail;
@@ -542,6 +543,51 @@ static void run_backend(int legacy) {
                 CHECK(lagfx_vk_draw_record_and_submit_bound(vk, (VkPipeline)(uintptr_t)1, VK_NULL_HANDLE, VK_NULL_HANDLE, &r3, false, 3, 1, 0, 0, 0, VK_NULL_HANDLE, NULL) == LAGFX_ERR_BACKEND, "after DEVICE_LOST: draw_record refuses new work");
                 vk->device_lost = false;   /* the injected loss was not real: the device itself is fine, the rest of the test goes on */
             }
+        }
+        /* C-hang. A REAL stuck queue (a submitted command buffer waits on a host event that is set only later): forget_view used to call an unbounded vkDeviceWaitIdle here and
+         * blocked the calling (dispatcher) thread for ever. Now: DEFERRED within the bound, a second forget while the first probe is still stuck answers at once, and once the queue drains
+         * the next forget destroys normally. */
+        {
+            VkEvent ev; VkEventCreateInfo eci = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+            VkCommandBuffer hcb = VK_NULL_HANDLE; VkFence hf = VK_NULL_HANDLE;
+            lagfx_vk_render_target_t rt, rt3; memset(&rt, 0, sizeof rt); memset(&rt3, 0, sizeof rt3);
+            int ok = vkCreateEvent(vk->device, &eci, NULL, &ev) == VK_SUCCESS && lagfx_vk_cmdbuf_alloc(vk, &hcb) == LAGFX_OK
+                  && lagfx_vk_render_target_create(vk, 8u, 8u, VK_FORMAT_B8G8R8A8_UNORM, &rt) == LAGFX_OK && one_shot(vk, rec_load_pass, &rt)
+                  && lagfx_vk_render_target_create(vk, 8u, 8u, VK_FORMAT_B8G8R8A8_UNORM, &rt3) == LAGFX_OK && one_shot(vk, rec_load_pass, &rt3);
+            CHECK(ok, "hang: target with a cached framebuffer + blocking command buffer");
+            if (ok) {
+                VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+                vkBeginCommandBuffer(hcb, &bi);
+                vkCmdWaitEvents(hcb, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, NULL, 0, NULL, 0, NULL);
+                vkEndCommandBuffer(hcb);
+                VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+                vkCreateFence(vk->device, &fci, NULL, &hf);
+                VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &hcb };
+                CHECK(vkQueueSubmit(vk->graphics_queue, 1, &si, hf) == VK_SUCCESS, "hang: blocking submit accepted");
+                setenv("LAGFX_VK_FORGET_IDLE_MS", "150", 1);
+                const unsigned before = lagfx_vk_render_deferred_count(vk);
+                struct timespec a, b2; clock_gettime(CLOCK_MONOTONIC, &a);
+                lagfx_vk_render_target_destroy(vk, &rt);   /* returns (it used to block for ever) */
+                clock_gettime(CLOCK_MONOTONIC, &b2);
+                const long ms = (long)((b2.tv_sec - a.tv_sec) * 1000 + (b2.tv_nsec - a.tv_nsec) / 1000000);
+                CHECK(ms >= 100 && ms < 3000, "hang: forget_view returned after ~the bound, not blocked");
+                CHECK(lagfx_vk_render_deferred_count(vk) == before + 1, "hang: view + image + memory deferred (not destroyed under running work)");
+                clock_gettime(CLOCK_MONOTONIC, &a);
+                lagfx_vk_render_target_destroy(vk, &rt3);
+                clock_gettime(CLOCK_MONOTONIC, &b2);
+                CHECK((b2.tv_sec - a.tv_sec) * 1000 + (b2.tv_nsec - a.tv_nsec) / 1000000 < 100, "hang: a second forget while the first probe is still stuck answers at once (DEFERRED)");
+                vkSetEvent(vk->device, ev);
+                vkWaitForFences(vk->device, 1, &hf, VK_TRUE, 5000000000ull);
+                lagfx_vk_render_target_t rt4; memset(&rt4, 0, sizeof rt4);
+                const unsigned d1 = lagfx_vk_render_deferred_count(vk);
+                CHECK(lagfx_vk_render_target_create(vk, 8u, 8u, VK_FORMAT_B8G8R8A8_UNORM, &rt4) == LAGFX_OK && one_shot(vk, rec_load_pass, &rt4), "hang: device usable once the queue drained");
+                lagfx_vk_render_target_destroy(vk, &rt4);
+                CHECK(lagfx_vk_render_deferred_count(vk) == d1, "hang: after the queue drained a forget destroys normally (nothing new deferred)");
+                unsetenv("LAGFX_VK_FORGET_IDLE_MS");
+            } else { lagfx_vk_render_target_destroy(vk, &rt); lagfx_vk_render_target_destroy(vk, &rt3); }
+            if (hf) vkDestroyFence(vk->device, hf, NULL);
+            if (hcb) lagfx_vk_cmdbuf_free(vk, hcb);
+            vkDestroyEvent(vk->device, ev, NULL);
         }
         /* a second use of the same state after a deferral keeps working */
         lagfx_vk_render_target_t rt2; memset(&rt2, 0, sizeof rt2);

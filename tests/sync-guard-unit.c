@@ -23,6 +23,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <signal.h>
+
+/* the tests leak on purpose after an injected hang (the work 'may still run'): leak reports are not the point here (ASan/LSan builds) */
+const char *__lsan_default_options(void) { return "exitcode=0"; }
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
 
 static int g_fail = 0;
 #define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "FAIL: %s\n", m); g_fail++; } else fprintf(stdout, "PASS: %s\n", m); } while (0)
@@ -208,9 +215,66 @@ static void test_wait_idle_bounded(struct lagfx_vk_state *vk) {
     CHECK(lagfx_vk_wait_idle_bounded(vk, 1000), "wait_idle_bounded ignores the sticky lost flag and still returns true on an idle queue");
     vk_reset(vk);
 }
+
+/* Shutdown paths, each in a CHILD process (a hung shutdown or a crash must fail this test, not take it down):
+ *   mode 0: queue blocked for good (a command buffer waits on a host event nobody sets = a fence that never signals, no DEVICE_LOST) -> lagfx_device_free returns within the bound
+ *           (LAGFX_VK_SHUTDOWN_IDLE_MS) and leaks the Vulkan objects instead of destroying them under running work
+ *   mode 1: device marked lost (sticky flag, queue itself idle) -> free destroys normally, no crash
+ *   mode 2: blocked, but released just before the free -> free succeeds normally (the bounded wait does not give up early)
+ *   mode 3: plain free, nothing in flight */
+static int shutdown_child(int mode) {
+    setenv("LAGFX_VK_SHUTDOWN_IDLE_MS", mode == 2 ? "5000" : "300", 1);
+    lagfx_device_t *dev = make_device();
+    if (!dev || !dev->vk || !dev->vk->initialized) return 77;   /* no ICD */
+    struct lagfx_vk_state *vk = dev->vk;
+    VkEvent ev = VK_NULL_HANDLE; VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (mode == 0 || mode == 2) {
+        VkEventCreateInfo eci = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+        if (vkCreateEvent(vk->device, &eci, NULL, &ev) != VK_SUCCESS || lagfx_vk_cmdbuf_alloc(vk, &cb) != LAGFX_OK) return 78;
+        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        vkBeginCommandBuffer(cb, &bi);
+        vkCmdWaitEvents(cb, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, NULL, 0, NULL, 0, NULL);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+        if (vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return 79;
+    }
+    if (mode == 1) lagfx_vk_mark_device_lost(vk);
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    if (mode == 2) {
+        /* release first, then free: proves the free path with in-flight-then-finished work; the queue drains within the bound */
+        vkSetEvent(vk->device, ev);
+    }
+    lagfx_device_free(dev);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (long)((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+    fprintf(stdout, "shutdown mode %d: lagfx_device_free took %ld ms\n", mode, ms);
+    if (mode == 0 && (ms < 250 || ms > 5000)) return 80;   /* must wait about the bound, then give up */
+    if (ms > 5000) return 81;
+    return 0;
+}
+
+static void test_shutdown_paths(void) {
+    static const char *name[4] = { "blocked queue (fence never signals): bounded, leaks, no hang", "device marked lost: normal destroy", "blocked then released: normal destroy", "plain free" };
+    for (int mode = 0; mode < 4; mode++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {   /* re-exec instead of running on in the forked image: TSan refuses to start threads after a multi-threaded fork */
+            char mv[8]; snprintf(mv, sizeof mv, "%d", mode); setenv("LAGFX_SG_CHILD", mv, 1); alarm(60);
+            execl("/proc/self/exe", "sync-guard-unit", (char *)NULL); _exit(82);
+        }
+        int st = 0; pid_t w = waitpid(pid, &st, 0);
+        char m[160];
+        if (w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 77) { fprintf(stdout, "SKIP: shutdown mode %d: no ICD\n", mode); continue; }
+        snprintf(m, sizeof m, "shutdown: %s (child exit %d, signal %d)", name[mode], WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+        CHECK(w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, m);
+    }
+}
 #endif
 
 int main(void) {
+#ifdef LAGFX_HAVE_VULKAN
+    { const char *cm = getenv("LAGFX_SG_CHILD"); if (cm && *cm) { setvbuf(stdout, NULL, _IONBF, 0); int rc = shutdown_child(atoi(cm)); return rc; } }
+#endif
     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: a crash (ledger #24, SIGSEGV under load) shows the last test position */
     fprintf(stdout, "=== sync guard unit ===\n");
 #ifdef LAGFX_HAVE_VULKAN
@@ -222,6 +286,7 @@ int main(void) {
     test_submit_wait(dev->vk);
     test_blit_copy(dev->vk);
     test_wait_idle_bounded(dev->vk);
+    if (!getenv("LAGFX_SG_SKIP_SHUTDOWN")) test_shutdown_paths();   /* (skipped to reproduce the original teardown only) */
     fprintf(stdout, "teardown: lagfx_device_free with work left in flight by the tests above\n");
     lagfx_device_free(dev);
 #else

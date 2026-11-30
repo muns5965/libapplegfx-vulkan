@@ -122,8 +122,9 @@ static void *worker(void *arg) {
             entry_unlink(pa, e);
             pa->st.dropped++;
             pthread_cond_broadcast(&pa->changed);
+            const bool gave_up = pa->abandoned;   /* read under mu: lagfx_pipe_async_free sets it under mu (a read after the unlock below was a data race) */
             pthread_mutex_unlock(&pa->mu);
-            if (pl && !pa->abandoned) vkDestroyPipeline(dev, pl, NULL);
+            if (pl && !gave_up) vkDestroyPipeline(dev, pl, NULL);
             free(e);
             pthread_mutex_lock(&pa->mu);
             continue;

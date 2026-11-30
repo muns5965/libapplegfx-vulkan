@@ -983,6 +983,23 @@ int main(void) {
         printf("PASS: '422f' mapped planes (assumed contiguous layout): Y=R8 / CbCr=R8G8 upload equals the CPU reference, write-back keeps padding + the other plane, clear lands as 51 / 51,102, non-plane format and short alloc refused at site 0\n");
     }
 
+    { /* a one-shot (sync_to_guest) whose bounded wait TIMED OUT (hook 11: the real fence is tracked like a hung one): the objects it touched are not freed while the fence is not seen signalled
+       * (resource lifetime vs in-flight GPU use); once it signals, the next probe retires it and the parked object is destroyed */
+      const uint32_t res[1][2] = { { REF_M1, 2 } };
+      run_exec(p, 90, REF_M1, 2, blue, false, res, 1, true);
+      lagfx_a64_test_hook = 11;
+      synchronize(p, 91, REF_M1);
+      assert(lagfx_a64_test_hook == 0 && lagfx_a64_test_hung_count(p) == 1);
+      const lagfx_a64_stats_t *S = lagfx_a64_res_stats(p);
+      uint64_t def0 = S->deferred_frees;
+      lagfx_a64_res_forget(p, 1, REF_M1);   /* the guest drops the object while the hung one-shot may still read it */
+      assert(S->deferred_frees == def0 + 1 && lagfx_a64_test_hung_count(p) == 1);   /* parked, NOT destroyed: the fence is not signalled */
+      lagfx_a64_res_test_flush(p);
+      assert(lagfx_a64_test_hung_count(p) == 1 && S->deferred_frees == def0 + 1);   /* a flush while it is still hung frees nothing */
+      lagfx_a64_test_hung_release(p);       /* the GPU finishes: the next probe retires the fence and the parked object is destroyed */
+      lagfx_a64_res_test_flush(p);
+      assert(lagfx_a64_test_hung_count(p) == 0 && !lagfx_a64_res_is_pending(p)); }
+
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
     lagfx_arm64_cq_shutdown(p, 0);
