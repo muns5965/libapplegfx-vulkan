@@ -42,6 +42,7 @@ void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) { (void)p; 
 void lagfx_a64_exec_free(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { (void)p; return 0; }
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { (void)p; return 0; }
+void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on) { (void)p; (void)on; }
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed) {
     (void)p; if (live) *live = 0; if (created) *created = 0; if (destroyed) *destroyed = 0;
 }
@@ -163,7 +164,7 @@ typedef struct {
     /* Asynchronous pipeline compile (LAGFX_PIPE_ASYNC=1, src/vulkan/pipeline_async.h). async_ok: THIS exec may be thrown away and re-run (inside a compute drain with the completion queue, no capture,
      * begun undoable). defer_exec: a draw met a pipeline that is still compiling. committed: something with an effect outside the mirror ran (an Info segment wrote the guest's reply, compute):
      * from then on a missing pipeline is built synchronously as before. defer_streak: consecutive deferrals (a cap makes the next run synchronous, so a command can never starve). */
-    lagfx_pipe_async_t *pa; bool async_ok, defer_exec, committed, leak_pipes; uint32_t defer_streak;
+    lagfx_pipe_async_t *pa; bool async_ok, defer_exec, committed, leak_pipes, force_sync; uint32_t defer_streak;
 } a64_run_t;
 
 #define RUN(p) ((a64_run_t *)(p)->a64_exec)
@@ -378,6 +379,7 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
     if (!p) return;
     lagfx_a64_exec_lock(p);   /* no drain / poll while the exec state is torn down */
     a64_run_t *r = RUN(p);
+    p->a64_pipe_wait_mask = 0, p->a64_pipe_force_sync_mask = 0;   /* the builds are cancelled below: nothing waits for them any more */
     if (r) {
         r->vk = get_vk(p);
         pass_end(r);                          /* an exec abandoned half-way (nothing submitted) */
@@ -421,6 +423,7 @@ void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uin
 }
 
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { a64_run_t *r = p ? RUN(p) : NULL; return r && r->pa ? lagfx_pipe_async_inflight(r->pa) : 0; }
+void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on) { a64_run_t *r = p ? RUN(p) : NULL; if (r) r->force_sync = on; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { a64_run_t *r = p ? RUN(p) : NULL; return r ? r->ndef : 0; }
 
 bool lagfx_a64_exec_readback_texture(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, void *dst, size_t dst_size, uint32_t *width, uint32_t *height) {
@@ -460,7 +463,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     r->exec_draw = 0; memset(&r->xd, 0, sizeof r->xd);
     if (!task || (nres && !res)) return false;
     /* ONE exec context + ONE command buffer for Render and Blit segments; the resource-flag rules (0x01 / 0x02 uploads, stale guard) are applied inside */
-    if (lagfx_pipe_async_enabled() && p->a64cq && p->a64_drain_depth > 0 && r->defer_streak < 8u) {   /* only where the command stays in the ring if it is deferred */
+    if (lagfx_pipe_async_enabled() && p->a64cq && p->a64_drain_depth > 0 && r->defer_streak < 8u && !r->force_sync) {   /* only where the command stays in the ring if it is deferred */
         if (!r->pa) r->pa = lagfx_pipe_async_new(r->vk->device, 0);
         r->async_ok = r->pa != NULL;
     } else if (r->defer_streak >= 8u && lagfx_pipe_async_enabled()) CNT(p).pipe_defer_sync_fallback++;

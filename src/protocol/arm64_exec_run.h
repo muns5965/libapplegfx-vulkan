@@ -99,6 +99,8 @@ void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id);
 void lagfx_a64_exec_free(lagfx_protocol_t *p);
 /* Builds of this protocol still running or queued on the pipeline compile workers (0 when async compile is off). */
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p);
+/* While set, an exec never defers for an async build: it builds synchronously (the bound on a deferred command's wait ran out). The drain sets it around ONE dispatch. */
+void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on);
 
 /* Number of objects the table holds / has created / has destroyed (for tests and diagnostics). */
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed);
