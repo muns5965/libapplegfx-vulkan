@@ -35,6 +35,7 @@ typedef struct {
     float vp[6]; uint32_t sc[4]; uint32_t cull, winding; float bias[3];
     uint32_t blend_set, blend, blend_rgb[3], blend_a[3], write_mask, ncolor_fmts, color_fmts[4];
     uint32_t depth_test, depth_write, depth_cmp, stencil_test, sref[2];
+    float blend_color[4]; uint32_t stencil_f[6], stencil_b[6];   /* encoder blend constant; stencil face {compare, fail op, depth-fail op, pass op, read mask, write mask} (Metal enums) */
     uint32_t nbind; lagfx_a64_cap_bind_in_t binds[LAGFX_A64_MAX_BINDINGS];
 } lagfx_a64_cap_draw_in_t;
 

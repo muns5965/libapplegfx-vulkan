@@ -1691,6 +1691,9 @@ static void cap_fill(a64_run_t *r, const cap_dinfo_t *di, lagfx_a64_cap_draw_in_
     o->cull = r->es.cull, o->winding = r->es.winding, memcpy(o->bias, r->es.bias, sizeof o->bias);
     o->depth_test = lagfx_a64_dss_depth_test(&r->es.dss), o->depth_write = r->es.dss.depth_write, o->depth_cmp = r->es.dss.depth_compare, o->stencil_test = lagfx_a64_dss_stencil_test(&r->es.dss);
     o->sref[0] = r->es.sref[0], o->sref[1] = r->es.sref[1];
+    memcpy(o->blend_color, r->es.blend_color, sizeof o->blend_color);
+    { const lagfx_a64_ds_face_t *fc[2] = { &r->es.dss.front, &r->es.dss.back }; uint32_t *dst[2] = { o->stencil_f, o->stencil_b };
+      for (int i = 0; i < 2; i++) dst[i][0] = fc[i]->compare, dst[i][1] = fc[i]->fail_op, dst[i][2] = fc[i]->depth_fail_op, dst[i][3] = fc[i]->pass_op, dst[i][4] = fc[i]->read_mask, dst[i][5] = fc[i]->write_mask; }
     for (uint32_t i = 0; i < 4u && i < r->nslots; i++) if (r->rts[i]) o->color_fmts[i] = (uint32_t)r->rts[i]->format;
     o->ncolor_fmts = r->nslots;
     a64_pipe_t *pp = r->pipe;

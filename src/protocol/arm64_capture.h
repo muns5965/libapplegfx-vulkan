@@ -65,6 +65,7 @@
  *            vp=<x,y,w,h,znear,zfar> sc=<x,y,w,h> cull=<0 none,1 front,2 back> winding=<0 cw,1 ccw> bias=<const,slope,clamp>
  *            blend_set= blend=<enable> blend_rgb=<src,dst,op> blend_a=<src,dst,op> write_mask= ncolor_fmts= color_fmts=<vkfmt,...>(by slot, 0 = unused) nbind=
  *            depth_test= depth_write= depth_cmp=<Metal MTLCompareFunction> stencil_test= sref=<front,back>
+ *            blend_const=<r,g,b,a> stencil_f=<cmp,fail,depthfail,pass,rmask,wmask> stencil_b=<same>   (ADDED later, additive: absent in older captures -> readers keep them "unknown")
  *       One executed draw (skipped draws only with LAGFX_ARM64_DUMP_DATA_FAIL, then skip=<reason>). Blend values are VULKAN enums (VkBlendFactor / VkBlendOp / VkColorComponentFlags) as decoded by the
  *       pipeline resolver (colour attachment 0; blend_set=0 means the executor's fixed premultiplied source-over). Depth state is the Metal encoder state (0 = default).
  *       vs_spv / fs_spv: the SPIR-V the executor built the pipeline from (bindings of set 0 as in cap_bind; fragment bindings are already offset by 16).
@@ -144,6 +145,8 @@ typedef struct {
     uint32_t cull, winding; float bias[3];
     uint32_t blend_set, blend, blend_rgb[3], blend_a[3], write_mask, ncolor_fmts, color_fmts[4];
     uint32_t depth_test, depth_write, depth_cmp, stencil_test, sref[2];
+    bool has_blend_color; float blend_color[4];    /* blend_const= (absent in captures written before it existed: has_* false, the value is unknown) */
+    bool has_stencil_ops; uint32_t stencil_f[6], stencil_b[6];   /* stencil_f= / stencil_b= {compare, fail op, depth-fail op, pass op, read mask, write mask}, Metal enums */
     char skip[24];                                 /* "" = executed */
     uint32_t nbind, first_bind;                    /* binds[first_bind .. first_bind + nbind) of lagfx_cap_t belong to this draw */
 } lagfx_cap_draw_t;

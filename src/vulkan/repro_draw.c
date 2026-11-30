@@ -154,6 +154,11 @@ static VkCompareOp mtl_cmp(uint32_t m) {
     return m < 8u ? t[m] : VK_COMPARE_OP_ALWAYS;
 }
 
+static VkStencilOp mtl_sop(uint32_t m) {
+    static const VkStencilOp t[8] = { VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_INCREMENT_AND_CLAMP, VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INVERT, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP };
+    return m < 8u ? t[m] : VK_STENCIL_OP_KEEP;
+}
+
 static bool fmt_is_int(VkFormat f) {
     switch (f) {
     case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
@@ -254,12 +259,13 @@ uint32_t lagfx_repro_inputs_ex(const lagfx_bundle_t *b, const lagfx_replay_t *rp
     else ri_add(o, &n, &ns, "scissor", LAGFX_RI_SYNTHETIC, "the whole target (dynamic state, not recorded)");
     if (d->dyn_state) {
         const bool have_dep_fmt = d->ds_depth_format || d->ds_stencil_format || d->depth_format != VK_FORMAT_UNDEFINED;
-        const bool stencil_unk = rok && have_dep_fmt && rp->draw.stencil_test;   /* stencil ops / masks / compare are not in cap_draw */
+        const bool stencil_unk = rok && have_dep_fmt && rp->draw.stencil_test && !rp->draw.has_stencil_ops;   /* stencil ops / masks / compare: only captures written before stencil_f= / stencil_b= existed lack them */
         if (rok && !stencil_unk) ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_REAL, "cull %u, winding %u, depth bias %g/%g/%g%s from the capture%s", rp->draw.cull, rp->draw.winding, rp->draw.bias[0], rp->draw.bias[1], rp->draw.bias[2],
-                                         have_dep_fmt ? "; depth test / write / compare" : "", have_dep_fmt ? (rp->draw.stencil_test ? "" : "; stencil test off as recorded") : "");
+                                         have_dep_fmt ? "; depth test / write / compare" : "", have_dep_fmt ? (rp->draw.stencil_test ? "; stencil test on with the recorded operations / masks / compare / reference" : "; stencil test off as recorded") : "");
         else ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_SYNTHETIC, "cull none, CCW, depth/stencil off, bias 0 (%s; which states are dynamic is REAL)", rok ? "cull / winding / bias / depth state come from the capture, but the stencil test is on and its operations / masks / compare are not recorded" : "values not recorded");
     } else ri_add(o, &n, &ns, "dynamic encoder state", LAGFX_RI_NONE, "the pipeline has none");
-    if (d->blend_const_dyn) ri_add(o, &n, &ns, "blend constant", LAGFX_RI_SYNTHETIC, "0 0 0 0 (the blend constant is dynamic in this pipeline and cap_draw does not record it)");
+    if (d->blend_const_dyn && rok && rp->draw.has_blend_color) ri_add(o, &n, &ns, "blend constant", LAGFX_RI_REAL, "%g %g %g %g from the capture (cap_draw blend_const=)", rp->draw.blend_color[0], rp->draw.blend_color[1], rp->draw.blend_color[2], rp->draw.blend_color[3]);
+    else if (d->blend_const_dyn) ri_add(o, &n, &ns, "blend constant", LAGFX_RI_SYNTHETIC, "0 0 0 0 (the blend constant is dynamic in this pipeline and %s)", rok ? "this capture was written before cap_draw recorded blend_const=" : "not recorded in a bundle");
     else ri_add(o, &n, &ns, "blend constant", LAGFX_RI_NONE, "the pipeline's blend state does not use a constant");
     ri_add(o, &n, &ns, "static pipeline state", LAGFX_RI_REAL, "blend / raster order / topology / masks / vertex layout from desc.*");
     *n_synth = ns;
@@ -543,7 +549,7 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
         }
     }
     vkCmdSetViewport(cb, 0, 1, &vp), vkCmdSetScissor(cb, 0, 1, &sc);
-    if (d0->blend_const_dyn) { const float bc[4] = { 0, 0, 0, 0 }; vkCmdSetBlendConstants(cb, bc); }   /* cap_draw does not record it: stays SYNTHETIC */
+    if (d0->blend_const_dyn) { const float zero[4] = { 0, 0, 0, 0 }; vkCmdSetBlendConstants(cb, rp && rp->ok && rp->draw.has_blend_color ? rp->draw.blend_color : zero); }   /* a capture older than blend_const= leaves it SYNTHETIC zero */
     if (d0->dyn_state && vk->have_eds) {   /* the encoder state the pipeline leaves dynamic */
         const lagfx_cap_draw_t *cd = (rp && rp->ok) ? &rp->draw : NULL;
         if (cd) {   /* Metal cull 0 none / 1 front / 2 back; winding 0 CW / 1 CCW; bias const, slope, clamp (as apply_encoder_state of the executor) */
@@ -556,10 +562,19 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
         if (have_dep) {
             vk->eds.depth_test(cb, cd && cd->depth_test ? VK_TRUE : VK_FALSE), vk->eds.depth_write(cb, cd && cd->depth_write ? VK_TRUE : VK_FALSE);
             vk->eds.depth_compare(cb, cd && cd->depth_test ? mtl_cmp(cd->depth_cmp) : VK_COMPARE_OP_ALWAYS);
-            /* stencil: the capture has the on/off flag and the reference only; operations / masks / compare stay KEEP / ALWAYS / 0xff (reported SYNTHETIC when the test is on) */
+            /* stencil: on/off, reference, and (captures with stencil_f= / stencil_b=) the operations / masks / compare per face; an older capture keeps KEEP / ALWAYS / 0xff (reported SYNTHETIC when the test is on) */
             vk->eds.stencil_test(cb, cd && cd->stencil_test ? VK_TRUE : VK_FALSE);
-            vk->eds.stencil_op(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
-            vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff), vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
+            if (cd && cd->has_stencil_ops) {
+                const VkStencilFaceFlags fc[2] = { VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT };
+                const uint32_t *f[2] = { cd->stencil_f, cd->stencil_b };
+                for (int i = 0; i < 2; i++) {
+                    vk->eds.stencil_op(cb, fc[i], mtl_sop(f[i][1]), mtl_sop(f[i][3]), mtl_sop(f[i][2]), mtl_cmp(f[i][0]));
+                    vkCmdSetStencilCompareMask(cb, fc[i], f[i][4]), vkCmdSetStencilWriteMask(cb, fc[i], f[i][5]);
+                }
+            } else {
+                vk->eds.stencil_op(cb, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+                vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff), vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
+            }
             vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, cd ? cd->sref[0] : 0u), vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, cd ? cd->sref[1] : 0u);
         }
     } else if (d0->dyn_state) { say(io, "DRAW: SKIPPED: the pipeline needs extended dynamic state this device does not have enabled"); res->verdict = LAGFX_RD_SKIPPED; return; }

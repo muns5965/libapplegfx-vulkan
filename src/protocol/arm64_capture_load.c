@@ -156,6 +156,9 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
             ulist(get(kv, n, "color_fmts"), d->color_fmts, 4, 0, NULL);
             d->depth_test = (uint32_t)u(kv, n, "depth_test"), d->depth_write = (uint32_t)u(kv, n, "depth_write"), d->depth_cmp = (uint32_t)u(kv, n, "depth_cmp"), d->stencil_test = (uint32_t)u(kv, n, "stencil_test");
             ulist(get(kv, n, "sref"), d->sref, 2, 0, NULL);
+            { const char *bc = get(kv, n, "blend_const"); d->has_blend_color = bc && flist(bc, d->blend_color, 4) == 4; if (!d->has_blend_color) memset(d->blend_color, 0, sizeof d->blend_color);
+              const char *sf = get(kv, n, "stencil_f"), *sb = get(kv, n, "stencil_b");
+              d->has_stencil_ops = sf && sb && ulist(sf, d->stencil_f, 6, 0, NULL) == 6 && ulist(sb, d->stencil_b, 6, 0, NULL) == 6; if (!d->has_stencil_ops) memset(d->stencil_f, 0, sizeof d->stencil_f), memset(d->stencil_b, 0, sizeof d->stencil_b); }
             const char *sk = get(kv, n, "skip"); snprintf(d->skip, sizeof d->skip, "%s", sk && strcmp(sk, "-") ? sk : "");
             d->nbind = 0, d->first_bind = (uint32_t)c->nbinds;
         } else if (!strcmp(kind, "cap_bind")) {
