@@ -326,6 +326,23 @@ int main(void) {
         lagfx_pipeline_reduce_run(&cf2, &r);
         CHECK(!strstr(c2.buf, "row=R0 ") && !strstr(c2.buf, "row=SMPN ") && find_row(c2.buf, "LOD0", "BUILT") && find_row(c2.buf, "IADROP", "BUILT"), "--from LOD0 resumes at LOD0:\n%s", c2.buf);
         printf("pipeline reduce: crash isolation ok (CRASH, TIMEOUT, resume)\n");
+        /* row journal (LAGFX_PIPELINE_REDUCE_RESUME / cfg.resume_file): a second run does not evaluate the rows the first one finished, and says which row it is starting */
+        {
+            char jp[64]; snprintf(jp, sizeof jp, "/tmp/lagfx-reduce-journal-%d", (int)getpid()); unlink(jp);
+            static cap_t ja, jb, jc;
+            lagfx_reduce_cfg_t ca = cfg; ca.only = "R0,LOD0", ca.resume_file = jp, ca.user = &ja;
+            lagfx_pipeline_reduce_run(&ca, &r);
+            CHECK(find_row(ja.buf, "R0", "BUILT") && find_row(ja.buf, "LOD0", "BUILT") && strstr(ja.buf, "start-row R0") && strstr(ja.buf, "start-row LOD0") && !strstr(ja.buf, "resumed from journal"), "first run evaluates and announces each row:\n%s", ja.buf);
+            lagfx_reduce_cfg_t cb = ca; cb.only = "R0,LOD0,IADROP", cb.user = &jb;
+            lagfx_pipeline_reduce_run(&cb, &r);
+            CHECK(strstr(jb.buf, "row=R0 result=BUILT") && strstr(jb.buf, "row=LOD0 result=BUILT") && !strstr(jb.buf, "start-row R0") && !strstr(jb.buf, "start-row LOD0") && strstr(jb.buf, "start-row IADROP") && find_row(jb.buf, "IADROP", "BUILT") && strstr(jb.buf, "resumed from journal"), "second run: R0 and LOD0 come from the journal, IADROP is evaluated:\n%s", jb.buf);
+            lagfx_reduce_cfg_t cc = cb; cc.user = &jc;
+            { FILE *jf = fopen(jp, "a"); fputs("J1 0000 TORN", jf); fclose(jf); }   /* a run killed while writing */
+            lagfx_pipeline_reduce_run(&cc, &r);
+            CHECK(!strstr(jc.buf, "start-row") && r.built >= 3, "third run: everything from the journal (a torn last line is ignored):\n%s", jc.buf);
+            { FILE *jf = fopen(jp, "r"); char l[300]; unsigned nl = 0; while (jf && fgets(l, sizeof l, jf)) nl += !strncmp(l, "J1 ", 3); if (jf) fclose(jf); CHECK(nl == 4, "journal has one line per evaluated row (+ the torn one): %u", nl); }
+            unlink(jp);
+        }
     }
 
     /* ---- 2. in-process on lavapipe ---- */

@@ -54,6 +54,7 @@ typedef struct {
     const char *dump_dir;                           /* DRY mode: write every module + manifest.tsv instead of building; every row counts as FAIL (adaptive rows follow the worst case) */
     int dry;
     int list_only;                                  /* print the static row ids only */
+    const char *resume_file;                        /* row journal (LAGFX_PIPELINE_REDUCE_RESUME): every evaluated row is appended and fsync'd; a row whose id + module hashes + flags are already in it is NOT evaluated again (its recorded status / vk / ms are used, and the line says "resumed from journal"). NULL = off */
     VkResult (*test_override)(void *user, const char *row, const uint32_t *fs, size_t bytes, VkResult real);   /* TEST SEAM */
 } lagfx_reduce_cfg_t;
 
