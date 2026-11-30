@@ -210,3 +210,32 @@ bool lagfx_p422_remap(lagfx_p422_t *p, const lagfx_p422_layout_t *l, char *why, 
     return true;
 }
 #endif /* LAGFX_HAVE_VULKAN */
+
+lagfx_p422_cbcr_mode_t lagfx_p422_cbcr_mode_from_env(void) {
+    const char *e = getenv("LAGFX_422F_CBCR_OFFSET");
+    if (!e) return LAGFX_P422_CBCR_PACKED;
+    if (!strcmp(e, "align4k")) return LAGFX_P422_CBCR_ALIGN4K;
+    if (!strcmp(e, "align16k")) return LAGFX_P422_CBCR_ALIGN16K;
+    if (!strcmp(e, "exact")) return LAGFX_P422_CBCR_EXACT;
+    return LAGFX_P422_CBCR_PACKED;
+}
+uint64_t lagfx_p422_cbcr_candidate(uint32_t i, uint64_t y_off, uint64_t pitch, uint32_t width, uint32_t height, uint64_t *end_out) {
+    uint64_t packed = y_off + pitch * height, a = i == 1u ? 4096u : i == 2u ? 16384u : 1u;
+    uint64_t off = (packed + a - 1u) / a * a;
+    if (end_out) *end_out = off + (height ? pitch * (height - 1u) : 0u) + 2ull * lagfx_p422_chroma_width(width);
+    return off;
+}
+uint64_t lagfx_p422_cbcr_offset(lagfx_p422_cbcr_mode_t mode, uint64_t y_off, uint64_t pitch, uint32_t width, uint32_t height, uint64_t surface_end, uint32_t *exact_mask) {
+    uint64_t off[3], end[3]; uint32_t m = 0;
+    for (uint32_t i = 0; i < 3u; i++) { off[i] = lagfx_p422_cbcr_candidate(i, y_off, pitch, width, height, &end[i]); if (end[i] == surface_end) m |= 1u << i; }
+    if (exact_mask) *exact_mask = m;
+    switch (mode) {
+    case LAGFX_P422_CBCR_ALIGN4K: return off[1];
+    case LAGFX_P422_CBCR_ALIGN16K: return off[2];
+    case LAGFX_P422_CBCR_EXACT:
+        if (m & 1u) return off[0];                       /* packed fits exactly: the long-standing choice stays */
+        for (uint32_t i = 1; i < 3u; i++) if (m & (1u << i)) return off[i];
+        return off[0];
+    default: return off[0];
+    }
+}

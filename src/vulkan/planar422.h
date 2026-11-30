@@ -45,6 +45,17 @@ static inline uint64_t lagfx_p422_row_bytes(const lagfx_p422_layout_t *l, uint32
 enum { LAGFX_P422_OK = 0, LAGFX_P422_BAD_SIZE, LAGFX_P422_BAD_PITCH, LAGFX_P422_BAD_BOUNDS, LAGFX_P422_BAD_OVERLAP };
 int lagfx_p422_layout_check(const lagfx_p422_layout_t *l, char *why, size_t why_cap);
 
+/* Where the CbCr plane starts. The descriptor's plane-offset field is unknown (surface_writeback.h), so this is a HYPOTHESIS selector, default PACKED (= the long-standing behaviour: the
+ * plane follows Y directly). LAGFX_422F_CBCR_OFFSET = packed | align4k | align16k | exact (read at every call; anything else = packed). align* rounds the packed offset up to that
+ * boundary (an IOSurface-style plane alignment); exact picks, among packed / align4k / align16k, the first whose CbCr plane ENDS exactly at the surface end (first + alloc) and falls back to
+ * packed when none does (or all coincide). Whatever is picked still has to pass lagfx_p422_layout_check: a wrong guess changes colours, never memory safety. */
+typedef enum { LAGFX_P422_CBCR_PACKED = 0, LAGFX_P422_CBCR_ALIGN4K, LAGFX_P422_CBCR_ALIGN16K, LAGFX_P422_CBCR_EXACT } lagfx_p422_cbcr_mode_t;
+lagfx_p422_cbcr_mode_t lagfx_p422_cbcr_mode_from_env(void);
+/* candidate i (0 packed, 1 align4k, 2 align16k): CbCr offset for a Y plane at y_off with `pitch` and `height` rows; end_out = byte after the CbCr plane's last payload byte. */
+uint64_t lagfx_p422_cbcr_candidate(uint32_t i, uint64_t y_off, uint64_t pitch, uint32_t width, uint32_t height, uint64_t *end_out);
+/* The offset the mode selects; *exact_mask (may be NULL) = bit i set when candidate i ends exactly at `surface_end`. */
+uint64_t lagfx_p422_cbcr_offset(lagfx_p422_cbcr_mode_t mode, uint64_t y_off, uint64_t pitch, uint32_t width, uint32_t height, uint64_t surface_end, uint32_t *exact_mask);
+
 /* Guest memory, surface-relative: copy `len` bytes at byte offset `off` to / from `buf`. false = the transfer failed (nothing is assumed about the bytes). */
 typedef bool (*lagfx_p422_rw_fn)(void *ctx, uint64_t off, uint64_t len, void *buf, bool to_guest);
 
