@@ -47,6 +47,7 @@
 #  include "vulkan/instance.h"
 #  include "vulkan/command.h"
 #  include "vulkan/render_target.h"
+#  include "vulkan/render_pass.h"
 #endif
 
 #include <stdio.h>
@@ -219,16 +220,25 @@ static int test_real_vk_record(struct lagfx_vk_state *vk) {
     memset(&state, 0, sizeof(state));
 
     float clear[4] = { 0, 0, 1, 1 };
-    lagfx_status_t bst = lagfx_translate_render_begin(
-        vk, &state, cb, rt.image, 64u, 64u, clear,
-        &color_att, 1u);
+    /* Backend-aware begin: the legacy render pass backend (dynamicRendering masked / forced legacy) needs the attachment FORMATS, which only the _fmt entry point carries (the
+     * product ARM64 executor uses it); the plain entry point is the dynamic-rendering one and is refused with LAGFX_ERR_BACKEND on a legacy device by design. */
+    const bool legacy = lagfx_vk_render_backend(vk) == LAGFX_RENDER_LEGACY;
+    const VkFormat cfmt[1] = { VK_FORMAT_B8G8R8A8_UNORM };
+    if (legacy) {
+        lagfx_translate_render_state_t refused; memset(&refused, 0, sizeof refused);
+        CHECK(lagfx_translate_render_begin(vk, &refused, cb, rt.image, 64u, 64u, clear, &color_att, 1u) == LAGFX_ERR_BACKEND && !refused.in_pass,
+              "legacy backend: the format-less begin is refused cleanly (no pass recorded)");
+    }
+    lagfx_status_t bst = legacy
+        ? lagfx_translate_render_begin_fmt(vk, &state, cb, rt.image, 64u, 64u, &color_att, 1u, NULL, NULL, cfmt, VK_FORMAT_UNDEFINED, 1u)
+        : lagfx_translate_render_begin(vk, &state, cb, rt.image, 64u, 64u, clear, &color_att, 1u);
     CHECK(bst == LAGFX_OK, "translate_render_begin");
     CHECK(state.in_pass == true, "in_pass true after begin");
 
     /* Double-begin: must fail without corrupting state. */
-    lagfx_status_t bst2 = lagfx_translate_render_begin(
-        vk, &state, cb, rt.image, 64u, 64u, clear,
-        &color_att, 1u);
+    lagfx_status_t bst2 = legacy
+        ? lagfx_translate_render_begin_fmt(vk, &state, cb, rt.image, 64u, 64u, &color_att, 1u, NULL, NULL, cfmt, VK_FORMAT_UNDEFINED, 1u)
+        : lagfx_translate_render_begin(vk, &state, cb, rt.image, 64u, 64u, clear, &color_att, 1u);
     CHECK(bst2 == LAGFX_ERR_INVALID_ARG,
           "double begin → ERR_INVALID_ARG");
     CHECK(state.in_pass == true,

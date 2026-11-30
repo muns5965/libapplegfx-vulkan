@@ -18,6 +18,7 @@
 #include "vulkan/command.h"
 #include "vulkan/msaa.h"
 #include "vulkan/pipeline_build.h"
+#include "vk-test-backend.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,8 +71,9 @@ static int render(struct lagfx_vk_state *vk, lagfx_msaa_target_t *t, uint32_t pi
     d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8;
     d.blend_set = 1, d.color_write_mask = 0xf, d.blend_src_rgb = d.blend_src_a = VK_BLEND_FACTOR_ONE, d.blend_dst_rgb = d.blend_dst_a = VK_BLEND_FACTOR_ZERO;
     d.raster_samples = (uint8_t)(pipe_samples ? pipe_samples : (uint32_t)t->samples);
+    CHECK(tvb_pipeline_pass(vk, &d), "%s: render pass for the pipeline", tvb_name(vk));   /* legacy backend: the compatible VkRenderPass of this pipeline's format / sample count */
     VkPipeline pipe;
-    CHECK(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK, "pipeline build samples=%u", d.raster_samples);
+    CHECK(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK, "pipeline build samples=%u (%s)", d.raster_samples, tvb_name(vk));
     /* vertex buffer: a triangle with a slanted edge across the pixel grid */
     const float v[6] = { -1.0f, -1.0f, 1.0f, -0.35f, -0.35f, 1.0f };
     VkBuffer vb, rb; VkDeviceMemory vm, rm;
@@ -115,14 +117,14 @@ static int render(struct lagfx_vk_state *vk, lagfx_msaa_target_t *t, uint32_t pi
     VkRenderingAttachmentInfo ca;
     const bool known = lagfx_msaa_color_attachment(t, VK_ATTACHMENT_LOAD_OP_CLEAR, &clr, store_action, &ca);
     if (resolved_known) *resolved_known = known;
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
-    vkCmdBeginRendering(cb, &ri);
+    lagfx_translate_render_state_t rpst;
+    CHECK(tvb_begin(vk, &rpst, cb, t->ms_image, W, H, &ca, t->fmt, (uint32_t)t->samples), "begin pass (%s)", tvb_name(vk));
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkViewport vp = { 0, 0, W, H, 0, 1 }; VkRect2D sc = { { 0, 0 }, { W, H } };
     vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
     VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb, &off);
     vkCmdDraw(cb, 3, 1, 0, 0);
-    vkCmdEndRendering(cb);
+    tvb_end(vk, &rpst, cb);
     VkImageMemoryBarrier tb = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = final, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };

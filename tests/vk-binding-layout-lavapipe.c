@@ -27,6 +27,7 @@ int main(void) { return 77; }
 #include "vulkan/descriptor_layout.h"
 #include "vulkan/instance.h"
 #include "vulkan/pipeline_build.h"
+#include "vk-test-backend.h"
 
 extern uint64_t lagfx_vk_validation_msg_count, lagfx_vk_validation_layout_msg_count;
 
@@ -267,7 +268,12 @@ static void translated(struct lagfx_vk_state *vk, const char *fs_name, bool with
     /* the pipeline built from the pair validates against that layout */
     VkShaderModule vm = module(vk, vs, vsn), fm = module(vk, fs, fsn);
     CHECK(vm && fm, "shader modules");
-    if (vm && fm && pl && (!with_fetch || vk->have_local_read)) {
+    /* Backend-aware: a dynamic-rendering device builds the pipeline without a render pass (framebuffer fetch needs VK_KHR_dynamic_rendering_local_read and its mapping structs); a LEGACY
+     * device (no dynamicRendering) builds it against the VkRenderPass compatible with the attachments (framebuffer fetch = input attachments of the one subpass, legacy_fetch). */
+    const bool legacy_be = tvb_legacy(vk);
+    uint32_t legacy_unwritten = 0;   /* legacy fetch pair: colour slots the (read-only) test shader never writes: one "Attachment N not written" warning each */
+    const bool fetch_ok = !with_fetch || (legacy_be ? lagfx_vk_fetch_capable(vk) : vk->have_local_read);
+    if (vm && fm && pl && fetch_ok) {
         lagfx_pipeline_desc_t d;
         memset(&d, 0, sizeof d);
         d.vertex_shader = vm, d.fragment_shader = fm, d.layout = pl, d.color_format = VK_FORMAT_R8G8B8A8_UNORM, d.caps_enabled = vk->caps_enabled;
@@ -277,14 +283,21 @@ static void translated(struct lagfx_vk_state *vk, const char *fs_name, bool with
         idx_info_t ii = { .sType = (VkStructureType)1000232002, .pNext = NULL, .colorAttachmentCount = 2, .pColorAttachmentInputIndices = ident };
         if (with_fetch) {   /* input attachments under dynamic rendering need the local-read mapping structs (identity: input attachment n = colour attachment n) */
             d.color_formats[0] = d.color_formats[1] = VK_FORMAT_R8G8B8A8_UNORM;
-            li.pNext = &ii;
-            d.diag_gpci_pnext = &li;
+            if (!legacy_be) { li.pNext = &ii; d.diag_gpci_pnext = &li; }
+            else {   /* a legacy subpass must declare an input attachment for every InputAttachmentIndex the shader consumes (input attachment n = colour attachment n): as many colour slots as the shader has input attachments (2..4) */
+                uint32_t n_ia = 0;
+                for (size_t i = 0; i < nrf; i++) if (rf[i].kind == LAGFX_SPV_BINDING_INPUT_ATTACHMENT) n_ia++;
+                d.n_color = (uint8_t)(n_ia < 2u ? 2u : n_ia > 4u ? 4u : n_ia);
+                for (uint32_t i = 0; i < d.n_color; i++) d.color_formats[i] = VK_FORMAT_R8G8B8A8_UNORM;
+                legacy_unwritten = d.n_color - 1u;
+            }
         }
+        CHECK(tvb_pipeline_pass_fetch(vk, &d, with_fetch), "%s: render pass for the pipeline", tvb_name(vk));
         VkPipeline p = VK_NULL_HANDLE;
         lagfx_status_t st = lagfx_pipeline_build(vk->device, &d, &p);
-        CHECK(st == LAGFX_OK && p, "pipeline built (status %d)", (int)st);
+        CHECK(st == LAGFX_OK && p, "pipeline built on the %s backend (status %d)", tvb_name(vk), (int)st);
         if (p) vkDestroyPipeline(vk->device, p, NULL);
-    } else if (with_fetch && !vk->have_local_read) printf("  (no VK_KHR_dynamic_rendering_local_read: the input-attachment pipeline is not built, layout and writes are checked)\n");
+    } else if (with_fetch && !fetch_ok) printf("  (no framebuffer fetch on the %s backend: the input-attachment pipeline is not built, layout and writes are checked)\n", tvb_name(vk));
     /* descriptor writes of the layout's type for every binding */
     if (dsl) {
         VkDescriptorPoolSize ps[] = { { VK_DESCRIPTOR_TYPE_SAMPLER, 256 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256 }, { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 16 } };
@@ -334,7 +347,11 @@ static void translated(struct lagfx_vk_state *vk, const char *fs_name, bool with
     CHECK(lagfx_vk_validation_layout_msg_count == l0, "%llu descriptor-type / layout validation message(s) for the pair (LAGFX_VK_VALIDATION_PRINT=1 shows them)", (unsigned long long)(lagfx_vk_validation_layout_msg_count - l0));
     /* every other message must be absent too, except what a layer older than VK_KHR_dynamic_rendering_local_read says about the input-attachment pipeline of the fetch pairs (it does not know the mapping structs) */
     if (!with_fetch) CHECK(lagfx_vk_validation_msg_count == v0, "%llu validation message(s) for the pair", (unsigned long long)(lagfx_vk_validation_msg_count - v0));
-    else printf("  (%llu other validation message(s): the layer predates local read, they are about the fetch pipeline state, not the bindings)\n", (unsigned long long)(lagfx_vk_validation_msg_count - v0 - (lagfx_vk_validation_layout_msg_count - l0)));
+    else if (legacy_be) {   /* the legacy layer knows input attachments: the ONLY messages allowed are the "attachment N not written by the fragment shader" warnings of the colour slots the test shader merely reads */
+        const uint64_t other = lagfx_vk_validation_msg_count - v0;
+        CHECK(other == legacy_unwritten, "legacy fetch pair: %llu validation message(s), expected exactly %u 'attachment not written' warning(s) (LAGFX_VK_VALIDATION_PRINT=1 shows them)", (unsigned long long)other, legacy_unwritten);
+        printf("  (%llu validation warning(s): colour attachments the read-only test shader does not write)\n", (unsigned long long)other);
+    } else printf("  (%llu other validation message(s): the layer predates local read, they are about the fetch pipeline state, not the bindings)\n", (unsigned long long)(lagfx_vk_validation_msg_count - v0 - (lagfx_vk_validation_layout_msg_count - l0)));
     if (vm) vkDestroyShaderModule(vk->device, vm, NULL);
     if (fm) vkDestroyShaderModule(vk->device, fm, NULL);
     if (pl) vkDestroyPipelineLayout(vk->device, pl, NULL);
@@ -358,6 +375,7 @@ static bool canary(struct lagfx_vk_state *vk) {
     lagfx_pipeline_desc_t d;
     memset(&d, 0, sizeof d);
     d.vertex_shader = vm, d.fragment_shader = fm, d.layout = pl, d.color_format = VK_FORMAT_R8G8B8A8_UNORM, d.caps_enabled = vk->caps_enabled;
+    (void)tvb_pipeline_pass(vk, &d);   /* legacy backend: the wrong-layout pipeline is built against a render pass too, so the layer speaks about the LAYOUT, not about a missing pass */
     VkPipeline p = VK_NULL_HANDLE;
     lagfx_pipeline_build_quiet(1);
     (void)lagfx_pipeline_build(vk->device, &d, &p);

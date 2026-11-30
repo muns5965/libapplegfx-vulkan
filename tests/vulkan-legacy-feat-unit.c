@@ -26,7 +26,17 @@ int main(void) {
     lagfx_device_descriptor_t dd; memset(&dd, 0, sizeof dd);
     unsetenv("LAGFX_VK_FORCE_LEGACY_FEATURES");
     if (lagfx_vk_init(&vk, &dd) != LAGFX_OK || !vk || !vk->initialized) { printf("no usable Vulkan device: skip\n"); return 77; }
-    CHECK(vk->have_dynamic_rendering, "default path: dynamic rendering");
+    /* Backend-aware: with the LAGFX_VK_NO_DYNAMIC_RENDERING=1 test seam (the stock Adreno 730 situation, run together with LAGFX_VK_LEGACY_RENDERPASS_GPU=1) the DEFAULT path
+     * is the legacy render pass backend and dynamicRendering is masked off; without it the default path is dynamic rendering. */
+    const char *nodr_env = getenv("LAGFX_VK_NO_DYNAMIC_RENDERING");
+    const int masked = nodr_env && nodr_env[0] == '1' && !nodr_env[1];
+    if (masked) {
+        CHECK(!vk->have_dynamic_rendering, "masked default path: dynamicRendering is not used");
+        CHECK(lagfx_vk_render_backend(vk) == LAGFX_RENDER_LEGACY, "masked default path: legacy render pass backend");
+    } else {
+        CHECK(vk->have_dynamic_rendering, "default path: dynamic rendering");
+        CHECK(lagfx_vk_render_backend(vk) == LAGFX_RENDER_DYNAMIC, "default path: dynamic render backend");
+    }
     CHECK(vk->have_buffer_device_address == (vk->get_buffer_address != NULL), "default path: BDA flag and entry point agree");
     lagfx_vk_shutdown(vk);
 
@@ -147,6 +157,10 @@ int main(void) {
     }
     unsetenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS");
 
+    /* The clean refusal is only reached WITHOUT the GPU opt-in: a run that has LAGFX_VK_LEGACY_RENDERPASS_GPU=1 (the masked configuration) takes the opt-in off for this block and
+     * puts it back afterwards, then proves the opt-in itself on the same individual-struct feature path (below). */
+    char *gpu_optin = getenv("LAGFX_VK_LEGACY_RENDERPASS_GPU"); char *gpu_saved = gpu_optin ? strdup(gpu_optin) : NULL;
+    unsetenv("LAGFX_VK_LEGACY_RENDERPASS_GPU");
     char path[] = "/tmp/legacyfeat-XXXXXX"; int fd = mkstemp(path);
     if (fd < 0) { printf("mkstemp failed\n"); return 1; }
     fflush(stderr); int saved = dup(2); dup2(fd, 2);
@@ -161,6 +175,20 @@ int main(void) {
     CHECK(vk == NULL || !vk->initialized, "no initialised state is handed out");
     CHECK(strstr(buf, "dynamicRendering unsupported"), "the refusal is explained on stderr (it is only reached after vkCreateDevice succeeded with the individual-struct chain)");
     CHECK(strstr(buf, "g7-probe:"), "the raw probe line is printed");
+    if (gpu_saved) {   /* the opt-in on the same Vulkan < 1.2 feature path: init succeeds, legacy render pass backend, no dynamic rendering */
+        setenv("LAGFX_VK_LEGACY_RENDERPASS_GPU", gpu_saved, 1);
+        setenv("LAGFX_VK_FORCE_LEGACY_FEATURES", "1", 1);
+        vk = NULL;
+        lagfx_status_t st2 = lagfx_vk_init(&vk, &dd);
+        unsetenv("LAGFX_VK_FORCE_LEGACY_FEATURES");
+        CHECK(st2 == LAGFX_OK && vk && vk->initialized, "feature path + LAGFX_VK_LEGACY_RENDERPASS_GPU=1: init accepted");
+        if (st2 == LAGFX_OK && vk && vk->initialized) {
+            CHECK(lagfx_vk_render_backend(vk) == LAGFX_RENDER_LEGACY, "feature path + opt-in: legacy render pass backend");
+            CHECK(vk->passthrough_pipeline != VK_NULL_HANDLE && vk->cursor_pipeline != VK_NULL_HANDLE, "feature path + opt-in: default pipelines built against a VkRenderPass");
+            lagfx_vk_shutdown(vk);
+        }
+        free(gpu_saved);
+    }
     if (g_fail) { printf("FAILED (%d)\n", g_fail); return 1; }
     printf("OK\n"); return 0;
 #endif

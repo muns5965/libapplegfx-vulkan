@@ -23,6 +23,7 @@
 #include "vulkan/command.h"
 #include "vulkan/msaa.h"
 #include "vulkan/pipeline_build.h"
+#include "vk-test-backend.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -129,8 +130,9 @@ static int run_case(struct lagfx_vk_state *vk, const lagfx_fmtcap_backend_t *be,
     d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8;
     d.blend_set = 1, d.color_write_mask = 0xf, d.blend_src_rgb = d.blend_src_a = VK_BLEND_FACTOR_ONE, d.blend_dst_rgb = d.blend_dst_a = VK_BLEND_FACTOR_ZERO;
     d.raster_samples = (uint8_t)(pipe_samples ? pipe_samples : N);
+    CHECK(tvb_pipeline_pass(vk, &d), "%s: render pass for the pipeline", tvb_name(vk));   /* legacy backend: the compatible VkRenderPass (the pass the pipeline's sample count / format describe) */
     VkPipeline pipe;
-    CHECK(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK, "pipeline build");
+    CHECK(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK, "pipeline build (%s)", tvb_name(vk));
     /* compute (texel fetch) */
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VkPipelineLayout cpl = VK_NULL_HANDLE; VkPipeline cpipe = VK_NULL_HANDLE; VkDescriptorPool dpool = VK_NULL_HANDLE; VkDescriptorSet dset = VK_NULL_HANDLE;
     VkBuffer ob = VK_NULL_HANDLE, cb_buf = VK_NULL_HANDLE; VkDeviceMemory om = VK_NULL_HANDLE, cm = VK_NULL_HANDLE; void *omap = NULL, *cmap = NULL;
@@ -184,14 +186,14 @@ static int run_case(struct lagfx_vk_state *vk, const lagfx_fmtcap_backend_t *be,
     VkRenderingAttachmentInfo ca = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = msv, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = so,
         .clearValue = { .color = clr } };
     if (res && N > 1) ca.resolveMode = lagfx_msaa_resolve_mode(fmt), ca.resolveImageView = rsv, ca.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
-    vkCmdBeginRendering(cb, &ri);
+    lagfx_translate_render_state_t rpst;
+    CHECK(tvb_begin(vk, &rpst, cb, ms, W, H, &ca, fmt, N), "begin pass (%s)", tvb_name(vk));
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkViewport vp = { 0, 0, W, H, 0, 1 }; VkRect2D sc = { { 0, 0 }, { W, H } };
     vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
     VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb, &off);
     vkCmdDraw(cb, 3, 1, 0, 0);
-    vkCmdEndRendering(cb);
+    tvb_end(vk, &rpst, cb);
     const bool one_x = N == 1;   /* 1x: nothing to resolve, read the rendered image itself */
     VkImage final_img = one_x ? ms : rs;
     const bool dyn_res = mode == M_ACTION2 || mode == M_ACTION3_FETCH || one_x;
@@ -225,6 +227,7 @@ static int run_case(struct lagfx_vk_state *vk, const lagfx_fmtcap_backend_t *be,
     if (do_fetch) { vkDestroyPipeline(dev, cpipe, NULL); vkDestroyPipelineLayout(dev, cpl, NULL); vkDestroyDescriptorPool(dev, dpool, NULL); vkDestroyDescriptorSetLayout(dev, dsl, NULL); vkDestroyShaderModule(dev, cs, NULL);
                     vkDestroyBuffer(dev, ob, NULL); vkFreeMemory(dev, om, NULL); vkDestroyBuffer(dev, cb_buf, NULL); vkFreeMemory(dev, cm, NULL); vkDestroyImageView(dev, msv_s, NULL); }
     vkDestroyPipeline(dev, pipe, NULL); vkDestroyShaderModule(dev, vs, NULL); vkDestroyShaderModule(dev, fs, NULL);
+    lagfx_vk_render_forget_view(vk, msv); lagfx_vk_render_forget_view(vk, rsv);   /* legacy backend: cached framebuffers name these views */
     vkDestroyImageView(dev, msv, NULL); vkDestroyImage(dev, ms, NULL); vkFreeMemory(dev, msm, NULL);
     vkDestroyImageView(dev, rsv, NULL); vkDestroyImage(dev, rs, NULL); vkFreeMemory(dev, rsm, NULL);
     return 0;
@@ -316,7 +319,8 @@ static int check_resolve_cmd(struct lagfx_vk_state *vk, VkFormat fmt, unsigned N
     lagfx_pipeline_desc_t d; memset(&d, 0, sizeof d);
     d.vertex_shader = vs, d.fragment_shader = fs, d.layout = vk->empty_layout, d.color_format = (uint32_t)fmt, d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8;
     d.blend_set = 1, d.color_write_mask = 0xf, d.blend_src_rgb = d.blend_src_a = VK_BLEND_FACTOR_ONE, d.blend_dst_rgb = d.blend_dst_a = VK_BLEND_FACTOR_ZERO, d.raster_samples = (uint8_t)N;
-    VkPipeline pipe; CHECK(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK, "pipe");
+    CHECK(tvb_pipeline_pass(vk, &d), "render pass for the pipeline");
+    VkPipeline pipe; CHECK(lagfx_pipeline_build(dev, &d, &pipe) == LAGFX_OK, "pipe (%s)", tvb_name(vk));
     VkBuffer vb, rb; VkDeviceMemory vm, rm; void *vmap, *rmap;
     if (hostbuf(vk, 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb, &vm, &vmap) || hostbuf(vk, W * H * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb, &rm, &rmap)) return 1;
     memcpy(vmap, TRI, sizeof TRI);
@@ -326,10 +330,11 @@ static int check_resolve_cmd(struct lagfx_vk_state *vk, VkFormat fmt, unsigned N
     img_barrier(cb, ms, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     VkClearColorValue clr = { .float32 = { 0, 0, 0, 0 } };
     VkRenderingAttachmentInfo ca = { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = msv, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = { .color = clr } };
-    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca };
-    vkCmdBeginRendering(cb, &ri); vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    lagfx_translate_render_state_t rpst;
+    CHECK(tvb_begin(vk, &rpst, cb, ms, W, H, &ca, fmt, N), "begin pass (%s)", tvb_name(vk));
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkViewport vp = { 0, 0, W, H, 0, 1 }; VkRect2D sc = { { 0, 0 }, { W, H } }; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
-    VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb, &off); vkCmdDraw(cb, 3, 1, 0, 0); vkCmdEndRendering(cb);
+    VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, &vb, &off); vkCmdDraw(cb, 3, 1, 0, 0); tvb_end(vk, &rpst, cb);
     img_barrier(cb, ms, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     img_barrier(cb, rs, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     CHECK(lagfx_msaa_cmd_resolve_image(cb, fmt, ms, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rs, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, W, H), "record resolve");
@@ -350,6 +355,7 @@ static int check_resolve_cmd(struct lagfx_vk_state *vk, VkFormat fmt, unsigned N
     printf("PASS %s %ux: vkCmdResolveImage after a plain Store == the in-pass resolve attachment (worst difference %u step)\n", f16 ? "RGBA16F" : "BGRA8", N, worst);
     vkDestroyFence(dev, fence, NULL); lagfx_vk_cmdbuf_free(vk, cb); vkDestroyBuffer(dev, vb, NULL); vkFreeMemory(dev, vm, NULL); vkDestroyBuffer(dev, rb, NULL); vkFreeMemory(dev, rm, NULL);
     vkDestroyPipeline(dev, pipe, NULL); vkDestroyShaderModule(dev, vs, NULL); vkDestroyShaderModule(dev, fs, NULL);
+    lagfx_vk_render_forget_view(vk, msv); lagfx_vk_render_forget_view(vk, rsv);
     vkDestroyImageView(dev, msv, NULL); vkDestroyImage(dev, ms, NULL); vkFreeMemory(dev, msm, NULL); vkDestroyImageView(dev, rsv, NULL); vkDestroyImage(dev, rs, NULL); vkFreeMemory(dev, rsm, NULL);
     return 0;
 }

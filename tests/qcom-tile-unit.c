@@ -87,12 +87,28 @@ static int part_b(void) {
 
     if (!init_with("1", NULL, &vk)) { CHECK(0, "init with flag=1"); return 1; }
     CHECK(vk->qcomtile.flag && !vk->qcomtile.injected, "flag=1 recorded");
-    if (!real_ext) {
+    /* Mask-aware: with LAGFX_VK_NO_DYNAMIC_RENDERING=1 (the stock Adreno 730 test seam) the decision is made on a device WITHOUT dynamicRendering, and the tile-shading extension
+     * is a dynamic-rendering one, so the (earlier) no_dynamic_rendering refusal wins over the missing-extension reason: nothing is requested and no vkCreateDevice retry happens. */
+    const char *nodr_env = getenv("LAGFX_VK_NO_DYNAMIC_RENDERING");
+    const bool masked = nodr_env && nodr_env[0] == '1' && !nodr_env[1];
+    if (masked) {
+        CHECK(vk->qcomtile.reason == LAGFX_QCT_NO_DYNAMIC_RENDERING && !vk->qcomtile.enabled && vk->qcomtile.fallback == LAGFX_QCT_FB_NONE && !vk->qcomtile.enable_mask && !strstr(vk->dev_exts, "VK_QCOM_tile"),
+              "masked (no dynamicRendering), flag=1: refused as no_dynamic_rendering, nothing requested");
+        CHECK(strstr(vk->qcomtile.line, "decision=no_dynamic_rendering") && strstr(vk->qcomtile.line, "enabled=0"), "masked flag=1: diagnostic line names no_dynamic_rendering");
+    } else if (!real_ext) {
         CHECK(vk->qcomtile.reason == LAGFX_QCT_NO_EXT_TILE_SHADING && !vk->qcomtile.enabled && vk->qcomtile.fallback == LAGFX_QCT_FB_NONE && !strstr(vk->dev_exts, "VK_QCOM_tile"), "flag=1 on a device without the extension: fail closed, nothing requested");
         CHECK(strstr(vk->qcomtile.line, "decision=no_ext_tile_shading") && strstr(vk->qcomtile.line, "enabled=0"), "flag=1: diagnostic line");
     }
     lagfx_vk_shutdown(vk);
 
+    if (masked) {   /* masked: an injected Adreno 840 record must still be refused for the missing dynamic rendering (never reaches vkCreateDevice with the QCOM chain) */
+        if (!init_with("1", "adreno840", &vk)) { CHECK(0, "masked injected: init"); return 1; }
+        CHECK(vk->qcomtile.injected && vk->qcomtile.reason == LAGFX_QCT_NO_DYNAMIC_RENDERING && !vk->qcomtile.enabled && vk->qcomtile.fallback == LAGFX_QCT_FB_NONE && vk->qcomtile.create_result == 0,
+              "masked + injected adreno record: no_dynamic_rendering, no device-create attempt with the QCOM chain");
+        lagfx_vk_shutdown(vk);
+        /* the vkCreateDevice-refusal fallback is exercised with the mask lifted for this block (the fallback itself does not depend on the backend) */
+        unsetenv("LAGFX_VK_NO_DYNAMIC_RENDERING");
+    }
     if (!real_ext) {   /* the device refuses VK_QCOM_tile_properties / VK_QCOM_tile_shading: the first vkCreateDevice fails, the retry without them must succeed and be recorded */
         if (!init_with("1", "adreno840", &vk)) { CHECK(0, "injected: the retry did not produce a device"); return 1; }
         CHECK(vk->qcomtile.flag && vk->qcomtile.injected && vk->qcomtile.reason == LAGFX_QCT_ENABLE, "injected adreno record: decision enable");
@@ -101,6 +117,7 @@ static int part_b(void) {
         CHECK(strstr(vk->qcomtile.line, "fallback=device_create_failed(retried_without)") && strstr(vk->qcomtile.line, "inject=1") && strstr(vk->qcomtile.line, "decision=enable"), "fallback diagnostic line");
         lagfx_vk_shutdown(vk);
         printf("part B: injected-refusal fallback exercised\n");
+        if (masked) setenv("LAGFX_VK_NO_DYNAMIC_RENDERING", "1", 1);
     } else printf("part B: the ICD has VK_QCOM_tile_shading: injection case skipped\n");
     return 0;
 }

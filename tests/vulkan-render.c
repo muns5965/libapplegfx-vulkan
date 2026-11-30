@@ -198,7 +198,10 @@ int main(void) {
     if (dev->vk && dev->vk->initialized) {
         (void)render_and_readback(dev->vk);
         /* The same clear + readback through the legacy VkRenderPass backend. The backend is fixed when the device is created, so this is a NEW device. */
-        CHECK(lagfx_vk_render_backend(dev->vk) == LAGFX_RENDER_DYNAMIC, "default backend is dynamic rendering");
+        /* backend-aware: the masked seam (stock Adreno 730) makes LEGACY the default backend of the first device */
+        const char *nodr = getenv("LAGFX_VK_NO_DYNAMIC_RENDERING");
+        const lagfx_render_backend_t def_be = (nodr && nodr[0] == '1' && !nodr[1]) ? LAGFX_RENDER_LEGACY : LAGFX_RENDER_DYNAMIC;
+        CHECK(lagfx_vk_render_backend(dev->vk) == def_be, def_be == LAGFX_RENDER_LEGACY ? "default backend is the legacy render pass (dynamicRendering masked)" : "default backend is dynamic rendering");
         setenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS", "1", 1);
         char *err2 = NULL;
         lagfx_device_t *dev2 = make_device(&err2);
@@ -208,7 +211,7 @@ int main(void) {
             CHECK(lagfx_vk_render_backend(dev2->vk) == LAGFX_RENDER_LEGACY, "force knob selects the legacy backend at device creation");
             (void)render_and_readback(dev2->vk);
             (void)render_and_readback(dev2->vk);   /* second pass: cached render pass / framebuffer path, after the first target was destroyed */
-            CHECK(lagfx_vk_render_backend(dev->vk) == LAGFX_RENDER_DYNAMIC, "the first device keeps its backend");
+            CHECK(lagfx_vk_render_backend(dev->vk) == def_be, "the first device keeps its backend");
         } else SKIP("second device for the legacy backend could not be created");
         if (dev2) lagfx_device_free(dev2);
     } else {

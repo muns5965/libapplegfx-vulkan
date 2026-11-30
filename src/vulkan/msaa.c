@@ -1,6 +1,7 @@
 /* libapplegfx-vulkan — Vulkan multisample colour path (see msaa.h). SPDX-License-Identifier: MIT */
 #include "msaa.h"
 #include "instance.h"
+#include "render_pass.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -89,6 +90,9 @@ int lagfx_msaa_target_create(struct lagfx_vk_state *vk, const lagfx_fmtcap_backe
 }
 
 void lagfx_msaa_target_destroy(struct lagfx_vk_state *vk, lagfx_msaa_target_t *t) {
+    /* legacy render pass backend: cached VkFramebuffers name these views; forget them first so a recycled view handle can never match a stale framebuffer (no-op on the dynamic backend) */
+    if (t->ms_view) (void)lagfx_vk_render_forget_view(vk, t->ms_view);
+    if (t->resolve_view) (void)lagfx_vk_render_forget_view(vk, t->resolve_view);
     if (t->ms_view) vkDestroyImageView(vk->device, t->ms_view, NULL);
     if (t->resolve_view) vkDestroyImageView(vk->device, t->resolve_view, NULL);
     if (t->ms_image) vkDestroyImage(vk->device, t->ms_image, NULL);

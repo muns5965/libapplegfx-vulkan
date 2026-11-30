@@ -25,6 +25,7 @@
  * internal_include_dir for this TU. */
 #include "device.h"
 #include "vulkan/instance.h"
+#include "vulkan/render_pass.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,8 +111,16 @@ int main(void) {
               "VkQueue retrieved");
         CHECK(dev->vk->graphics_queue_family != 0xFFFFFFFFu,
               "queue family index valid");
-        CHECK(dev->vk->have_dynamic_rendering,
-              "dynamic_rendering requested");
+        /* Backend-aware: LAGFX_VK_NO_DYNAMIC_RENDERING=1 (test seam for a stock Adreno 730; init is only accepted together with LAGFX_VK_LEGACY_RENDERPASS_GPU=1)
+         * must really leave dynamic rendering off and select the legacy render pass backend; without it dynamic rendering is requested and used. */
+        const char *nodr = getenv("LAGFX_VK_NO_DYNAMIC_RENDERING");
+        if (nodr && nodr[0] == '1' && !nodr[1]) {
+            CHECK(!dev->vk->have_dynamic_rendering, "dynamic_rendering masked (not requested)");
+            CHECK(lagfx_vk_render_backend(dev->vk) == LAGFX_RENDER_LEGACY, "legacy render pass backend selected");
+        } else {
+            CHECK(dev->vk->have_dynamic_rendering, "dynamic_rendering requested");
+            CHECK(lagfx_vk_render_backend(dev->vk) == (getenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS") ? LAGFX_RENDER_LEGACY : LAGFX_RENDER_DYNAMIC), "render backend: dynamic unless the legacy force knob is set");
+        }
         CHECK(dev->vk->have_synchronization2,
               "synchronization2 requested");
         CHECK(dev->vk->have_timeline_semaphore,
