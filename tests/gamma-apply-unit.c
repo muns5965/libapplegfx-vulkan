@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Display gamma LUT application (gamma_apply.c): table building, channel order, alpha, identity / bad tables, the env gate (only "1"), and the end-to-end path through the checksum
  * selection (gamma_diag). Host test, no Vulkan device. Nothing here proves a visible effect on a device: no non-identity table has ever been captured from a guest. */
+#include <time.h>
 #include "vulkan/gamma_apply.h"
 #include "protocol/state.h"
 #include "protocol/display_diag.h"
@@ -114,6 +115,21 @@ int main(void) {
         assert(lagfx_display_gamma_apply_bgra8(keep, 1) == 0 && keep[0] == 1 && keep[1] == 2 && keep[2] == 3 && keep[3] == 4);   /* switch off */
         setenv("LAGFX_GAMMA_APPLY", "1", 1); int k6[3] = { 0, 0, 0 }; fill(k6); lagfx_gd_test_reset(); lagfx_gd_set_reader(fake); free(p); p = select_table(); lagfx_gamma_test_reset();
         assert(lagfx_display_gamma_apply_bgra8(keep, 1) == 0 && keep[0] == 1);   /* exact identity table: nothing to do */ }
+      /* F3: a whole 3840x2160 scan-out picture (8.3 M pixels, 33 MB) through the public entry point: non-identity table applied to every pixel exactly once (checked against the table), identity table leaves every byte alone; the time is printed */
+      { const size_t N = 3840u * 2160u; uint8_t *big = malloc(N * 4), *ref = malloc(N * 4); assert(big && ref);
+        for (size_t i = 0; i < N * 4; i++) big[i] = (uint8_t)(i * 2654435761u >> 13);
+        memcpy(ref, big, N * 4);
+        setenv("LAGFX_GAMMA_APPLY", "1", 1); int k7[3] = { 0, 1, 2 }; fill(k7); lagfx_gd_test_reset(); lagfx_gd_set_reader(fake); free(p); p = select_table(); lagfx_gamma_test_reset();
+        struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+        assert(lagfx_display_gamma_apply_bgra8(big, N) == 1);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        uint8_t tb[3][256]; assert(lagfx_gamma_build(g_tab, CNT, tb) == LAGFX_GAMMA_APPLIED);
+        for (size_t i = 0; i < N; i++) { const uint8_t *r = ref + i * 4, *o = big + i * 4; assert(o[2] == tb[0][r[2]] && o[1] == tb[1][r[1]] && o[0] == tb[2][r[0]] && o[3] == r[3]); }
+        printf("INFO 4K gamma apply (non-identity): %.1f ms for %zu pixels\n", (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6, N);
+        int k8[3] = { 0, 0, 0 }; fill(k8); lagfx_gd_test_reset(); lagfx_gd_set_reader(fake); free(p); p = select_table(); lagfx_gamma_test_reset(); memcpy(big, ref, N * 4);
+        assert(lagfx_display_gamma_apply_bgra8(big, N) == 0 && !memcmp(big, ref, N * 4));
+        puts("PASS 4K scan-out picture: non-identity applied per table once, identity untouched");
+        free(big); free(ref); }
       /* no accepted selection (reset): counted, pixels untouched */
       lagfx_gd_test_reset(); memcpy(px, orig, 4); lagfx_gamma_test_reset();
       lagfx_gamma_apply_present(px, 1, 0); assert(!memcmp(px, orig, 4)); lagfx_gamma_stats_get(&st); assert(st.not_selected == 1 && st.applied == 0);
