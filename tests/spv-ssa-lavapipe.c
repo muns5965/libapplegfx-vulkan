@@ -153,7 +153,8 @@ static void part1(void) {
         CHECK(lagfx_spv_ssa_env_mode() == 3, "mode 3");
         CHECK(lagfx_spv_ssa_apply_env(&buf, &sz, "uber") == 1 && sz < uw * 4 * 4 && sz != uw * 4, "LAGFX_SPV_SSA=3 did not replace the module");
         lagfx_spv_ssa_counters(&c1);
-        CHECK(c1.modules == 1 && c1.changed == 1 && c1.promoted > 3000 && c1.loads_removed > 1000, "counters after one module: modules=%llu changed=%llu promoted=%llu", (unsigned long long)c1.modules, (unsigned long long)c1.changed, (unsigned long long)c1.promoted);
+        /* the Uber fixture now translates to 367 Function variables (255 KB SPIR-V; it was > 3000 locals in the 354 KB era): the check is "almost all of them promoted", 354 of 367 today */
+        CHECK(c1.modules == 1 && c1.changed == 1 && c1.promoted > 300 && c1.loads_removed > 1000, "counters after one module: modules=%llu changed=%llu promoted=%llu", (unsigned long long)c1.modules, (unsigned long long)c1.changed, (unsigned long long)c1.promoted);
         CHECK(spirv_val((const uint32_t *)(const void *)buf, sz / 4, "hook") != 0, "hook output is not valid SPIR-V");
         unsetenv("LAGFX_SPV_SSA");
         free(buf), free(keep);
