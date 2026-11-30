@@ -16,6 +16,7 @@ typedef struct {
     int32_t bytes;    /* store size of the loaded value; -1 = unknown */
     int32_t buffer;   /* Metal buffer slot of the buffer argument (its air.location_index); -1 = unknown */
     int32_t unfed;    /* 1 = the wrapper passes `undef` for this argument: the real function receives an undefined value, nothing is read from the buffer for it */
+    int32_t warg;     /* index of the WRAPPER argument this value is passed through unchanged (the [[vertex_id]] / [[instance_id]] builtins); -1 = not a plain wrapper argument. The module's air.vertex argument keys describe the wrapper, so this is the key index for the real function's argument */
 } lagfx_vfetch_in_t;
 
 /* For argument k of function `fn_idx` (the real vertex function) fill out[k] (k < cap) from the module's air.vertexFetchFunction wrapper that calls it. Returns the number

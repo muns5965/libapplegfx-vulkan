@@ -1371,6 +1371,22 @@ static bool cast_same_width_narrowed(xlate_ctx_t *c, uint32_t src_value_id, uint
     return true;
 }
 
+/* An integer trunc / zext / sext whose source value is ALREADY of the destination's SPIR-V type (a builtin the translator loaded as a 32-bit uint although AIR declares the
+ * argument i16, e.g. air.vertexFetchFunction's vertex_id) must not become OpUConvert / OpSConvert: those need DIFFERENT widths (spirv-val "Expected input to have different bit
+ * width from Result Type"; lavapipe accepts it, the Adreno stock driver answers -13 for the pipeline). Returns the op to emit: OpBitwiseAnd (zext from a declared 8 / 16 bit
+ * source: keeps the zero-extension exact; *mask is the constant) or OpCopyObject; 0 = not this case (the caller emits the normal conversion). */
+static uint32_t cast_same_spv_type_op(xlate_ctx_t *c, uint32_t src_value_id, uint32_t dest_spv, int cast_op, uint32_t *mask) {
+    *mask = 0u;
+    if (cast_op < 0 || cast_op > 2 || !dest_spv) return 0u;
+    uint32_t sspv = get_value_spv_type(c, src_value_id);
+    if (!sspv || sspv != dest_spv) return 0u;
+    if (cast_op == 1) {
+        uint32_t w = air_int_bits(c, value_air_type_idx(c, src_value_id));
+        if (w == 8u || w == 16u) { *mask = (1u << w) - 1u; return LAGFX_SPV_OP_BITWISE_AND; }
+    }
+    return 83u;   /* OpCopyObject */
+}
+
 static void emit_inst_cast(xlate_ctx_t *c, uint32_t inst_idx,
                              const lagfx_air_inst_t *inst,
                              uint32_t result_value_id, uint32_t next_val_id);
@@ -2845,7 +2861,9 @@ static void emit_prologue(xlate_ctx_t *c) {
             lagfx_varg_kind_t k = vertex_arg_kind(c, i);
             if (k == LAGFX_VARG_VID) {
                 /* every integer scalar argument is classified VID; [[instance_id]] (key "air.instance_id") is Vulkan InstanceIndex (43), not a second VertexIndex */
-                const bool inst = c->iface_own_in && i < c->iface_own_in->n && strcmp(c->iface_own_in->key[i], "air.instance_id") == 0;
+                /* behind an air.vertexFetchFunction wrapper the module's air.vertex keys describe the WRAPPER's arguments: the real function's argument i is wrapper argument vfin[i].warg */
+                const uint32_t ki = (i < n_vfin && vfin[i].warg >= 0) ? (uint32_t)vfin[i].warg : i;
+                const bool inst = c->iface_own_in && ki < c->iface_own_in->n && strcmp(c->iface_own_in->key[ki], "air.instance_id") == 0;
                 uint32_t ops[] = { c->arg_input_var_ids[i],
                                     LAGFX_SPV_DECORATION_BUILTIN,
                                     inst ? 43u /* InstanceIndex */ : LAGFX_SPV_BUILTIN_VERTEX_INDEX };
@@ -3531,6 +3549,7 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
                 id_load = iface_narrow(c, c->arg_air_type_ids[i], id_load);
             c->arg_spv_ids[i] = id_load;
             bind_value_spv(c, c->arg_id_base + i, id_load);
+            if (k == LAGFX_VARG_VID) set_value_spv_type(c, c->arg_id_base + i, elem_spv);   /* the builtin is a 32-bit uint whatever width AIR declares for the argument (i16 vertex_id): a later zext / trunc must see the real SPIR-V type */
         }
         if (c->stage == LAGFX_XLATE_STAGE_COMPUTE) {   /* thread-position attribute arguments */
             for (uint32_t i = 0; i < n_va; i++) {
@@ -3778,6 +3797,13 @@ static bool emit_bool_to_float_select(xlate_ctx_t *c, uint32_t opval_id,
     return true;
 }
 
+static void emit_int_cast_op(xlate_ctx_t *c, int cast_op, uint32_t opval_id, uint32_t dest_ty, uint32_t dest_ty_spv, uint32_t result_spv, uint32_t opval_spv, uint32_t conv_op) {
+    uint32_t mask = 0u, op = cast_same_spv_type_op(c, opval_id, dest_ty_spv, cast_op, &mask);
+    if (op == LAGFX_SPV_OP_BITWISE_AND) { uint32_t ops[] = { dest_ty_spv, result_spv, opval_spv, emit_const_uint32(c, mask) }; lagfx_spv_builder_emit_op(c->b, op, ops, 4); return; }
+    uint32_t ops[] = { dest_ty_spv, result_spv, opval_spv };
+    lagfx_spv_builder_emit_op(c->b, op ? op : cast_same_width_narrowed(c, opval_id, dest_ty, dest_ty_spv) ? 83u /* OpCopyObject */ : conv_op, ops, 3);
+}
+
 static void emit_inst_cast(xlate_ctx_t *c, uint32_t inst_idx,
                              const lagfx_air_inst_t *inst,
                              uint32_t result_value_id, uint32_t next_val_id) {
@@ -3845,21 +3871,21 @@ static void emit_inst_cast(xlate_ctx_t *c, uint32_t inst_idx,
             if (!result_spv) result_spv = lagfx_spv_builder_alloc_id(c->b);
             { uint32_t dest_ty_spv = emit_air_type(c, dest_ty);
               uint32_t ops[] = { dest_ty_spv, result_spv, opval_spv };
-              lagfx_spv_builder_emit_op(c->b, cast_same_width_narrowed(c, opval_id, dest_ty, dest_ty_spv) ? 83u /* OpCopyObject */ : LAGFX_SPV_OP_UCONVERT, ops, 3); }
+              emit_int_cast_op(c, cast_op, opval_id, dest_ty, dest_ty_spv, result_spv, opval_spv, LAGFX_SPV_OP_UCONVERT); }
             break;
 
         case 1:  /* CAST_ZEXT → OpUConvert (larger width int) */
             if (!result_spv) result_spv = lagfx_spv_builder_alloc_id(c->b);
             { uint32_t dest_ty_spv = emit_air_type(c, dest_ty);
               uint32_t ops[] = { dest_ty_spv, result_spv, opval_spv };
-              lagfx_spv_builder_emit_op(c->b, cast_same_width_narrowed(c, opval_id, dest_ty, dest_ty_spv) ? 83u /* OpCopyObject */ : LAGFX_SPV_OP_UCONVERT, ops, 3); }
+              emit_int_cast_op(c, cast_op, opval_id, dest_ty, dest_ty_spv, result_spv, opval_spv, LAGFX_SPV_OP_UCONVERT); }
             break;
 
         case 2:  /* CAST_SEXT → OpSConvert (larger width int) */
             if (!result_spv) result_spv = lagfx_spv_builder_alloc_id(c->b);
             { uint32_t dest_ty_spv = emit_air_type(c, dest_ty);
               uint32_t ops[] = { dest_ty_spv, result_spv, opval_spv };
-              lagfx_spv_builder_emit_op(c->b, cast_same_width_narrowed(c, opval_id, dest_ty, dest_ty_spv) ? 83u /* OpCopyObject */ : LAGFX_SPV_OP_SCONVERT, ops, 3); }
+              emit_int_cast_op(c, cast_op, opval_id, dest_ty, dest_ty_spv, result_spv, opval_spv, LAGFX_SPV_OP_SCONVERT); }
             break;
 
         case 3:  /* CAST_FPTOUI → OpConvertFToU (float→unsigned int) */
