@@ -36,7 +36,10 @@ for sc in $SC; do
     if [ $rc -ne 0 ] && [ $rc -ne 77 ]; then
       if [ "$KIND" = tsan ] && [ $rc -eq 66 ] && [ "$o" -eq 0 ] && [ "$c" -gt 0 ]; then :; else fail=1; fi
     fi
-    if [ $fail -eq 1 ]; then bad=$((bad+1)); else rm -f "$f"; fi
+    if [ $fail -eq 1 ]; then
+      bad=$((bad+1))
+      { echo "--- FAILED run $i of $sc: rc=$rc, lagfx-frame reports=$o, icd-only reports=$c (log kept: $f); last lines that are not sanitizer report text:"; grep -vE '^(  |==|WARNING: ThreadSanitizer|SUMMARY|$)' "$f" | tail -12; echo "---"; } >&2
+    else rm -f "$f"; fi
   done
   echo "$KIND $sc runs=$N nonzero=$bad reports_with_lagfx_frames=$own icd_only_reports=$icd"
 done
