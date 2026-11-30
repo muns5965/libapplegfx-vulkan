@@ -219,6 +219,39 @@ static void test_abandoned_late_success(void) {
     puts("PASS: a build that succeeds after the owner gave up never touches the device");
 }
 
+
+/* peek: non-consuming, per key. With two workers a short build (key A) is READY while a long one (key B) still runs: a waiter of A is not held by B. Stats carry the longest build. */
+static _Atomic int g_by_id_delay[32];
+static lagfx_status_t fake_build_by_id(VkDevice dev, const lagfx_pipeline_desc_t *d, VkPipeline *out, uint32_t *var) {
+    (void)dev; (void)var;
+    usleep((useconds_t)atomic_load(&g_by_id_delay[(int)d->color_format & 31]) * 1000u);
+    *out = (VkPipeline)(uintptr_t)(0x2000u + (unsigned)d->color_format);
+    return LAGFX_OK;
+}
+static void test_peek_per_key(void) {
+    reset(0, 0);
+    atomic_store(&g_by_id_delay[1], 50); atomic_store(&g_by_id_delay[2], 700);
+    lagfx_pipe_async_test_builder = fake_build_by_id;
+    lagfx_pipe_async_t *pa = lagfx_pipe_async_new(VK_NULL_HANDLE, 2);
+    int owner; const char ka[] = "A", kb[] = "B"; lagfx_pipeline_desc_t da = desc_id(1), db = desc_id(2); VkPipeline pl = VK_NULL_HANDLE; lagfx_pa_info_t info;
+    assert(lagfx_pipe_async_peek(pa, &owner, ka, sizeof ka) == LAGFX_PA_REFUSED);   /* no entry */
+    assert(lagfx_pipe_async_request(pa, &owner, kb, sizeof kb, &db, &pl, &info) == LAGFX_PA_PENDING);
+    assert(lagfx_pipe_async_request(pa, &owner, ka, sizeof ka, &da, &pl, &info) == LAGFX_PA_PENDING);
+    uint64_t t0 = now_ms();
+    while (lagfx_pipe_async_peek(pa, &owner, ka, sizeof ka) == LAGFX_PA_PENDING) { assert(now_ms() - t0 < 600); usleep(2000); }
+    assert(lagfx_pipe_async_peek(pa, &owner, ka, sizeof ka) == LAGFX_PA_READY);   /* A done ... */
+    assert(lagfx_pipe_async_peek(pa, &owner, kb, sizeof kb) == LAGFX_PA_PENDING && lagfx_pipe_async_inflight(pa) == 1);   /* ... while B still builds */
+    assert(lagfx_pipe_async_peek(pa, &owner, ka, sizeof ka) == LAGFX_PA_READY);   /* peek did not consume */
+    assert(lagfx_pipe_async_take_finished(pa, &owner, ka, sizeof ka, &pl, &info) == LAGFX_PA_READY && pl == (VkPipeline)(uintptr_t)0x2001);
+    assert(lagfx_pipe_async_peek(pa, &owner, ka, sizeof ka) == LAGFX_PA_REFUSED);   /* consumed: gone */
+    assert(lagfx_pipe_async_wait_idle(pa, 5000));
+    lagfx_pa_stats_t st; lagfx_pipe_async_stats(pa, &st);
+    assert(st.max_build_ns >= 650ull * 1000000ull && st.slow_builds == 0);
+    assert(lagfx_pipe_async_free(pa, 2000));
+    lagfx_pipe_async_test_builder = fake_build;
+    puts("PASS: peek is per key and non-consuming; an unrelated long build does not hold a finished key; max_build_ns");
+}
+
 int main(void) {
     lagfx_pipe_async_test_builder = fake_build;
     test_nonblocking();
@@ -227,6 +260,7 @@ int main(void) {
     test_failure();
     test_teardown();
     test_abandoned_late_success();
+    test_peek_per_key();
     if (getenv("LAGFX_LONG_TESTS") && !strcmp(getenv("LAGFX_LONG_TESTS"), "1")) test_long_build();
     lagfx_pipe_async_test_builder = NULL;
     return 0;

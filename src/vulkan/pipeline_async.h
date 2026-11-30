@@ -47,6 +47,8 @@ typedef struct {
     uint64_t consumed;       /* results handed to the caller */
     uint64_t dropped;        /* queued entries cancelled (owner gone / shutdown) */
     uint64_t refused;
+    uint64_t max_build_ns;   /* longest single builder call seen */
+    uint64_t slow_builds;    /* builder calls of >= 1 s (the Turnip Uber builds: 20-34 s) */
 } lagfx_pa_stats_t;
 
 #define LAGFX_PA_KEY_MAX 160u
@@ -63,6 +65,9 @@ lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *o
 /* Forced synchronous build (the deferral bound ran out, arm64_exec_run.c): take the result of this (owner, key) when the worker has FINISHED in the meantime (READY / FAILED, as
  * request does), PENDING when it is queued / running, REFUSED when there is no entry. Never queues anything. */
 lagfx_pa_result_t lagfx_pipe_async_take_finished(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen, VkPipeline *out, lagfx_pa_info_t *info);
+/* Non-consuming look at (owner, key): PENDING while queued / running, READY / FAILED once finished (the entry stays; nothing is handed out), REFUSED when there is no (or an orphaned) entry.
+ * A channel that waits for ITS build asks this instead of 'is anything compiling' (a build of another pipeline does not keep it waiting). */
+lagfx_pa_result_t lagfx_pipe_async_peek(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen);
 /* The caller built this (owner, key) itself: a queued entry is cancelled, a finished one destroyed, a RUNNING one is marked so its worker destroys the result and frees the entry
  * when the driver call returns (the entry stays linked until then: forget_owner / free still wait for it). A later request for the same key is REFUSED while it runs. */
 void lagfx_pipe_async_abandon(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen);

@@ -43,6 +43,9 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { (void)p; return 0; }
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on) { (void)p; (void)on; }
+bool lagfx_a64_exec_chan_hold_enabled(void) { return false; }
+bool lagfx_a64_exec_chan_wait_held(lagfx_protocol_t *p, uint32_t ch) { (void)p; (void)ch; return false; }
+void lagfx_a64_exec_chan_wait_clear(lagfx_protocol_t *p, uint32_t ch) { (void)p; (void)ch; }
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed) {
     (void)p; if (live) *live = 0; if (created) *created = 0; if (destroyed) *destroyed = 0;
 }
@@ -118,6 +121,7 @@ typedef struct { int kind; void *obj; VkPipeline pipe; VkDescriptorSet ds; } def
  * command buffer per exec. This module keeps only what is Render specific: the (task, ref) table of pipeline objects and the open pass. */
 typedef struct { uint32_t ref; lagfx_a64_texdiag_t dg; } a64_texmiss_t;   /* an unresolved texture handle: ref + lagfx_a64_res_diagnose() result at the time the record named it */
 
+#define A64_CW_REFS 64u
 typedef struct {
     lagfx_a64_objects_t *objs;
     lagfx_protocol_t *p;
@@ -167,6 +171,13 @@ typedef struct {
      * begun undoable). defer_exec: a draw met a pipeline that is still compiling. committed: something with an effect outside the mirror ran (an Info segment wrote the guest's reply, compute):
      * from then on a missing pipeline is built synchronously as before. defer_streak: consecutive deferrals (a cap makes the next run synchronous, so a command can never starve). */
     lagfx_pipe_async_t *pa; bool async_ok, defer_exec, committed, leak_pipes, force_sync; uint32_t defer_streak;
+    /* Per-channel hold (LAGFX_PIPE_CHAN_HOLD=1): what each deferred channel waits for. A deferred command keeps its own channel's ring position; other channels keep executing unless
+     * their exec names a resource of an EARLIER deferred command of the same task (conflict -> they wait behind it, order kept). cw[ch].live: a command of channel ch is deferred; seq: its age (kept
+     * across re-deferrals, so a re-run only waits for older ones: no cycle); refs / task: its resource list (overflow = names too many, conflicts with everything of the task);
+     * key: the build it waits for (has_key), peeked with lagfx_pipe_async_peek. cand*: the running exec's own list; conflict / have_key: this run's outcome. */
+    struct { bool live, overflow, has_key; uint64_t seq; uint32_t task, n, refs[A64_CW_REFS]; const void *owner; size_t klen; uint8_t key[LAGFX_PA_KEY_MAX]; } cw[32];
+    uint64_t cw_seq;
+    uint32_t cand_task, cand_n, cand_refs[A64_CW_REFS]; bool cand_overflow, conflict, have_key; const void *key_owner; size_t key_len; uint8_t key_buf[LAGFX_PA_KEY_MAX];
 } a64_run_t;
 
 #define RUN(p) ((a64_run_t *)(p)->a64_exec)
@@ -429,6 +440,24 @@ void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uin
 }
 
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { a64_run_t *r = p ? RUN(p) : NULL; return r && r->pa ? lagfx_pipe_async_inflight(r->pa) : 0; }
+
+bool lagfx_a64_exec_chan_hold_enabled(void) { const char *e = getenv("LAGFX_PIPE_CHAN_HOLD"); return e && e[0] == '1' && e[1] == 0; }
+static bool cw_overlap(const a64_run_t *r, uint32_t a, uint32_t b) {
+    if (r->cw[a].task != r->cw[b].task) return false;
+    if (r->cw[a].overflow || r->cw[b].overflow) return true;
+    for (uint32_t i = 0; i < r->cw[a].n; i++) for (uint32_t k = 0; k < r->cw[b].n; k++) if (r->cw[a].refs[i] == r->cw[b].refs[k]) return true;
+    return false;
+}
+/* True while channel ch's deferred command must still wait: its own build is queued / running, or an OLDER deferred command of another channel shares a resource with it. */
+bool lagfx_a64_exec_chan_wait_held(lagfx_protocol_t *p, uint32_t ch) {
+    a64_run_t *r = p ? RUN(p) : NULL; ch &= 31u;
+    if (!r || !r->cw[ch].live) return false;
+    if (r->cw[ch].has_key && r->pa && lagfx_pipe_async_peek(r->pa, r->cw[ch].owner, r->cw[ch].key, r->cw[ch].klen) == LAGFX_PA_PENDING) return true;
+    for (uint32_t c = 0; c < 32u; c++)
+        if (c != ch && (p->a64_pipe_wait_mask & (1u << c)) && r->cw[c].live && r->cw[c].seq < r->cw[ch].seq && cw_overlap(r, c, ch)) return true;
+    return false;
+}
+void lagfx_a64_exec_chan_wait_clear(lagfx_protocol_t *p, uint32_t ch) { a64_run_t *r = p ? RUN(p) : NULL; if (r) r->cw[ch & 31u].live = false; }
 void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on) { a64_run_t *r = p ? RUN(p) : NULL; if (r) r->force_sync = on; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { a64_run_t *r = p ? RUN(p) : NULL; return r ? r->ndef : 0; }
 
@@ -456,6 +485,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     r->pass_open = r->rendering = r->wrote_storage = false, r->rt = NULL, r->pipe = NULL, r->pipe_set = false, r->pipe_failed = false;
     memset(r->rts, 0, sizeof r->rts), r->nslots = 0;
     r->async_ok = r->defer_exec = r->committed = false;
+    r->conflict = r->have_key = false;
     if (!r->vk) { CNT(p).no_vulkan++; return false; }
     flush_deferred(r);   /* an earlier submission may have finished */
     r->task = task;
@@ -484,6 +514,19 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     }
     r->cap = lagfx_a64_cap_begin(p, r->x, task->id, 0);   /* NULL unless LAGFX_ARM64_DUMP_DATA=1 (+ dump dir) */
     if (r->cap) r->async_ok = false;                       /* a capture cannot be taken back */
+    if (r->async_ok && lagfx_a64_exec_chan_hold_enabled()) {   /* per-channel hold: this exec runs unless it shares a resource with an older deferred command of another channel */
+        const uint32_t ch = p->current_chan_id & 31u;
+        r->cand_task = task->id, r->cand_n = nres < A64_CW_REFS ? nres : A64_CW_REFS, r->cand_overflow = nres > A64_CW_REFS;
+        for (uint32_t i = 0; i < r->cand_n; i++) r->cand_refs[i] = lagfx_le32(res + 8u * i);
+        for (uint32_t c = 0; c < 32u && !r->conflict; c++) {
+            if (c == ch || !(p->a64_pipe_wait_mask & (1u << c)) || !r->cw[c].live || (r->cw[ch].live && r->cw[c].seq >= r->cw[ch].seq)) continue;
+            if (r->cw[c].task != r->cand_task) continue;
+            bool hit = r->cw[c].overflow || r->cand_overflow;
+            for (uint32_t i = 0; i < r->cand_n && !hit; i++) for (uint32_t k = 0; k < r->cw[c].n && !hit; k++) hit = r->cand_refs[i] == r->cw[c].refs[k];
+            if (hit) r->conflict = true;
+        }
+        if (r->conflict) { r->defer_exec = true; CNT(p).exec_conflict_deferred++; }
+    }
     /* the resource list's pipeline / sampler objects (serialized, type 7) are resolved here, as before: the mirror only owns buffers and textures */
     for (uint32_t i = 0; i < nres; i++) {
         uint32_t ref = lagfx_le32(res + 8u * i), e[3];
@@ -667,11 +710,13 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         case LAGFX_PA_REFUSED: break;
         }
     }
+    if (r->conflict) { if (pending) *pending = true; return VK_NULL_HANDLE; }   /* this exec is thrown away behind an older deferred command: no build is started for it */
     if (r->async_ok && !r->committed && r->pa) {   /* the build runs on a worker: ask, and either take the result or defer this exec (see lagfx_a64_exec_end) */
         lagfx_pa_info_t info = { 0, 0 };
         switch (lagfx_pipe_async_request(r->pa, pp, &k, sizeof k, &d, &pl, &info)) {
         case LAGFX_PA_PENDING:
             r->defer_exec = true;
+            if (!r->have_key) r->have_key = true, r->key_owner = pp, r->key_len = sizeof k, memcpy(r->key_buf, &k, sizeof k);   /* the first build this command waits for */
             if (pending) *pending = true;
             return VK_NULL_HANDLE;   /* not cached, not a failure */
         case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
@@ -2223,12 +2268,22 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
         lagfx_a64_rexec_t *dx = r->x;
         r->x = NULL, r->cap = NULL, r->defer_exec = false, r->async_ok = false;
         r->defer_streak++;
+        if (lagfx_a64_exec_chan_hold_enabled()) {   /* record what this channel waits for (see a64_run_t::cw) */
+            const uint32_t ch = p->current_chan_id & 31u;
+            if (!r->cw[ch].live) r->cw[ch].seq = ++r->cw_seq;
+            r->cw[ch].live = true, r->cw[ch].task = r->cand_task, r->cw[ch].n = r->cand_n, r->cw[ch].overflow = r->cand_overflow;
+            memcpy(r->cw[ch].refs, r->cand_refs, sizeof r->cw[ch].refs);
+            r->cw[ch].has_key = r->have_key && !r->conflict;
+            if (r->cw[ch].has_key) r->cw[ch].owner = r->key_owner, r->cw[ch].klen = r->key_len, memcpy(r->cw[ch].key, r->key_buf, sizeof r->cw[ch].key);
+            r->conflict = r->have_key = false;
+        }
         lagfx_a64_res_abort(dx);
         CNT(p).exec_deferred_pipe++;
         return LAGFX_A64_EXEC_DEFERRED;
     }
     if (r->defer_streak) CNT(p).exec_redriven_pipe++;
     r->defer_streak = 0;
+    r->cw[p->current_chan_id & 31u].live = false;   /* the command this channel had deferred has run */
     lagfx_a64_rexec_t *x = r->x;
     r->x = NULL, r->cap = NULL;   /* the capture now belongs to the mirror's finish hook (written once the fence signalled) */
     const uint64_t hold_t0 = lagfx_hold_now_ns(), hold_down0 = CNT(p).mapped_bytes_down;

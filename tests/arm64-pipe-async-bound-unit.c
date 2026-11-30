@@ -371,6 +371,7 @@ static void test_pipe_async_take_abandon(void) {
 /* LAGFX_TEST_ONLY=<substring of a test name>: run only the matching tests (repeat loops under ASAN/TSAN: scripts/sanitizer-shutdown-loop.sh) */
 #define RUN_TEST(fn) do { const char *only_ = getenv("LAGFX_TEST_ONLY"); if (!only_ || !*only_ || strstr(#fn, only_)) fn(); } while (0)
 
+#ifndef LAGFX_BOUND_AS_HARNESS   /* arm64-pipe-chan-hold-unit.c includes this file for its harness and has its own main */
 int main(void) {
     lagfx_test_validation_allow("Undefined-Value-ShaderOutputNotConsumed");
     g_mem = calloc(1, MEM_SIZE);
@@ -396,6 +397,7 @@ int main(void) {
     free(g_mem);
     return 0;
 }
+#endif /* LAGFX_BOUND_AS_HARNESS */
 #else
 int main(void) { puts("SKIP: built without Vulkan"); return 77; }
 #endif

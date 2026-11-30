@@ -102,6 +102,13 @@ uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p);
 /* While set, an exec never defers for an async build: it builds synchronously (the bound on a deferred command's wait ran out). The drain sets it around ONE dispatch. */
 void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on);
 
+/* LAGFX_PIPE_CHAN_HOLD=1 (default OFF, only meaningful with LAGFX_PIPE_ASYNC=1): a channel whose command waits for a pipeline build holds ONLY itself (and execs of other channels that share a
+ * resource of the same task with it and are younger); other channels keep executing. chan_wait_held: channel ch's deferred command still has to wait (its own build is queued / running,
+ * or an older deferred command of another channel shares a resource). chan_wait_clear: the channel's command is gone (ring reset / dropped). */
+bool lagfx_a64_exec_chan_hold_enabled(void);
+bool lagfx_a64_exec_chan_wait_held(lagfx_protocol_t *p, uint32_t ch);
+void lagfx_a64_exec_chan_wait_clear(lagfx_protocol_t *p, uint32_t ch);
+
 /* Number of objects the table holds / has created / has destroyed (for tests and diagnostics). */
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed);
 

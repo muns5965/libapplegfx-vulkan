@@ -130,6 +130,8 @@ static void *worker(void *arg) {
             continue;
         }
         e->pl = pl, e->variant = var, e->ns = dt;
+        if (dt > pa->st.max_build_ns) pa->st.max_build_ns = dt;
+        if (dt >= 1000000000ull) pa->st.slow_builds++;
         if (s == LAGFX_OK && pl) { e->st = E_OK; pa->st.built_ok++; }
         else {
             if (pl && !pa->abandoned) vkDestroyPipeline(dev, pl, NULL);   /* a failing builder must not return a handle; never leak one */
@@ -189,6 +191,15 @@ lagfx_pa_result_t lagfx_pipe_async_take_finished(lagfx_pipe_async_t *pa, const v
     pa->st.consumed++;
     pthread_mutex_unlock(&pa->mu);
     free(e);
+    return r;
+}
+
+lagfx_pa_result_t lagfx_pipe_async_peek(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen) {
+    if (!pa || !key || !klen || klen > LAGFX_PA_KEY_MAX) return LAGFX_PA_REFUSED;
+    pthread_mutex_lock(&pa->mu);
+    pa_entry_t *e = find(pa, owner, key, klen);
+    lagfx_pa_result_t r = !e || e->orphan ? LAGFX_PA_REFUSED : (e->st == E_QUEUED || e->st == E_RUNNING) ? LAGFX_PA_PENDING : e->st == E_OK ? LAGFX_PA_READY : LAGFX_PA_FAILED;
+    pthread_mutex_unlock(&pa->mu);
     return r;
 }
 
