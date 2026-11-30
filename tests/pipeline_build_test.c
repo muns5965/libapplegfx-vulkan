@@ -29,6 +29,7 @@ int main(void) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 void lagfx_log_impl(const char *fmt, ...)   { (void)fmt; }
@@ -353,7 +354,12 @@ static int test_validation_layers_and_vuids(void) {
          * a fixed bad blob is only reported once; make the id bound unique per run. */
         uint32_t bad_code[5];
         memcpy(bad_code, k_vs_spv, sizeof(bad_code));              /* header only */
-        bad_code[3] = 0x1000u + ((uint32_t)getpid() & 0xffffu);
+        /* pid_max is 32768 on small hosts and the layer's cache is persistent: a bound derived from the pid alone repeats across runs and the second report is swallowed
+         * (the suite then failed once in a while with 0 messages). Mix pid and the clock; keep it below the validator's id-bound limit (0x3FFFFF). */
+        struct timespec ts_; clock_gettime(CLOCK_REALTIME, &ts_);
+        uint64_t mix_ = ((uint64_t)getpid() * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)ts_.tv_nsec * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t)ts_.tv_sec;
+        mix_ ^= mix_ >> 29;
+        bad_code[3] = 0x1000u + (uint32_t)(mix_ % 0x3E0000ull);
         VkShaderModuleCreateInfo bad = {
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .codeSize = sizeof(bad_code), .pCode = bad_code,
