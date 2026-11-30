@@ -68,6 +68,7 @@ static void sweep(int strict_atomics, int have_val) {
                 }
             } else {
                 refused++;
+                if (getenv("LAGFX_TEST_LIST_REFUSALS")) printf("REFUSED %s: %s\n", e->d_name, lagfx_air2spv_last_narrow_refusal());
                 CHECK(r1 != 0 && lagfx_air2spv_last_narrow_refusal()[0], "%s: refused without a narrowing reason (status %d)", e->d_name, r1);
             }
         }

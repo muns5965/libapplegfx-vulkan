@@ -1080,6 +1080,12 @@ if py3_exe.found() and fs.is_file(meson.project_source_root() / 'tools' / 'test_
     workdir : meson.project_source_root())
 endif
 
+if py3_exe.found() and fs.is_file(meson.project_source_root() / 'tools' / 'test_spv_struct_audit.py')
+  test('spv structure audit (python)', py3_exe,
+    args : ['-W', 'ignore', meson.project_source_root() / 'tools' / 'test_spv_struct_audit.py'],
+    workdir : meson.project_source_root())
+endif
+
 # Dump pair derivation shared by tools/check-dump-spirv.sh and tools/check-stage-interfaces.py (reused function refs: the fn lines AFTER a pso define it).
 if py3_exe.found() and fs.is_file(meson.project_source_root() / 'tools' / 'test_dump_pairs.py')
   test('dump pso pair derivation (python)', py3_exe,
@@ -2195,6 +2201,14 @@ spv_variants_test = executable('spv-variants-unit',
 )
 test('spv diagnostic variants (unit)', spv_variants_test)
 
+spv_sink_input_test = executable('spv-sink-input-unit',
+  'spv-sink-input-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('spv sink input loads (unit)', spv_sink_input_test)
+
 # lagfx_pipeline_repro_run: forced failure -> bundle -> repro reproduces the same VkResult; UberComposite fixture pair reproduces OK. LAGFX_TEST_DUMP_DIR=<dump> adds the device pairs.
 pipeline_repro_test = executable('pipeline-repro-unit',
   'pipeline-repro-unit.c',
@@ -2635,6 +2649,15 @@ air_int64_narrow_test = executable('air-int64-narrow-unit',
   build_by_default : true,
 )
 test('air2spv Int64 narrowing sweep (unit, all AIR fixtures, spirv-val)', air_int64_narrow_test, workdir : meson.current_source_dir() / '..', env : {'LAGFX_REQUIRE_SPIRV_VAL' : '1'})
+
+# One AIR module (LAGFX_TEST_NARROW_BC=<fs.bc>, optional real capture) narrowed for a device without shaderInt64; passes when the variable is unset.
+air_narrow_bc_test = executable('air-narrow-bc-unit',
+  'air-narrow-bc-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  build_by_default : true,
+)
+test('air2spv Int64 narrowing of one given module (unit; optional real capture)', air_narrow_bc_test)
 
 # Cursor composition: glyph upload + draw over a cleared target, read back; hotspot, alpha blend, clipping (lavapipe, both render backends). Test glyph only: Apple's glyph format is still unknown.
 cursor_composite_test = executable('cursor-composite-unit',
