@@ -486,9 +486,9 @@ LAGFX_EXPORT lagfx_status_t lagfx_device_register_shader_catalog(lagfx_device_t 
 LAGFX_EXPORT int lagfx_version_major(void);
 LAGFX_EXPORT int lagfx_version_minor(void);
 LAGFX_EXPORT int lagfx_version_patch(void);
-LAGFX_EXPORT const char *lagfx_build_info(void);
+LAGFX_EXPORT const char *lagfx_build_info(void);  /* short build/ident string */
 /* Version of the lagfx_device_ext_t / lagfx_device_new_v2 API this library implements (LAGFX_API_VERSION at build time). A caller can compare it with the header it compiled against. */
-LAGFX_EXPORT unsigned lagfx_abi_version(void);  /* short build/ident string */
+LAGFX_EXPORT unsigned lagfx_abi_version(void);
 
 /* === Pipeline failure repro ===================================
  *

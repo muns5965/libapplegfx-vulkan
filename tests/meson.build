@@ -2961,6 +2961,16 @@ abi_old_unit = executable('abi-old-caller-unit',
   include_directories : abi_incs, dependencies : abi_deps, build_by_default : true)
 test('ABI: caller built against the original header gets protocol x86 default; ext rejection / short / long ext', abi_old_unit)
 
+# Every original symbol called for real by a caller built against the ORIGINAL header only (memset descriptor, partly NULL shell callbacks).
+abi_orig_unit = executable('abi-orig-symbols-unit',
+  ['abi/orig_symbols_unit.c'],
+  include_directories : [include_dir, include_directories('abi')], dependencies : abi_deps, build_by_default : true)
+test('ABI: all 20 original symbols called by an original-header-only caller (memset descriptor, partly NULL callbacks)', abi_orig_unit)
+
+abi_v2_unit = executable('abi-v2-edge-unit', ['abi/v2_edge_unit.c'],
+  include_directories : abi_incs, dependencies : abi_deps, build_by_default : true)
+test('ABI: lagfx_device_new_v2 edge cases (NULL desc / errp, guard page after a minimal ext, flags beyond struct_size, longer ext)', abi_v2_unit)
+
 # Device settings chosen through lagfx_device_ext_t (display_command ops 1/2/8, ring_page_shift 14/12/0, protocol_mode, ext lifetime / NULL / short ext). The same source builds against the pre-restore header.
 abi_ext_unit = executable('abi-ext-path-unit',
   ['abi/ext-path-unit.c'],
