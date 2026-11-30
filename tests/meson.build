@@ -2849,3 +2849,17 @@ if fs.is_file(meson.current_source_dir() / 'repro-replay-unit.c') and vulkan_dep
   )
   test('pipeline-repro draw with REAL inputs from a replay capture (unit, lavapipe)', rrp_test, timeout : 120)
 endif
+
+if fs.is_file(meson.current_source_dir() / 'run-id-log-unit.c')
+  run_id_log_deps = [libapplegfx_vulkan_dep, dependency('threads')]
+  if vulkan_dep.found()
+    run_id_log_deps += [vulkan_dep]
+  endif
+  run_id_log_test = executable('run-id-log-unit',
+    'run-id-log-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : run_id_log_deps,
+    build_by_default : true,
+  )
+  test('log first line g7-run-id (unit)', run_id_log_test)
+endif

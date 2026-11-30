@@ -172,6 +172,7 @@ static FILE *lagfx_log_file = NULL;
  * real-time visibility in Docker logs. Falls back to stderr if file open
  * fails. */
 static uint64_t lagfx_log_bytes = 0, lagfx_log_errs = 0;
+
 uint64_t lagfx_log_bytes_written(void) { return lagfx_log_bytes; }
 uint64_t lagfx_log_write_errors(void) { return lagfx_log_errs; }
 
@@ -189,6 +190,12 @@ static void lagfx_log_internal(const char *prefix, const char *fmt, va_list args
         if (!lagfx_log_file) {
             /* Fallback to stderr if we can't open file */
             lagfx_log_file = stderr;
+        }
+        {   /* the FIRST line of this run's log: which Henge run produced it */
+            char rid[72];
+            lagfx_run_id_sanitized(rid, sizeof rid);
+            fprintf(lagfx_log_file, "g7-run-id: %s\n", rid);
+            fflush(lagfx_log_file);
         }
     }
 

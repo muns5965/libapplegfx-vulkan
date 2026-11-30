@@ -4,6 +4,7 @@
 #include "descriptor_layout.h"
 #include "instance.h"
 #include "protocol/arm64_dump.h"
+#include "protocol/diag.h"
 
 #ifdef LAGFX_HAVE_VULKAN
 
@@ -120,6 +121,7 @@ static char *compose_state(const lagfx_pipeline_desc_t *desc, VkResult vr, const
     sb(&b, "vs_entry %s\nfs_entry %s\nvs_fn %s\nfs_fn %s\n", desc->vertex_entry_point ? desc->vertex_entry_point : "main", desc->fragment_entry_point ? desc->fragment_entry_point : "main",
        dg && dg->vs_fn ? dg->vs_fn : "?", dg && dg->fs_fn ? dg->fs_fn : "?");
     sb(&b, "vs_hash %016llx\nfs_hash %016llx\nvs_bytes %zu\nfs_bytes %zu\n", (unsigned long long)vh, (unsigned long long)fh, desc->vertex_spv_bytes, desc->fragment_spv_bytes);
+    {   char rid[72]; lagfx_run_id_sanitized(rid, sizeof rid); sb(&b, "# g7-run-id: %s\n", rid); }   /* comment line: the loader skips it */
     sb_fields(&b, desc);
     {   /* layout: what lagfx_build_pipeline_layout_from_spv() makes of these two modules (that is what the resolver builds the layout from) */
         VkDescriptorSetLayoutBinding binds[LAGFX_BUNDLE_MAX_DSL];

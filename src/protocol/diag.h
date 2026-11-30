@@ -10,6 +10,7 @@
 #define LAGFX_PROTOCOL_DIAG_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct lagfx_protocol lagfx_protocol_t;
@@ -29,5 +30,7 @@ void lagfx_diag_final(lagfx_protocol_t *p);
 /* Bytes written to / write errors of the lagfx log (device.c). */
 uint64_t lagfx_log_bytes_written(void);
 uint64_t lagfx_log_write_errors(void);
+/* getenv("LAGFX_RUN_ID") sanitized to [A-Za-z0-9._-], max 64 chars, "none" if absent (cap >= 72 advisable). */
+void lagfx_run_id_sanitized(char *out, size_t cap);
 
 #endif
