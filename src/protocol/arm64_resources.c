@@ -473,6 +473,35 @@ static void fmt_note_dropped(lagfx_protocol_t *p, VkImageUsageFlags dropped) {
     for (int i = 0; i < 6; i++) if (dropped & k[i]) p->diag2.exec.fmt.dropped[i]++;
 }
 
+/* create_image failure report (mapped_unsupported site 8 and every other create_image caller): which stage failed (0 create, 1 alloc, 2 bind, 3 init = barrier/clear submit, 4 fmtcap refusal),
+ * the VkResult, the image shape, and whether the device is lost. Counted in diag2.exec.img_fail_stage[]; logged for the first 8 failures, then every 256th (a failing guest can repeat it per frame). */
+extern int lagfx_a64_test_img_fail_stage;   /* tests only: 1 + stage = fail that stage of the next create_image (one shot), result VK_ERROR_OUT_OF_DEVICE_MEMORY */
+static const char *vkres_name(VkResult r) {
+    switch (r) {
+    case VK_SUCCESS: return "VK_SUCCESS"; case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY"; case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED"; case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST"; case VK_ERROR_MEMORY_MAP_FAILED: return "VK_ERROR_MEMORY_MAP_FAILED";
+    case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED"; case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS"; case VK_ERROR_FRAGMENTED_POOL: return "VK_ERROR_FRAGMENTED_POOL";
+    case VK_ERROR_UNKNOWN: return "VK_ERROR_UNKNOWN"; case VK_TIMEOUT: return "VK_TIMEOUT"; case VK_NOT_READY: return "VK_NOT_READY";
+    default: return "VkResult(other)"; }
+}
+static bool img_fail(struct lagfx_vk_state *vk, mgr2_t *m, const lagfx_a64_obj_t *o, uint32_t stage, VkResult vr, bool no_memtype) {
+    static const char *const nm[5] = { "create", "alloc", "bind", "init", "fmtcap" };
+    static unsigned nlog;
+    MRUN(m->p).img_fail_stage[stage]++;
+    const bool lost = lagfx_vk_device_lost(vk);
+    if (lost) MRUN(m->p).img_fail_lost++;
+    const unsigned n = __atomic_add_fetch(&nlog, 1, __ATOMIC_RELAXED);
+    if (n <= 8u || (n & 255u) == 0)
+        LAGFX_WARN("g7-img-fail: stage=%s vkresult=%s(%d)%s format=%d extent=%ux%ux%u type=%d mips=%u layers=%u samples_req=%u usage=0x%x ds=%d linear=%d device_lost=%d (failure #%u; first 8, then every 256th)",
+            nm[stage], vkres_name(vr), (int)vr, no_memtype ? " no-memory-type" : "", (int)o->format, o->width, o->height, o->depth, (int)o->img_type, o->mips, o->layers, o->samples_req, (unsigned)o->usage, o->ds_aspects != 0, (int)o->linear, lost, n);
+    return false;
+}
+#define IMGFAIL(st, vr, nomt) return img_fail(vk, m, o, (st), (vr), (nomt))
+static VkResult img_inject(uint32_t stage) {   /* one-shot test fault */
+    if (lagfx_a64_test_img_fail_stage == (int)stage + 1) { lagfx_a64_test_img_fail_stage = 0; return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    return VK_SUCCESS;
+}
+
 static bool create_image(struct lagfx_vk_state *vk, mgr2_t *m, lagfx_a64_obj_t *o) {
     lagfx_fmtcap_backend_t be_store;
     const lagfx_fmtcap_backend_t *be = lagfx_fmtcap_active(vk->phys_device, &be_store);
@@ -490,7 +519,7 @@ static bool create_image(struct lagfx_vk_state *vk, mgr2_t *m, lagfx_a64_obj_t *
         if (!lagfx_a64_msaa_plan_image(m->p, be, o, &ns, &cu)) return false;
     } else if (!lagfx_fmtcap_image_usage(be, o->format, o->img_type, o->width, o->height, o->depth, o->mips, is_tex3d(o) ? 1u : o->layers, VK_SAMPLE_COUNT_1_BIT, req, opt, &cu)) {
         m->p->diag2.exec.fmt.refused[cu.why]++;
-        return false;
+        IMGFAIL(4, VK_ERROR_FORMAT_NOT_SUPPORTED, false);
     }
     VkImageUsageFlags u = cu.usage;
     m->p->diag2.exec.fmt.img_created++;
@@ -512,22 +541,28 @@ static bool create_image(struct lagfx_vk_state *vk, mgr2_t *m, lagfx_a64_obj_t *
             ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT; o->st_surr = true;
         }
     }
-    const VkResult cr = vkCreateImage(vk->device, &ci, NULL, &o->img);
+    VkResult cr = img_inject(0);
+    if (cr == VK_SUCCESS) cr = vkCreateImage(vk->device, &ci, NULL, &o->img); else o->img = VK_NULL_HANDLE;
     if (cr != VK_SUCCESS && o->st_surr) {   /* the surrogate was promised but refused: the plain image, as before */
         o->st_surr = false; ci.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT); ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
-        o->img = VK_NULL_HANDLE; if (vkCreateImage(vk->device, &ci, NULL, &o->img) != VK_SUCCESS) { o->img = VK_NULL_HANDLE; return false; }
-    } else if (cr != VK_SUCCESS) { o->img = VK_NULL_HANDLE; return false; }
+        o->img = VK_NULL_HANDLE; cr = vkCreateImage(vk->device, &ci, NULL, &o->img);
+        if (cr != VK_SUCCESS) { o->img = VK_NULL_HANDLE; IMGFAIL(0, cr, false); }
+    } else if (cr != VK_SUCCESS) { o->img = VK_NULL_HANDLE; IMGFAIL(0, cr, false); }
     if (o->st_surr) { o->usage = ci.usage; u = ci.usage; m->p->diag2.exec.fmt.st_surr++; }
     VkMemoryRequirements rq;
     vkGetImageMemoryRequirements(vk->device, o->img, &rq);
     uint32_t mt = mem_type(vk, rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt == UINT32_MAX) mt = mem_type(vk, rq.memoryTypeBits, 0);
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = rq.size, .memoryTypeIndex = mt };
-    if (mt == UINT32_MAX || vkAllocateMemory(vk->device, &ai, NULL, &o->img_mem) != VK_SUCCESS) { o->img_mem = VK_NULL_HANDLE; return false; }
-    if (vkBindImageMemory(vk->device, o->img, o->img_mem, 0) != VK_SUCCESS) return false;
+    VkResult ar = img_inject(1);
+    if (ar == VK_SUCCESS && mt != UINT32_MAX) ar = vkAllocateMemory(vk->device, &ai, NULL, &o->img_mem);
+    if (mt == UINT32_MAX || ar != VK_SUCCESS) { o->img_mem = VK_NULL_HANDLE; IMGFAIL(1, mt == UINT32_MAX ? VK_ERROR_FORMAT_NOT_SUPPORTED : ar, mt == UINT32_MAX); }
+    VkResult br = img_inject(2);
+    if (br == VK_SUCCESS) br = vkBindImageMemory(vk->device, o->img, o->img_mem, 0);
+    if (br != VK_SUCCESS) IMGFAIL(2, br, false);
     /* UNDEFINED -> GENERAL and a defined (zero) content */
     VkCommandBuffer cb;
-    if (!cb_begin(vk, &cb)) return false;
+    if (img_inject(3) != VK_SUCCESS || !cb_begin(vk, &cb)) { cb = VK_NULL_HANDLE; IMGFAIL(3, VK_ERROR_UNKNOWN, false); }
     VkImageSubresourceRange rg = { ds ? ds_aspect_mask(o) : VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
     VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = o->img, .subresourceRange = rg };
@@ -547,6 +582,7 @@ static bool create_image(struct lagfx_vk_state *vk, mgr2_t *m, lagfx_a64_obj_t *
         if (!cb && st == LAGFX_A64_FAILED && m->st.gpu_fail) o->leak = true;
     }
     if (cb) lagfx_vk_cmdbuf_free(vk, cb);
+    if (!ok) return img_fail(vk, m, o, 3, VK_ERROR_UNKNOWN, false);
     return ok;
 }
 
@@ -1920,6 +1956,7 @@ VkImageView lagfx_a64_res_storage_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o)
 
 /* TEST HOOK: optional usage bits removed from textures created while it is non-zero (simulates a device / format that refuses them). Always 0 in production. */
 VkImageUsageFlags lagfx_a64_test_drop_usage = 0;
+int lagfx_a64_test_img_fail_stage = 0;
 
 /* Layout of ONE colour target while it is an attachment. Dynamic backend: unchanged (RENDERING_LOCAL_READ). Legacy backend: GENERAL ONLY for a 1x target whose image really carries
  * INPUT_ATTACHMENT usage (the usage is optional at create_image and may have been dropped), COLOR_ATTACHMENT_OPTIMAL otherwise - a fetch slot without the usage would be invalid. */
