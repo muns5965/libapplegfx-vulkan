@@ -392,6 +392,7 @@ static void test_barrier_processing_order(void) {
     setenv("LAGFX_ARM64_BARRIER_RETRIES", "4", 1);
     p = mk2(); unsetenv("LAGFX_ARM64_BARRIER_RETRIES");
     ring_cmd_ch(2, 0x24, 1, 1, 50, 9);
+    put32(((uint64_t)SHARED_PFN << 14) + LAGFX_RING_FIFO_DESC_BASE_OFFSET + 0x00, 4);   /* channel 1 has a partial command pending (4 of 12 header bytes): it is a real deferred-command holder; an EMPTY ring would make the wait stale and the drain clears it */
     p->a64_pipe_wait_mask = 1u << 1;
     for (int i = 0; i < 40; i++) doorbell_ch(p, 2);          /* 10x the retry limit */
     assert(cell(2) == 0 && rdptr(2) == 0);
@@ -405,6 +406,7 @@ static void test_barrier_processing_order(void) {
     setenv("LAGFX_ARM64_BARRIER_RETRIES", "4", 1); setenv("LAGFX_ARM64_BARRIER_PIPE_MS", "60", 1);
     p = mk2(); unsetenv("LAGFX_ARM64_BARRIER_RETRIES"); unsetenv("LAGFX_ARM64_BARRIER_PIPE_MS");
     ring_cmd_ch(2, 0x24, 1, 1, 50, 9);
+    put32(((uint64_t)SHARED_PFN << 14) + LAGFX_RING_FIFO_DESC_BASE_OFFSET + 0x00, 4);   /* channel 1 has a partial command pending (4 of 12 header bytes): it is a real deferred-command holder; an EMPTY ring would make the wait stale and the drain clears it */
     p->a64_pipe_wait_mask = 1u << 1;
     for (int i = 0; i < 10; i++) doorbell_ch(p, 2);
     assert(cell(2) == 0);                                    /* inside the bound: held, no timeout */

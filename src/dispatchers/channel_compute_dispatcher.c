@@ -464,6 +464,30 @@ size_t channel_compute_retry_held(lagfx_protocol_t *p) {
     return n;
 }
 
+/* Async pipeline compile (LAGFX_PIPE_ASYNC=1): bound of a deferred command's wait (LAGFX_PIPE_DEFER_MS, default 120000 = the barrier exemption's bound). A driver compile that never
+ * returns must not keep the channel (and, through a64_pipe_wait_mask, every other channel's exec) held for ever: once a channel's bit is older than the bound it is released and its
+ * command re-runs with a SYNCHRONOUS build (a64_pipe_force_sync_mask: the exec cannot defer again). Exec lock held. */
+static void pipe_wait_expire(lagfx_protocol_t *p) {
+    const char *e = getenv("LAGFX_PIPE_DEFER_MS");
+    const uint64_t max_ns = (e && *e ? strtoull(e, NULL, 10) : 120000ull) * 1000000ull;
+    const uint64_t now = lagfx_hold_now_ns();
+    for (uint32_t ch = 0; ch < 32u; ch++) {
+        const uint32_t b = 1u << ch;
+        if (!(p->a64_pipe_wait_mask & b)) continue;
+        if (!p->a64_pipe_wait_t0_ns[ch]) { p->a64_pipe_wait_t0_ns[ch] = now; continue; }   /* a bit without a start time (set by a test / older path): the bound starts now */
+        if (now - p->a64_pipe_wait_t0_ns[ch] < max_ns) continue;
+        LAGFX_WARN("pipeline-async: channel %u waited %llu ms for a pipeline build: wait released, the command re-runs with a synchronous build", ch, (unsigned long long)((now - p->a64_pipe_wait_t0_ns[ch]) / 1000000ull));
+        p->a64_pipe_wait_mask &= ~b, p->a64_pipe_force_sync_mask |= b, p->a64_held_chan_mask |= b;
+        p->diag2.exec.run.pipe_wait_timeouts++;
+    }
+}
+/* The channel has no command left in its ring (reset, dropped as garbage, descriptor gone): a wait / hold recorded for it is stale and would block the other channels for ever. */
+static void pipe_wait_clear_stale(lagfx_protocol_t *p, uint32_t chan_id) {
+    const uint32_t b = 1u << (chan_id & 31u);
+    if (p->a64_pipe_wait_mask & b) p->diag2.exec.run.pipe_wait_stale_cleared++;
+    p->a64_pipe_wait_mask &= ~b, p->a64_pipe_force_sync_mask &= ~b, p->a64_held_chan_mask &= ~b;
+}
+
 static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
     if (!lagfx_protocol_is_valid(p)) {
         return 0;
@@ -480,12 +504,14 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
     uint64_t page0_gpa = 0;
     if (!lagfx_ring_fifo_descriptor_read(p, chan_id, &desc_gpa, &write_ptr,
                                           &read_ptr, &page0_gpa)) {
+        pipe_wait_clear_stale(p, chan_id);
         return 0;
     }
 
     uint32_t ring_size = lagfx_ring_size_from_table(p, page0_gpa, LAGFX_COMPUTE_RING_SIZE);
 
     if (write_ptr == read_ptr) {
+        pipe_wait_clear_stale(p, chan_id);   /* nothing left in the ring (guest reset it / the command was dropped): no deferred command, so nothing to wait behind */
         LAGFX_TRACE("compute drain: ch=%u caught up rp=0x%x wp=0x%x",
                     chan_id, read_ptr, write_ptr);
         return 0;
@@ -512,6 +538,7 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
     if (a64 && (uint32_t)(write_ptr - rp) > ring_size) {
         LAGFX_WARN("compute drain: ch=%u %x bytes pending in a %x-byte ring; dropped", chan_id, (unsigned)(write_ptr - rp), ring_size);
         rp = write_ptr;
+        pipe_wait_clear_stale(p, chan_id);
     }
     for (unsigned i = 0; i < LAGFX_COMPUTE_DRAIN_MAX_CMDS; ++i) {
         if (rp == write_ptr) break;
@@ -542,6 +569,7 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
             LAGFX_WARN("compute drain: ch=%u bad command len=0x%x op=0x%04x at rp=0x%x (%x bytes pending); rest dropped",
                        chan_id, length, opcode, rp, (unsigned)(write_ptr - rp));
             rp = write_ptr;
+            pipe_wait_clear_stale(p, chan_id);
             break;
         }
         /* Barriers gate processing across channels (queue on): the command stays in the ring until the channel it names has submitted up to the stamp. */
@@ -591,6 +619,7 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
          * the exec finished. Only a FAULTed GPU (device lost / hard timeout) does not hold: the command then completes as failed through the queue. */
         const uint32_t cbit = 1u << (chan_id & 31u);
         /* Async pipeline compile (LAGFX_PIPE_ASYNC=1): an exec deferred on ANOTHER channel keeps its place (order), and on this channel the deferred command waits while anything still compiles. */
+        if (a64 && p->a64_pipe_wait_mask) pipe_wait_expire(p);   /* a build that never ends must not hold anything for ever */
         const bool pipe_wait = a64 && p->a64_pipe_wait_mask && ((p->a64_pipe_wait_mask & ~cbit) || lagfx_a64_exec_pipe_inflight(p) > 0);
         if (a64 && p->a64cq && (opcode == 0x43 || opcode == 0x45 || opcode == 0x34 || opcode == 0x35 || opcode == 0x3e) &&
             (pipe_wait || (lagfx_a64_res_is_pending(p) && !lagfx_arm64_gpu_faulted(p) && lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING))) {
@@ -651,10 +680,14 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
         lagfx_arm64_submit_ctx_t *sctx = a64 ? lagfx_arm64_submit_begin(p, chan_id, &hdr) : NULL;
         p->a64_pipe_wait_mask &= ~cbit;   /* re-set below if this run is deferred again */
         p->a64_exec_deferred = false;
+        const bool force_sync = a64 && (p->a64_pipe_force_sync_mask & cbit);
+        if (force_sync) lagfx_a64_exec_force_sync(p, true);   /* the wait ran out: this one run builds synchronously, it cannot defer */
         dispatch_command(p, &hdr);
+        if (force_sync) lagfx_a64_exec_force_sync(p, false), p->a64_pipe_force_sync_mask &= ~cbit;
         if (a64 && p->a64_exec_deferred) {   /* a draw needs a pipeline that is still compiling: the exec was thrown away, the command stays in the ring (rp not advanced, no stamp, not counted) */
             p->a64_exec_deferred = false;
             lagfx_arm64_submit_cancel(p, sctx);
+            if (!(p->a64_pipe_wait_mask & cbit)) p->a64_pipe_wait_t0_ns[chan_id & 31u] = lagfx_hold_now_ns();
             p->a64_pipe_wait_mask |= cbit, p->a64_held_chan_mask |= cbit;
             p->a64_redrive = channel_compute_dispatcher_redrive_held_cb;
             p->diag2.exec.run.held++;
@@ -713,6 +746,7 @@ size_t channel_compute_dispatcher_redrain_held(lagfx_protocol_t *p) {
     size_t n = 0;
     if (!lagfx_protocol_is_valid(p) || !p->a64_held_chan_mask) return 0;
     if (!lagfx_a64_exec_trylock(p)) return 0;   /* the other thread is draining: it will run them */
+    if (p->a64_pipe_wait_mask) pipe_wait_expire(p);
     if (!(lagfx_a64_res_is_pending(p) && !lagfx_arm64_gpu_faulted(p) && lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING) && !(p->a64_pipe_wait_mask && lagfx_a64_exec_pipe_inflight(p) > 0)) {
         uint32_t mask = p->a64_held_chan_mask;
         for (uint32_t ch = 0; ch < 32u; ch++)

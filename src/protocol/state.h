@@ -573,7 +573,7 @@ typedef struct lagfx_protocol {
             /* ARM64 render execution (src/protocol/arm64_exec_run.c, LAGFX_ARM64_EXEC=1 only; all zero otherwise). */
             struct {
                 uint64_t execs, passes, draws, draws_skipped, submits, submit_failed, submit_pending, pending_leaked;
-                uint64_t busy_skipped, pending_unqueued, seg_blit, held, exec_deferred_pipe, exec_redriven_pipe, pipe_defer_sync_fallback, pipe_async_ok, pipe_async_fail;   /* execs refused while the previous one was in flight / PENDING without a completion queue / blit segments recorded */
+                uint64_t busy_skipped, pending_unqueued, seg_blit, held, exec_deferred_pipe, exec_redriven_pipe, pipe_defer_sync_fallback, pipe_async_ok, pipe_async_fail, pipe_wait_timeouts, pipe_wait_stale_cleared;   /* execs refused while the previous one was in flight / PENDING without a completion queue / blit segments recorded */
                 uint64_t seg_render, seg_unsupported, seg_info, info_replied, info_noreply, info_failed, info_unknown;              /* render segments executed / segments of other types skipped */
                 uint64_t no_vulkan, bad_rec, no_pass, no_target, no_target_pass, no_target_draw /* no_target = pass-stage error EVENTS (no_target_pass: a target / attachment / begin failure; several can occur in one pass, and a pass may still run on another attachment) + draws skipped because their pass was not rendering (no_target_draw). Neither is a count of failed passes */, no_pipeline, no_pipeline_why[4], no_vertex_buf, no_index_buf, prim_unsupported;
                 uint64_t multi_attach, blend_indep_mismatch, extra_attach_ignored, load_uninit_cleared, pipeline_unresolved, obj_unsupported, obj_unsupported_linear;
@@ -744,6 +744,8 @@ typedef struct lagfx_protocol {
      * stays in the ring (a64_pipe_wait_mask = channels holding it; a64_held_chan_mask too, so the shell timer keeps polling). Exec / sync commands of the OTHER channels wait
      * behind it (order); the channel itself re-runs once nothing is compiling. a64_exec_deferred: set by the exec decode, consumed by the drain right after the dispatch. */
     uint32_t  a64_pipe_wait_mask;
+    uint64_t  a64_pipe_wait_t0_ns[32];   /* when each channel's bit in a64_pipe_wait_mask was set (CLOCK_MONOTONIC): the wait is bounded by LAGFX_PIPE_DEFER_MS (default 120000), then the channel re-runs with a SYNCHRONOUS build */
+    uint32_t  a64_pipe_force_sync_mask;  /* channels whose deferred command must now run with a synchronous build (the bound ran out) */
     bool      a64_exec_deferred;
     void    (*a64_redrive)(struct lagfx_protocol *p);   /* set by the compute dispatcher when it holds a command: runs the held channels (exec lock held) */
 

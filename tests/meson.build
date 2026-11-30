@@ -2774,6 +2774,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-pipe-async-unit.c') and vulkan
   test('arm64 exec async pipeline compile: defer, order, failure, shutdown (unit, lavapipe)', pae_test, timeout : 180)
 endif
 
+# Async compile: the wait of a deferred command is released on failure / cancel / timeout / shutdown and always bounded; write-back rollback, Render+Info+Compute mix, multi-channel order, worker RSS.
+if fs.is_file(meson.current_source_dir() / 'arm64-pipe-async-bound-unit.c') and vulkan_dep.found()
+  paeb_test = executable('arm64-pipe-async-bound-unit',
+    'arm64-pipe-async-bound-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('arm64 exec async pipeline compile: wait release + bound, rollback, mix, order, RSS (unit, lavapipe)', paeb_test, timeout : 240)
+endif
+
 # pipeline-repro --draw output judgement (clear-colour comparison per attachment). No GPU.
 if fs.is_file(meson.current_source_dir() / 'repro-draw-verdict-unit.c') and vulkan_dep.found()
   rdv_test = executable('repro-draw-verdict-unit',
