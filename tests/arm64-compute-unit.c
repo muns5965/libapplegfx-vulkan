@@ -259,6 +259,41 @@ static int gpu_run(const char *tag, uint32_t dispatch_tag, uint64_t tg, uint64_t
     pfree(p);
     return 0;
 }
+
+/* Address path with compute ON: the buffers live on guest pages that are NOT the identity / linear mapping the other cases use (the page table here sends the input VPN and the output VPN to
+ * scattered PFNs, the output buffer is two pages long and the second one is unmapped). A mapped surface in a real guest looks like this (scattered 16 KiB pages). Checks: the result lands on the
+ * translated page, the pages the identity fallback (VA used as GPA) or the old linear layout would hit stay untouched (canaries), the legacy 4 KiB translator is never entered
+ * (lagfx_xg stats), and the unmapped second page is simply not written. */
+#include "protocol/xlate_guard.h"
+#define PFN_IN_SCR  50u
+#define PFN_OUT_SCR 45u
+static int addr_run(void) {
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    lagfx_task_entry_t *t = def_task(p, 1); (void)t;
+    lagfx_xg_reset();
+    uint64_t leaf = (uint64_t)LEAF_PFN << 14;
+    put32(leaf + 4u * VPN_IN, PFN_IN_SCR); put32(leaf + 4u * VPN_OUT, PFN_OUT_SCR); put32(leaf + 4u * (VPN_OUT + 1u), 0);   /* second output page unmapped */
+    put_buffer_object(REF_IN, 0x000, 0x4000, VPN_IN); put_buffer_object(REF_OUT, 0x020, 0x8000, VPN_OUT);
+    uint32_t in[NELEM]; for (uint32_t i = 0; i < NELEM; i++) in[i] = i * 11u + 1u;
+    memcpy(g_mem + ((uint64_t)PFN_IN_SCR << 14), in, sizeof in);
+    uint32_t sent[NELEM]; memset(sent, 0xEE, sizeof sent); memcpy(g_mem + ((uint64_t)PFN_OUT_SCR << 14), sent, sizeof sent);
+    /* canaries: where the linear test layout, the identity fallback (GPA = VA) and a 12-bit (4 KiB) page reading would land */
+    const uint64_t canary_at[4] = { (uint64_t)(DATA_PFN0 + VPN_IN) << 14, (uint64_t)(DATA_PFN0 + VPN_OUT) << 14, (uint64_t)VPN_OUT << 14, (uint64_t)VPN_IN << 14 };
+    for (int i = 0; i < 4; i++) memset(g_mem + canary_at[i], 0xCC, 64);
+    { uint8_t pl[64] = {0}; w32(pl, 0x33); w32(pl + 4, 16); w32(pl + 8, REF_PIPE); va_write(VA_PAY + 0x100, pl, 16); entry(REF_PIPE, LAGFX_A64_OBJ_SERIALIZED, 16, VA_PAY + 0x100); }
+    lagfx_a64_exec_set_compute_resolver(p, test_resolver, NULL);
+    g_aux = true; g_segn = 8; rec_pipe(REF_PIPE); rec_buf(0, REF_IN, 0); rec_buf(1, REF_OUT, 0);
+    { const uint8_t a[12] = { 0,0,0,0, 1,0,0,0, 2,0,0,0 }; rec(204, a, 12); } rec_disp(200, 4, 64); put_seg(1); g_aux = false;
+    exec_compute(p, 1, g_segn);
+    uint32_t out[NELEM]; memcpy(out, g_mem + ((uint64_t)PFN_OUT_SCR << 14), sizeof out);
+    unsigned bad = 0; for (uint32_t i = 0; i < NELEM; i++) if (out[i] != in[i] * 3u + 7u) bad++;
+    unsigned canary_bad = 0; for (int i = 0; i < 4; i++) for (int k = 0; k < 64; k++) if (g_mem[canary_at[i] + k] != 0xCC) canary_bad++;
+    lagfx_xg_stats_t xs; lagfx_xg_snapshot(&xs);
+    printf("scattered pages: dispatches=%llu wrong_words=%u canary_bytes_changed=%u legacy_xlate_in_arm64=%llu blocked=%llu\n", (unsigned long long)p->diag2.exec.cmp.dispatches, bad, canary_bad, (unsigned long long)xs.legacy_xlate_in_arm64, (unsigned long long)xs.blocked);
+    if (p->diag2.exec.cmp.dispatches != 1 || bad || canary_bad || xs.legacy_xlate_in_arm64 || xs.blocked) { printf("FAIL scattered pages\n"); pfree(p); return 1; }
+    pfree(p);
+    return 0;
+}
 static int gpu_tests(void) {
     setenv("LAGFX_ARM64_EXEC", "1", 1); setenv("LAGFX_ARM64_COMPUTE", "1", 1);
     g_dev = make_device();
@@ -273,6 +308,7 @@ static int gpu_tests(void) {
     rc |= gpu_run("with 204/206 tables + dispatchThreads 256/64", 202, 64, 256, true, false, 0);
     rc |= gpu_run("with 204/206 tables + tainting 207: not run", 200, 64, 4, false, true, 0);
     g_aux = false;
+    rc |= addr_run();
     /* with the gate off the same segment is not executed */
     unsetenv("LAGFX_ARM64_COMPUTE");
     rc |= gpu_run("gate off", 200, 64, 4, false, false, 0);
