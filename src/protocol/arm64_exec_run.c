@@ -735,6 +735,10 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
             d.sample_shading = 1u, d.min_sample_shading_permille = lagfx_msaa_inject->min_sample_shading_permille;
         }
     }
+    if (lagfx_vk_device_lost(r->vk)) {   /* the device is latched lost: a new compile can only cost another 20-34 s (Turnip) and its pipeline could never run. Not cached (nothing was learnt about this pipeline); the exec ends FAILED at submit */
+        CNT(p).pipe_lost_skipped++;
+        return VK_NULL_HANDLE;
+    }
     if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) {   /* a VkRenderPass device: the pipeline is built against the pass render_begin will start (render_encoder.c begin_legacy), or not at all */
         lagfx_render_desc_t rd; VkRenderPass lrp = VK_NULL_HANDLE; lagfx_legacy_refuse_t why = LAGFX_LR_NONE;
         if (lagfx_pipeline_render_desc_why(&d, &rd, &why)) { rd.fetch_mask = lagfx_legacy_fetch_mask(&rd) & run_fetch_mask(r);
@@ -752,10 +756,6 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     memset(&k, 0, sizeof k);
     k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
     bool orphan_running = false, res_lost = false;
-    if (lagfx_vk_device_lost(r->vk)) {   /* the device is latched lost: a new compile can only cost another 20-34 s (Turnip) and its pipeline could never run. Not cached (nothing was learnt about this pipeline); the exec ends FAILED at submit */
-        CNT(p).pipe_lost_skipped++;
-        return VK_NULL_HANDLE;
-    }
     if (r->force_sync && r->pa) {   /* the deferral bound ran out: do not build the same pipeline a second time if the worker has just finished it; if it is still inside the driver, build here and orphan it */
         lagfx_pa_info_t info = { 0, 0 };
         switch (lagfx_pipe_async_take_finished(r->pa, pp, &k, sizeof k, &pl, &info)) {
