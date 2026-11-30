@@ -27,6 +27,63 @@ int lagfx_p422_layout_check(const lagfx_p422_layout_t *l, char *why, size_t why_
     return LAGFX_P422_OK;
 }
 
+bool lagfx_p422_layout_build(lagfx_p422_layout_mode_t mode, uint32_t width, uint32_t height, uint64_t first, uint64_t row, uint64_t alloc_end, lagfx_p422_layout_t *l) {
+    if (!l) return false;
+    memset(l, 0, sizeof *l);
+    lagfx_p422_layout_t t = { .width = width, .height = height, .y_off = first, .y_pitch = row, .c_pitch = row, .alloc = alloc_end };
+    if (mode == LAGFX_P422_LAYOUT_CONSISTENT) {
+        uint64_t yb;
+        if (mul_ovf(row, height, &yb) || add_ovf(first, yb, &t.c_off)) return false;   /* packed: CbCr directly behind the full Y plane */
+    } else {
+        t.c_off = lagfx_p422_cbcr_offset(lagfx_p422_cbcr_mode_from_env(), first, row, width, height, alloc_end, NULL);
+    }
+    if (lagfx_p422_layout_check(&t, NULL, 0) != LAGFX_P422_OK) return false;
+    *l = t;
+    return true;
+}
+lagfx_p422_layout_mode_t lagfx_p422_layout_mode_from_env(void) {
+    const char *e = getenv("LAGFX_422F_LAYOUT");
+    return e && (!strcmp(e, "consistent") || !strcmp(e, "data")) ? LAGFX_P422_LAYOUT_CONSISTENT : LAGFX_P422_LAYOUT_DEFAULT;
+}
+
+lagfx_p422_csc_t lagfx_p422_csc_from_env(void) {
+    lagfx_p422_csc_t c = { LAGFX_P422_BT601, LAGFX_P422_RANGE_FULL };
+    const char *m = getenv("LAGFX_422F_MATRIX"), *r = getenv("LAGFX_422F_RANGE");
+    if (m && !strcmp(m, "709")) c.matrix = LAGFX_P422_BT709;
+    if (r && !strcmp(r, "video")) c.range = LAGFX_P422_RANGE_VIDEO;
+    return c;
+}
+static uint8_t clamp8(float v) { return v <= 0.f ? 0u : v >= 255.f ? 255u : (uint8_t)(v + 0.5f); }
+void lagfx_p422_yuv_to_rgb8(const lagfx_p422_csc_t *c, uint8_t y, uint8_t cb, uint8_t cr, uint8_t rgb[3]) {
+    float fy = (float)y, fcb = (float)cb - 128.f, fcr = (float)cr - 128.f;
+    if (c && c->range == LAGFX_P422_RANGE_VIDEO) fy = (fy - 16.f) * (255.f / 219.f), fcb *= 255.f / 224.f, fcr *= 255.f / 224.f;
+    const bool b709 = c && c->matrix == LAGFX_P422_BT709;
+    const float kr = b709 ? 1.5748f : 1.402f, kgb = b709 ? 0.187324f : 0.344136f, kgr = b709 ? 0.468124f : 0.714136f, kb = b709 ? 1.8556f : 1.772f;
+    rgb[0] = clamp8(fy + kr * fcr);
+    rgb[1] = clamp8(fy - kgb * fcb - kgr * fcr);
+    rgb[2] = clamp8(fy + kb * fcb);
+}
+bool lagfx_p422_convert_rgba8(const lagfx_p422_csc_t *c, uint32_t width, uint32_t height, const uint8_t *yt, const uint8_t *ct, bool bgra, uint8_t *out) {
+    if (!width || !height || !yt || !ct || !out) return false;
+    const size_t cw = lagfx_p422_chroma_width(width);
+    for (uint32_t y = 0; y < height; y++)
+        for (uint32_t x = 0; x < width; x++) {
+            const uint8_t *cc = ct + ((size_t)y * cw + x / 2u) * 2u;
+            uint8_t rgb[3]; lagfx_p422_yuv_to_rgb8(c, yt[(size_t)y * width + x], cc[0], cc[1], rgb);
+            uint8_t *o = out + ((size_t)y * width + x) * 4u;
+            o[0] = bgra ? rgb[2] : rgb[0], o[1] = rgb[1], o[2] = bgra ? rgb[0] : rgb[2], o[3] = 255u;
+        }
+    return true;
+}
+bool lagfx_p422_read_rgba8(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layout_t *l, const lagfx_p422_csc_t *c, bool bgra, uint8_t *out, size_t out_bytes) {
+    if (!rw || !l || !out || lagfx_p422_layout_check(l, NULL, 0) != LAGFX_P422_OK || out_bytes < (size_t)l->width * l->height * 4u) return false;
+    uint8_t *yt = malloc((size_t)l->width * l->height), *ct = malloc((size_t)lagfx_p422_row_bytes(l, LAGFX_P422_CBCR) * l->height);
+    bool ok = yt && ct && lagfx_p422_xfer_plane(rw, ctx, l, LAGFX_P422_Y, yt, false) && lagfx_p422_xfer_plane(rw, ctx, l, LAGFX_P422_CBCR, ct, false) &&
+              lagfx_p422_convert_rgba8(c, l->width, l->height, yt, ct, bgra, out);
+    free(yt); free(ct);
+    return ok;
+}
+
 bool lagfx_p422_xfer_plane(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layout_t *l, uint32_t plane, uint8_t *tight, bool to_guest) {
     if (!rw || !l || !tight || plane > LAGFX_P422_CBCR || lagfx_p422_layout_check(l, NULL, 0) != LAGFX_P422_OK) return false;
     const uint64_t off = plane == LAGFX_P422_Y ? l->y_off : l->c_off, pitch = plane == LAGFX_P422_Y ? l->y_pitch : l->c_pitch, rb = lagfx_p422_row_bytes(l, plane);
@@ -163,6 +220,16 @@ bool lagfx_p422_has_storage(const lagfx_p422_t *p, uint32_t plane) { return p &&
 const lagfx_p422_layout_t *lagfx_p422_layout(const lagfx_p422_t *p) { return p ? &p->l : NULL; }
 uint32_t lagfx_p422_dirty(const lagfx_p422_t *p) { return p ? p->dirty : 0; }
 void lagfx_p422_mark_gpu_written(lagfx_p422_t *p, uint32_t mask) { if (p) p->dirty |= mask & LAGFX_P422_PLANES_ALL; }
+
+bool lagfx_p422_image_rgba8(lagfx_p422_t *p, const lagfx_p422_csc_t *c, bool bgra, uint8_t *out, size_t out_bytes) {
+    if (!p || !out || out_bytes < (size_t)p->l.width * p->l.height * 4u) return false;
+    for (uint32_t i = 0; i < 2; i++) {
+        xfer_job_t j = { p, i, false, NULL };
+        if (!one_shot(p, rec_xfer, &j)) return false;
+        p->pl[i].inited = true;
+    }
+    return lagfx_p422_convert_rgba8(c, p->l.width, p->l.height, p->pl[LAGFX_P422_Y].map, p->pl[LAGFX_P422_CBCR].map, bgra, out);
+}
 
 bool lagfx_p422_upload(lagfx_p422_t *p, lagfx_p422_rw_fn rw, void *ctx, uint32_t mask) {
     if (!p || !rw) return false;

@@ -2685,6 +2685,15 @@ if vulkan_dep.found()
     build_by_default : true,
   )
   test('422f bi-planar surface mirror: R8 + R8G8 planes, padding-preserving transfers, dirty write-back, remap (lavapipe)', planar422_test)
+  planar422_csc_test = executable('planar422-csc-unit',
+    'planar422-csc-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : pipeline_bundle_deps,
+    c_args : ['-DLAGFX_HAVE_VULKAN=1'],
+    link_args : ['-lm'],
+    build_by_default : true,
+  )
+  test('422f explicit consistent layout (== default at 512x512) + BT.601/709 full/video YCbCr->RGB, whole 512x512 surfaces, GPU images (lavapipe)', planar422_csc_test)
 endif
 
 # Guest display surfaces at 1080p and 4K (CPU only): decoder limits + page-shuffled row transfer with padding, BGRA8 and RGBA16Float.
@@ -2734,6 +2743,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-unit.c')
     build_by_default : true,
   )
   test('arm64 compute segments (decoder + lavapipe dispatch)', compute_a64_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif
+
+# ARM64 compute segments with textures / samplers / storage images (LAGFX_ARM64_COMPUTE_TEX=1): hand-written AIR compute kernel on lavapipe vs a CPU reference + the real tile kernel refused.
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-tex-unit.c') and vulkan_dep.found()
+  compute_tex_a64_test = executable('arm64-compute-tex-unit',
+    'arm64-compute-tex-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 compute segments with textures / samplers / storage images (lavapipe, CPU reference)', compute_tex_a64_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
 # GPU sync guards: bounded fence waits, device-lost handling, blit barrier recipes + layout tracking (lavapipe; SKIPs without an ICD)
