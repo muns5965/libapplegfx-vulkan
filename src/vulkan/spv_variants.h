@@ -43,6 +43,13 @@ int lagfx_spv_variant_downgrade13(const uint32_t *in, size_t words, uint32_t **o
  * shifted up by `nia`; mode 1: input attachments -> DescriptorSet 1, Binding k. The pipeline layout must be renumbered the same way. Value-preserving then. */
 int lagfx_spv_variant_ia_rebind(const uint32_t *in, size_t words, unsigned mode, uint32_t nia, uint32_t **out, size_t *out_words, char *info, size_t cap);
 
+
+/* (M17..M20) shader-BODY variants, see spv_variants.c */
+int lagfx_spv_variant_flatten_agg(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap);
+int lagfx_spv_variant_half_roundtrip(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap);
+int lagfx_spv_variant_dce_globals(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap);
+int lagfx_spv_variant_splat_scalar(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap);
+
 /* Minimal valid stage stubs ("main"; vertex writes gl_Position = (0,0,0,1) and has no inputs / outputs; fragment writes nothing). */
 extern const uint32_t lagfx_stub_vs_spv[67], lagfx_stub_fs_spv[32];
 

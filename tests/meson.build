@@ -2214,6 +2214,14 @@ spv_variants_test = executable('spv-variants-unit',
 )
 test('spv diagnostic variants (unit)', spv_variants_test)
 
+spv_body_variants_test = executable('spv-body-variants-unit',
+  'spv-body-variants-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('spv shader-body variants (unit)', spv_body_variants_test)
+
 spv_sink_input_test = executable('spv-sink-input-unit',
   'spv-sink-input-unit.c',
   include_directories : [include_dir, internal_include_dir, include_directories('../src')],

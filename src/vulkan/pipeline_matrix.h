@@ -30,6 +30,7 @@ enum {
     LAGFX_MX_MAPBOTH = 1u << 6, LAGFX_MX_MAPIDX = 1u << 7, LAGFX_MX_MAPLOC = 1u << 8, LAGFX_MX_LEGACY = 1u << 9, LAGFX_MX_M8 = 1u << 10,
     LAGFX_MX_UG = 1u << 11, LAGFX_MX_UH = 1u << 12, LAGFX_MX_UI = 1u << 13, LAGFX_MX_UJ = 1u << 14, LAGFX_MX_UK = 1u << 15, LAGFX_MX_M8C = 1u << 16,
     LAGFX_MX_STUBFS = 1u << 17, LAGFX_MX_STUBVS = 1u << 18, LAGFX_MX_VINF32 = 1u << 19, LAGFX_MX_STRIP = 1u << 20, LAGFX_MX_IDX32 = 1u << 21, LAGFX_MX_NOVIN = 1u << 22,
+    LAGFX_MX_FLAT = 1u << 23, LAGFX_MX_QF16 = 1u << 24, LAGFX_MX_DCE = 1u << 25, LAGFX_MX_SPLAT = 1u << 26,
 };
 
 typedef struct {

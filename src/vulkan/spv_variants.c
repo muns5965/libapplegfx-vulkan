@@ -520,3 +520,243 @@ int lagfx_spv_variant_sink_input_loads(const uint32_t *in, size_t words, uint32_
     if (info && cap) snprintf(info, cap, "%zu Input load(s) moved to their use", nmv);
     return (int)nmv;
 }
+
+/* ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ * Shader-BODY variants (M17..M21): aggregate flattening, half round trip -> OpQuantizeToF16, unused global / type / capability cascade, splat shuffle -> OpVectorTimesScalar.
+ * All work on a copy; none touches the normal pipeline path.
+ * ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- */
+#define OP_NOP 0u
+#define OP_EXTRACT 81u
+#define OP_INSERT 82u
+#define OP_COPYOBJ 83u
+#define OP_CONSTRUCT 80u
+#define OP_SHUFFLE 79u
+#define OP_FCONVERT 115u
+#define OP_QUANT16 116u
+#define OP_FMUL 133u
+#define OP_VTIMESS 142u
+#define OP_ENTRYPOINT 15u
+#define OP_VARIABLE 59u
+
+static uint32_t result_pos(uint32_t op) { return ((op >= 19 && op <= 38) || op == 248 || op == 7 || op == 11) ? 1 : typed(op) ? 2 : 0; }
+static int is_name_or_decor(uint32_t op) { return op == 5 || op == 6 || op == 71 || op == 72; }
+/* end of the literal string that starts at word `s` (index of the first word after it) */
+static size_t str_end(const uint32_t *m, size_t s, size_t limit) {
+    for (; s < limit; s++) { uint32_t v = m[s]; if (!(v & 0xffu) || !(v & 0xff00u) || !(v & 0xff0000u) || !(v & 0xff000000u)) return s + 1; }
+    return limit;
+}
+static void build_defs(const uint32_t *m, size_t n, uint32_t bound, uint32_t *defw) {
+    memset(defw, 0, ((size_t)bound + 1) * 4);
+    for (size_t w = 5; w < n; w += m[w] >> 16) { uint32_t op = m[w] & 0xffffu, p = result_pos(op); if (p && (m[w] >> 16) > p && m[w + p] < bound) defw[m[w + p]] = (uint32_t)w; }
+}
+/* follows OpCopyObject and OpCompositeExtract-of-OpCompositeInsert/Construct chains to the value actually stored */
+static uint32_t resolve_value(const uint32_t *m, const uint32_t *defw, uint32_t id) {
+    for (int guard = 0; guard < 64; guard++) {
+        uint32_t d = id < 0xffffffffu ? defw[id] : 0;
+        if (!d) return id;
+        uint32_t op = m[d] & 0xffffu, wc = m[d] >> 16;
+        if (op == OP_COPYOBJ && wc == 4) { id = m[d + 3]; continue; }
+        if (op == OP_EXTRACT && wc == 5) {
+            uint32_t cur = m[d + 3], idx = m[d + 4], found = 0;
+            for (int g2 = 0; g2 < 64 && !found; g2++) {
+                uint32_t e = defw[cur];
+                if (!e) break;
+                uint32_t eo = m[e] & 0xffffu, ew = m[e] >> 16;
+                if (eo == OP_INSERT && ew == 6) { if (m[e + 5] == idx) found = m[e + 3]; else cur = m[e + 4]; }
+                else if (eo == OP_CONSTRUCT && ew > 3u + idx) found = m[e + 3 + idx];
+                else if (eo == OP_COPYOBJ && ew == 4) cur = m[e + 3];
+                else break;
+            }
+            if (!found) return id;
+            id = found;
+            continue;
+        }
+        return id;
+    }
+    return id;
+}
+
+/* One dead-code sweep (repeated to a fixpoint). Function scope: unused pure instructions. Module scope: unused OpUndef always; with `globals` also unused types, constants and unused Uniform / StorageBuffer variables
+ * (then also dropped from the OpEntryPoint interface lists, with their OpName / OpDecorate lines). OpNop is removed. Returns the number of removed instructions, -1 on OOM. */
+static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
+    int total = 0, nstore = 0, nssbo = 0, ntype = 0;
+    for (int iter = 0; iter < 32; iter++) {
+        uint32_t bound = mod->w[3];
+        uint32_t *cnt = calloc((size_t)bound + 1, 4), *dead = calloc((size_t)bound + 1, 4);
+        if (!cnt || !dead) { free(cnt); free(dead); return -1; }
+        size_t ff = first_function(mod->w, mod->n);
+        for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) {
+            uint32_t op = mod->w[w] & 0xffffu, wc = mod->w[w] >> 16, p = result_pos(op);
+            if (is_name_or_decor(op) || op == OP_ENTRYPOINT || op == 16u) continue;
+            for (uint32_t k = 1; k < wc; k++) if (k != p && mod->w[w + k] < bound) cnt[mod->w[w + k]]++;
+        }
+        int killed = 0;
+        for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) {
+            uint32_t op = mod->w[w] & 0xffffu, wc = mod->w[w] >> 16, p = result_pos(op), id = p && wc > p ? mod->w[w + p] : 0;
+            if (id >= bound || cnt[id]) continue;
+            int kill = 0;
+            if (w >= ff) kill = op == 1 || op == OP_SHUFFLE || op == OP_CONSTRUCT || op == OP_EXTRACT || op == OP_INSERT || op == OP_COPYOBJ || op == OP_FCONVERT || op == OP_QUANT16 || op == OP_VTIMESS || (op == 61 && wc == 4) || (op == 65);
+            else if (op == 1) kill = 1;
+            else if (globals) {
+                if ((op >= 19 && op <= 38) || (op >= 41 && op <= 52 && op != 45)) { kill = 1; ntype++; }
+                else if (op == OP_VARIABLE && wc >= 4 && (mod->w[w + 3] == 2u || mod->w[w + 3] == 12u)) { kill = 1; nssbo++; }
+            }
+            if (kill) { dead[id] = 1; killed++; }
+        }
+        if (!killed) { free(cnt); free(dead); break; }
+        wbuf_t o = { 0 };
+        int bad = wput(&o, mod->w, 5) < 0;
+        for (size_t w = 5; w < mod->n && !bad;) {
+            uint32_t op = mod->w[w] & 0xffffu, wc = mod->w[w] >> 16, p = result_pos(op), id = p && wc > p ? mod->w[w + p] : 0;
+            int drop = (id < bound && dead[id]) || (is_name_or_decor(op) && wc > 1 && mod->w[w + 1] < bound && dead[mod->w[w + 1]]) || (op == OP_NOP && wc == 1);
+            if (drop) { if (op != OP_NOP) { total++; nstore++; } }
+            else if (op == OP_ENTRYPOINT && wc > 3) {
+                size_t se = str_end(mod->w, w + 3, w + wc);
+                uint32_t keep[1024], nk = 0;
+                for (size_t k = se; k < w + wc && nk < 1024; k++) if (!(mod->w[k] < bound && dead[mod->w[k]])) keep[nk++] = mod->w[k];
+                uint32_t hdr[64];
+                size_t hl = se - w;
+                if (hl > 64) { bad = 1; break; }
+                memcpy(hdr, mod->w + w, hl * 4);
+                hdr[0] = (uint32_t)(hl + nk) << 16 | OP_ENTRYPOINT;
+                bad = wput(&o, hdr, hl) < 0 || wput(&o, keep, nk) < 0;
+            } else bad = wput(&o, mod->w + w, wc) < 0;
+            w += wc;
+        }
+        free(cnt); free(dead);
+        if (bad) { free(o.w); return -1; }
+        free(mod->w);
+        *mod = o;
+    }
+    if (what && wcap) snprintf(what, wcap, "%d instruction(s) removed (%d type/const, %d buffer variable(s))", total, ntype, nssbo);
+    (void)nstore;
+    return total;
+}
+
+static wbuf_t copy_module(const uint32_t *in, size_t words) { wbuf_t b = { 0 }; if (wput(&b, in, words) < 0) { free(b.w); b.w = NULL; b.n = 0; } return b; }
+
+/* (M17) CompositeExtract of a value built by CompositeInsert / CompositeConstruct -> OpCopyObject of the stored value, then dead aggregates (the OpUndef, the Inserts) are swept. Value-preserving
+ * (only chains whose every link is a plain single-index Insert are followed). */
+int lagfx_spv_variant_flatten_agg(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (!walk_ok(in, words)) return -1;
+    wbuf_t m = copy_module(in, words);
+    if (!m.w) return -1;
+    uint32_t *defw = malloc(((size_t)m.w[3] + 1) * 4);
+    if (!defw) { free(m.w); return -1; }
+    build_defs(m.w, m.n, m.w[3], defw);
+    size_t ff = first_function(m.w, m.n);
+    int changes = 0;
+    for (size_t w = ff; w < m.n; w += m.w[w] >> 16) {
+        if ((m.w[w] & 0xffffu) != OP_EXTRACT || (m.w[w] >> 16) != 5) continue;
+        uint32_t src = m.w[w + 3], r = resolve_value(m.w, defw, m.w[w + 2]);
+        uint32_t d = defw[src];
+        if (!d || ((m.w[d] & 0xffffu) != OP_INSERT && (m.w[d] & 0xffffu) != OP_CONSTRUCT && (m.w[d] & 0xffffu) != OP_COPYOBJ)) continue;
+        if (r == m.w[w + 2]) continue;
+        m.w[w] = OP_COPYOBJ | (4u << 16), m.w[w + 3] = r, m.w[w + 4] = OP_NOP | (1u << 16);
+        changes++;
+    }
+    free(defw);
+    char what[120] = "";
+    int rc = changes ? dce_run(&m, 0, what, sizeof what) : 0;
+    if (rc < 0) { free(m.w); return -1; }
+    if (!changes) { free(m.w); note(info, cap, "no CompositeExtract of a CompositeInsert / Construct chain (%u)", 0, 0); return 0; }
+    *out = m.w, *out_words = m.n;
+    if (info && cap) snprintf(info, cap, "%d aggregate extract(s) flattened; %s", changes, what);
+    return changes;
+}
+
+/* (M18) FConvert(float N -> half N) feeding FConvert(half N -> float N) (through copies / insert-extract chains) -> OpQuantizeToF16 on the original float. Value-preserving for finite values except possibly
+ * denormal handling and the rounding mode, which the spec leaves to the implementation for QuantizeToF16: DIAGNOSTIC. */
+int lagfx_spv_variant_half_roundtrip(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (!walk_ok(in, words)) return -1;
+    wbuf_t m = copy_module(in, words);
+    if (!m.w) return -1;
+    uint32_t bound = m.w[3];
+    uint32_t *defw = malloc(((size_t)bound + 1) * 4), *tyof = calloc((size_t)bound + 1, 4);
+    if (!defw || !tyof) { free(defw); free(tyof); free(m.w); return -1; }
+    build_defs(m.w, m.n, bound, defw);
+    for (size_t w = 5; w < m.n; w += m.w[w] >> 16) if (typed(m.w[w] & 0xffffu) && (m.w[w] >> 16) >= 3 && m.w[w + 2] < bound) tyof[m.w[w + 2]] = m.w[w + 1];
+    size_t ff = first_function(m.w, m.n);
+    int changes = 0;
+    for (size_t w = ff; w < m.n; w += m.w[w] >> 16) {
+        if ((m.w[w] & 0xffffu) != OP_FCONVERT || (m.w[w] >> 16) != 4) continue;
+        uint32_t o = resolve_value(m.w, defw, m.w[w + 3]), d = o < bound ? defw[o] : 0;
+        if (!d || (m.w[d] & 0xffffu) != OP_FCONVERT || (m.w[d] >> 16) != 4) continue;
+        uint32_t src = m.w[d + 3];
+        if (src >= bound || tyof[src] != m.w[w + 1]) continue;   /* only a true float -> half -> same float round trip */
+        m.w[w] = OP_QUANT16 | (4u << 16), m.w[w + 3] = src;
+        changes++;
+    }
+    free(defw); free(tyof);
+    char what[120] = "";
+    int rc = changes ? dce_run(&m, 0, what, sizeof what) : 0;
+    if (rc < 0) { free(m.w); return -1; }
+    if (!changes) { free(m.w); note(info, cap, "no float -> half -> float FConvert round trip (%u)", 0, 0); return 0; }
+    *out = m.w, *out_words = m.n;
+    if (info && cap) snprintf(info, cap, "%d half round trip(s) -> OpQuantizeToF16; %s", changes, what);
+    return changes;
+}
+
+/* (M19) cascade removal of what nothing uses: OpUndef, constants, types, unused Uniform / StorageBuffer variables (and their decorations / names / interface entries). Value-preserving. */
+int lagfx_spv_variant_dce_globals(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (!walk_ok(in, words)) return -1;
+    wbuf_t m = copy_module(in, words);
+    if (!m.w) return -1;
+    char what[120] = "";
+    int rc = dce_run(&m, 1, what, sizeof what);
+    if (rc < 0) { free(m.w); return -1; }
+    if (!rc) { free(m.w); note(info, cap, "nothing unused to remove (%u)", 0, 0); return 0; }
+    *out = m.w, *out_words = m.n;
+    if (info && cap) snprintf(info, cap, "%s", what);
+    return rc;
+}
+
+/* (M20) OpFMul(x, OpVectorShuffle(s, _, c c c c)) -> OpVectorTimesScalar(x, OpCompositeExtract(s, c)). Value-preserving (a splat times a vector IS a vector times a scalar). */
+int lagfx_spv_variant_splat_scalar(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (!walk_ok(in, words)) return -1;
+    uint32_t bound = in[3];
+    uint32_t *defw = malloc(((size_t)bound + 1) * 4), *vcomp = calloc((size_t)bound + 1, 4);
+    if (!defw || !vcomp) { free(defw); free(vcomp); return -1; }
+    build_defs(in, words, bound, defw);
+    for (size_t w = 5; w < words; w += in[w] >> 16) if ((in[w] & 0xffffu) == OP_TYPE_VECTOR && in[w + 1] < bound) vcomp[in[w + 1]] = in[w + 2];
+    wbuf_t b = { 0 };
+    uint32_t next = bound;
+    int changes = 0, bad = wput(&b, in, 5) < 0;
+    size_t ff = first_function(in, words);
+    for (size_t w = 5; w < words && !bad;) {
+        uint32_t wc = in[w] >> 16, op = in[w] & 0xffffu;
+        int done = 0;
+        if (w >= ff && op == OP_FMUL && wc == 5) {
+            for (int side = 0; side < 2 && !done; side++) {
+                uint32_t sh = in[w + 3 + side], other = in[w + 4 - side], d = sh < bound ? defw[sh] : 0;
+                if (!d || (in[d] & 0xffffu) != OP_SHUFFLE || (in[d] >> 16) != 9) continue;
+                uint32_t c = in[d + 5];
+                if (in[d + 6] != c || in[d + 7] != c || in[d + 8] != c || c == 0xffffffffu) continue;
+                uint32_t sty = in[d + 3] < bound ? defw[in[d + 3]] : 0;
+                (void)sty;
+                uint32_t vty = in[d + 1], comp = vty < bound ? vcomp[vty] : 0;
+                if (!comp || in[w + 1] != vty) continue;
+                uint32_t e = next++, ex[5] = { OP_EXTRACT | (5u << 16), comp, e, in[d + 3], c };
+                uint32_t mul[5] = { OP_VTIMESS | (5u << 16), in[w + 1], in[w + 2], other, e };
+                bad = wput(&b, ex, 5) < 0 || wput(&b, mul, 5) < 0;
+                done = 1, changes++;
+            }
+        }
+        if (!done && !bad) bad = wput(&b, in + w, wc) < 0;
+        w += wc;
+    }
+    free(defw); free(vcomp);
+    if (bad) { free(b.w); return -1; }
+    if (!changes) { free(b.w); note(info, cap, "no FMul with a splat OpVectorShuffle operand (%u)", 0, 0); return 0; }
+    b.w[3] = next;
+    wbuf_t m = b;
+    char what[120] = "";
+    if (dce_run(&m, 0, what, sizeof what) < 0) { free(m.w); return -1; }
+    *out = m.w, *out_words = m.n;
+    if (info && cap) snprintf(info, cap, "%d splat multiply(ies) -> OpVectorTimesScalar; %s", changes, what);
+    return changes;
+}
