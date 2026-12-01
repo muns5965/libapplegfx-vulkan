@@ -28,7 +28,7 @@ enum {
     R_NORO = LAGFX_MX_NORO, R_V13 = LAGFX_MX_V13, R_BLOCK = LAGFX_MX_BLOCK, R_IAFIRST = LAGFX_MX_IAFIRST, R_IASET1 = LAGFX_MX_IASET1, R_STAGES = LAGFX_MX_STAGES,
     R_MAPBOTH = LAGFX_MX_MAPBOTH, R_MAPIDX = LAGFX_MX_MAPIDX, R_MAPLOC = LAGFX_MX_MAPLOC, R_LEGACY = LAGFX_MX_LEGACY, R_M8 = LAGFX_MX_M8, R_M8C = LAGFX_MX_M8C,
     R_UG = LAGFX_MX_UG, R_UH = LAGFX_MX_UH, R_UI = LAGFX_MX_UI, R_UJ = LAGFX_MX_UJ, R_UK = LAGFX_MX_UK,
-    R_STUBFS = LAGFX_MX_STUBFS, R_STUBVS = LAGFX_MX_STUBVS, R_VINF32 = LAGFX_MX_VINF32, R_STRIP = LAGFX_MX_STRIP, R_IDX32 = LAGFX_MX_IDX32,
+    R_STUBFS = LAGFX_MX_STUBFS, R_STUBVS = LAGFX_MX_STUBVS, R_VINF32 = LAGFX_MX_VINF32, R_STRIP = LAGFX_MX_STRIP, R_IDX32 = LAGFX_MX_IDX32, R_NOVIN = LAGFX_MX_NOVIN,
 };
 #define R_LAYOUT_BITS (R_BLOCK | R_IAFIRST | R_IASET1 | R_STAGES)
 #define R_MAP_BITS (R_MAPBOTH | R_MAPIDX | R_MAPLOC)
@@ -333,6 +333,11 @@ static VkResult run_recipe(mctx_t *c, uint32_t mask, bool *applicable, char *why
         if (!nh) { *applicable = false; snprintf(why, wcap, "no Half4 vertex attribute in the failing state"); goto out; }
         snprintf(note + strlen(note), sizeof note - strlen(note), "%s%u Half4 attribute(s) declared Float4", note[0] ? " | " : "", nh);
     }
+    if (mask & R_NOVIN) {   /* the decoded vertex attributes are dropped: the pipeline gets the reflected float tight-pack default (pipeline_build.h n_pso_attrs 0). A BUILT says the DECODED vertex-input state (formats/offsets/stride) is what the driver rejects, not the shader */
+        if (!d.n_pso_attrs) { *applicable = false; snprintf(why, wcap, "the failing state has no decoded vertex attribute"); goto out; }
+        snprintf(note + strlen(note), sizeof note - strlen(note), "%s%u decoded vertex attribute(s) dropped -> reflected float tight-pack", note[0] ? " | " : "", (unsigned)d.n_pso_attrs);
+        d.n_pso_attrs = 0; d.pso_attrs_serialized = 0;
+    }
     if (mask & R_MAP_BITS) {
         idx_info_t *ip = &ii;
         loc_info_t *lp = &li;
@@ -430,6 +435,8 @@ void lagfx_pipeline_matrix_run(VkDevice dev, const lagfx_pipeline_desc_t *d0, co
     row(c, "M11a", "real VERTEX + stub fragment (VS alone)", R_STUBFS, false);
     row(c, "M11b", "stub vertex + real FRAGMENT (FS alone; a FAIL is inconclusive: the stub VS cannot supply the FS varyings, only a BUILT is informative)", R_STUBVS, false);
     row(c, "M12", "Half4 vertex attributes declared Float4 (creation-only: data not converted; a BUILT names the vertex-input format, it is not a fix)", R_VINF32, false);
+    row(c, "M15", "decoded vertex attributes dropped (reflected float tight-pack); a BUILT = the vertex-input STATE is what the driver rejects, not the shader", R_NOVIN, false);
+    row(c, "M16", "stub vertex + stub fragment (the pipeline STATE alone: layout, vertex input, render pass, formats); a FAIL = no shader is needed to fail, a BUILT = a shader body is involved", R_STUBVS | R_STUBFS, false);
     row(c, "M13", "drop unused Int8/16/Float16/Int64 capability declarations", R_STRIP, false);
     row(c, "M14", "64-bit dynamic vector index -> 32-bit", R_IDX32, false);
     /* M10: the largest compatible set of the single rows whose outcome differs from M0 (BUILT where M0 failed, or another VkResult), then pairs of them (at most 8 rows in all) */

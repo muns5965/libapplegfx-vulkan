@@ -71,6 +71,7 @@ int main(void) {
         for (unsigned i = 0; i < sizeof must_build / sizeof must_build[0]; i++) CHECK(strstr(c.buf, must_build[i]), "expected '%s':\n%s", must_build[i], c.buf);
         if (vk->have_raster_order) CHECK(strstr(c.buf, "row=M1 result=BUILT") && strstr(c.buf, "row=M6a result=BUILT") && strstr(c.buf, "row=M6b result=BUILT"), "M1 / M6 built (lavapipe accepts every valid variant):\n%s", c.buf);
         if (vk->have_local_read) CHECK(strstr(c.buf, "row=M5a result=BUILT") && strstr(c.buf, "row=M5b result=BUILT") && strstr(c.buf, "row=M5c result=BUILT"), "M5 built:\n%s", c.buf);
+        CHECK(strstr(c.buf, "row=M16 result=BUILT") && strstr(c.buf, "row=M15 result="), "M15 (decoded vertex attributes dropped) and M16 (stub vs + stub fs: the state alone) are reported; M16 builds on lavapipe:\n%s", c.buf);
         CHECK(strstr(c.buf, "row=M10:M1+M2+M3a") && strstr(c.buf, "row=M10:M1+M2 "), "combinations of the rows that changed the outcome:\n%s", c.buf);
         CHECK(strstr(c.buf, "pipeline-matrix: summary pair") && strstr(c.buf, "FAIL=[M0]") && r.built >= 8 && r.failed == 1 && r.combos >= 2, "summary: built %u failed %u combos %u\n%s", r.built, r.failed, r.combos, c.buf);
         /* no layout / pipeline object leaked into the next build: M0 without the override builds */
