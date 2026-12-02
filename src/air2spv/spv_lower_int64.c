@@ -130,6 +130,7 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
     l.w = (const uint32_t *)(const void *)in; l.nw = in_len / 4u; l.bound = l.w[3]; l.why = why; l.why_cap = why_cap;
     if (l.bound == 0 || l.bound > (1u << 24)) return -1;
     l.klo_id = calloc(l.bound, 4); l.klo_val = calloc(l.bound, 4); l.khi_val = calloc(l.bound, 4); l.kok = calloc(l.bound, 1);
+    if (!l.klo_id || !l.klo_val || !l.khi_val || !l.kok || getenv("LAGFX_TEST_NO_CONST_FOLD")) { free(l.klo_id); free(l.klo_val); free(l.khi_val); free(l.kok); l.klo_id = l.klo_val = l.khi_val = NULL; l.kok = NULL; }   /* constant folding is an optimisation: when any of its tables cannot be allocated it is simply off (guards are emitted as before) */
     l.ty = calloc(l.bound, 4); l.isint = calloc(l.bound, 1); l.width = calloc(l.bound, 4);
     int rc = -1;
     if (!l.ty || !l.isint || !l.width) goto done;
