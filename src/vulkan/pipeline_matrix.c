@@ -458,6 +458,7 @@ void lagfx_pipeline_matrix_run(VkDevice dev, const lagfx_pipeline_desc_t *d0, co
     row(c, "M21v", "M21 on the VERTEX shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT | R_ONLYVS, false);
     row(c, "M21f", "M21 on the FRAGMENT shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT | R_ONLYFS, false);
     /* declared-but-unread vertex inputs (the failing MVP vs declares Locations 1 and 2 and never reads them) */
+    row(c, "M23", "SPIR-V 1.3 header/interface + M21 chain + unread Location inputs removed (ANGLE gates Qualcomm < 512.829 off SPIR-V 1.4; this is the combined 1.3 candidate)", R_V13 | R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT | R_UNUSEDIN, false);
     row(c, "M22", "unread Location Input variables removed from the shader (vertex-input state keeps its attributes)", R_UNUSEDIN, false);
     row(c, "M22n", "M22 + decoded vertex attributes dropped (reflected default from what the shader still reads)", R_UNUSEDIN | R_NOVIN, false);
     row(c, "M14", "64-bit dynamic vector index -> 32-bit", R_IDX32, false);

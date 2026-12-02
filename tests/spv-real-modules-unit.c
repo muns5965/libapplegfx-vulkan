@@ -35,18 +35,19 @@ static int sha_ok(const char *path, const char *want) {
     pclose(p);
     return strcmp(got, want) == 0;
 }
-static int val(const uint32_t *w, size_t n) {
+static int val_env(const uint32_t *w, size_t n, const char *env) {
     char path[] = "/tmp/spvreal-XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0) return 1;
     FILE *f = fdopen(fd, "wb");
     fwrite(w, 4, n, f); fclose(f);
     char cmd[300];
-    snprintf(cmd, sizeof cmd, "spirv-val --target-env vulkan1.1spv1.4 %s", path);
+    snprintf(cmd, sizeof cmd, "spirv-val --target-env %s %s", env, path);
     int rc = system(cmd);
     unlink(path);
     return rc;
 }
+static int val(const uint32_t *w, size_t n) { return val_env(w, n, "vulkan1.1spv1.4"); }
 int main(int argc, char **argv) {
     if (argc < 2) { printf("usage: %s <dir>\n", argv[0]); return 1; }
     if (system("command -v spirv-val >/dev/null 2>&1") != 0) {
@@ -59,7 +60,7 @@ int main(int argc, char **argv) {
     FILE *mf = fopen(mp, "r");
     if (!mf) { printf("FAIL: cannot open %s\n", mp); return 1; }
     char want[80], name[200];
-    int n = 0;
+    int n = 0, n13 = 0;
     while (fscanf(mf, "%64s %199s", want, name) == 2) {
         char p[900];
         snprintf(p, sizeof p, "%s/%s", argv[1], name);
@@ -91,12 +92,38 @@ int main(int argc, char **argv) {
         size_t ncnt;
         out_sig(cur, cn, &nsig, &ncnt);
         if (cn > on || ncnt != ocnt || nsig != osig || count_op(cur, cn, 15) != oeps) { printf("FAIL: %s shape (words %zu -> %zu, outputs %zu -> %zu, output signature %s)\n", name, on, cn, ocnt, ncnt, nsig == osig ? "same" : "CHANGED"); return 1; }
-        printf("%-34s %5zu -> %5zu words, caps %zu -> %zu\n", name, on, cn, count_op(w, on, 17), count_op(cur, cn, 17));
+        /* the SPIR-V 1.3 candidate (M23): downgrade13 first, then the same chain, every step valid under plain vulkan1.1 (SPIR-V 1.3) */
+        const char *v13 = "n/a";
+        {
+            uint32_t *d = NULL;
+            size_t dn = 0;
+            char di[200] = "";
+            int dr = lagfx_spv_variant_downgrade13(w, on, &d, &dn, di, sizeof di);
+            if (dr < 0) { printf("FAIL: %s downgrade13 error\n", name); return 1; }
+            if (dr > 0 && d) {
+                if (d[1] != 0x00010300u || val_env(d, dn, "vulkan1.1")) { printf("FAIL: %s invalid as SPIR-V 1.3 after downgrade13 (%s)\n", name, di); return 1; }
+                for (int i = 0; i < 6; i++) {
+                    uint32_t *o = NULL;
+                    size_t m = 0;
+                    char info[200] = "";
+                    int r = steps[i](d, dn, &o, &m, info, sizeof info);
+                    if (r < 0) { printf("FAIL: %s 1.3 step %d error\n", name, i); return 1; }
+                    if (r > 0 && o) { free(d); d = o; dn = m; if (d[1] != 0x00010300u || val_env(d, dn, "vulkan1.1")) { printf("FAIL: %s invalid as SPIR-V 1.3 after step %d (%s)\n", name, i, info); return 1; } }
+                }
+                unsigned long long dsig; size_t dcnt;
+                out_sig(d, dn, &dsig, &dcnt);
+                if (dcnt != ocnt || dsig != osig || count_op(d, dn, 15) != oeps) { printf("FAIL: %s 1.3 chain changed the Output interface\n", name); return 1; }
+                v13 = "ok"; n13++;
+                free(d);
+            } else free(d);
+        }
+        printf("%-34s %5zu -> %5zu words, caps %zu -> %zu, spirv1.3 chain %s\n", name, on, cn, count_op(w, on, 17), count_op(cur, cn, 17), v13);
         free(w); free(cur);
         n++;
     }
     fclose(mf);
     if (n != 7) { printf("FAIL: manifest lists %d modules, expected exactly 7\n", n); return 1; }
-    printf("spv real modules: ok (%d)\n", n);
+    if (n13 < 1) { printf("FAIL: no real module exercised the SPIR-V 1.3 chain\n"); return 1; }
+    printf("spv real modules: ok (%d, %d through the SPIR-V 1.3 chain)\n", n, n13);
     return 0;
 }

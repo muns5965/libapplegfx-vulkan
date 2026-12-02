@@ -2230,6 +2230,14 @@ spv_real_modules_test = executable('spv-real-modules-unit',
 )
 test('spv rewrite chain on real Y700 modules (unit)', spv_real_modules_test, args : [meson.current_source_dir() / 'data/y700-fail-spv'])
 
+uber_offline_test = executable('uber-offline-unit',
+  'uber-offline-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('uber shader offline translation (unit, needs LAGFX_UBER_AIR)', uber_offline_test)
+
 spv_sink_input_test = executable('spv-sink-input-unit',
   'spv-sink-input-unit.c',
   include_directories : [include_dir, internal_include_dir, include_directories('../src')],
