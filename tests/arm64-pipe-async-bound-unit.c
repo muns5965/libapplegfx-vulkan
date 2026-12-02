@@ -295,7 +295,11 @@ static void test_worker_rss(void) {
     }
     uint64_t rss_end = status_kb("VmRSS:");
     assert(status_kb("Threads:") <= threads0 + 2);                   /* at most the two workers */
+#if defined(__SANITIZE_ADDRESS__)
+    (void)rss_end; (void)rss_warm;                                   /* ASan keeps freed blocks in its quarantine: RSS is not a leak signal there (leaks are LeakSanitizer's job) */
+#else
     assert(rss_end <= rss_warm + 4096);                              /* 3840 builds: no growth beyond 4 MiB after the warm-up */
+#endif
     lagfx_pa_stats_t st; lagfx_pipe_async_stats(pa, &st);
     assert(st.requested == 3840 && st.consumed == 3840 && lagfx_pipe_async_inflight(pa) == 0);
     assert(lagfx_pipe_async_free(pa, 5000));
