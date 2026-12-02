@@ -84,8 +84,8 @@ static void sweep(int strict_atomics, int have_val) {
         if (mm) {
             lagfx_air2spv_set_narrow_int64(0); int r0 = lagfx_air2spv_translate_module(mm, &sp, &sn); uint8_t *s1 = NULL; size_t n1 = 0;
             lagfx_air2spv_set_narrow_int64(1); int rr = lagfx_air2spv_translate_module(mm, &s1, &n1); lagfx_air2spv_set_narrow_int64(0);
-            /* either refused, or translated by the Int64 LOWERING: no Int64 capability and at least as large as the unnarrowed translation (a reference stub is far smaller) */
-            CHECK(rr != 0 ? !s1 : (r0 == 0 && s1 && !has_int64_cap(s1, n1) && n1 >= sn), "refused 64-bit fragment fell back to a stub (status %d, %zu vs %zu bytes)", rr, n1, sn);
+            /* either refused, or translated by the Int64 LOWERING: no Int64 capability and at least 90% of the unnarrowed translation's size (a reference stub is far smaller; a constant 64-bit index folds away at lowering time, so the lowered module may be slightly SMALLER) */
+            CHECK(rr != 0 ? !s1 : (r0 == 0 && s1 && !has_int64_cap(s1, n1) && n1 * 10 >= sn * 9), "refused 64-bit fragment fell back to a stub (status %d, %zu vs %zu bytes)", rr, n1, sn);
             free(sp); free(s1); lagfx_air_module_free(mm); }
         free(bc);
     }
@@ -100,7 +100,7 @@ static void sweep(int strict_atomics, int have_val) {
                 lagfx_air2spv_set_narrow_int64(0); CHECK(lagfx_air2spv_translate_module(mm, &s0, &n0) == 0 && s0, "%s: must translate without narrowing", ov[k].f);
                 lagfx_air2spv_set_narrow_int64(1); int rr = lagfx_air2spv_translate_module(mm, &s1, &n1); lagfx_air2spv_set_narrow_int64(0);
                 /* narrowing cannot represent it: refused, or lowered to word pairs (no Int64 capability, not smaller than the wide translation); a float conversion is still refused */
-                CHECK(rr != 0 ? !s1 : (k != 1u && s1 && !has_int64_cap(s1, n1) && n1 >= n0), "%s: overflow %s must be refused or lowered when narrowed (status %d)", ov[k].f, ov[k].why, rr);
+                CHECK(rr != 0 ? !s1 : (k != 1u && s1 && !has_int64_cap(s1, n1) && n1 * 10 >= n0 * 9), "%s: overflow %s must be refused or lowered when narrowed (status %d)", ov[k].f, ov[k].why, rr);
                 free(s0); free(s1); lagfx_air_module_free(mm);
             }
             free(bc);

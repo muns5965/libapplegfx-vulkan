@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
         free(blob);
     }
     if (blocks[0] != blocks[1] || br[0] != br[1] || smp[0] != smp[1]) { printf("FAIL: structure differs between the two lowerings\n"); return 1; }
-    if (nbytes[1] * 10 > nbytes[0] * 14) { printf("FAIL: Int64 lowering grew the module %.1f%% (limit 40%%; was +61%% before the per-block guard memo)\n", 100.0 * ((double)nbytes[1] / (double)nbytes[0] - 1.0)); return 1; }
+    if (nbytes[1] * 100 > nbytes[0] * 110) { printf("FAIL: Int64 lowering grew the module %.1f%% (limit 10%%; was +61%% before constant folding + the per-block guard memo)\n", 100.0 * ((double)nbytes[1] / (double)nbytes[0] - 1.0)); return 1; }
     printf("Int64 lowering growth: %.1f%%\n", 100.0 * ((double)nbytes[1] / (double)nbytes[0] - 1.0));
     lagfx_air_module_free(m);
     printf("uber offline: ok\n");

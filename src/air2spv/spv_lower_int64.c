@@ -33,7 +33,8 @@ typedef struct {
     wbuf_t o; uint32_t next;
     char *why; size_t why_cap; bool failed;
     uint32_t gk[32], gv[32], gn, gones;   /* per-basic-block memo of guard_index64 (64-bit source id -> guarded 32-bit id) and of the all-ones constant: reset at every OpLabel */
-    uint32_t g_hits;
+    uint32_t g_hits, g_const;
+    uint32_t *klo_id, *klo_val, *khi_val; uint8_t *kok;   /* a 64-bit OpConstant / OpConstantNull by original id: the id and value of its low word, the value of its high word */
 } L;
 
 static void fail(L *l, const char *fmt, uint32_t a) { if (!l->failed && l->why && l->why_cap) snprintf(l->why, l->why_cap, fmt, a); l->failed = true; }
@@ -94,6 +95,8 @@ static uint32_t nid_all_ones(L *l) { return E(l, OP_NOT, l->U32, l->c0, 0, 1); }
 /* a 64-bit index as a 32-bit one: kept when it IS a 32-bit value (high word 0, or a sign extension of a negative 32-bit value: hi == 0xFFFFFFFF and the low word's top bit set, so the
  * original negative / out-of-range meaning survives); anything else is out of range for every buffer and becomes 0xFFFFFFFF (never wrapped onto another element) */
 static uint32_t guard_index64(L *l, uint32_t idx) {
+    /* a constant index is decided at lowering time: a high word of 0, or the sign extension of a negative 32-bit value, IS the low-word constant (no instruction); other constants take the general path (they need the all-ones value) */
+    if (idx < l->bound && l->kok && l->kok[idx] && (l->khi_val[idx] == 0u || (l->khi_val[idx] == 0xffffffffu && (l->klo_val[idx] >> 31)))) { l->g_const++; return l->klo_id[idx]; }
     for (uint32_t k = 0; k < l->gn; k++) if (l->gk[k] == idx) { l->g_hits++; return l->gv[k]; }   /* same source in the same block: its definition dominates every later use, so the earlier result is valid (SSA, pure) */
     uint32_t lo = Ex(l, idx, 0), hi = Ex(l, idx, 1), ones = l->gones ? l->gones : (l->gones = nid_all_ones(l));
     uint32_t pos = B(l, OP_I_EQUAL, hi, l->c0);
@@ -126,6 +129,7 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
     L l; memset(&l, 0, sizeof l);
     l.w = (const uint32_t *)(const void *)in; l.nw = in_len / 4u; l.bound = l.w[3]; l.why = why; l.why_cap = why_cap;
     if (l.bound == 0 || l.bound > (1u << 24)) return -1;
+    l.klo_id = calloc(l.bound, 4); l.klo_val = calloc(l.bound, 4); l.khi_val = calloc(l.bound, 4); l.kok = calloc(l.bound, 1);
     l.ty = calloc(l.bound, 4); l.isint = calloc(l.bound, 1); l.width = calloc(l.bound, 4);
     int rc = -1;
     if (!l.ty || !l.isint || !l.width) goto done;
@@ -199,6 +203,7 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
                 uint32_t lo = nid(&l), hi = nid(&l); uint32_t a[3] = { l.U32, lo, o[2] }, b[3] = { l.U32, hi, wc > 4 ? o[3] : 0u };
                 wins(&l.o, OP_CONSTANT, a, 3); wins(&l.o, OP_CONSTANT, b, 3);
                 uint32_t cc[4] = { l.V2, o[1], lo, hi }; wins(&l.o, OP_CONSTANT_COMPOSITE, cc, 4);
+                if (o[1] < l.bound && l.kok) { l.kok[o[1]] = 1; l.klo_id[o[1]] = lo; l.klo_val[o[1]] = o[2]; l.khi_val[o[1]] = wc > 4 ? o[3] : 0u; }
             } else copy_rm(&l, i, wc, op);
             break;
         case OP_I_ADD: case OP_I_SUB: case OP_I_MUL: if (!res64) goto generic;
@@ -274,7 +279,10 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
             for (uint32_t k = 0; k < wc; k++) wput(&l.o, nw2[k]);
             break;
         }
-        case OP_PHI: case OP_LOAD: case OP_STORE: case OP_COPY_OBJECT: case OP_UNDEF: case OP_CONSTANT_NULL: case OP_VARIABLE: case OP_FUNCTION_PARAMETER: case OP_FUNCTION_CALL: case OP_RETURN_VALUE:
+        case OP_CONSTANT_NULL:
+            if (res64 && o[1] < l.bound && l.kok) { l.kok[o[1]] = 1; l.klo_id[o[1]] = l.c0; l.klo_val[o[1]] = 0u; l.khi_val[o[1]] = 0u; }
+            copy_rm(&l, i, wc, op); break;
+        case OP_PHI: case OP_LOAD: case OP_STORE: case OP_COPY_OBJECT: case OP_UNDEF: case OP_VARIABLE: case OP_FUNCTION_PARAMETER: case OP_FUNCTION_CALL: case OP_RETURN_VALUE:
         case OP_BIT_AND: case OP_BIT_OR: case OP_BIT_XOR: case OP_NOT: case OP_COMPOSITE_CONSTRUCT: case OP_COMPOSITE_EXTRACT: case OP_COMPOSITE_INSERT: case 54: case 56 /* FunctionEnd */:
             copy_rm(&l, i, wc, op);   /* the type id already means uvec2 / the layout is unchanged */
             break;
@@ -297,6 +305,6 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
     l.o.w[3] = l.next;
     *out = (uint8_t *)l.o.w; *out_len = l.o.n * 4u; l.o.w = NULL; rc = 1;
 done:
-    free(l.ty); free(l.isint); free(l.width); free(l.o.w);
+    free(l.ty); free(l.isint); free(l.width); free(l.klo_id); free(l.klo_val); free(l.khi_val); free(l.kok); free(l.o.w);
     return rc;
 }
