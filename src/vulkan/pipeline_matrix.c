@@ -29,7 +29,7 @@ enum {
     R_MAPBOTH = LAGFX_MX_MAPBOTH, R_MAPIDX = LAGFX_MX_MAPIDX, R_MAPLOC = LAGFX_MX_MAPLOC, R_LEGACY = LAGFX_MX_LEGACY, R_M8 = LAGFX_MX_M8, R_M8C = LAGFX_MX_M8C,
     R_UG = LAGFX_MX_UG, R_UH = LAGFX_MX_UH, R_UI = LAGFX_MX_UI, R_UJ = LAGFX_MX_UJ, R_UK = LAGFX_MX_UK,
     R_STUBFS = LAGFX_MX_STUBFS, R_STUBVS = LAGFX_MX_STUBVS, R_VINF32 = LAGFX_MX_VINF32, R_STRIP = LAGFX_MX_STRIP, R_IDX32 = LAGFX_MX_IDX32, R_NOVIN = LAGFX_MX_NOVIN,
-    R_FLAT = LAGFX_MX_FLAT, R_QF16 = LAGFX_MX_QF16, R_DCE = LAGFX_MX_DCE, R_SPLAT = LAGFX_MX_SPLAT,
+    R_FLAT = LAGFX_MX_FLAT, R_QF16 = LAGFX_MX_QF16, R_DCE = LAGFX_MX_DCE, R_SPLAT = LAGFX_MX_SPLAT, R_ONLYVS = LAGFX_MX_ONLYVS, R_ONLYFS = LAGFX_MX_ONLYFS,
 };
 #define R_LAYOUT_BITS (R_BLOCK | R_IAFIRST | R_IASET1 | R_STAGES)
 #define R_MAP_BITS (R_MAPBOTH | R_MAPIDX | R_MAPLOC)
@@ -204,6 +204,7 @@ static int xform_module(mctx_t *c, uint32_t mask, const uint32_t *orig, size_t o
         { R_UI, lagfx_spv_variant_drop_dead_undef, "undef-i" }, { R_UJ, lagfx_spv_variant_undef_struct, "undef-j" }, { R_UK, lagfx_spv_variant_undef_returns, "undef-k" },
         { R_FLAT, lagfx_spv_variant_flatten_agg, "flatten" }, { R_QF16, lagfx_spv_variant_half_roundtrip, "quant-f16" }, { R_SPLAT, lagfx_spv_variant_splat_scalar, "splat" },
         { R_DCE, lagfx_spv_variant_dce_globals, "dce" }, { R_STRIP, lagfx_spv_variant_strip_caps, "strip-caps" }, { R_IDX32, lagfx_spv_variant_index32, "index32" } };
+    if (((mask & R_ONLYVS) && is_fs) || ((mask & R_ONLYFS) && !is_fs)) { if (note && ncap) snprintf(note, ncap, "%s untouched (scope row)", is_fs ? "fs" : "vs"); *outw = NULL; return 0; }
     for (size_t s = 0; s < sizeof steps / sizeof steps[0]; s++) {
         if (!(mask & steps[s].bit)) continue;
         uint32_t *o = NULL;
@@ -446,6 +447,16 @@ void lagfx_pipeline_matrix_run(VkDevice dev, const lagfx_pipeline_desc_t *d0, co
     row(c, "M20", "FMul(x, splat shuffle) -> OpVectorTimesScalar", R_SPLAT, false);
     row(c, "M18", "M17 + float->half->float FConvert pair -> OpQuantizeToF16 + Float16 type/capability dropped", R_FLAT | R_QF16 | R_DCE | R_STRIP, false);
     row(c, "M21", "everything above (M17 + M18 + M19 + M20)", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT, false);
+    /* scope split (the success row, if any, is then VS-only / FS-only / both) and the FConvert-vs-capability split */
+    row(c, "M17v", "M17 on the VERTEX shader only", R_FLAT | R_ONLYVS, false);
+    row(c, "M17f", "M17 on the FRAGMENT shader only", R_FLAT | R_ONLYFS, false);
+    row(c, "M18b", "M17 + half round trip -> OpQuantizeToF16, but NO type/capability removal (Float16 declarations stay): separates the FConvert instructions from the Float16 capability", R_FLAT | R_QF16, false);
+    row(c, "M18v", "M18 on the VERTEX shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_ONLYVS, false);
+    row(c, "M18f", "M18 on the FRAGMENT shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_ONLYFS, false);
+    row(c, "M19v", "M19 on the VERTEX shader only", R_DCE | R_STRIP | R_ONLYVS, false);
+    row(c, "M19f", "M19 on the FRAGMENT shader only", R_DCE | R_STRIP | R_ONLYFS, false);
+    row(c, "M21v", "M21 on the VERTEX shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT | R_ONLYVS, false);
+    row(c, "M21f", "M21 on the FRAGMENT shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT | R_ONLYFS, false);
     row(c, "M14", "64-bit dynamic vector index -> 32-bit", R_IDX32, false);
     /* M10: the largest compatible set of the single rows whose outcome differs from M0 (BUILT where M0 failed, or another VkResult), then pairs of them (at most 8 rows in all) */
     {

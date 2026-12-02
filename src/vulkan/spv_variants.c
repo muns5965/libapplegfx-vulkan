@@ -539,7 +539,7 @@ int lagfx_spv_variant_sink_input_loads(const uint32_t *in, size_t words, uint32_
 #define OP_VARIABLE 59u
 
 static uint32_t result_pos(uint32_t op) { return ((op >= 19 && op <= 38) || op == 248 || op == 7 || op == 11) ? 1 : typed(op) ? 2 : 0; }
-static int is_name_or_decor(uint32_t op) { return op == 5 || op == 6 || op == 71 || op == 72; }
+static int is_name_or_decor(uint32_t op) { return op == 5 || op == 6 || op == 71 || op == 72 || op == 332 || op == 5632 || op == 5633; }
 /* end of the literal string that starts at word `s` (index of the first word after it) */
 static size_t str_end(const uint32_t *m, size_t s, size_t limit) {
     for (; s < limit; s++) { uint32_t v = m[s]; if (!(v & 0xffu) || !(v & 0xff00u) || !(v & 0xff0000u) || !(v & 0xff000000u)) return s + 1; }
@@ -576,10 +576,32 @@ static uint32_t resolve_value(const uint32_t *m, const uint32_t *defw, uint32_t 
     return id;
 }
 
+/* Is word k (1-based inside the instruction) an <id> operand? Literal positions of the opcodes this module sweeps are listed; any opcode not listed counts every operand as an id, which can only
+ * OVER-count references (code is kept, never wrongly removed). Needed because e.g. the lane count 4 of OpTypeVector must not keep %4 alive. */
+static int operand_is_id(uint32_t op, uint32_t k) {
+    switch (op) {
+    case 21: case 22: return 0;
+    case 23: case 24: case 29: case 25: return k == 2;
+    case 28: return k == 2 || k == 3;
+    case 30: case 33: return k >= 2;
+    case 32: return k == 3;
+    case 43: case 48: case 49: return k == 1;
+    case 59: return k == 1 || k == 4;
+    case 54: return k == 1 || k == 4;
+    case 61: return k == 1 || k == 3;
+    case 62: return k <= 2;
+    case 81: return k == 1 || k == 3;
+    case 82: case 79: return k <= 4;
+    case 12: return k == 1 || k == 3 || k >= 5;
+    default: return 1;
+    }
+}
+
 /* One dead-code sweep (repeated to a fixpoint). Function scope: unused pure instructions. Module scope: unused OpUndef always; with `globals` also unused types, constants and unused Uniform / StorageBuffer variables
  * (then also dropped from the OpEntryPoint interface lists, with their OpName / OpDecorate lines). OpNop is removed. Returns the number of removed instructions, -1 on OOM. */
 static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
     int total = 0, nstore = 0, nssbo = 0, ntype = 0;
+    if (globals) for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) { uint32_t op = mod->w[w] & 0xffffu; if (op == 73 || op == 74 || op == 75) { globals = 0; break; } }   /* decoration groups: the targets are not tracked, keep every global */
     for (int iter = 0; iter < 32; iter++) {
         uint32_t bound = mod->w[3];
         uint32_t *cnt = calloc((size_t)bound + 1, 4), *dead = calloc((size_t)bound + 1, 4);
@@ -588,7 +610,7 @@ static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
         for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) {
             uint32_t op = mod->w[w] & 0xffffu, wc = mod->w[w] >> 16, p = result_pos(op);
             if (is_name_or_decor(op) || op == OP_ENTRYPOINT || op == 16u) continue;
-            for (uint32_t k = 1; k < wc; k++) if (k != p && mod->w[w + k] < bound) cnt[mod->w[w + k]]++;
+            for (uint32_t k = 1; k < wc; k++) if (k != p && operand_is_id(op, k) && mod->w[w + k] < bound) cnt[mod->w[w + k]]++;
         }
         int killed = 0;
         for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) {
@@ -613,7 +635,8 @@ static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
             else if (op == OP_ENTRYPOINT && wc > 3) {
                 size_t se = str_end(mod->w, w + 3, w + wc);
                 uint32_t keep[1024], nk = 0;
-                for (size_t k = se; k < w + wc && nk < 1024; k++) if (!(mod->w[k] < bound && dead[mod->w[k]])) keep[nk++] = mod->w[k];
+                for (size_t k = se; k < w + wc; k++) if (!(mod->w[k] < bound && dead[mod->w[k]])) { if (nk >= 1024) { bad = 1; break; } keep[nk++] = mod->w[k]; }
+                if (bad) break;
                 uint32_t hdr[64];
                 size_t hl = se - w;
                 if (hl > 64) { bad = 1; break; }
@@ -678,6 +701,10 @@ int lagfx_spv_variant_half_roundtrip(const uint32_t *in, size_t words, uint32_t 
     if (!defw || !tyof) { free(defw); free(tyof); free(m.w); return -1; }
     build_defs(m.w, m.n, bound, defw);
     for (size_t w = 5; w < m.n; w += m.w[w] >> 16) if (typed(m.w[w] & 0xffffu) && (m.w[w] >> 16) >= 3 && m.w[w + 2] < bound) tyof[m.w[w + 2]] = m.w[w + 1];
+    uint32_t *fw = calloc((size_t)bound + 1, 4), *vc = calloc((size_t)bound + 1, 4);   /* float width of a type id (scalar float, or vector of float) */
+    if (!fw || !vc) { free(fw); free(vc); free(defw); free(tyof); free(m.w); return -1; }
+    for (size_t w = 5; w < m.n; w += m.w[w] >> 16) { if ((m.w[w] & 0xffffu) == OP_TYPE_FLOAT && m.w[w + 1] < bound) fw[m.w[w + 1]] = m.w[w + 2]; }
+    for (size_t w = 5; w < m.n; w += m.w[w] >> 16) { if ((m.w[w] & 0xffffu) == OP_TYPE_VECTOR && m.w[w + 1] < bound && m.w[w + 2] < bound) { fw[m.w[w + 1]] = fw[m.w[w + 2]]; vc[m.w[w + 1]] = m.w[w + 3]; } }
     size_t ff = first_function(m.w, m.n);
     int changes = 0;
     for (size_t w = ff; w < m.n; w += m.w[w] >> 16) {
@@ -685,11 +712,12 @@ int lagfx_spv_variant_half_roundtrip(const uint32_t *in, size_t words, uint32_t 
         uint32_t o = resolve_value(m.w, defw, m.w[w + 3]), d = o < bound ? defw[o] : 0;
         if (!d || (m.w[d] & 0xffffu) != OP_FCONVERT || (m.w[d] >> 16) != 4) continue;
         uint32_t src = m.w[d + 3];
-        if (src >= bound || tyof[src] != m.w[w + 1]) continue;   /* only a true float -> half -> same float round trip */
+        if (src >= bound || tyof[src] != m.w[w + 1]) continue;   /* same type back */
+        if (m.w[w + 1] >= bound || m.w[d + 1] >= bound || fw[m.w[w + 1]] != 32 || fw[m.w[d + 1]] != 16 || vc[m.w[w + 1]] != vc[m.w[d + 1]]) continue;   /* exactly float32 -> float16 -> float32, same lane count */
         m.w[w] = OP_QUANT16 | (4u << 16), m.w[w + 3] = src;
         changes++;
     }
-    free(defw); free(tyof);
+    free(defw); free(tyof); free(fw); free(vc);
     char what[120] = "";
     int rc = changes ? dce_run(&m, 0, what, sizeof what) : 0;
     if (rc < 0) { free(m.w); return -1; }
@@ -719,10 +747,14 @@ int lagfx_spv_variant_splat_scalar(const uint32_t *in, size_t words, uint32_t **
     if (out) *out = NULL;
     if (!walk_ok(in, words)) return -1;
     uint32_t bound = in[3];
-    uint32_t *defw = malloc(((size_t)bound + 1) * 4), *vcomp = calloc((size_t)bound + 1, 4);
-    if (!defw || !vcomp) { free(defw); free(vcomp); return -1; }
+    uint32_t *defw = malloc(((size_t)bound + 1) * 4), *vcomp = calloc((size_t)bound + 1, 4), *vcnt = calloc((size_t)bound + 1, 4), *tyof = calloc((size_t)bound + 1, 4);
+    if (!defw || !vcomp || !vcnt || !tyof) { free(defw); free(vcomp); free(vcnt); free(tyof); return -1; }
     build_defs(in, words, bound, defw);
-    for (size_t w = 5; w < words; w += in[w] >> 16) if ((in[w] & 0xffffu) == OP_TYPE_VECTOR && in[w + 1] < bound) vcomp[in[w + 1]] = in[w + 2];
+    for (size_t w = 5; w < words; w += in[w] >> 16) {
+        uint32_t op = in[w] & 0xffffu;
+        if (op == OP_TYPE_VECTOR && in[w + 1] < bound) vcomp[in[w + 1]] = in[w + 2], vcnt[in[w + 1]] = in[w + 3];
+        else if (typed(op) && (in[w] >> 16) >= 3 && in[w + 2] < bound) tyof[in[w + 2]] = in[w + 1];
+    }
     wbuf_t b = { 0 };
     uint32_t next = bound;
     int changes = 0, bad = wput(&b, in, 5) < 0;
@@ -736,11 +768,16 @@ int lagfx_spv_variant_splat_scalar(const uint32_t *in, size_t words, uint32_t **
                 if (!d || (in[d] & 0xffffu) != OP_SHUFFLE || (in[d] >> 16) != 9) continue;
                 uint32_t c = in[d + 5];
                 if (in[d + 6] != c || in[d + 7] != c || in[d + 8] != c || c == 0xffffffffu) continue;
-                uint32_t sty = in[d + 3] < bound ? defw[in[d + 3]] : 0;
-                (void)sty;
                 uint32_t vty = in[d + 1], comp = vty < bound ? vcomp[vty] : 0;
                 if (!comp || in[w + 1] != vty) continue;
-                uint32_t e = next++, ex[5] = { OP_EXTRACT | (5u << 16), comp, e, in[d + 3], c };
+                /* the splatted lane may come from the SECOND shuffle operand: indices >= the first operand's lane count select from it */
+                uint32_t v1 = in[d + 3], v2 = in[d + 4], t1 = v1 < bound ? tyof[v1] : 0, t2 = v2 < bound ? tyof[v2] : 0;
+                uint32_t n1 = t1 < bound ? vcnt[t1] : 0, n2 = t2 < bound ? vcnt[t2] : 0, src, idx;
+                if (!n1 || vcomp[t1] != comp) continue;
+                if (c < n1) src = v1, idx = c;
+                else if (n2 && vcomp[t2] == comp && c - n1 < n2) src = v2, idx = c - n1;
+                else continue;
+                uint32_t e = next++, ex[5] = { OP_EXTRACT | (5u << 16), comp, e, src, idx };
                 uint32_t mul[5] = { OP_VTIMESS | (5u << 16), in[w + 1], in[w + 2], other, e };
                 bad = wput(&b, ex, 5) < 0 || wput(&b, mul, 5) < 0;
                 done = 1, changes++;
@@ -749,7 +786,7 @@ int lagfx_spv_variant_splat_scalar(const uint32_t *in, size_t words, uint32_t **
         if (!done && !bad) bad = wput(&b, in + w, wc) < 0;
         w += wc;
     }
-    free(defw); free(vcomp);
+    free(defw); free(vcomp); free(vcnt); free(tyof);
     if (bad) { free(b.w); return -1; }
     if (!changes) { free(b.w); note(info, cap, "no FMul with a splat OpVectorShuffle operand (%u)", 0, 0); return 0; }
     b.w[3] = next;
