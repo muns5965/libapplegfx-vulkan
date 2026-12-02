@@ -2222,6 +2222,14 @@ spv_body_variants_test = executable('spv-body-variants-unit',
 )
 test('spv shader-body variants (unit)', spv_body_variants_test)
 
+spv_real_modules_test = executable('spv-real-modules-unit',
+  'spv-real-modules-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('spv rewrite chain on real Y700 modules (unit)', spv_real_modules_test, args : [meson.current_source_dir() / 'data/y700-fail-spv'])
+
 spv_sink_input_test = executable('spv-sink-input-unit',
   'spv-sink-input-unit.c',
   include_directories : [include_dir, internal_include_dir, include_directories('../src')],
