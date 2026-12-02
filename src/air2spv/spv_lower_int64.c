@@ -32,6 +32,8 @@ typedef struct {
     uint32_t I64, U32, BOOL, V2, X, STR, c0, c1, c31, c32, c63;
     wbuf_t o; uint32_t next;
     char *why; size_t why_cap; bool failed;
+    uint32_t gk[32], gv[32], gn, gones;   /* per-basic-block memo of guard_index64 (64-bit source id -> guarded 32-bit id) and of the all-ones constant: reset at every OpLabel */
+    uint32_t g_hits;
 } L;
 
 static void fail(L *l, const char *fmt, uint32_t a) { if (!l->failed && l->why && l->why_cap) snprintf(l->why, l->why_cap, fmt, a); l->failed = true; }
@@ -92,10 +94,13 @@ static uint32_t nid_all_ones(L *l) { return E(l, OP_NOT, l->U32, l->c0, 0, 1); }
 /* a 64-bit index as a 32-bit one: kept when it IS a 32-bit value (high word 0, or a sign extension of a negative 32-bit value: hi == 0xFFFFFFFF and the low word's top bit set, so the
  * original negative / out-of-range meaning survives); anything else is out of range for every buffer and becomes 0xFFFFFFFF (never wrapped onto another element) */
 static uint32_t guard_index64(L *l, uint32_t idx) {
-    uint32_t lo = Ex(l, idx, 0), hi = Ex(l, idx, 1), ones = nid_all_ones(l);
+    for (uint32_t k = 0; k < l->gn; k++) if (l->gk[k] == idx) { l->g_hits++; return l->gv[k]; }   /* same source in the same block: its definition dominates every later use, so the earlier result is valid (SSA, pure) */
+    uint32_t lo = Ex(l, idx, 0), hi = Ex(l, idx, 1), ones = l->gones ? l->gones : (l->gones = nid_all_ones(l));
     uint32_t pos = B(l, OP_I_EQUAL, hi, l->c0);
     uint32_t neg = B(l, OP_LOGICAL_AND, B(l, OP_I_EQUAL, hi, ones), B(l, OP_I_NOT_EQUAL, U(l, OP_SHR_LOGICAL, lo, l->c31), l->c0));
-    return Sel(l, B(l, OP_LOGICAL_OR, pos, neg), lo, ones);
+    uint32_t r = Sel(l, B(l, OP_LOGICAL_OR, pos, neg), lo, ones);
+    if (l->gn < 32u) { l->gk[l->gn] = idx; l->gv[l->gn] = r; l->gn++; }
+    return r;
 }
 
 static uint32_t cmp64(L *l, uint32_t op, uint32_t a, uint32_t b) {
@@ -164,6 +169,7 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
     l.V2 = nid(&l); l.STR = nid(&l); l.c0 = nid(&l); l.c1 = nid(&l); l.c31 = nid(&l); l.c32 = nid(&l); l.c63 = nid(&l);
     for (size_t i = 5; i < l.nw && !l.failed && !l.o.oom;) {
         const uint32_t wc = l.w[i] >> 16, op = l.w[i] & 0xffffu; const uint32_t *o = &l.w[i + 1];
+        if (op == 248u) l.gn = 0, l.gones = 0;   /* OpLabel: a new basic block, nothing from the previous one dominates it for sure */
         if (op == OP_CAPABILITY && o[0] == 11u) { i += wc; continue; }     /* Int64 no longer needed (checked at the end: nothing 64-bit is left) */
         if (i == first64) {   /* the 64-bit declaration: hoist the 32-bit / bool types here, then uvec2 in its place, then the helper types and constants */
             if (need_u || hoist_u) { uint32_t a[3] = { l.U32, 32u, 0u }; wins(&l.o, OP_TYPE_INT, a, 3); }

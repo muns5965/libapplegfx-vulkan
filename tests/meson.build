@@ -2717,6 +2717,14 @@ spv_lower_i64_switch_test = executable('spv-lower-int64-switch-unit',
 )
 test('Int64 lowering: OpSwitch literals are not operands (unit)', spv_lower_i64_switch_test)
 
+spv_lower_i64_memo_test = executable('spv-lower-int64-guard-memo-unit',
+  'spv-lower-int64-guard-memo-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  build_by_default : true,
+)
+test('Int64 lowering: 64-bit index guard once per source and block (unit)', spv_lower_i64_memo_test)
+
 if vulkan_dep.found()
   planar422_test = executable('planar422-unit',
     'planar422-unit.c',

@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
     fclose(f);
     lagfx_air_module_t *m = NULL;
     if (lagfx_air_module_open(bc, sz, &m) != LAGFX_OK || !m) { printf("FAIL: not an AIR module\n"); return 1; }
-    size_t blocks[2] = { 0, 0 }, br[2] = { 0, 0 }, smp[2] = { 0, 0 };
+    size_t nbytes[2] = { 0, 0 }, blocks[2] = { 0, 0 }, br[2] = { 0, 0 }, smp[2] = { 0, 0 };
     for (int narrow = 0; narrow < 2; narrow++) {
         uint8_t *blob = NULL; size_t bytes = 0;
         lagfx_air2spv_set_narrow_int64(narrow);
@@ -83,12 +83,15 @@ int main(int argc, char **argv) {
         int i64 = has_cap(w, n, 11) || has_int64(w, n);
         if (narrow && i64) { printf("FAIL: narrowed module still has Int64\n"); return 1; }
         if (!narrow && !has_cap(w, n, 11)) { printf("FAIL: un-narrowed module lost OpCapability Int64\n"); return 1; }
+        nbytes[narrow] = bytes;
         blocks[narrow] = count_op(w, n, 248); br[narrow] = count_op(w, n, 249) + count_op(w, n, 250); smp[narrow] = count_op(w, n, 86);
         printf("%-22s %zu bytes, blocks=%zu branches=%zu sampled_images=%zu int64=%d\n", tag, bytes, blocks[narrow], br[narrow], smp[narrow], i64);
         if (chain((uint32_t *)w, n, 0, tag, NULL) || chain((uint32_t *)w, n, 1, tag, NULL)) return 1;
         free(blob);
     }
     if (blocks[0] != blocks[1] || br[0] != br[1] || smp[0] != smp[1]) { printf("FAIL: structure differs between the two lowerings\n"); return 1; }
+    if (nbytes[1] * 10 > nbytes[0] * 14) { printf("FAIL: Int64 lowering grew the module %.1f%% (limit 40%%; was +61%% before the per-block guard memo)\n", 100.0 * ((double)nbytes[1] / (double)nbytes[0] - 1.0)); return 1; }
+    printf("Int64 lowering growth: %.1f%%\n", 100.0 * ((double)nbytes[1] / (double)nbytes[0] - 1.0));
     lagfx_air_module_free(m);
     printf("uber offline: ok\n");
     return 0;
