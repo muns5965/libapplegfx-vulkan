@@ -600,7 +600,8 @@ static int operand_is_id(uint32_t op, uint32_t k) {
 /* One dead-code sweep (repeated to a fixpoint). Function scope: unused pure instructions. Module scope: unused OpUndef always; with `globals` also unused types, constants and unused Uniform / StorageBuffer variables
  * (then also dropped from the OpEntryPoint interface lists, with their OpName / OpDecorate lines). OpNop is removed. Returns the number of removed instructions, -1 on OOM. */
 static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
-    int total = 0, nstore = 0, nssbo = 0, ntype = 0;
+    int total = 0, nstore = 0, nssbo = 0, ntype = 0, nin = 0;
+    /* globals bit 0: unused types / constants / Uniform + StorageBuffer variables; bit 1: unused Input variables that carry a Location (never BuiltIn ones) */
     if (globals) for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) { uint32_t op = mod->w[w] & 0xffffu; if (op == 73 || op == 74 || op == 75) { globals = 0; break; } }   /* decoration groups: the targets are not tracked, keep every global */
     for (int iter = 0; iter < 32; iter++) {
         uint32_t bound = mod->w[3];
@@ -613,6 +614,9 @@ static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
             for (uint32_t k = 1; k < wc; k++) if (k != p && operand_is_id(op, k) && mod->w[w + k] < bound) cnt[mod->w[w + k]]++;
         }
         int killed = 0;
+        uint8_t *hasloc = (globals & 2) ? calloc((size_t)bound + 1, 1) : NULL;
+        if ((globals & 2) && !hasloc) { free(cnt); free(dead); return -1; }
+        if (hasloc) for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) if ((mod->w[w] & 0xffffu) == 71 && (mod->w[w] >> 16) >= 4 && mod->w[w + 2] == 30 && mod->w[w + 1] < bound) hasloc[mod->w[w + 1]] = 1;
         for (size_t w = 5; w < mod->n; w += mod->w[w] >> 16) {
             uint32_t op = mod->w[w] & 0xffffu, wc = mod->w[w] >> 16, p = result_pos(op), id = p && wc > p ? mod->w[w + p] : 0;
             if (id >= bound || cnt[id]) continue;
@@ -620,12 +624,14 @@ static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
             if (w >= ff) kill = op == 1 || op == OP_SHUFFLE || op == OP_CONSTRUCT || op == OP_EXTRACT || op == OP_INSERT || op == OP_COPYOBJ || op == OP_FCONVERT || op == OP_QUANT16 || op == OP_VTIMESS || (op == 61 && wc == 4) || (op == 65);
             else if (op == 1) kill = 1;
             else if (globals) {
-                if ((op >= 19 && op <= 38) || (op >= 41 && op <= 52 && op != 45)) { kill = 1; ntype++; }
+                if (op == OP_VARIABLE && wc >= 4 && mod->w[w + 3] == 1u && hasloc && hasloc[id]) { kill = 1; nin++; }
+                else if (!(globals & 1)) kill = 0;
+                else if ((op >= 19 && op <= 38) || (op >= 41 && op <= 52 && op != 45)) { kill = 1; ntype++; }
                 else if (op == OP_VARIABLE && wc >= 4 && (mod->w[w + 3] == 2u || mod->w[w + 3] == 12u)) { kill = 1; nssbo++; }
             }
             if (kill) { dead[id] = 1; killed++; }
         }
-        if (!killed) { free(cnt); free(dead); break; }
+        if (!killed) { free(cnt); free(dead); free(hasloc); break; }
         wbuf_t o = { 0 };
         int bad = wput(&o, mod->w, 5) < 0;
         for (size_t w = 5; w < mod->n && !bad;) {
@@ -646,12 +652,12 @@ static int dce_run(wbuf_t *mod, int globals, char *what, size_t wcap) {
             } else bad = wput(&o, mod->w + w, wc) < 0;
             w += wc;
         }
-        free(cnt); free(dead);
+        free(cnt); free(dead); free(hasloc);
         if (bad) { free(o.w); return -1; }
         free(mod->w);
         *mod = o;
     }
-    if (what && wcap) snprintf(what, wcap, "%d instruction(s) removed (%d type/const, %d buffer variable(s))", total, ntype, nssbo);
+    if (what && wcap) snprintf(what, wcap, "%d instruction(s) removed (%d type/const, %d buffer variable(s), %d unused Location input(s))", total, ntype, nssbo, nin);
     (void)nstore;
     return total;
 }
@@ -796,4 +802,20 @@ int lagfx_spv_variant_splat_scalar(const uint32_t *in, size_t words, uint32_t **
     *out = m.w, *out_words = m.n;
     if (info && cap) snprintf(info, cap, "%d splat multiply(ies) -> OpVectorTimesScalar; %s", changes, what);
     return changes;
+}
+
+/* (M22) Input variables that carry a Location but are never read -> removed (also from the entry-point interface). The pipeline's vertex-input state may keep declaring them: an attribute the shader
+ * does not consume is legal. Value-preserving. */
+int lagfx_spv_variant_drop_unused_inputs(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (!walk_ok(in, words)) return -1;
+    wbuf_t m = copy_module(in, words);
+    if (!m.w) return -1;
+    char what[140] = "";
+    int rc = dce_run(&m, 2, what, sizeof what);
+    if (rc < 0) { free(m.w); return -1; }
+    if (!rc) { free(m.w); note(info, cap, "no unused Location input variable (%u)", 0, 0); return 0; }
+    *out = m.w, *out_words = m.n;
+    if (info && cap) snprintf(info, cap, "%s", what);
+    return rc;
 }

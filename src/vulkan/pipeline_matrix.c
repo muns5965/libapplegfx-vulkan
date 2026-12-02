@@ -29,7 +29,7 @@ enum {
     R_MAPBOTH = LAGFX_MX_MAPBOTH, R_MAPIDX = LAGFX_MX_MAPIDX, R_MAPLOC = LAGFX_MX_MAPLOC, R_LEGACY = LAGFX_MX_LEGACY, R_M8 = LAGFX_MX_M8, R_M8C = LAGFX_MX_M8C,
     R_UG = LAGFX_MX_UG, R_UH = LAGFX_MX_UH, R_UI = LAGFX_MX_UI, R_UJ = LAGFX_MX_UJ, R_UK = LAGFX_MX_UK,
     R_STUBFS = LAGFX_MX_STUBFS, R_STUBVS = LAGFX_MX_STUBVS, R_VINF32 = LAGFX_MX_VINF32, R_STRIP = LAGFX_MX_STRIP, R_IDX32 = LAGFX_MX_IDX32, R_NOVIN = LAGFX_MX_NOVIN,
-    R_FLAT = LAGFX_MX_FLAT, R_QF16 = LAGFX_MX_QF16, R_DCE = LAGFX_MX_DCE, R_SPLAT = LAGFX_MX_SPLAT, R_ONLYVS = LAGFX_MX_ONLYVS, R_ONLYFS = LAGFX_MX_ONLYFS,
+    R_FLAT = LAGFX_MX_FLAT, R_QF16 = LAGFX_MX_QF16, R_DCE = LAGFX_MX_DCE, R_SPLAT = LAGFX_MX_SPLAT, R_ONLYVS = LAGFX_MX_ONLYVS, R_ONLYFS = LAGFX_MX_ONLYFS, R_UNUSEDIN = LAGFX_MX_UNUSEDIN,
 };
 #define R_LAYOUT_BITS (R_BLOCK | R_IAFIRST | R_IASET1 | R_STAGES)
 #define R_MAP_BITS (R_MAPBOTH | R_MAPIDX | R_MAPLOC)
@@ -203,7 +203,7 @@ static int xform_module(mctx_t *c, uint32_t mask, const uint32_t *orig, size_t o
         { R_V13, lagfx_spv_variant_downgrade13, "v1.3" }, { R_UG, lagfx_spv_variant_undef_composites, "undef-g" }, { R_UH, lagfx_spv_variant_undef_struct_ptr, "undef-h" },
         { R_UI, lagfx_spv_variant_drop_dead_undef, "undef-i" }, { R_UJ, lagfx_spv_variant_undef_struct, "undef-j" }, { R_UK, lagfx_spv_variant_undef_returns, "undef-k" },
         { R_FLAT, lagfx_spv_variant_flatten_agg, "flatten" }, { R_QF16, lagfx_spv_variant_half_roundtrip, "quant-f16" }, { R_SPLAT, lagfx_spv_variant_splat_scalar, "splat" },
-        { R_DCE, lagfx_spv_variant_dce_globals, "dce" }, { R_STRIP, lagfx_spv_variant_strip_caps, "strip-caps" }, { R_IDX32, lagfx_spv_variant_index32, "index32" } };
+        { R_UNUSEDIN, lagfx_spv_variant_drop_unused_inputs, "unused-in" }, { R_DCE, lagfx_spv_variant_dce_globals, "dce" }, { R_STRIP, lagfx_spv_variant_strip_caps, "strip-caps" }, { R_IDX32, lagfx_spv_variant_index32, "index32" } };
     if (((mask & R_ONLYVS) && is_fs) || ((mask & R_ONLYFS) && !is_fs)) { if (note && ncap) snprintf(note, ncap, "%s untouched (scope row)", is_fs ? "fs" : "vs"); *outw = NULL; return 0; }
     for (size_t s = 0; s < sizeof steps / sizeof steps[0]; s++) {
         if (!(mask & steps[s].bit)) continue;
@@ -315,7 +315,7 @@ static VkResult run_recipe(mctx_t *c, uint32_t mask, bool *applicable, char *why
         snprintf(note, sizeof note, "fs from file (%zu bytes)%s", n8, m8v ? ", vs from file" : "");
     }
     /* SPIR-V transforms */
-    if (mask & (R_V13 | R_UNDEF_BITS | R_IAFIRST | R_IASET1 | R_STRIP | R_IDX32 | R_FLAT | R_QF16 | R_DCE | R_SPLAT)) {
+    if (mask & (R_V13 | R_UNDEF_BITS | R_IAFIRST | R_IASET1 | R_STRIP | R_IDX32 | R_FLAT | R_QF16 | R_DCE | R_SPLAT | R_UNUSEDIN)) {
         char vn[300] = "", fnn[300] = "";
         int a = xform_module(c, mask, vs, vsn / 4, &vo, &von, vn, sizeof vn, false), b = xform_module(c, mask, fs, fsn / 4, &fo, &fon, fnn, sizeof fnn, true);
         if (a < 0 || b < 0) { r = VK_ERROR_OUT_OF_HOST_MEMORY; snprintf(why, wcap, "SPIR-V rewrite failed (malformed module / out of memory)"); goto out; }
@@ -457,6 +457,9 @@ void lagfx_pipeline_matrix_run(VkDevice dev, const lagfx_pipeline_desc_t *d0, co
     row(c, "M19f", "M19 on the FRAGMENT shader only", R_DCE | R_STRIP | R_ONLYFS, false);
     row(c, "M21v", "M21 on the VERTEX shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT | R_ONLYVS, false);
     row(c, "M21f", "M21 on the FRAGMENT shader only", R_FLAT | R_QF16 | R_DCE | R_STRIP | R_SPLAT | R_ONLYFS, false);
+    /* declared-but-unread vertex inputs (the failing MVP vs declares Locations 1 and 2 and never reads them) */
+    row(c, "M22", "unread Location Input variables removed from the shader (vertex-input state keeps its attributes)", R_UNUSEDIN, false);
+    row(c, "M22n", "M22 + decoded vertex attributes dropped (reflected default from what the shader still reads)", R_UNUSEDIN | R_NOVIN, false);
     row(c, "M14", "64-bit dynamic vector index -> 32-bit", R_IDX32, false);
     /* M10: the largest compatible set of the single rows whose outcome differs from M0 (BUILT where M0 failed, or another VkResult), then pairs of them (at most 8 rows in all) */
     {
