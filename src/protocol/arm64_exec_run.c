@@ -88,7 +88,8 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
  * (the shader's real extent is unknown), so copies are usually far smaller than A64_GATHER_MAX. */
 #define A64_GATHER_CACHE 32u
 #define A64_GATHER_BUDGET (64ull << 20)
-#define A64_QUAR_EXEC 32u   /* distinct pipelines (by SPIR-V hash pair) remembered per exec for the learned quarantine; more are counted (qx_dropped) and not recorded */
+#define A64_QV 8u          /* learned quarantine: verdicts remembered per pipeline object (one per VkPipeline variant, like A64_PIPE_CACHE); more are asked again at every draw */
+#define A64_QUAR_EXEC 32u   /* distinct pipelines (SPIR-V hash pair + descriptor hash) remembered per exec for the learned quarantine; more are counted (qx_dropped) and not recorded */
 
 enum { K_PIPE = 3, K_SAMP = 4, K_DSS = 5 };
 
@@ -107,14 +108,18 @@ typedef struct { objhdr_t h; lagfx_a64_dss_t d; } a64_dss_t;   /* a decoded dept
 typedef struct {
     objhdr_t h;
     lagfx_a64_pipeline_src_t src;
-    struct { VkPipeline pl; VkFormat fmt[4]; VkFormat dfmt[2]; uint8_t topo, samples, fmask; uint64_t lkey; } cache[A64_PIPE_CACHE];   /* topo: topology | (1 + variant index) << 4 for an unnormalized-sampler shader variant */   /* one VkPipeline per (colour formats of slots 0..3, depth / stencil attachment formats, topology, descriptor binding table key), owned by THIS object only */
+    struct { VkPipeline pl; VkFormat fmt[4]; VkFormat dfmt[2]; uint8_t topo, samples, fmask; uint64_t lkey; uint64_t qd; } cache[A64_PIPE_CACHE];   /* qd: learned quarantine, lagfx_pipeline_desc_hash of the descriptor pl was built from (0 = the feature was off then) */   /* topo: topology | (1 + variant index) << 4 for an unnormalized-sampler shader variant */   /* one VkPipeline per (colour formats of slots 0..3, depth / stencil attachment formats, topology, descriptor binding table key), owned by THIS object only */
     uint32_t ncache;
     /* Shader variants for draws that bind an unnormalized-coordinates sampler (spv_unnorm.c): keyed by the set of unnormalized sampler slots of the vertex / fragment table. rc 0 = the shader never
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
     struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; } fv[A64_FS_VARIANTS];   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
     uint32_t ref;
     uint8_t uber_skipped;   /* LAGFX_SKIP_UBER: this object was counted once in uber_skip_pipes */
-    uint8_t q_key, q_hit, q_logged; uint64_t q_vs, q_fs;   /* learned quarantine (LAGFX_QUARANTINE_FILE): q_key 0 = not hashed yet, 1 = q_vs / q_fs are the SPIR-V hashes, 2 = no SPIR-V (never matched / recorded); q_hit 0 = not asked, 1 = clean, 2 = quarantined; q_logged = counted once in quar_skip_pipes */
+    /* learned quarantine (LAGFX_QUARANTINE_FILE): q_key 0 = not hashed yet, 1 = q_vs / q_fs are the SPIR-V hashes, 2 = no SPIR-V (never matched / recorded). q_cur: descriptor hash of the
+     * VkPipeline pipeline_for returned last (what the next draw runs with; 0 = none). qv: the policy's verdict per VkPipeline variant of this object (kh = hash of the variant's cache key,
+     * v = lagfx_quar_verdict_t), asked once per variant; counted / logged once when it is stored. */
+    uint8_t q_key; uint64_t q_vs, q_fs, q_cur;
+    struct { uint64_t kh; uint8_t v; } qv[A64_QV]; uint8_t nqv;
     lagfx_pipeline_desc_t *built_desc;   /* the descriptor the MOST RECENTLY built VkPipeline of this object was made from (colour formats, n_color, raster-order flag, blend, samples as applied at build time); src.desc is only the base. Heap copy, owned; used by the exec-failure bundle so a replay builds the pipeline the exec really ran */
 } a64_pipe_t;
 
@@ -186,10 +191,11 @@ typedef struct {
     uint64_t cw_seq;
     uint32_t cand_task, cand_n, cand_refs[A64_CW_REFS]; bool cand_overflow, conflict, have_key; const void *key_owner; size_t key_len; uint8_t key_buf[LAGFX_PA_KEY_MAX];
     /* Learned quarantine (src/vulkan/quarantine.h; everything below stays empty while LAGFX_QUARANTINE_FILE is unset). quar: the file object (its own mutex: a compile worker records through it).
-     * qx: the distinct pipelines THIS exec drew with (SPIR-V hash pairs, not pointers: they outlive the objects). qpend: the same list of an exec whose fence did not signal within the bounded
+     * qx: the distinct pipelines THIS exec drew with (SPIR-V hash pair + descriptor hash, not pointers: they outlive the objects); nqpend_total = how many distinct ones the pending exec had (dropped ones included). qpend: the same list of an exec whose fence did not signal within the bounded
      * wait; written to the file if the device is latched lost before that exec finishes, dropped if it finishes. */
     lagfx_quar_t *quar; bool quar_dev;
-    struct a64_qkey { uint64_t vs, fs; uint32_t ref; } qx[A64_QUAR_EXEC], qpend[A64_QUAR_EXEC]; uint32_t nqx, nqpend, qx_dropped, quar_nlog;
+    struct a64_qkey { uint64_t vs, fs, desc; uint32_t ref; } qx[A64_QUAR_EXEC], qpend[A64_QUAR_EXEC]; uint32_t nqx, nqpend, nqpend_total, qx_dropped, quar_nlog, quar_nlog_pend;
+    uint32_t leaked_pipes;   /* pipeline objects deliberately not freed at teardown (leak_pipes), for the one log line */
 } a64_run_t;
 
 #define RUN(p) ((a64_run_t *)(p)->a64_exec)
@@ -217,62 +223,97 @@ static bool vk_core13(const struct lagfx_vk_state *vk) { return vk->have_eds; }
 
 /* ---- learned pipeline quarantine (env LAGFX_QUARANTINE_FILE, read at every call; unset = every function below returns at once and nothing changes) ----
  * Evidence, not heuristics: a pipeline is recorded only when the device became lost (VK_ERROR_DEVICE_LOST, or a fence that never signalled) while an exec that DREW with it was in flight, or
- * while the driver was compiling it. Key = (vendorID, deviceID, driverVersion, hash of driverName) + lagfx_pipeline_spv_hash of the vertex / fragment SPIR-V (the vs_hash / fs_hash of the
- * failure bundles). On a later run with the SAME device + driver version such a pipeline is not built; its draws go through the no_pipeline path exactly like LAGFX_SKIP_UBER (pipeline_for).
- * OVER-QUARANTINE: an exec usually draws with several pipelines and the driver does not say which one it died on, so ALL of them (up to A64_QUAR_EXEC distinct ones) are recorded; innocent
- * pipelines can be skipped on later runs until the driver version changes or the file is deleted. The latch itself stays sticky: the run that records is still lost. */
+ * while the driver was compiling it. Key = device + driver + library build, and the pipeline's FULL identity: lagfx_pipeline_spv_hash of the vertex / fragment SPIR-V and
+ * lagfx_pipeline_desc_hash of the descriptor the VkPipeline was built from (so the same shader pair on another attachment format / sample count is another entry).
+ * An exec usually draws with several pipelines and the driver does not say which one it died on: those are SUSPECTS (n = how many the exec had) and apply only per the policy of
+ * quarantine.h (n = 1, or the same key in 2 runs); a compile that lost the device is STRONG. LAGFX_QUARANTINE_MODE: "apply" skips what the policy says (the no_pipeline path, exactly like
+ * LAGFX_SKIP_UBER); anything else only records. The latch itself stays sticky: the run that records is still lost. */
 static void quar_set_dev(a64_run_t *r) {
     if (r->quar_dev || !r->quar || !r->vk) return;
-    const lagfx_quar_dev_t d = { r->vk->phys_props.vendorID, r->vk->phys_props.deviceID, r->vk->phys_props.driverVersion, r->vk->driver_name[0] ? lagfx_pipeline_spv_hash(r->vk->driver_name, strlen(r->vk->driver_name)) : 0 };
+    const char *bi = lagfx_build_info();
+    const lagfx_quar_dev_t d = { r->vk->phys_props.vendorID, r->vk->phys_props.deviceID, r->vk->phys_props.driverVersion, r->vk->driver_name[0] ? lagfx_pipeline_spv_hash(r->vk->driver_name, strlen(r->vk->driver_name)) : 0,
+                                 lagfx_pipeline_spv_hash(bi, strlen(bi)) };
     lagfx_quar_set_device(r->quar, &d);
     r->quar_dev = true;
 }
-static bool quar_desc_key(const lagfx_pipeline_desc_t *d, uint64_t *vs, uint64_t *fs) {
+static bool quar_desc_key(const lagfx_pipeline_desc_t *d, lagfx_quar_key_t *k) {
     if (!d->vertex_spv || !d->fragment_spv || !d->vertex_spv_bytes || !d->fragment_spv_bytes) return false;   /* a resolver that keeps no SPIR-V: no identity, never quarantined */
-    *vs = lagfx_pipeline_spv_hash(d->vertex_spv, d->vertex_spv_bytes), *fs = lagfx_pipeline_spv_hash(d->fragment_spv, d->fragment_spv_bytes);
+    k->vs = lagfx_pipeline_spv_hash(d->vertex_spv, d->vertex_spv_bytes), k->fs = lagfx_pipeline_spv_hash(d->fragment_spv, d->fragment_spv_bytes), k->desc = lagfx_pipeline_desc_hash(d);
     return true;
 }
-static bool quar_key(a64_pipe_t *pp) {   /* hashed once per pipeline object */
-    if (!pp->q_key) pp->q_key = quar_desc_key(&pp->src.desc, &pp->q_vs, &pp->q_fs) ? 1 : 2;
+static bool quar_key(a64_pipe_t *pp) {   /* the SPIR-V pair is hashed once per pipeline object */
+    if (!pp->q_key) { lagfx_quar_key_t k; pp->q_key = quar_desc_key(&pp->src.desc, &k) ? 1 : 2; if (pp->q_key == 1) pp->q_vs = k.vs, pp->q_fs = k.fs; }
     return pp->q_key == 1;
 }
 static void quar_sync_counters(a64_run_t *r, lagfx_protocol_t *p) {
     lagfx_quar_stats_t st;
-    if (!r->quar || !lagfx_quar_env_path()) return;
+    const lagfx_quar_mode_t m = lagfx_quar_env_mode();
+    if (!r->quar || !m) return;
     lagfx_quar_stats(r->quar, &st);
-    CNT(p).quar_recorded = st.recorded, CNT(p).quar_applicable = st.applicable, CNT(p).quar_bad_lines = st.bad_lines, CNT(p).quar_io_errors = st.io_errors;
+    CNT(p).quar_mode = (uint64_t)m, CNT(p).quar_recorded = st.recorded, CNT(p).quar_applicable = st.applicable, CNT(p).quar_bad_lines = st.bad_lines, CNT(p).quar_io_errors = st.io_errors;
+    CNT(p).quar_file_strong = st.strong, CNT(p).quar_file_suspect_qualified = st.suspect_qualified, CNT(p).quar_file_suspect_pending = st.suspect_pending, CNT(p).quar_file_ignored = (uint64_t)st.other + st.old_lines;
 }
-/* pipeline_for: true = this pipeline is quarantined on this device + driver (not built, the draw is dropped and counted). */
-static bool quar_skip(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) {
+/* pipeline_for, BEFORE the descriptor exists: this variant (kh = hash of its cache key) already has a verdict that applies and the mode is "apply" -> the draw is dropped and counted. */
+static bool quar_skip_known(lagfx_protocol_t *p, a64_pipe_t *pp, lagfx_quar_mode_t mode, uint64_t kh) {
+    if (mode != LAGFX_QUAR_APPLY) return false;
+    for (uint32_t i = 0; i < pp->nqv; i++)
+        if (pp->qv[i].kh == kh) { if (pp->qv[i].v != LAGFX_QUAR_STRONG && pp->qv[i].v != LAGFX_QUAR_SUSPECT_QUALIFIED) return false; CNT(p).quar_skip_draws++; return true; }
+    return false;
+}
+/* pipeline_for, once the descriptor d of the VkPipeline is final: true = quarantined on this device + driver + library build AND the mode is "apply" (not built, the draw is dropped and counted).
+ * *qd = the descriptor hash (0 = this pipeline has no identity). A suspect that does not qualify yet, and everything in mode "record", is built and drawn normally (counted, logged once). */
+static bool quar_skip(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, const lagfx_pipeline_desc_t *d, lagfx_quar_mode_t mode, uint64_t kh, uint64_t *qd) {
     const char *path = lagfx_quar_env_path();
-    if (!path || !r->quar) return false;
-    if (!pp->q_hit) { quar_set_dev(r); pp->q_hit = quar_key(pp) && lagfx_quar_match(r->quar, path, pp->q_vs, pp->q_fs) ? 2 : 1; }
-    if (pp->q_hit != 2) return false;
-    CNT(p).quar_skip_draws++;
-    if (!pp->q_logged) {
-        pp->q_logged = 1; CNT(p).quar_skip_pipes++;
-        if (r->quar_nlog < 32u) { r->quar_nlog++; LAGFX_WARN("g7-quarantine: skip pipe_ref=%u vs=%016llx fs=%016llx (recorded on an earlier run: device lost while this pipeline was in use); not built, its draws are skipped. A new driver version or deleting %s gives it a fresh chance", pp->ref, (unsigned long long)pp->q_vs, (unsigned long long)pp->q_fs, path); }
+    *qd = 0;
+    if (!mode || !path || !r->quar || !quar_key(pp)) return false;
+    quar_set_dev(r);
+    const lagfx_quar_key_t k = { pp->q_vs, pp->q_fs, lagfx_pipeline_desc_hash(d) };
+    *qd = k.desc;
+    lagfx_quar_verdict_t v = LAGFX_QUAR_CLEAN; bool fresh = true, stored = false;
+    for (uint32_t i = 0; i < pp->nqv; i++) if (pp->qv[i].kh == kh) { v = (lagfx_quar_verdict_t)pp->qv[i].v; fresh = false; break; }
+    if (fresh) {
+        v = lagfx_quar_verdict(r->quar, path, &k);
+        if (pp->nqv < A64_QV) pp->qv[pp->nqv].kh = kh, pp->qv[pp->nqv].v = (uint8_t)v, pp->nqv++, stored = true;
+    }
+    const bool applies = v == LAGFX_QUAR_STRONG || v == LAGFX_QUAR_SUSPECT_QUALIFIED;
+    if (stored) {   /* once per variant: counters + one line (a variant that did not fit the table is only counted per draw) */
+        const char *ev = v == LAGFX_QUAR_STRONG ? "strong (device lost while compiling it)" : "suspect, qualified (device lost under an exec that drew with it: its only pipeline, or seen in 2 runs)";
+        if (applies && mode == LAGFX_QUAR_APPLY) {
+            CNT(p).quar_skip_pipes++;
+            if (r->quar_nlog < 32u) { r->quar_nlog++; LAGFX_WARN("g7-quarantine: skip pipe_ref=%u vs=%016llx fs=%016llx desc=%016llx evidence=%s; not built, its draws are skipped. A new driver version, a new library build or deleting %s gives it a fresh chance", pp->ref, (unsigned long long)k.vs, (unsigned long long)k.fs, (unsigned long long)k.desc, ev, path); }
+        } else if (applies) {
+            CNT(p).quar_would_skip_pipes++;
+            if (r->quar_nlog < 32u) { r->quar_nlog++; LAGFX_WARN("g7-quarantine: mode=record: pipe_ref=%u vs=%016llx fs=%016llx desc=%016llx evidence=%s WOULD be skipped with LAGFX_QUARANTINE_MODE=apply; it is built and drawn", pp->ref, (unsigned long long)k.vs, (unsigned long long)k.fs, (unsigned long long)k.desc, ev); }
+        } else if (v == LAGFX_QUAR_SUSPECT_PENDING) {
+            CNT(p).quar_suspect_pending++;
+            if (r->quar_nlog_pend < 32u) { r->quar_nlog_pend++; LAGFX_WARN("g7-quarantine: suspect (not applied) pipe_ref=%u vs=%016llx fs=%016llx desc=%016llx: recorded in ONE earlier run together with other pipelines of the same exec; it is built and drawn (it qualifies only if the device is lost under it in a second run)", pp->ref, (unsigned long long)k.vs, (unsigned long long)k.fs, (unsigned long long)k.desc); }
+        }
         quar_sync_counters(r, p);
     }
+    if (!applies || mode != LAGFX_QUAR_APPLY) return false;
+    CNT(p).quar_skip_draws++;
     return true;
 }
-/* a draw was recorded with pp: remember its key for this exec (distinct keys only) */
+/* a draw was recorded with pp's current VkPipeline: remember its key for this exec (distinct keys only) */
 static void quar_note_draw(a64_run_t *r, a64_pipe_t *pp) {
-    if (!lagfx_quar_env_path() || !r->quar || !quar_key(pp)) return;
-    for (uint32_t i = 0; i < r->nqx; i++) if (r->qx[i].vs == pp->q_vs && r->qx[i].fs == pp->q_fs) return;
-    if (r->nqx == A64_QUAR_EXEC) { r->qx_dropped++; return; }
-    r->qx[r->nqx].vs = pp->q_vs, r->qx[r->nqx].fs = pp->q_fs, r->qx[r->nqx].ref = pp->ref, r->nqx++;
+    if (!pp->q_cur || !lagfx_quar_env_path() || !r->quar || !quar_key(pp)) return;
+    for (uint32_t i = 0; i < r->nqx; i++) if (r->qx[i].vs == pp->q_vs && r->qx[i].fs == pp->q_fs && r->qx[i].desc == pp->q_cur) return;
+    if (r->nqx == A64_QUAR_EXEC) { r->qx_dropped++; return; }   /* (a repeat of a dropped key is counted again: n errs high, towards "suspect", never towards n=1) */
+    r->qx[r->nqx].vs = pp->q_vs, r->qx[r->nqx].fs = pp->q_fs, r->qx[r->nqx].desc = pp->q_cur, r->qx[r->nqx].ref = pp->ref, r->nqx++;
 }
-static void quar_record_set(a64_run_t *r, lagfx_protocol_t *p, const struct a64_qkey *k, uint32_t n, const char *why) {
+/* total: the number of distinct pipelines of the event (the n= of the lines; >= n when the per-exec list overflowed). */
+static void quar_record_set(a64_run_t *r, lagfx_protocol_t *p, const struct a64_qkey *k, uint32_t n, uint32_t total, const char *why) {
     const char *path = lagfx_quar_env_path();
     if (!path || !r->quar || !n) return;
     quar_set_dev(r);
     for (uint32_t i = 0; i < n; i++) {
-        const int w = lagfx_quar_record(r->quar, path, k[i].vs, k[i].fs, why);
-        LAGFX_ERR("g7-quarantine: %s pipe_ref=%u vs=%016llx fs=%016llx why=%s: the device was lost while %s. %u pipeline(s) are recorded for this event%s; on the next run with this device + driver version they are not built and their draws are skipped (file %s)",
-                  w ? "recorded" : "NOT written (already known, file full / ignored, or I/O error)", k[i].ref, (unsigned long long)k[i].vs, (unsigned long long)k[i].fs, why,
-                  why[0] == 'c' ? "the driver was compiling this pipeline" : "an exec that drew with this pipeline was in flight", n,
-                  n > 1u ? " (ALL pipelines that exec drew with: which one the driver died on is not known, so innocent ones may be quarantined too)" : "", path);
+        const lagfx_quar_key_t qk = { k[i].vs, k[i].fs, k[i].desc };
+        const int w = lagfx_quar_record(r->quar, path, &qk, why, total);
+        LAGFX_ERR("g7-quarantine: %s pipe_ref=%u vs=%016llx fs=%016llx desc=%016llx why=%s n=%u: the device was lost while %s. %s (file %s, mode %s)",
+                  w ? "recorded" : "NOT written (nothing new for this key in this run, file full / ignored, or I/O error)", k[i].ref, (unsigned long long)k[i].vs, (unsigned long long)k[i].fs, (unsigned long long)k[i].desc, why, total,
+                  why[0] == 'c' ? "the driver was compiling this pipeline" : "an exec that drew with this pipeline was in flight",
+                  why[0] == 'c' ? "STRONG evidence: applies from the next run" : total > 1u ? "SUSPECT: the exec drew with several pipelines and the driver does not say which one; it applies only after a second run loses the device under it" : "SUSPECT, the exec's only pipeline: applies from the next run",
+                  path, lagfx_quar_mode_name(lagfx_quar_env_mode()));
     }
     quar_sync_counters(r, p);
 }
@@ -280,23 +321,23 @@ static void quar_record_set(a64_run_t *r, lagfx_protocol_t *p, const struct a64_
 static void quar_async_lost(void *ctx, const lagfx_pipeline_desc_t *d) {
     lagfx_quar_t *q = ctx;
     const char *path = lagfx_quar_env_path();
-    uint64_t vs, fs;
-    if (!path || !q || !d || !quar_desc_key(d, &vs, &fs)) return;
-    const int w = lagfx_quar_record(q, path, vs, fs, "compile");
-    LAGFX_ERR("g7-quarantine: %s vs=%016llx fs=%016llx why=compile: the driver answered VK_ERROR_DEVICE_LOST while compiling this pipeline (worker thread); on the next run with this device + driver version it is not built (file %s)",
-              w ? "recorded" : "NOT written (already known, file full / ignored, or I/O error)", (unsigned long long)vs, (unsigned long long)fs, path);
+    lagfx_quar_key_t k;
+    if (!path || !q || !d || !quar_desc_key(d, &k)) return;
+    const int w = lagfx_quar_record(q, path, &k, "compile", 1);
+    LAGFX_ERR("g7-quarantine: %s vs=%016llx fs=%016llx desc=%016llx why=compile: the driver answered VK_ERROR_DEVICE_LOST while compiling this pipeline (worker thread); STRONG evidence: with LAGFX_QUARANTINE_MODE=apply it is not built on the next run with this device + driver version + library build (file %s)",
+              w ? "recorded" : "NOT written (already known, file full / ignored, or I/O error)", (unsigned long long)k.vs, (unsigned long long)k.fs, (unsigned long long)k.desc, path);
 }
 /* An exec that was still running after the bounded wait (qpend): the device is latched lost now -> its pipelines are the evidence; it finished -> forget them. */
 static void quar_settle(a64_run_t *r, lagfx_protocol_t *p) {
     if (!r || !r->nqpend) return;
-    if (r->vk && lagfx_vk_device_lost(r->vk)) { quar_record_set(r, p, r->qpend, r->nqpend, "pending"); r->nqpend = 0; }
+    if (r->vk && lagfx_vk_device_lost(r->vk)) { quar_record_set(r, p, r->qpend, r->nqpend, r->nqpend_total, "pending"); r->nqpend = 0; }
     else if (!lagfx_a64_res_is_pending(p)) r->nqpend = 0;
 }
 /* lagfx_a64_exec_end, after the one submit + bounded wait. was_lost: the latch before the submit (an exec that starts on a lost device proves nothing about its pipelines). */
 static void quar_after_submit(a64_run_t *r, lagfx_protocol_t *p, lagfx_a64_status_t st, bool was_lost) {
     if (!r->nqx || was_lost || st == LAGFX_A64_DONE) return;
-    if (r->vk && lagfx_vk_device_lost(r->vk)) quar_record_set(r, p, r->qx, r->nqx, st == LAGFX_A64_PENDING ? "pending" : "exec");
-    else if (st == LAGFX_A64_PENDING) { memcpy(r->qpend, r->qx, sizeof r->qpend); r->nqpend = r->nqx; }   /* not known yet: lagfx_a64_res_poll / the retire path decides (quar_settle) */
+    if (r->vk && lagfx_vk_device_lost(r->vk)) quar_record_set(r, p, r->qx, r->nqx, r->nqx + r->qx_dropped, st == LAGFX_A64_PENDING ? "pending" : "exec");
+    else if (st == LAGFX_A64_PENDING) { memcpy(r->qpend, r->qx, sizeof r->qpend); r->nqpend = r->nqx, r->nqpend_total = r->nqx + r->qx_dropped; }   /* not known yet: lagfx_a64_res_poll / the retire path decides (quar_settle) */
 }
 
 /* ---- destruction (parked while the GPU may still use the object: a command buffer being recorded or a submission in flight) ---- */
@@ -327,7 +368,14 @@ static void destroy_obj_now(a64_run_t *r, void *obj) {
     objhdr_t *h = obj;
     if (h->kind == K_PIPE) {
         a64_pipe_t *pp = obj;
-        if (r->leak_pipes) return;   /* a compile worker may still be inside a driver call that uses this object's shader modules: leaked at shutdown */
+        /* INTENTIONAL LEAK (teardown only). leak_pipes is set by lagfx_a64_exec_free when a compile worker was still inside vkCreateGraphicsPipelines after LAGFX_PIPE_JOIN_MS: the worker is
+         * detached and its descriptor points INTO a pipeline object (shader modules, SPIR-V, entry-point names, layout), so freeing would be a use-after-free in the driver call. Which object the
+         * running build belongs to is not asked for: all pipeline objects of this exec state are kept, with the async table and the VkDevice (vk->leak_device), which the same event already leaks.
+         * Nothing frees them when the worker ends later, on purpose: the release would run on a worker thread after the protocol / resolver context (pp->src.release's user) and the exec lock
+         * are gone, and would call into a driver that just spent > 40 s in one call. It cannot accumulate while a device runs: during a run a pipeline whose build is still running is PARKED
+         * (zomb_park) and released by zomb_retry once the compile returned. Cost: this exec state's pipeline objects (about 3 KB each + their SPIR-V) once per protocol teardown that hits a
+         * hung compile; counted (pipe_objs_leaked) and logged once by lagfx_a64_exec_free. */
+        if (r->leak_pipes) { r->leaked_pipes++; return; }
         if (r->pa) {
             /* NEVER block here: this runs on the exec thread under the exec lock (guest released / rewrote a pipeline object while its build runs), and a blocked exec thread stalls every channel and every
              * vCPU that rings the doorbell for the whole compile (up to the 40 s join bound). Queued builds are cancelled and finished ones destroyed at once (wait 0); a RUNNING one parks the object. */
@@ -558,6 +606,10 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
         lagfx_a64_cmp_free(r->cmp);
     }
     free(r->def);
+    if (r->leaked_pipes) {   /* see destroy_obj_now: deliberate, teardown only */
+        CNT(p).pipe_objs_leaked += r->leaked_pipes;
+        LAGFX_WARN("g7-pipe-leak: %u pipeline object(s) deliberately NOT freed at teardown: a compile worker was still inside the driver after LAGFX_PIPE_JOIN_MS and reads them (freeing = use-after-free). Once per teardown, with the VkDevice; nothing accumulates while the device runs", r->leaked_pipes);
+    }
     lagfx_quar_free(r->quar);
     free(r);
     lagfx_a64_exec_unlock(p);
@@ -729,7 +781,7 @@ static bool skip_uber_on(void) { const char *e = getenv("LAGFX_SKIP_UBER"); retu
 /* pl == VK_NULL_HANDLE records a failed build (looked up like a hit, returns NULL). */
 static void cache_put(a64_pipe_t *pp, const VkFormat fmts[4], const VkFormat dfm[2], uint32_t topo, VkPipeline pl, a64_run_t *r) {
     if (pp->ncache == A64_PIPE_CACHE) { defer(r, 1, NULL, pp->cache[0].pl); memmove(&pp->cache[0], &pp->cache[1], (A64_PIPE_CACHE - 1u) * sizeof pp->cache[0]); pp->ncache--; }
-    pp->cache[pp->ncache].pl = pl, memcpy(pp->cache[pp->ncache].fmt, fmts, 4 * sizeof(VkFormat)), memcpy(pp->cache[pp->ncache].dfmt, dfm, 2 * sizeof(VkFormat)), pp->cache[pp->ncache].topo = (uint8_t)topo, pp->cache[pp->ncache].samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u), pp->cache[pp->ncache].fmask = (uint8_t)run_fetch_mask(r), pp->cache[pp->ncache].lkey = pp->src.layout_key;
+    pp->cache[pp->ncache].pl = pl, memcpy(pp->cache[pp->ncache].fmt, fmts, 4 * sizeof(VkFormat)), memcpy(pp->cache[pp->ncache].dfmt, dfm, 2 * sizeof(VkFormat)), pp->cache[pp->ncache].topo = (uint8_t)topo, pp->cache[pp->ncache].samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u), pp->cache[pp->ncache].fmask = (uint8_t)run_fetch_mask(r), pp->cache[pp->ncache].lkey = pp->src.layout_key, pp->cache[pp->ncache].qd = 0;
     pp->ncache++;
 }
 
@@ -786,10 +838,17 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         if (!pp->uber_skipped) { pp->uber_skipped = 1; CNT(p).uber_skip_pipes++; LAGFX_WARN("g7-uber-skip: LAGFX_SKIP_UBER=1 (TEMPORARY compatibility option, not a fix): pipe_ref=%u (Uber pair VfxXgh/A2Xghfc) is not built; its draws are skipped", pp->ref); }
         return VK_NULL_HANDLE;
     }
-    if (quar_skip(r, p, pp)) return VK_NULL_HANDLE;   /* learned quarantine (LAGFX_QUARANTINE_FILE): the same no_pipeline path as the Uber skip above */
     const uint32_t key = topo; topo &= 15u;   /* bits 4..6 of the key: 1 + index of the unnormalized-sampler shader variant of the pipeline (0 = the shaders as resolved) */
     for (uint32_t i = 0; i < pp->ncache; i++)
-        if (!memcmp(pp->cache[i].fmt, fmts, 4 * sizeof(VkFormat)) && !memcmp(pp->cache[i].dfmt, dfm, sizeof dfm) && pp->cache[i].topo == key && pp->cache[i].samples == (r->ms.samples > 1u ? r->ms.samples : 1u) && pp->cache[i].fmask == run_fetch_mask(r) && pp->cache[i].lkey == pp->src.layout_key) return pp->cache[i].pl;
+        if (!memcmp(pp->cache[i].fmt, fmts, 4 * sizeof(VkFormat)) && !memcmp(pp->cache[i].dfmt, dfm, sizeof dfm) && pp->cache[i].topo == key && pp->cache[i].samples == (r->ms.samples > 1u ? r->ms.samples : 1u) && pp->cache[i].fmask == run_fetch_mask(r) && pp->cache[i].lkey == pp->src.layout_key) { pp->q_cur = pp->cache[i].qd; return pp->cache[i].pl; }
+    pp->q_cur = 0;
+    /* The identity of this VkPipeline variant inside the object: the cache key above (also the async table's key). */
+    struct { uint32_t ref; VkFormat fmts[4], dfm[2]; uint32_t key, samples, fmask; uint64_t lkey; } k;
+    memset(&k, 0, sizeof k);
+    k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
+    const lagfx_quar_mode_t qmode = r->quar ? lagfx_quar_env_mode() : LAGFX_QUAR_OFF;   /* learned quarantine (LAGFX_QUARANTINE_FILE; OFF = nothing below runs) */
+    const uint64_t qkh = qmode ? lagfx_pipeline_spv_hash(&k, sizeof k) : 0;
+    if (qmode) { CNT(p).quar_mode = (uint64_t)qmode; if (quar_skip_known(p, pp, qmode, qkh)) return VK_NULL_HANDLE; }   /* the same no_pipeline path as the Uber skip above */
     lagfx_pipeline_desc_t d = pp->src.desc;
     if (key >> 4) {
         const uint32_t vi = (key >> 4) - 1u;
@@ -846,13 +905,19 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         if (lrp == VK_NULL_HANDLE) { p->diag2.exec.pipe.legacy_shape_refused++, p->diag2.exec.pipe.legacy_pipe_why[why]++; cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r); return VK_NULL_HANDLE; }
         d.render_pass = (uint64_t)(uintptr_t)lrp;
     }
+    uint64_t qd = 0;
+    if (qmode) {   /* d is final: its hash + the SPIR-V pair is the pipeline's identity. ident_extra carries what d only holds as handles (binding-table key, which rewritten shader variant) */
+        struct { uint64_t lkey; uint32_t has_var, vmask, fmask, swmask, ms; } ix;
+        memset(&ix, 0, sizeof ix);
+        ix.lkey = pp->src.layout_key;
+        if ((key >> 4) && (key >> 4) - 1u < pp->nfv) { const uint32_t vi = (key >> 4) - 1u; ix.has_var = 1u, ix.vmask = pp->fv[vi].vmask, ix.fmask = pp->fv[vi].fmask, ix.swmask = pp->fv[vi].swmask, ix.ms = pp->fv[vi].ms; }
+        d.ident_extra = lagfx_pipeline_spv_hash(&ix, sizeof ix);
+        if (quar_skip(r, p, pp, &d, qmode, qkh, &qd)) return VK_NULL_HANDLE;
+    }
     VkPipeline pl = VK_NULL_HANDLE;
     const uint64_t hold_t0 = lagfx_hold_now_ns();
     uint32_t pvar = 0;
     bool built = false; bool have_result = false; uint64_t async_ns = 0;
-    struct { uint32_t ref; VkFormat fmts[4], dfm[2]; uint32_t key, samples, fmask; uint64_t lkey; } k;
-    memset(&k, 0, sizeof k);
-    k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
     bool orphan_running = false, res_lost = false;
     if (r->force_sync && r->pa) {   /* the deferral bound (LAGFX_PIPE_DEFER_MS) ran out. A result that is ready is used; otherwise NO synchronous build is started: a compile that has not returned in that time would only stall the exec lock again (and could never be bounded).
                                      * The command FAILS at once (counted as a failed pipeline build, never as a normal completion), the worker's late result is destroyed by the worker, and the failure is cached so the same pipeline is not asked for again */
@@ -891,7 +956,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         built = (lagfx_pipe_test_sync_builder ? lagfx_pipe_test_sync_builder : lagfx_pipeline_build_fallback)(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h); the hook is a test seam */
         if (!built && lagfx_pipe_build_vr() == VK_ERROR_DEVICE_LOST) {
             res_lost = true;
-            if (lagfx_quar_env_path() && quar_key(pp)) { const struct a64_qkey qk = { pp->q_vs, pp->q_fs, pp->ref }; quar_record_set(r, p, &qk, 1, "compile"); }   /* synchronous compile; an async one is recorded by its worker (quar_async_lost) */
+            if (qd) { const struct a64_qkey qk = { pp->q_vs, pp->q_fs, qd, pp->ref }; quar_record_set(r, p, &qk, 1, 1, "compile"); }   /* synchronous compile; an async one is recorded by its worker (quar_async_lost) */
         }
         lagfx_pipe_async_test_vr = 0;
     }
@@ -933,6 +998,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     if (d.sample_shading) p->diag2.exec.msaa.sample_shading_pipes++;
     if (topo < 8u) p->diag2.exec.pipe.topo[topo]++;
     cache_put(pp, fmts, dfm, key, pl, r);
+    pp->cache[pp->ncache - 1u].qd = qd, pp->q_cur = qd;
     return pl;
 }
 

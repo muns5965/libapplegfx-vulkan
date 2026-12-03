@@ -100,6 +100,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     bool quiet_kinds;            /* begin(): refs of the resource list that are not buffers/textures (pipelines...) are not 'bad objects' */
     struct lagfx_a64_msurf **ms; uint32_t nms;   /* shared surface images of type 11 mapped textures, newest last (not owning: an entry leaves when its last object is freed) */
     VkFence *hung; uint32_t nhung, caphung; bool hung_untracked;   /* fences of one-shot submits (object creation, sync_to_guest, readback) whose bounded wait TIMED OUT: the work may still run on the objects it touched, so nothing is freed until they signalled (hung_busy probes) */
+    VkFence failf[8]; uint32_t nfailf;   /* fences of execs whose wait FAILED (res_end / res_poll): never destroyed while the work may still run; destroyed by lagfx_a64_res_destroy only once the queue was proven idle (or the driver reported the device lost). More than 8 stay leaked */
     uint64_t sw_gen;   /* write-back generation of the parked swap copy */
     uint64_t idle_last_ns;   /* CLOCK_MONOTONIC ns of the last idle flush attempt (lagfx_a64_res_present_idle rate limit) */
     VkCommandBuffer sw_cb; VkFence sw_fence; struct lagfx_a64_msurf *sw_sel[256]; uint32_t sw_n;   /* a display-swap write-back whose GPU copy has not been seen finished: its images / staging buffers are in use */
@@ -416,6 +417,8 @@ void lagfx_a64_res_destroy(lagfx_protocol_t *p) {
         if (!lagfx_vk_wait_idle_bounded(vk, we && *we ? (uint32_t)strtoul(we, NULL, 10) : 2000u)) { busy = true; LAGFX_ERR("arm64 res: queue still busy at shutdown: objects leaked, not destroyed under running work"); }
     }
     if (!busy && vk && m->sw_fence) { vkDestroyFence(vk->device, m->sw_fence, NULL); if (m->sw_cb) lagfx_vk_cmdbuf_free(vk, m->sw_cb); m->sw_fence = VK_NULL_HANDLE, m->sw_cb = VK_NULL_HANDLE; }   /* an abandoned swap copy (its fence was waited for above) */
+    if (m->nfailf || busy) fprintf(stderr, "DBG res_destroy nfailf=%u busy=%d vk=%p nhung=%u\n", m->nfailf, (int)busy, (void*)vk, m->nhung);
+    for (uint32_t i = 0; vk && !busy && i < m->nfailf; i++) vkDestroyFence(vk->device, m->failf[i], NULL);   /* the queue was proven idle above (or the device is lost: nothing runs): the failed execs' work is over */
     for (uint32_t i = 0; i < m->n; i++) { if (vk && !busy) obj_free_m(m, vk, m->objs[i]); else if (!vk) free(m->objs[i]); }
     for (uint32_t i = 0; i < m->ndead; i++) { if (vk && !busy) obj_free_m(m, vk, m->dead[i]); else if (!vk) free(m->dead[i]); }
     if (vk && !busy) limbo_retry(m, vk);
@@ -1719,6 +1722,7 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) {
     m->st.gpu_fail++;
     LAGFX_WARN("arm64 exec: fence wait failed (device lost?); resources leaked");
     exec_clear_down(x);
+    if (x->fence && m->nfailf < 8u) m->failf[m->nfailf++] = x->fence;   /* kept for the teardown (see mgr2_t::failf) */
     x->cb = VK_NULL_HANDLE, x->fence = VK_NULL_HANDLE, x->ntmp = 0;
     exec_hook(x, false); x->nsnap = 0;   /* snapshots leaked with the rest */
     undo_free(x->undo); free(x->res); free(x);
@@ -1754,7 +1758,8 @@ lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t wait_ms) {
     m->st.gpu_fail++;
     m->pending = NULL;
     exec_clear_down(x);
-    x->cb = VK_NULL_HANDLE, x->fence = VK_NULL_HANDLE, x->ntmp = 0;   /* leaked */
+    if (x->fence && m->nfailf < 8u) m->failf[m->nfailf++] = x->fence;
+    x->cb = VK_NULL_HANDLE, x->fence = VK_NULL_HANDLE, x->ntmp = 0;   /* leaked (the fence: until the teardown, mgr2_t::failf) */
     exec_hook(x, false); x->nsnap = 0;
     undo_free(x->undo); free(x->res); free(x);
     return LAGFX_A64_FAILED;

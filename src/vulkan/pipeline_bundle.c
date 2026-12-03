@@ -96,6 +96,38 @@ static void sb_fields(sb_t *b, const lagfx_pipeline_desc_t *d) {
     }
 }
 
+/* See pipeline_bundle.h. The SAME field table as the bundle's "desc.<field>" lines, by VALUE (little-endian u32 per element): no pointer, no handle, no padding byte is hashed. */
+uint64_t lagfx_pipeline_desc_hash(const lagfx_pipeline_desc_t *d) {
+    if (!d) return 0;
+    uint64_t h = 1469598103934665603ull;
+#define HB(b)   (h = (h ^ (uint8_t)(b)) * 1099511628211ull)
+#define H32(v)  do { const uint32_t v_ = (uint32_t)(v); HB(v_); HB(v_ >> 8); HB(v_ >> 16); HB(v_ >> 24); } while (0)
+#define HSTR(s) do { for (const char *s_ = (s); *s_; s_++) HB(*s_); HB(0); } while (0)
+    HSTR("lagfx-desc-1");
+    for (size_t i = 0; i < NFIELDS; i++) {
+        const field_t *f = &k_fields[i];
+        for (unsigned k = 0; k < f->count; k++) {
+            const uint8_t *q = (const uint8_t *)d + f->off + (size_t)k * f->elem;
+            uint32_t v = 0;
+            if (f->elem == 1u) v = *q; else memcpy(&v, q, 4);
+            H32(v);
+        }
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        const __typeof__(d->slot_blend[0]) *s = &d->slot_blend[i];
+        H32(s->set); H32(s->enable); H32(s->src_rgb); H32(s->dst_rgb); H32(s->op_rgb); H32(s->src_a); H32(s->dst_a); H32(s->op_a);
+    }
+    H32(d->render_pass != 0);   /* legacy VkRenderPass build vs dynamic rendering (the handle itself differs per run) */
+    H32(d->subpass);
+    HSTR(d->vertex_entry_point ? d->vertex_entry_point : "main");
+    HSTR(d->fragment_entry_point ? d->fragment_entry_point : "main");
+    H32(d->ident_extra); H32(d->ident_extra >> 32);
+#undef HB
+#undef H32
+#undef HSTR
+    return h ? h : 1u;   /* 0 means "no hash" to the callers */
+}
+
 static bool write_file(const char *dir, const char *name, const void *data, size_t n) {
     char path[1400];
     snprintf(path, sizeof path, "%s/%s", dir, name);

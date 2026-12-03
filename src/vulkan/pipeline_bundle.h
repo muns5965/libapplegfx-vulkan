@@ -71,5 +71,14 @@ typedef struct {
 bool lagfx_bundle_load(const char *dir, lagfx_bundle_t *b, char *err, size_t err_cap);
 void lagfx_bundle_free(lagfx_bundle_t *b);
 const char *lagfx_vk_result_name(VkResult r);
+/* Identity hash of a pipeline descriptor (the "desc=" of the learned quarantine, quarantine.h): FNV-1a 64 over the VALUES of every scalar descriptor field the bundle
+ * writes as "desc.<field>" (the same table: colour / depth / stencil attachment formats and count, sample count, alpha-to-coverage / sample shading, raster-order
+ * (framebuffer-fetch) flag, blend state and write masks of every attachment, topology, the whole vertex-input layout, dyn_state / no_color, the enabled capability mask),
+ * plus: legacy-render-pass build or not (render_pass != 0) and subpass, the two entry-point names, ident_extra. NOT hashed: handles and pointers (shader modules, layout,
+ * the render pass handle, SPIR-V: the SPIR-V has its own vs / fs hashes), the diag_* fields (zero in production), struct padding. Cull mode, front face, depth bias and the
+ * depth / stencil test state are NOT in the descriptor: with dyn_state they are dynamic state set per draw (not part of the VkPipeline), without it the builder uses fixed
+ * values. Two descriptors that differ only in a field the builder ignores in that configuration hash differently (the quarantine then errs towards NOT applying).
+ * Never 0; 0 for NULL. */
+uint64_t lagfx_pipeline_desc_hash(const lagfx_pipeline_desc_t *d);
 #endif /* LAGFX_HAVE_VULKAN */
 #endif

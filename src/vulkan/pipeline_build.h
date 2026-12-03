@@ -136,6 +136,9 @@ typedef struct {
     /* diag_no_fragment != 0 (pipeline-reduce rows only): no fragment stage (fragment_shader may be VK_NULL_HANDLE) and rasterizerDiscardEnable = VK_TRUE (a vertex-only pipeline). */
     uint8_t          diag_no_fragment;
     uint32_t         diag_create_flags;   /* DIAGNOSTIC (pipeline-reduce): VkPipelineCreateFlags of the VkGraphicsPipelineCreateInfo; 0 in production */
+    /* IDENTITY ONLY (lagfx_pipeline_desc_hash, the learned quarantine key): the caller's hash of what selects this VkPipeline beyond the fields above and is only reachable
+     * through handles here (descriptor binding-table key of `layout`, which rewritten shader variant the two modules are). Never read by the builder; 0 = nothing more. */
+    uint64_t         ident_extra;
     /* Future fields (Stage 70b+):
      *   cull_mode, front_face, blend factor, depth-stencil state... */
 } lagfx_pipeline_desc_t;
