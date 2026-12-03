@@ -35,6 +35,9 @@ typedef struct {
     uint32_t gk[32], gv[32], gn, gones;   /* per-basic-block memo of guard_index64 (64-bit source id -> guarded 32-bit id) and of the all-ones constant: reset at every OpLabel */
     uint32_t g_hits, g_const;
     uint32_t *klo_id, *klo_val, *khi_val; uint8_t *kok;   /* a 64-bit OpConstant / OpConstantNull by original id: the id and value of its low word, the value of its high word */
+    size_t gend, ogend;    /* end of the global section (first OpFunction) in the input, and in the output once pass 2 has reached it (0 before) */
+    struct { uint32_t id, off; } dc[64];   /* direct-mapped memo of gdef (id -> word offset of its declaration in the input); part of L, so it never fails to allocate */
+    struct { uint32_t id, lo_id; } kc[16]; /* direct-mapped memo of k64's output scan (64-bit constant id -> id of its low-word constant) */
 } L;
 
 static void fail(L *l, const char *fmt, uint32_t a) { if (!l->failed && l->why && l->why_cap) snprintf(l->why, l->why_cap, fmt, a); l->failed = true; }
@@ -88,6 +91,53 @@ static void shift64(L *l, uint32_t kind, uint32_t res, uint32_t a, uint32_t amt_
         rhi = Sel(l, lt32, hi_s, arith ? U(l, OP_SHR_ARITH, hi, l->c31) : l->c0);
     }
     Mk(l, rlo, rhi, res);
+}
+
+/* SPIR-V grammar: the core opcodes that have BOTH a result type (word 1) and a result id (word 2). Anything not listed is "unknown": its result type is not recorded, and a
+ * consumer that needs the type (a conversion to 64 bits, a 64-bit shift amount, an access chain walk) refuses instead of guessing. */
+static bool has_type_and_result(uint32_t op) {
+    return op == 1u /* Undef */ || op == 12u /* ExtInst */ || (op >= 41u && op <= 46u) /* constants */ || (op >= 48u && op <= 52u) /* spec constants */ || op == 54u || op == 55u || op == 57u /* Function, Parameter, Call */ ||
+           (op >= 59u && op <= 61u) /* Variable, ImageTexelPointer, Load */ || (op >= 65u && op <= 70u) /* access chains, ArrayLength, GenericPtrMemSemantics */ || (op >= 77u && op <= 84u) /* vector / composite, CopyObject, Transpose */ ||
+           (op >= 86u && op <= 98u) /* SampledImage, ImageSample*, Fetch, Gather, Read */ || (op >= 100u && op <= 107u) /* Image, ImageQuery* */ || (op >= 109u && op <= 124u) /* conversions, Bitcast */ ||
+           (op >= 126u && op <= 152u) /* arithmetic .. SMulExtended */ || (op >= 154u && op <= 191u) /* Any .. FUnordGreaterThanEqual, Select */ || (op >= 194u && op <= 205u) /* shifts, bitwise, BitField*, BitReverse, BitCount */ ||
+           (op >= 207u && op <= 215u) /* derivatives */ || op == 227u || (op >= 229u && op <= 242u) /* atomics */ || op == 245u /* Phi */ || (op >= 305u && op <= 316u) || op == 318u || op == 320u || op == 321u /* sparse image, AtomicFlagTestAndSet, SizeOf */ ||
+           (op >= 400u && op <= 403u) /* CopyLogical, PtrEqual, PtrNotEqual, PtrDiff */;
+}
+
+/* the declaration of a type or constant `id` in the input's global section (NULL: not a global type / constant). A linear scan on demand with a small fixed memo: no table sized by the
+ * id bound, so it works when memory is short. */
+static const uint32_t *gdef(L *l, uint32_t id, uint32_t *wc_out) {
+    if (!id || id >= l->bound) return NULL;
+    const uint32_t slot = id & 63u;
+    if (l->dc[slot].id == id) { const uint32_t *d = &l->w[l->dc[slot].off]; *wc_out = d[0] >> 16; return d; }
+    for (size_t i = 5; i < l->gend;) {
+        const uint32_t wc = l->w[i] >> 16, op = l->w[i] & 0xffffu;
+        const uint32_t rid = (op >= 19u && op <= 38u && wc >= 2u) ? l->w[i + 1] : (((op >= 41u && op <= 46u) || (op >= 48u && op <= 52u)) && wc >= 3u) ? l->w[i + 2] : 0u;
+        if (rid == id) { l->dc[slot].id = id; l->dc[slot].off = (uint32_t)i; *wc_out = wc; return &l->w[i]; }
+        i += wc;
+    }
+    return NULL;
+}
+/* is `id` a 64-bit OpConstant / OpConstantNull? Then its two words, and the id of the 32-bit OpConstant that holds its low word in the OUTPUT. With the fold tables: one lookup. Without
+ * them (not allocated): the value from the input declaration (gdef) and the low-word id from the OpConstantComposite this pass emitted for it, found by scanning the output's global section. */
+static bool k64(L *l, uint32_t id, uint32_t *lo_id, uint32_t *lo, uint32_t *hi) {
+    if (!is64(l, id)) return false;
+    if (l->kok) { if (!l->kok[id]) return false; *lo_id = l->klo_id[id]; *lo = l->klo_val[id]; *hi = l->khi_val[id]; return true; }
+    uint32_t wc = 0; const uint32_t *d = gdef(l, id, &wc); if (!d) return false;
+    const uint32_t op = d[0] & 0xffffu;
+    if (op == OP_CONSTANT_NULL) { *lo_id = l->c0; *lo = *hi = 0u; return true; }
+    if (op != OP_CONSTANT || wc < 4u) return false;
+    *lo = d[3]; *hi = wc > 4u ? d[4] : 0u;
+    const uint32_t slot = id & 15u;
+    if (l->kc[slot].id == id) { *lo_id = l->kc[slot].lo_id; return true; }
+    if (l->o.oom) return false;
+    const size_t end = l->ogend ? l->ogend : l->o.n;
+    for (size_t i = 5; i < end;) {
+        const uint32_t owc = l->o.w[i] >> 16, oop = l->o.w[i] & 0xffffu; if (!owc) break;
+        if (oop == OP_CONSTANT_COMPOSITE && owc == 5u && l->o.w[i + 2] == id) { l->kc[slot].id = id; l->kc[slot].lo_id = *lo_id = l->o.w[i + 3]; return true; }
+        i += owc;
+    }
+    return false;
 }
 
 static uint32_t nid_all_ones(L *l) { return E(l, OP_NOT, l->U32, l->c0, 0, 1); }
@@ -148,14 +198,11 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
         } else if (op == OP_TYPE_BOOL && !l.BOOL) l.BOOL = o[0];
         else if (op == OP_CAPABILITY && o[0] == 11u) cap_int64 = true;
         /* result type / result id of the value-producing instructions: [type, id] for most; a few have no type */
-        if (op >= 19 && op <= 39) { /* type declarations: no result type */ }
-        else if (wc >= 3 && op != OP_NAME && op != OP_STORE && !(op >= 71 && op <= 75) && op != OP_CAPABILITY && op != 14 /* MemoryModel */ && op != 15 /* EntryPoint */ && op != 16 /* ExecutionMode */) {
-            if (o[1] < l.bound && o[0] < l.bound && (op == OP_FUNCTION_PARAMETER || op == OP_UNDEF || (op >= 43 && op <= 52) || op == OP_VARIABLE || op == OP_LOAD || op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN ||
-                op == OP_PTR_ACCESS_CHAIN || op == OP_IN_BOUNDS_PTR_ACCESS_CHAIN || (op >= 79 && op <= 83) || (op >= 109 && op <= 142) || (op >= 164 && op <= 200) || op == OP_PHI || op == OP_FUNCTION_CALL || op == 54 /* OpFunction */))
-                l.ty[o[1]] = o[0];
-        }
+        if (wc >= 3 && has_type_and_result(op) && o[1] < l.bound && o[0] < l.bound) l.ty[o[1]] = o[0];
+        if (op == 54u /* OpFunction */ && !l.gend) l.gend = i;
         i += wc;
     }
+    if (!l.gend) l.gend = l.nw;
     if (!l.I64) { rc = 0; goto done; }
     if (n64 != 1) { fail(&l, "%u distinct 64-bit integer types (only one, unsigned, is lowered)", (uint32_t)n64); goto done; }
     (void)cap_int64;
@@ -174,6 +221,7 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
     l.V2 = nid(&l); l.STR = nid(&l); l.c0 = nid(&l); l.c1 = nid(&l); l.c31 = nid(&l); l.c32 = nid(&l); l.c63 = nid(&l);
     for (size_t i = 5; i < l.nw && !l.failed && !l.o.oom;) {
         const uint32_t wc = l.w[i] >> 16, op = l.w[i] & 0xffffu; const uint32_t *o = &l.w[i + 1];
+        if (op == 54u && !l.ogend) l.ogend = l.o.n;   /* the output's global section ends here too (k64 scans no further) */
         if (op == 248u) l.gn = 0, l.gones = 0;   /* OpLabel: a new basic block, nothing from the previous one dominates it for sure */
         if (op == OP_CAPABILITY && o[0] == 11u) { i += wc; continue; }     /* Int64 no longer needed (checked at the end: nothing 64-bit is left) */
         if (i == first64) {   /* the 64-bit declaration: hoist the 32-bit / bool types here, then uvec2 in its place, then the helper types and constants */
@@ -195,6 +243,14 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
         switch (op) {
         case OP_TYPE_VECTOR: case OP_TYPE_MATRIX:
             if (o[1] == l.I64) { fail(&l, "vector of 64-bit integers (id %u)", o[0]); break; }
+            copy_rm(&l, i, wc, op); break;
+        case OP_TYPE_ARRAY:
+            if (wc >= 4u && is64(&l, o[2])) {   /* the length is a 64-bit constant: it must stay a scalar integer constant, so it becomes the 32-bit constant of its low word */
+                uint32_t lo_id = 0, lo = 0, hi = 0;
+                if (!k64(&l, o[2], &lo_id, &lo, &hi)) { fail(&l, "array length is a 64-bit value that is not an OpConstant (type id %u)", o[0]); break; }
+                if (hi != 0u || lo == 0u) { fail(&l, "64-bit array length does not fit 32 bits (type id %u)", o[0]); break; }
+                uint32_t a[3] = { o[0], (l.X && o[1] == l.I64) ? l.X : o[1], lo_id }; wins(&l.o, OP_TYPE_ARRAY, a, 3); break;
+            }
             copy_rm(&l, i, wc, op); break;
         case OP_SPEC_CONSTANT:
             if (res64) { fail(&l, "64-bit specialization constant (id %u)", o[1]); break; }
@@ -269,11 +325,40 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
         }
         case OP_ACCESS_CHAIN: case OP_IN_BOUNDS_ACCESS_CHAIN: case OP_PTR_ACCESS_CHAIN: case OP_IN_BOUNDS_PTR_ACCESS_CHAIN: {
             uint32_t nw2[32]; if (wc > 32u) { fail(&l, "access chain too long (id %u)", o[1]); break; }
-            memcpy(nw2, &l.w[i], wc * 4u); bool guarded = false; uint32_t cop = op;
-            for (uint32_t k = 4; k < wc; k++) if (is64(&l, nw2[k])) {
-                /* a 64-bit index with a non-zero high word is out of range for any buffer (< 2^32 bytes); keeping only the low word would wrap it onto a DIFFERENT valid element.
-                 * So it becomes 0xFFFFFFFF (still out of range: the driver's robust-access rules apply, as for the original index). */
-                nw2[k] = guard_index64(&l, nw2[k]); guarded = true;
+            memcpy(nw2, &l.w[i], wc * 4u); bool guarded = false, any64 = false; uint32_t cop = op;
+            for (uint32_t k = 4; k < wc; k++) if (is64(&l, nw2[k])) any64 = true;
+            if (any64) {
+                /* Walk the pointee type along the indices (only chains that have a 64-bit index pay for it). A STRUCT MEMBER index must be an OpConstant in SPIR-V, so a 64-bit one is
+                 * replaced by the 32-bit constant of its low word on every path (with or without the fold tables); never by a run-time guard result. Array / vector / matrix element
+                 * indices: a 64-bit index with a non-zero high word is out of range for any buffer (< 2^32 bytes); keeping only the low word would wrap it onto a DIFFERENT valid
+                 * element, so it becomes 0xFFFFFFFF (still out of range: the driver's robust-access rules apply, as for the original index). */
+                uint32_t twc = 0; const uint32_t *td = gdef(&l, o[2] < l.bound ? l.ty[o[2]] : 0u, &twc);
+                uint32_t cur = (td && (td[0] & 0xffffu) == OP_TYPE_POINTER && twc >= 4u) ? td[3] : 0u;   /* 0 = unknown */
+                const bool ptr_chain = op == OP_PTR_ACCESS_CHAIN || op == OP_IN_BOUNDS_PTR_ACCESS_CHAIN;
+                for (uint32_t k = 4; k < wc && !l.failed; k++) {
+                    const bool w64 = is64(&l, nw2[k]);
+                    if (ptr_chain && k == 4u) { if (w64) { nw2[k] = guard_index64(&l, nw2[k]); guarded = true; } continue; }   /* the Element operand: steps over the pointee, same type */
+                    const uint32_t *d = cur ? gdef(&l, cur, &twc) : NULL; const uint32_t dop = d ? (d[0] & 0xffffu) : 0u;
+                    if (dop == OP_TYPE_STRUCT) {
+                        uint32_t lo_id = 0, lo = 0, hi = 0, cwc = 0; bool known = false;
+                        if (w64) {
+                            if (!k64(&l, nw2[k], &lo_id, &lo, &hi)) { fail(&l, "struct member index is a 64-bit value that is not an OpConstant (access chain id %u)", o[1]); break; }
+                            if (hi != 0u || lo >= twc - 2u) { fail(&l, "64-bit constant struct member index out of range (access chain id %u)", o[1]); break; }
+                            nw2[k] = lo_id; known = true;
+                        } else {
+                            const uint32_t *cd = gdef(&l, nw2[k], &cwc); const uint32_t cdop = cd ? (cd[0] & 0xffffu) : 0u;
+                            if (cdop == OP_CONSTANT && cwc >= 4u) { lo = cd[3]; known = lo < twc - 2u; } else if (cdop == OP_CONSTANT_NULL) { lo = 0u; known = twc > 2u; }
+                        }
+                        cur = known ? d[2u + lo] : 0u;
+                    } else if (dop == OP_TYPE_ARRAY || dop == 29u /* RuntimeArray */ || dop == OP_TYPE_VECTOR || dop == OP_TYPE_MATRIX) {
+                        if (w64) { nw2[k] = guard_index64(&l, nw2[k]); guarded = true; }
+                        cur = d[2];
+                    } else {   /* the type at this depth is not known: a 64-bit index here could be a struct member index, so it is refused rather than guessed */
+                        if (w64) { fail(&l, "64-bit index into a type the pass cannot resolve (access chain id %u)", o[1]); break; }
+                        cur = 0u;
+                    }
+                }
+                if (l.failed) break;
             }
             if (l.X && nw2[1] == l.I64) nw2[1] = l.X;
             /* an index replaced by an out-of-range value must not sit under an InBounds promise: the chain becomes the plain one (behaviour then follows robustBufferAccess) */
