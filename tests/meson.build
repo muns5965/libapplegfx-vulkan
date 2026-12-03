@@ -3101,3 +3101,24 @@ if fs.is_file(meson.current_source_dir() / 'spv-lower-int64-render-equiv-unit.c'
   )
   test('Int64 lowering: vertex + fragment pipelines render the same image original / lowered / lowered-unfolded (unit, lavapipe)', spv_lower_i64_render_test, timeout : 600)
 endif
+
+# Metal pixel format 541 over a '422f' surface (opt-in LAGFX_422F_RGB541=1; ASSUMED semantics: one RGB texture over both planes). CPU conversion vs a textbook reference + 4K timing;
+# then the mapped-texture path on lavapipe: env off = refused as before, env on = image equals the reference, refresh on flag 0x01, GPU writes not written back, bad layouts refused.
+planar422_rgb541_test = executable('planar422-rgb541-unit',
+  'planar422-rgb541-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  link_args : ['-lm'],
+  build_by_default : true,
+)
+test('422f format 541 (RGB over both planes, assumed): row-wise YCbCr->RGB vs textbook BT.601/709, all triples, odd width + padding, 4K timing (CPU)', planar422_rgb541_test, timeout : 120)
+if fs.is_file(meson.current_source_dir() / 'arm64-mapped-541-unit.c') and vulkan_dep.found()
+  mp541_test = executable('arm64-mapped-541-unit',
+    'arm64-mapped-541-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    link_args : ['-lm'],
+    build_by_default : true,
+  )
+  test('arm64 mapped texture format 541 over 422f: env off refused / env on RGB mirror, refresh, write use, bad layout, 4K (lavapipe, validation)', mp541_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 180)
+endif

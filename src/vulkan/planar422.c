@@ -2,6 +2,7 @@
 /* '422f' bi-planar surfaces as two device images. See planar422.h. */
 #include "planar422.h"
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -82,6 +83,47 @@ bool lagfx_p422_read_rgba8(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layo
               lagfx_p422_convert_rgba8(c, l->width, l->height, yt, ct, bgra, out);
     free(yt); free(ct);
     return ok;
+}
+
+lagfx_p422_chroma_t lagfx_p422_chroma_from_env(void) { const char *e = getenv("LAGFX_422F_CHROMA"); return e && !strcmp(e, "linear") ? LAGFX_P422_CHROMA_LINEAR : LAGFX_P422_CHROMA_NEAREST; }
+bool lagfx_p422_rgb541_enabled(void) { const char *e = getenv("LAGFX_422F_RGB541"); return e && !strcmp(e, "1"); }
+
+/* The format-541 conversion (planar422.h): 16.16 fixed point through tables, so the inner loop is two table sums and a clamp per channel. ty carries the rounding half. */
+typedef struct { int32_t ty[256], cr_r[256], cb_g[256], cr_g[256], cb_b[256]; } p422_lut_t;
+static void lut_build(const lagfx_p422_csc_t *c, p422_lut_t *t) {
+    const bool video = c && c->range == LAGFX_P422_RANGE_VIDEO, b709 = c && c->matrix == LAGFX_P422_BT709;
+    const double kr = b709 ? 1.5748 : 1.402, kgb = b709 ? 0.187324 : 0.344136, kgr = b709 ? 0.468124 : 0.714136, kb = b709 ? 1.8556 : 1.772;   /* the constants of lagfx_p422_yuv_to_rgb8 */
+    const double ys = video ? 255.0 / 219.0 : 1.0, cs = video ? 255.0 / 224.0 : 1.0;
+    for (int i = 0; i < 256; i++) {
+        const double fy = ((double)i - (video ? 16.0 : 0.0)) * ys, fc = ((double)i - 128.0) * cs;
+        t->ty[i] = (int32_t)lround(fy * 65536.0) + 32768;
+        t->cr_r[i] = (int32_t)lround(kr * fc * 65536.0), t->cb_g[i] = (int32_t)lround(-kgb * fc * 65536.0), t->cr_g[i] = (int32_t)lround(-kgr * fc * 65536.0), t->cb_b[i] = (int32_t)lround(kb * fc * 65536.0);
+    }
+}
+static inline uint8_t fx8(int32_t v) { return v <= 0 ? 0u : v >= (255 << 16) ? 255u : (uint8_t)(v >> 16); }
+static inline void px541(const p422_lut_t *t, uint8_t y, uint32_t cb, uint32_t cr, int ri, int bi, uint8_t *o) {
+    const int32_t fy = t->ty[y];
+    o[ri] = fx8(fy + t->cr_r[cr]), o[1] = fx8(fy + t->cb_g[cb] + t->cr_g[cr]), o[bi] = fx8(fy + t->cb_b[cb]), o[3] = 255u;
+}
+bool lagfx_p422_convert_rows(const lagfx_p422_csc_t *c, lagfx_p422_chroma_t chroma, uint32_t width, uint32_t height, const uint8_t *yp, size_t y_stride, const uint8_t *cp, size_t c_stride,
+                             bool bgra, uint8_t *out, size_t out_stride) {
+    const uint32_t cw = lagfx_p422_chroma_width(width), pairs = width / 2u;   /* pairs: chroma samples that cover two pixels (an odd width leaves one sample with a single pixel) */
+    if (!width || !height || !yp || !cp || !out || y_stride < width || c_stride < 2u * (size_t)cw || out_stride < 4u * (size_t)width) return false;
+    p422_lut_t t; lut_build(c, &t);
+    const int ri = bgra ? 2 : 0, bi = bgra ? 0 : 2;
+    const bool lin = chroma == LAGFX_P422_CHROMA_LINEAR;
+    for (uint32_t row = 0; row < height; row++) {
+        const uint8_t *y = yp + (size_t)row * y_stride, *cc = cp + (size_t)row * c_stride;
+        uint8_t *o = out + (size_t)row * out_stride;
+        for (uint32_t k = 0; k < pairs; k++, y += 2, cc += 2, o += 8) {
+            const uint32_t cb = cc[0], cr = cc[1];
+            px541(&t, y[0], cb, cr, ri, bi, o);
+            if (lin && k + 1u < cw) px541(&t, y[1], (cb + cc[2] + 1u) >> 1, (cr + cc[3] + 1u) >> 1, ri, bi, o + 4);   /* odd pixel: midway between sample k and k + 1 */
+            else px541(&t, y[1], cb, cr, ri, bi, o + 4);
+        }
+        if (width & 1u) px541(&t, y[0], cc[0], cc[1], ri, bi, o);   /* the last (even) pixel of an odd width sits on its own sample */
+    }
+    return true;
 }
 
 bool lagfx_p422_xfer_plane(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layout_t *l, uint32_t plane, uint8_t *tight, bool to_guest) {
