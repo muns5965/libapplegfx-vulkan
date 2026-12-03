@@ -91,6 +91,28 @@ bool lagfx_p422_convert_rgba8(const lagfx_p422_csc_t *c, uint32_t width, uint32_
  * sampler / scan-out of a mapped 422f surface sees. */
 bool lagfx_p422_read_rgba8(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layout_t *l, const lagfx_p422_csc_t *c, bool bgra, uint8_t *out, size_t out_bytes);
 
+/* ---- Metal pixel format 541 over a '422f' surface: ONE RGB texture over BOTH planes (opt-in compatibility path, LAGFX_422F_RGB541=1) ----
+ * What is known: on a device run the guest asked 160 times for a mapped texture of Metal pixel format 541 on a 3840x2160 '422f' surface. A public reverse-engineered enum list (not an
+ * official header) names 541 MTLPixelFormatRGB8_422_2P ("RGB8, 4:2:2, 2 planes"; 540 = ..._420_2P, 542 = ..._444_2P, 502 = YCBCR8_422_2P). What is ASSUMED from that name and NOT
+ * verified against a guest capture: a 541 texture covers both planes and a sample of it is RGB (the GPU converts), so the mirror is one 4-channel 8-bit image of the luma size that is
+ * filled by converting the two guest planes on the CPU at upload. Every parameter of that conversion is an assumption too (nothing in the 0x64-byte surface descriptor says):
+ *   range   FULL (the FourCC's "FullRange"; LAGFX_422F_RANGE=video selects 16..235 / 16..240),
+ *   matrix  BT.601, the default of lagfx_p422_csc_from_env (LAGFX_422F_MATRIX=709 selects BT.709); a 3840x2160 surface would conventionally be BT.709, which is NOT assumed here,
+ *   chroma  4:2:2: one (Cb, Cr) sample per two pixels of a row, CO-SITED with the LEFT (even) pixel of the pair. LAGFX_422F_CHROMA = nearest | linear (read at every call; anything
+ *           else = nearest). nearest (default, the rule lagfx_p422_convert_rgba8 already has): pixel x takes chroma sample x / 2. linear: an even pixel 2k takes sample k unchanged, an
+ *           odd pixel 2k + 1 takes the rounded mean of samples k and k + 1 (the last sample is repeated at the right edge): the linear reconstruction for left co-sited chroma,
+ *   alpha   255 (opaque).
+ * The conversion is integer (16 fractional bits, five 256-entry tables built once per call): within 1 of the real-valued formula per channel and EXACT for grey (Cb = Cr = 128) in full
+ * range. It is row-wise and takes row strides, so guest rows with padding can be converted in place. */
+typedef enum { LAGFX_P422_CHROMA_NEAREST = 0, LAGFX_P422_CHROMA_LINEAR = 1 } lagfx_p422_chroma_t;
+lagfx_p422_chroma_t lagfx_p422_chroma_from_env(void);
+bool lagfx_p422_rgb541_enabled(void);   /* getenv("LAGFX_422F_RGB541") == "1", read at every call */
+#define LAGFX_P422_MTL_RGB8_422_2P 541u
+/* y: `height` rows of `width` bytes, y_stride bytes apart; cbcr: `height` rows of 2 * ceil(width / 2) bytes (Cb, Cr interleaved), c_stride apart; out: 4 bytes per pixel (bgra: B G R A,
+ * else R G B A; A = 255), out_stride apart. false on a NULL / zero size / a stride shorter than its row. */
+bool lagfx_p422_convert_rows(const lagfx_p422_csc_t *c, lagfx_p422_chroma_t chroma, uint32_t width, uint32_t height, const uint8_t *y, size_t y_stride, const uint8_t *cbcr, size_t c_stride,
+                             bool bgra, uint8_t *out, size_t out_stride);
+
 #ifdef LAGFX_HAVE_VULKAN
 #include <vulkan/vulkan.h>
 typedef struct lagfx_p422 lagfx_p422_t;

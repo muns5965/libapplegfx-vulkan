@@ -16,6 +16,7 @@
 #include "arm64_msaa.h"
 #include "../vulkan/render_target.h"
 #include "../vulkan/surface_writeback.h"
+#include "../vulkan/planar422.h"
 #include "../vulkan/gpu_readback.h"
 #include "../translate/blit_encoder.h"
 #include "../handlers/compute/blit_inner_ops.h"
@@ -131,8 +132,11 @@ typedef struct lagfx_a64_msurf {
     uint64_t refused_gen;   /* exec generation in which a pass targeting this surface was refused (render_begin failed) */
     uint64_t up_epoch, down_epoch, down_gen;   /* down_gen: the exec / sync / swap copy that recorded the pending image -> staging copy (0 = none) */
     struct lagfx_rb_slot *rb;   /* LAGFX_GPU_READBACK=1 only (LAGFX_WB_VERIFY alone does not allocate it): the independent GPU copy of the image (gpu_readback.h); NULL while off */
+    uint8_t *p541_y, *p541_c;   /* plane == MS_PLANE_RGB541 only: tight copies of the guest's Y (w * h) and CbCr (2 * ceil(w / 2) * h) planes, the input of the conversion into stage_map */
+    uint64_t p541_wgen, p541_skip_gen;   /* exec generation last counted in p541_write_use / p541_writes_not_written_back (once per surface and exec) */
     uint64_t id_pl, id_alloc, id_row, id_hash; uint32_t id_first, id_np;   /* which guest pages the mirror was last taken from (the descriptor has no generation): a different page list = the guest re-mapped it */
 } msurf_t;
+#define MS_PLANE_RGB541 3u   /* msurf_t.plane / lagfx_guest_surface_t.plane: BOTH planes of a '422f' surface as one RGB image (Metal pixel format 541, opt-in; see the block above ms_desc_541) */
 
 static mgr2_t *mgr_get(lagfx_protocol_t *p, bool create) {
     if (!p->a64_res && create) { p->a64_res = calloc(1, sizeof(mgr2_t)); if (p->a64_res) ((mgr2_t *)p->a64_res)->p = p; }
@@ -338,6 +342,7 @@ static void msurf_unref(struct lagfx_vk_state *vk, msurf_t *ms) {
     if (ms->img_mem) vkFreeMemory(vk->device, ms->img_mem, NULL);
     free_buf(vk, ms->stage, ms->stage_mem);
     lagfx_rb_slot_free(vk, &ms->rb);
+    free(ms->p541_y); free(ms->p541_c);
     free(ms);
 }
 
@@ -715,6 +720,76 @@ static bool ms_desc_for_fmt(lagfx_protocol_t *p, uint32_t mapping, uint32_t mtl,
     return ms_desc_m(p, mapping, 0, mtl, gs);
 }
 
+/* ---- Metal pixel format 541 on a '422f' surface (opt-in: LAGFX_422F_RGB541=1) -------------------------------------------------------------------------------------------
+ * HOW 541 FLOWS WITHOUT THE ENV (unchanged): obj_make type 11 -> mapped_make reads {u64 mapping, u32 tag, u32 size, u32 ref, description}, takes the pixel format from the description
+ * (v2, tag 0x39: u16 at +1; v1: u16 at +2) -> ms_desc_for_fmt: the surface's FourCC is '422f' and ms_plane_for(541) == 0 (541 names neither the Y nor the CbCr plane) -> one
+ * g7-mapdesc-undecoded line per kind, mapped_unsupported site 0, TEXWHY_C_MAPPED_BAD: no object, a draw sampling it is skipped. The device log had 160 of these, all 3840x2160.
+ * WHAT THE DESCRIPTION SAYS AT THAT POINT (field positions as in the reference host's description decode; logged by ms_541_note once per distinct combination, env on or off):
+ * texture type (+0 low nibble), usage (v2: u32 at +3, v1: u8 at +1; Metal bits 1 ShaderRead, 2 ShaderWrite, 4 RenderTarget, 16 PixelFormatView), width / height / depth, mips, samples,
+ * array length, resource options (v2: u16 at +25, v1: u16 at +22: storage / cache mode), and BEHIND the description a u16 plane index (v2: +0x28, v1: +0x20). None of this was captured
+ * on the device yet, so whether 541 textures are sampled only is NOT known; the reference host creates them over the whole IOSurface with the guest's format number and retries with
+ * usage = ShaderRead only when that fails ("video formats cannot be drawn into"), which points at sampled-only use but proves nothing about this guest.
+ * WITH THE ENV: the texture becomes ONE VK_FORMAT_B8G8R8A8_UNORM image (the format every 4-channel 8-bit mapped surface has here) of the LUMA size, an msurf with plane ==
+ * MS_PLANE_RGB541, filled from both guest planes by lagfx_p422_convert_rows (planar422.h: ASSUMED RGB semantics, full range, BT.601 unless LAGFX_422F_MATRIX=709, chroma co-sited left
+ * and nearest unless LAGFX_422F_CHROMA=linear, alpha 255). Plane layout: exactly the per-plane path's (lagfx_guest_surface_decode_422f_plane for plane 1 and 2: LAGFX_422F_LAYOUT /
+ * LAGFX_422F_CBCR_OFFSET, layout check); a layout that does not check is refused: mapped_unsupported site 0 (the by-site cells keep summing to the total) + p541_rejected_layout.
+ * REFRESH: the same rules as every mapped surface (arm64_resources.h flag rules): the guest planes are read + converted when the surface is not host_valid and not guest_stale, i.e.
+ * at first use and at every exec whose resource list names the texture with flag 0x01 ("the guest wrote it"), at most once per exec; an exec without 0x01 samples the image as it is.
+ * WRITES: there is NO RGB -> YCbCr write-back. A GPU write cannot be refused when it shows (the object exists, the usage bits do not tell: a guest may set RenderTarget on every
+ * surface texture), so the pass renders into the RGB image and the result is NOT written to the guest: the guest's YCbCr bytes are never touched by this path (writing converted or raw
+ * bytes into them on an unverified assumption would corrupt guest memory; not writing loses at most a frame the host could not have produced correctly anyway). Counted:
+ * p541_write_use (execs naming the texture with flag 2 / 4, or attaching it as a colour target) and p541_writes_not_written_back (write-backs skipped: flag 2 / 4 at exec end, a
+ * synchronize of it). A later flag 0x01 replaces the image with the guest's planes again, as for any surface. */
+static bool ms_get_desc(lagfx_protocol_t *p, uint32_t mapping, uint8_t d[256], size_t *n) {
+    lagfx_device_t *dev = (lagfx_device_t *)p->dev;
+    const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
+    memset(d, 0, 256); *n = 0;
+    return sh && dev->shell_ext.get_surface_desc && dev->shell_ext.get_surface_desc(sh->opaque, mapping, d, 256, n) && *n >= LAGFX_SURF_DESC_BYTES && *n <= 256u;
+}
+/* 1: gs (the RGB surface: luma size, bpp 4, plane MS_PLANE_RGB541, identity fields of the Y plane), gy and gc (the two planes, movable by lagfx_guest_surface_xfer) are set.
+ * 0: the surface is '422f' but its planes do not decode / check: counted (site 0 + p541_rejected_layout), logged per kind. -1: no descriptor or not a '422f' surface (nothing counted). */
+static int ms_desc_541(lagfx_protocol_t *p, uint32_t mapping, lagfx_guest_surface_t *gs, lagfx_guest_surface_t *gy, lagfx_guest_surface_t *gc) {
+    uint8_t d[256]; size_t n;
+    if (!ms_get_desc(p, mapping, d, &n) || lagfx_guest_surface_fourcc(d, n) != LAGFX_FOURCC_422F) return -1;
+    int rc = (int)lagfx_guest_surface_decode_422f_plane(d, n, 1u, gy);
+    if (rc == (int)LAGFX_OK) rc = (int)lagfx_guest_surface_decode_422f_plane(d, n, 2u, gc);
+    if (rc == (int)LAGFX_OK && (gc->width != lagfx_p422_chroma_width(gy->width) || gc->height != gy->height)) rc = (int)LAGFX_ERR_INVALID_ARG;
+    if (rc != (int)LAGFX_OK) { ms_desc_undecoded_log(d, n, mapping, LAGFX_P422_MTL_RGB8_422_2P, MS_PLANE_RGB541, rc); MAPUNS(p, 0); MRUN(p).p541_rejected_layout++; return 0; }
+    *gs = *gy;
+    gs->plane = MS_PLANE_RGB541, gs->bpp = 4u;
+    return 1;
+}
+/* What the guest's description of a 541 texture on a '422f' surface says (the facts STEP 1 of the 541 work could not get from the old log): one line per distinct (tag, type, usage,
+ * options, plane index, size), at most 8 per process; env on or off. d = the description, dn its readable bytes. */
+static void ms_541_note(lagfx_protocol_t *p, uint32_t mapping, uint32_t tag, const uint8_t *d, uint32_t dn, bool on) {
+    const bool v2 = tag == 0x39u;
+    const uint32_t type = d[0] & 0xfu, usage = v2 ? lagfx_le32(d + 3) : d[1], w = lagfx_le32(d + (v2 ? 7 : 4)), h = lagfx_le32(d + (v2 ? 11 : 8)), depth = lagfx_le32(d + (v2 ? 15 : 12));
+    const uint32_t mips = lagfx_le16(d + (v2 ? 19 : 16)), samples = lagfx_le16(d + (v2 ? 21 : 18)), array = lagfx_le16(d + (v2 ? 23 : 20)), opts = lagfx_le16(d + (v2 ? 25 : 22));
+    const uint32_t po = v2 ? 0x28u : 0x20u, plane = dn >= po + 2u ? lagfx_le16(d + po) : 0xffffu;
+    MRUN(p).p541_seen++;
+    static struct { uint32_t tag, type, usage, opts, plane, w, h; } seen[8]; static unsigned nseen; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool fresh = false;
+    pthread_mutex_lock(&mu);
+    { unsigned i = 0; for (; i < nseen; i++) if (seen[i].tag == tag && seen[i].type == type && seen[i].usage == usage && seen[i].opts == opts && seen[i].plane == plane && seen[i].w == w && seen[i].h == h) break;
+      if (i == nseen && nseen < 8u) { seen[nseen].tag = tag, seen[nseen].type = type, seen[nseen].usage = usage, seen[nseen].opts = opts, seen[nseen].plane = plane, seen[nseen].w = w, seen[nseen].h = h; nseen++; fresh = true; } }
+    pthread_mutex_unlock(&mu);
+    if (!fresh) return;
+    char hex[64 * 3 + 1]; size_t o = 0; hex[0] = 0;
+    for (uint32_t i = 0; i < dn && i < 64u; i++) o += (size_t)snprintf(hex + o, sizeof hex - o, "%02x ", d[i]);
+    LAGFX_LOG("g7-422f-desc541: mapping %u description tag 0x%x (%s) type %u usage 0x%x [%s%s%s%s] %ux%ux%u mips %u samples %u array %u options 0x%x plane_index %u (0xffff = not readable); LAGFX_422F_RGB541=%d; description bytes: %s",
+              (unsigned)mapping, tag, v2 ? "v2" : "v1", type, usage, usage & 1u ? "ShaderRead " : "", usage & 2u ? "ShaderWrite " : "", usage & 4u ? "RenderTarget " : "", usage & 16u ? "PixelFormatView" : "",
+              w, h, depth, mips, samples, array, opts, plane, on ? 1 : 0, hex);
+}
+static const char *p541_csc_str(char *b, size_t cap) {
+    const lagfx_p422_csc_t c = lagfx_p422_csc_from_env();
+    snprintf(b, cap, "matrix=%s range=%s chroma=cosited-left/%s", c.matrix == LAGFX_P422_BT709 ? "bt709" : "bt601", c.range == LAGFX_P422_RANGE_VIDEO ? "video" : "full", lagfx_p422_chroma_from_env() == LAGFX_P422_CHROMA_LINEAR ? "linear" : "nearest");
+    return b;
+}
+/* A GPU write to an RGB541 surface shows (resource flag 2 / 4 of an exec, a colour attachment): counted once per surface and exec, the first four logged. */
+static void p541_note_write(lagfx_protocol_t *p, struct lagfx_a64_msurf *ms, uint64_t gen, const char *how);
+/* ... and its result is not written to the guest (once per surface and exec / sync / swap copy). */
+static void p541_skip_wb(lagfx_protocol_t *p, struct lagfx_a64_msurf *ms, uint64_t gen);
+
 static const lagfx_shell_callbacks_t *ms_shell(lagfx_protocol_t *p) { lagfx_device_t *dev = (lagfx_device_t *)p->dev; return dev ? &dev->desc.shell : NULL; }
 
 /* guest surface pages -> staging buffer -> image (recorded into cb; the caller adds the barrier). False (counted) if the surface cannot be read: nothing recorded. */
@@ -732,8 +807,53 @@ static uint64_t ms_list_hash(lagfx_protocol_t *p, const lagfx_guest_surface_t *g
     }
     return h ? h : 1;
 }
+static void p541_note_write(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen, const char *how) {
+    if (!ms || ms->plane != MS_PLANE_RGB541 || ms->p541_wgen == gen) return;
+    ms->p541_wgen = gen;
+    if (MRUN(p).p541_write_use++ < 4u)
+        LAGFX_WARN("g7-422f-rgb541: mapping %u (%ux%u) is WRITTEN by the GPU (%s): rendered into the RGB mirror only, NOT written back to the guest's YCbCr planes (no RGB -> YCbCr write-back; counted p541_write_use / p541_writes_not_written_back)", ms->mapping, ms->w, ms->h, how);
+}
+static void p541_skip_wb(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
+    if (!ms || ms->plane != MS_PLANE_RGB541 || ms->p541_skip_gen == gen) return;
+    ms->p541_skip_gen = gen;
+    MRUN(p).p541_writes_not_written_back++;
+}
+/* guest Y + CbCr planes -> tight plane copies -> BGRA in the staging buffer -> image. Same contract as ms_pull (which calls it). */
+static bool ms_pull_541(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t *ms) {
+    lagfx_guest_surface_t gs, gy, gc;
+    const int r = ms_desc_541(p, ms->mapping, &gs, &gy, &gc);
+    if (r < 0) { uint8_t d[256]; size_t n; if (ms_get_desc(p, ms->mapping, d, &n)) MAPUNS(p, 1); else MRUN(p).mapped_no_desc++; return false; }   /* no descriptor now (retried by the next exec) / the guest re-made the surface with another format */
+    if (!r) return false;   /* counted by ms_desc_541 */
+    if (gs.width != ms->w || gs.height != ms->h) { MAPUNS(p, 1); return false; }
+    const uint32_t cw = lagfx_p422_chroma_width(ms->w);
+    lagfx_guest_surface_xfer_stats_t sy, sc;
+    memset(&sy, 0, sizeof sy); memset(&sc, 0, sizeof sc);
+    if (lagfx_guest_surface_xfer(ms_shell(p), &gy, ms->p541_y, ms->w, ms->h, (size_t)ms->w, false, &sy) != LAGFX_OK ||
+        lagfx_guest_surface_xfer(ms_shell(p), &gc, ms->p541_c, cw, ms->h, (size_t)cw * 2u, false, &sc) != LAGFX_OK) { MRUN(p).mapped_no_desc++; return false; }
+    const lagfx_p422_csc_t csc = lagfx_p422_csc_from_env();
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!lagfx_p422_convert_rows(&csc, lagfx_p422_chroma_from_env(), ms->w, ms->h, ms->p541_y, ms->w, ms->p541_c, (size_t)cw * 2u, true, ms->stage_map, (size_t)ms->w * 4u)) { MRUN(p).mapped_no_desc++; return false; }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const uint64_t ns = (uint64_t)((int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec));
+    MRUN(p).mapped_uploaded++, MRUN(p).mapped_bytes_up += sy.bytes + sc.bytes, MRUN(p).mapped_pages_skipped += sy.pages_skipped + sc.pages_skipped;
+    const uint64_t nup = ++MRUN(p).p541_uploads; MRUN(p).p541_convert_ns += ns;
+    if (nup == 1u || nup == 10u || nup == 100u || nup == 1000u || nup == 10000u) {   /* the counters' only print site outside the g7-gpu-run summary (diag.c): bounded to five lines per run */
+        char cs[96];
+        LAGFX_LOG("g7-422f-rgb541-stats: uploads=%llu convert_ms_total=%.2f convert_ms_avg=%.3f last_ms=%.3f (%ux%u) created=%llu rejected_layout=%llu write_use=%llu writes_not_written_back=%llu usage_write_bits=%llu pages_skipped_this_upload=%llu; %s",
+                  (unsigned long long)nup, (double)MRUN(p).p541_convert_ns / 1e6, (double)MRUN(p).p541_convert_ns / 1e6 / (double)nup, (double)ns / 1e6, ms->w, ms->h, (unsigned long long)MRUN(p).p541_created, (unsigned long long)MRUN(p).p541_rejected_layout,
+                  (unsigned long long)MRUN(p).p541_write_use, (unsigned long long)MRUN(p).p541_writes_not_written_back, (unsigned long long)MRUN(p).p541_usage_write_bits, (unsigned long long)(sy.pages_skipped + sc.pages_skipped), p541_csc_str(cs, sizeof cs));
+    }
+    VkBufferImageCopy rg = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { ms->w, ms->h, 1 } };
+    lagfx_translate_blit_cmd_buffer_image(cb, ms->stage, ms->img, &rg, true);
+    ms->up_epoch = m->epoch;
+    ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_set = true;
+    ms->owed = false;
+    return true;
+}
 static bool ms_pull(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t *ms) {
     if (ms->up_epoch == m->epoch) return true;   /* already taken in this exec */
+    if (ms->plane == MS_PLANE_RGB541) return ms_pull_541(p, m, cb, ms);
     lagfx_guest_surface_t gs;
     if (!ms_desc(p, ms->mapping, ms->plane, &gs)) return false;
     if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 1); return false; }   /* the guest re-made the surface with another size */
@@ -767,6 +887,7 @@ static void ms_owe(lagfx_protocol_t *p, msurf_t *ms) {
 
 /* image -> staging buffer (recorded); only a surface that holds meaningful pixels (host_valid). Once per epoch. */
 static bool ms_record_down(mgr2_t *m, VkCommandBuffer cb, msurf_t *ms, uint64_t gen) {
+    if (ms->plane == MS_PLANE_RGB541) { p541_skip_wb(m->p, ms, gen); return false; }   /* an RGB image has no way back into the guest's YCbCr planes: never copied down, never written (counted) */
     if (!ms->host_valid) return false;
     if (ms->refused_gen == gen && ms->down_gen != gen) MRUN(m->p).wb_after_refused_pass++;   /* once per surface and exec */
     if (ms->down_gen == gen && ms->down_pending) return true;
@@ -805,6 +926,7 @@ static void ms_wb_verify(lagfx_protocol_t *p, msurf_t *ms, const lagfx_guest_sur
 /* after the fence: staging buffer -> guest pages (rows at first_offset + y * row; absent pages skipped and counted).
  * Returns 1 written, 0 not written (descriptor unreadable: counted, owed again in every mode (ms_owe, bounded by WB_RETRY_MAX); transfer failed: owed again likewise; or this generation recorded nothing for the surface), -1 the guest re-mapped the surface since the pixels were taken (dropped). */
 static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
+    if (ms->plane == MS_PLANE_RGB541) { p541_skip_wb(p, ms, gen); return 0; }   /* nothing was recorded for it (ms_record_down) and nothing is owed: the guest planes stay the guest's */
     if (!ms->down_pending || ms->down_gen != gen) { if (ms->down_gen != gen) MRUN(p).wb_down_skipped_not_recorded++; return 0; }   /* (same generation, already finished: a second ref of the same surface in one exec, not counted) */   /* this exec / sync / swap copy did not record the copy for this surface: its staging bytes are not ours to write (a pending recording of another generation is left alone) */
     ms->down_pending = false;
     lagfx_guest_surface_t gs;
@@ -836,7 +958,21 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
     uint32_t fmt = tag == 0x39u ? (uint32_t)(d[1] | d[2] << 8) : (uint32_t)(d[2] | d[3] << 8);   /* v2 / v1 description (Henge makeMappedTexture) */
     if (mapping > 0xffffffffull) { MAPUNS(p, 4); return false; }
     lagfx_guest_surface_t gs;
-    { uint64_t nd = MRUN(p).mapped_no_desc;
+    bool p541 = false;
+    if (fmt == LAGFX_P422_MTL_RGB8_422_2P) {   /* format 541: see the block above ms_desc_541 */
+        uint8_t sd[256]; size_t sn;
+        const bool on = lagfx_p422_rgb541_enabled();
+        if (ms_get_desc(p, (uint32_t)mapping, sd, &sn) && lagfx_guest_surface_fourcc(sd, sn) == LAGFX_FOURCC_422F) {
+            ms_541_note(p, (uint32_t)mapping, tag, d, n - 20u, on);
+            if (on) {
+                lagfx_guest_surface_t gy, gc;
+                if (ms_desc_541(p, (uint32_t)mapping, &gs, &gy, &gc) != 1) { MKFAIL(TEXWHY_C_MAPPED_BAD); return false; }
+                p541 = true;
+                if ((tag == 0x39u ? lagfx_le32(d + 3) : d[1]) & 6u) MRUN(p).p541_usage_write_bits++;   /* per texture object: the description asks for ShaderWrite / RenderTarget (not proof of a write) */
+            }
+        }
+    }
+    if (!p541) { uint64_t nd = MRUN(p).mapped_no_desc;
       if (!ms_desc_for_fmt(p, (uint32_t)mapping, fmt, &gs)) { MKFAIL(MRUN(p).mapped_no_desc != nd ? TEXWHY_C_MAPPED_NODESC : TEXWHY_C_MAPPED_BAD); return false; } }
     if ((uint64_t)gs.width * gs.height * gs.bpp > LAGFX_A64_MAX_OBJ_BYTES) { MAPUNS(p, 5); return false; }
     msurf_t *ms = NULL;
@@ -850,7 +986,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
             m->ms = nn;
         }
         /* the image format follows the SURFACE's fourcc (not the description): BGRA -> B8G8R8A8, 'RGhA' -> R16G16B16A16_SFLOAT (raw half floats, no conversion) */
-        o->format = gs.plane ? (gs.plane == 1u ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8_UNORM) : gs.fourcc == LAGFX_FOURCC_RGHA ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt == 81u ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+        o->format = p541 ? VK_FORMAT_B8G8R8A8_UNORM : gs.plane ? (gs.plane == 1u ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8_UNORM) : gs.fourcc == LAGFX_FOURCC_RGHA ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt == 81u ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
         o->img_type = VK_IMAGE_TYPE_2D, o->width = gs.width, o->height = gs.height, o->depth = 1, o->mips = 1, o->layers = 1, o->bpp = gs.bpp;
         if (!create_image(vk, m, o)) { MAPUNS(p, 8); return false; }
         if (!(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(o->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { MAPUNS(p, 9); return false; }   /* o frees its own image */
@@ -859,11 +995,22 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         if (!make_buf(vk, (VkDeviceSize)gs.width * gs.height * gs.bpp, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ms->stage, &ms->stage_mem, &ms->stage_map)) {
             free(ms); MAPUNS(p, 11); return false;
         }
+        if (p541) {
+            const size_t cb541 = (size_t)lagfx_p422_chroma_width(gs.width) * 2u * gs.height;
+            ms->p541_y = malloc((size_t)gs.width * gs.height), ms->p541_c = malloc(cb541);
+            if (!ms->p541_y || !ms->p541_c) { free(ms->p541_y); free(ms->p541_c); free_buf(vk, ms->stage, ms->stage_mem); free(ms); MAPUNS(p, 10); return false; }
+        }
         ms->m = m, ms->mapping = (uint32_t)mapping, ms->w = gs.width, ms->h = gs.height, ms->fourcc = gs.fourcc, ms->plane = gs.plane, ms->bpp = gs.bpp, ms->format = o->format, ms->usage = o->usage, ms->mtl_fmt = fmt;
         ms->img = o->img, ms->img_mem = o->img_mem;   /* ownership moves to the surface */
         o->img_mem = VK_NULL_HANDLE;
         m->ms[m->nms++] = ms;
         MRUN(p).mapped_created++;
+        if (p541) {
+            const bool v2 = tag == 0x39u; const uint32_t usage = v2 ? lagfx_le32(d + 3) : d[1];
+            if (MRUN(p).p541_created++ < 4u) { char cs[96];   /* bounded: the first four surfaces */
+                LAGFX_WARN("g7-422f-rgb541: mapping %u %ux%u (Y first_offset %u row %llu) mirrored as ONE B8G8R8A8_UNORM image, description usage 0x%x: ASSUMED semantics (single RGB texture over both planes; %s alpha=1); not verified against a guest capture; plane layout ASSUMED as for the per-plane path; GPU writes are not written back",
+                           (unsigned)mapping, gs.width, gs.height, gs.first_offset, (unsigned long long)gs.row_bytes, usage, p541_csc_str(cs, sizeof cs)); }
+        } else
         if (gs.plane) LAGFX_WARN("g7-422f: mapped texture of mapping %u is plane %u (%s) of a 422f surface: %ux%u bpp %u first_offset %u row %llu; the plane layout is ASSUMED (Y at first_offset, CbCr right after it, same pitch)", (unsigned)mapping, gs.plane, gs.plane == 1u ? "Y" : "CbCr", gs.width, gs.height, gs.bpp, gs.first_offset, (unsigned long long)gs.row_bytes);
         LAGFX_LOG("arm64 mapped texture: mapping %u surface %ux%u row %llu first %u, description tag 0x%x format %u", (unsigned)mapping, gs.width, gs.height, (unsigned long long)gs.row_bytes, gs.first_offset, tag, fmt);
     } else {
@@ -1220,6 +1367,7 @@ static lagfx_a64_rexec_t *res_begin_impl(lagfx_protocol_t *p, uint32_t task, con
     barrier(x->cb);
     /* pass 2: flag 2 -> the guest's copy is out of date from here on */
     for (uint32_t i = 0; i < x->nres; i++) if (x->res[i].flags & 2u) o_set_stale(x->res[i].o, true);
+    for (uint32_t i = 0; i < x->nres; i++) if ((x->res[i].flags & 6u) && x->res[i].o->ms && x->res[i].o->ms->plane == MS_PLANE_RGB541) p541_note_write(p, x->res[i].o->ms, x->gen, x->res[i].flags & 2u ? "resource flag 0x02" : "resource flag 0x04");
     return x;
 }
 
@@ -1639,6 +1787,7 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
     const lagfx_task_entry_t *t = lagfx_protocol_find_task(x->p, x->t->id);   /* the task may have been torn down while the GPU worked: then there is nowhere to write */
     for (uint32_t i = 0; i < x->nres; i++) {
         lagfx_a64_obj_t *o = x->res[i].o;
+        if (o->ms && o->ms->plane == MS_PLANE_RGB541) { if (x->res[i].flags & 6u) p541_skip_wb(x->p, o->ms, x->gen); continue; }   /* format 541: never owed, never written back (counted) */
         if (o->ms && (x->res[i].flags & 2u) && mapped_wb_on_swap() && !(x->res[i].flags & 4u)) { if (o->ms->host_valid) o->ms->owed = true; continue; }   /* the GPU is done: the surface is now owed to the guest, paid at the next display command */
         if (o->ms && (x->res[i].flags & 2u) && mapped_wb_on_render()) { ms_finish_down(x->p, o->ms, x->gen); continue; }
         if (!(x->res[i].flags & 4u)) continue;
@@ -2097,6 +2246,7 @@ bool lagfx_a64_res_target_fetch(const lagfx_a64_rexec_t *x, const lagfx_a64_obj_
 bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImageView *view, uint32_t *w, uint32_t *h) {
     if (!x || !o || o->kind != LAGFX_A64_TEXTURE || is_tex3d(o) || !(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return false;
     if (o->linear && !lin_pull_x(x, o)) return false;   /* Load / blend reads the buffer's bytes: counted linear_unsupported when the backing buffer is unusable */
+    if (o->ms && o->ms->plane == MS_PLANE_RGB541) p541_note_write(x->p, o->ms, x->gen, "colour attachment");
     if (!o->view) {
         VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = o->format,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
