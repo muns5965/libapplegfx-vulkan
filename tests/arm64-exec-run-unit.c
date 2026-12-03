@@ -8,6 +8,8 @@
 #include "protocol/arm64_exec_decode.h"
 #include "protocol/arm64_exec_run.h"
 #include "protocol/arm64_objects.h"
+#include "protocol/arm64_completion.h"
+#include "protocol/draw_diag.h"
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #ifdef LAGFX_HAVE_VULKAN
@@ -91,6 +93,19 @@ static lagfx_protocol_t *mk(uint32_t mode) {
     put32((uint64_t)TOP_PFN << 14, LEAF_PFN);
     for (uint32_t v = 0; v < NVPN; v++) put32(((uint64_t)LEAF_PFN << 14) + 4u * v, DATA_PFN0 + v);
     return p;
+}
+
+/* Release a protocol made by mk() the way the product does: device.c shuts the completion queue down while Vulkan is alive, then lifecycle.c (lagfx_protocol_free) frees the completion queue,
+ * the exec objects (tasks, pipelines, resource mirror), the scratch heap and the draw-diag block. Without this every case leaked what the drain allocated lazily (LeakSanitizer: draw_diag,
+ * cq, make_pipeline). Must run BEFORE lagfx_device_free(g_dev): the exec objects own Vulkan handles. Safe after an earlier lagfx_a64_exec_free / cq shutdown in the test (both are idempotent).
+ * Not lagfx_protocol_free itself: it also resets the process-wide gamma selection, which tests sharing this harness set once. */
+static void unmk(lagfx_protocol_t *p) {
+    if (!p) return;
+    lagfx_arm64_cq_shutdown(p, 2000);
+    lagfx_a64_exec_free(p);
+    free(p->scratch_exec_heap);
+    lagfx_draw_diag_free(p);
+    free(p);
 }
 static void va_write(uint64_t va, const void *src, uint32_t n) {
     const uint8_t *s = src;
@@ -280,7 +295,7 @@ static void test_objects(void) {
     assert(lagfx_a64_objects_drop_task(t, 1) == 0);
     lagfx_a64_objects_free(t);
     assert(g_created - 1 == g_destroyed);                                               /* every created object (the NULL one aside) destroyed: no leaks */
-    free(p);
+    unmk(p);
     puts("PASS: object table lifetime");
 }
 
@@ -398,7 +413,7 @@ static void test_exec_disabled(void) {
     exec(q, 1, g_cbn, true);
     assert(q->a64_exec == NULL && q->diag2.exec.run.execs == 0);
     unsetenv("LAGFX_ARM64_EXEC");
-    free(p); free(q);
+    unmk(p); unmk(q);
     puts("PASS: execution off by default / in x86 mode");
 }
 
@@ -451,7 +466,7 @@ static void test_exec_render(void) {
     assert(live == 0 && cr == de && g_released == 1);
     lagfx_a64_exec_free(p);
     assert(p->a64_exec == NULL);
-    free(p);
+    unmk(p);
     puts("PASS: render exec on Vulkan (pixels, tags, malformed records, teardown)");
 }
 
@@ -468,7 +483,7 @@ static void test_exec_no_resolver_and_pending(void) {
     assert(R->pipeline_unresolved >= 1 && R->draws == 0 && R->draws_skipped == 1 && R->passes == 1 && R->submit_failed == 0);
     assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, NULL, NULL));
     assert(px(img, 8, 8) == GREEN);                                                 /* the clear still happened */
-    lagfx_a64_exec_free(p); free(p);
+    lagfx_a64_exec_free(p); unmk(p);
 
     /* a 1 ms wait may end before lavapipe is done (first pipeline build): that is PENDING, not failed, and the result must still be right once polled */
     setenv("LAGFX_GPU_WAIT_MS", "1", 1);
@@ -486,7 +501,7 @@ static void test_exec_no_resolver_and_pending(void) {
     assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, NULL, NULL) && px(img, 8, 8) == RED);
     printf("INFO: 1 ms wait ended %s\n", R->submit_pending ? "PENDING (then reaped)" : "DONE (GPU was faster than 1 ms)");
     unsetenv("LAGFX_GPU_WAIT_MS");
-    lagfx_a64_exec_free(p); free(p);
+    lagfx_a64_exec_free(p); unmk(p);
     puts("PASS: no resolver (draw skipped, clear kept) / bounded wait");
 }
 #endif
@@ -513,7 +528,7 @@ static void blend_case(const char *name, int enable, uint32_t sf, uint32_t df, u
     assert(px(img, 0, 0) == 0xff0000ffu || mask != 0xfu || !enable);   /* outside the triangle the clear colour stays */
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     g_blend.set = 0;
 }
 
@@ -575,7 +590,7 @@ static void mrt_case(const char *name, bool slot0, bool slot1, uint32_t mask0, u
     assert(R->submit_failed == 0 && R->draws == 1);
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     g_blend.set = 0, g_blend.mrt = 0, g_res_tex2 = false;
     (void)name;
 }
@@ -591,7 +606,7 @@ static void test_exec_fail_cache(void) {
     exec(p, 1, cb_finish(), true);
     assert(p->diag2.exec.pipe.pipe_build_failed == 1);        /* built (and failed) once, the other two draws hit the failure cache */
     assert(p->diag2.exec.run.draws_skipped == 3 && p->diag2.exec.run.submit_failed == 0);
-    lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); free(p);
+    lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
     g_blend.fail = 0;
     puts("PASS: failed pipeline build is cached (one attempt for three draws)");
 }
@@ -634,7 +649,7 @@ static void test_exec_fail_bundle_built_desc(void) {
     assert(n_color == 2 && have_formats && f0 != 0 && f1 != 0);   /* built descriptor: two colour slots with their real formats */
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     g_blend.set = 0, g_blend.mrt = 0, g_res_tex2 = false, g_bundle_spv = 0;
     unsetenv("LAGFX_PIPEFAIL_BUNDLE_DIR");
     lagfx_pipeline_bundle_reset();
@@ -667,7 +682,7 @@ static void test_exec_skip_uber(void) {
             assert(R->draws == 2 && R->uber_skip_draws == 0 && R->uber_skip_pipes == 0);
             assert(px(img, 8, 8) != 0xff0000ffu);   /* drawn */
         }
-        lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); free(p);
+        lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
     }
     unsetenv("LAGFX_SKIP_UBER");
     puts("PASS: LAGFX_SKIP_UBER=1 drops only the Uber pair's draws (counted), the exec completes; ordinary pipelines and OFF unchanged");
@@ -687,7 +702,7 @@ static void test_exec_fetch(void) {
         uint8_t img[RT_W * RT_H * 4]; uint32_t w, h;
         assert(p->diag2.exec.pipe.stub_fbfetch == 1 && p->diag2.exec.run.draws_skipped == 1 && p->diag2.exec.run.submit_failed == 0);
         assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, &w, &h) && px(img, 8, 8) == 0xff0000ffu);
-        lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); free(p);
+        lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
         g_blend.fetch = 0;
         puts("PASS: framebuffer fetch without local read: draw refused and counted, clear kept");
         return;
@@ -711,7 +726,7 @@ static void test_exec_fetch(void) {
     assert(p->diag2.exec.pipe.fbfetch_draws == 2);
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     g_blend.fetch = 0;
     {   /* ONE indexed draw of two overlapping identical triangles: the second fragment must read what the first wrote (0.5 -> 1.0 red) */
         lagfx_protocol_t *q = mk(LAGFX_PROTO_ARM64_VMAPPLE);
@@ -728,7 +743,7 @@ static void test_exec_fetch(void) {
         /* the split is what makes the overlap correct without the EXT ordering: a legacy pass never has it (lagfx_vk_raster_order), so the draw MUST have been split into ordered sub-draws */
         if (lagfx_vk_render_backend(g_dev->vk) == LAGFX_RENDER_LEGACY) assert(q->diag2.exec.fmt.fbf_split_draws >= 1 && q->diag2.exec.fmt.fbf_split_subdraws >= 2);
         printf("PASS: framebuffer fetch, one draw of overlapping primitives (%s): %llu split draw(s), %llu sub-draw(s), second fragment read the first one's write\n", lagfx_vk_render_backend(g_dev->vk) == LAGFX_RENDER_LEGACY ? "legacy, no rasterization order" : "dynamic", (unsigned long long)q->diag2.exec.fmt.fbf_split_draws, (unsigned long long)q->diag2.exec.fmt.fbf_split_subdraws);
-        lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); free(q);
+        lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); unmk(q);
         g_blend.fetch = 0;
     }
     {   /* split edge cases (fbf_split_plan): instanced, triangle strip (indexed), and over the split cap. Pixel results hold on both backends (lavapipe executes in order); the COUNTERS pin the legacy behaviour. */
@@ -755,7 +770,7 @@ static void test_exec_fetch(void) {
             }
 split_case_done:;
             printf("PASS: framebuffer fetch split edge case \"%s\": split_draws=%llu subdraws=%llu capped=%llu\n", cs[ci].nm, (unsigned long long)q->diag2.exec.fmt.fbf_split_draws, (unsigned long long)q->diag2.exec.fmt.fbf_split_subdraws, (unsigned long long)q->diag2.exec.fmt.fbf_split_capped);
-            lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); free(q);
+            lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); unmk(q);
             g_blend.fetch = 0;
         }
     }
@@ -778,7 +793,7 @@ split_case_done:;
         uint8_t img8[RT_W * RT_H * 8];
         assert(lagfx_a64_exec_readback_texture(q, tq, REF_TEX2, img8, sizeof img8, &w, &h));
         assert(half_at(img8, 8, 8, 0) == 0x3800 && half_at(img8, 8, 8, 1) == 0 && half_at(img8, 8, 8, 2) == 0x3c00 && half_at(img8, 8, 8, 3) == 0x3c00);   /* slot 0's blue + 0.5 red, FP16 preserved */
-        lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); free(q);
+        lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); unmk(q);
         g_blend.fetch = 0; g_res_tex2 = false;
     }
     puts("PASS: framebuffer fetch (input attachment 0 = colour attachment 0, two draws read each other's output) on lavapipe");
@@ -893,7 +908,7 @@ static uint32_t ds_run(void (*build)(void), uint32_t x, uint32_t y, uint32_t x2,
     g_pix2 = px(img, x2, y2);
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     g_ds.on = 0;
     return v;
 }
