@@ -364,6 +364,11 @@ LAGFX_EXPORT void lagfx_device_signal_display(lagfx_device_t *device, uint32_t b
 LAGFX_EXPORT void lagfx_device_diag_tick(lagfx_device_t *device);
 /* Prints the cumulative g7-gpu-final statistics now (idempotent apart from the extra print; no teardown). For a host whose exit path never frees the device. */
 LAGFX_EXPORT void lagfx_device_diag_final(lagfx_device_t *device);
+/* 1 when the device's GPU state is latched LOST: the driver answered VK_ERROR_DEVICE_LOST, or a submitted fence never signalled within the bounded waits. The latch is sticky
+ * for the life of the device (no GPU work is recorded or submitted any more; guest commands that need the GPU complete as failed), so a shell can show "GPU lost, restart"
+ * instead of a frozen screen. 0 otherwise, and 0 for NULL / a device without Vulkan. One atomic load: cheap, takes no lock, callable from any thread at any time while the
+ * device is alive. Present in libraries that export the symbol (added after LAGFX_API_VERSION 1; detect with dlsym or a weak reference). */
+LAGFX_EXPORT int lagfx_device_gpu_lost(lagfx_device_t *device);
 
 /* Display gamma for a shell that scans the guest surface out itself (the ARM64 vmapple path: the library only writes the finished surface back into guest pages and
  * counts the swap; it never presents). Applies the op 0x08 gamma table the library has ACCEPTED (checksum-validated, see docs/g7-gamma-select.md) to `npixels` 4-byte

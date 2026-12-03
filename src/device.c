@@ -24,6 +24,7 @@
 #include "protocol/arm64_resources.h"
 #include "dispatchers/channel_compute_dispatcher.h"
 #include "vulkan/instance.h"
+#include "vulkan/command.h"    /* lagfx_vk_device_lost */
 #include "vulkan/iosurface.h"   /* white_fb teardown */
 #include "shaders/catalog.h"
 #include "common/log.h"
@@ -486,6 +487,17 @@ void lagfx_device_diag_tick(lagfx_device_t *device) {
 void lagfx_device_diag_final(lagfx_device_t *device) {
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return;
     lagfx_diag_final((lagfx_protocol_t *)device->protocol_state);
+}
+
+/* The sticky 'device lost' latch (src/vulkan/command.c), for a shell thread: one atomic load, no lock. */
+int lagfx_device_gpu_lost(lagfx_device_t *device) {
+#ifdef LAGFX_HAVE_VULKAN
+    if (!lagfx_device_is_valid(device) || !device->vk) return 0;
+    return lagfx_vk_device_lost(device->vk) ? 1 : 0;
+#else
+    (void)device;
+    return 0;
+#endif
 }
 
 void lagfx_device_signal_display(lagfx_device_t *device, uint32_t bits) {
