@@ -225,6 +225,18 @@ static int cpu_tests(void) {
     /* truncated record stops the walk */
     memset(&st, 0, sizeof st); g_segn = 0; rec_pipe(5); w32(g_seg + g_segn, 200); w32(g_seg + g_segn + 4, 56); g_segn += 8;
     CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0);
+    {   /* per-tag histogram of the records that are NOT applied (g7-gpu-compute-unsup): unsupported (201 / 230 / unknown), taint (207), bad (short 208), out of range, applied ones not counted */
+        lagfx_protocol_t *q = calloc(1, sizeof *q);
+        memset(&st, 0, sizeof st); g_segn = 0;
+        rec_pipe(5); rec(201, NULL, 0); rec(201, NULL, 0); rec(230, NULL, 0); rec(207, NULL, 0); rec(300, NULL, 0); rec(4000000000u, NULL, 0); rec(208, "\0\0", 2);
+        lagfx_a64_cmp_walk(q, g_seg, g_segn, &st, on_disp, NULL);
+        const __typeof__(q->diag2.exec.cmp) *C = &q->diag2.exec.cmp;
+        CHECK(C->rec_cls_tag[0][1] == 2 && C->rec_cls_tag[0][30] == 1 && C->rec_cls_tag[1][7] == 1 && C->rec_cls_tag[2][8] == 1);
+        CHECK(C->rec_cls_over[0] == 2 && C->rec_cls_over[1] == 0 && C->rec_cls_over[2] == 0);
+        uint64_t tot = 0; for (int c = 0; c < 3; c++) { for (int t = 0; t < 64; t++) tot += C->rec_cls_tag[c][t]; tot += C->rec_cls_over[c]; }
+        CHECK(tot == 7 && C->rec_unsupported == 6 && C->rec_bad == 1);   /* 201 x2, 230, 207, 300, 4e9 = 6 unsupported/taint; 208 short = bad */
+        free(q);
+    }
     free(p);
     printf("compute decoder/walk (CPU): OK\n");
     return 0;

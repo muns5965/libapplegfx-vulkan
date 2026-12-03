@@ -467,6 +467,17 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
 #undef U
         fprintf(stderr, "%s\n", cl);
         LAGFX_LOG("%s", cl);
+        {   /* bounded histogram (<= 3 x 64 tags + overflow) of the compute records that were NOT applied, by inner tag: answers "which opcodes are missing" from one device run */
+            static const char *const cn[3] = { "unsup", "taint", "bad" };
+            char hl[900]; size_t ho = (size_t)snprintf(hl, sizeof hl, "g7-gpu-compute-unsup:");
+            bool any = false;
+            for (int c = 0; c < 3; c++) {
+                for (unsigned t = 0; t < 64u && ho + 40u < sizeof hl; t++)
+                    if (C->rec_cls_tag[c][t]) any = true, ho += (size_t)snprintf(hl + ho, sizeof hl - ho, " %s[%u]=%llu", cn[c], 200u + t, (unsigned long long)C->rec_cls_tag[c][t]);
+                if (C->rec_cls_over[c] && ho + 40u < sizeof hl) any = true, ho += (size_t)snprintf(hl + ho, sizeof hl - ho, " %s[other]=%llu", cn[c], (unsigned long long)C->rec_cls_over[c]);
+            }
+            if (any) { fprintf(stderr, "%s\n", hl); LAGFX_LOG("%s", hl); }
+        }
     }
     if (X->tile.pipes || X->tile.pipe_failed || X->tile.dispatches || X->tile.binds_buf || X->tile.binds_tex || X->tile.draws_ignored) {   /* ARM64 tile shaders (arm64_tile.c) */
         const __typeof__(X->tile) *T = &X->tile;

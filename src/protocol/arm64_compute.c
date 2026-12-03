@@ -8,6 +8,7 @@
 
 #define CMP(p) ((p)->diag2.exec.cmp)
 #define CNTC(p, f) do { if (p) CMP(p).f++; } while (0)
+#define CLS(p, c, tag) do { if (p) { if ((tag) >= 200u && (tag) < 264u) CMP(p).rec_cls_tag[c][(tag) - 200u]++; else CMP(p).rec_cls_over[c]++; } } while (0)
 
 bool lagfx_a64_cmp_enabled(void) {
     const char *e = getenv("LAGFX_ARM64_COMPUTE");
@@ -77,7 +78,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
         lagfx_a64_cmp_rec_t r;
         bool ok = lagfx_a64_cmp_decode(tag, body + q + 8, sz - 8u, &r);
         CNTC(p, records);
-        if (!ok) { CNTC(p, rec_bad); if (r.kind == LAGFX_A64_CMP_REC_BAD && (tag == LAGFX_A64_CMP_TAG_SET_BUFFERS || tag == LAGFX_A64_CMP_TAG_SET_PIPELINE || tag == LAGFX_A64_CMP_TAG_AUX_A || tag == LAGFX_A64_CMP_TAG_AUX_B)) st->tainted = true; q += sz; continue; }
+        if (!ok) { CNTC(p, rec_bad); CLS(p, 2, tag); if (r.kind == LAGFX_A64_CMP_REC_BAD && (tag == LAGFX_A64_CMP_TAG_SET_BUFFERS || tag == LAGFX_A64_CMP_TAG_SET_PIPELINE || tag == LAGFX_A64_CMP_TAG_AUX_A || tag == LAGFX_A64_CMP_TAG_AUX_B)) st->tainted = true; q += sz; continue; }
         if (r.assumed) CNTC(p, rec_assumed); else if (r.kind != LAGFX_A64_CMP_REC_IGNORED && r.kind != LAGFX_A64_CMP_REC_UNSUPPORTED && r.kind != LAGFX_A64_CMP_REC_TAINT) CNTC(p, rec_known);
         switch (r.kind) {
         case LAGFX_A64_CMP_REC_SET_BUFFERS:
@@ -91,8 +92,8 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
         case LAGFX_A64_CMP_REC_TGMEM: st->tg[r.index].set = true, st->tg[r.index].len = r.length; break;
         case LAGFX_A64_CMP_REC_DESCRIPTOR: st->dispatch_type = r.dispatch_type; break;
         case LAGFX_A64_CMP_REC_IGNORED: CNTC(p, rec_ignored); break;
-        case LAGFX_A64_CMP_REC_TAINT: CNTC(p, rec_unsupported); st->tainted = true; break;
-        case LAGFX_A64_CMP_REC_UNSUPPORTED: CNTC(p, rec_unsupported); break;
+        case LAGFX_A64_CMP_REC_TAINT: CNTC(p, rec_unsupported); CLS(p, 1, tag); st->tainted = true; break;
+        case LAGFX_A64_CMP_REC_UNSUPPORTED: CNTC(p, rec_unsupported); CLS(p, 0, tag); break;
         case LAGFX_A64_CMP_REC_DISPATCH:
             if (st->tainted || !st->have_pipe) { CNTC(p, skip_bad_rec); if (!st->have_pipe) CNTC(p, skip_no_pipe); break; }
             if (fn && fn(ctx, st, &r)) done++;
