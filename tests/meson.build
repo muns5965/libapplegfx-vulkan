@@ -3122,3 +3122,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-mapped-541-unit.c') and vulkan
   )
   test('arm64 mapped texture format 541 over 422f: env off refused / env on RGB mirror, refresh, write use, bad layout, 4K (lavapipe, validation)', mp541_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 180)
 endif
+
+# Opt-in -13 pipeline retry ladder (LAGFX_PIPE_RETRY=1) with an injected -13 builder on lavapipe.
+if fs.is_file(meson.current_source_dir() / 'pipe-retry-unit.c') and vulkan_dep.found()
+  pipe_retry_test = executable('pipe-retry-unit',
+    'pipe-retry-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('pipeline -13 retry ladder: order, cache, DEVICE_LOST stop, bounds (lavapipe, injected -13)', pipe_retry_test, timeout : 120)
+endif

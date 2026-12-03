@@ -184,6 +184,37 @@ extern int lagfx_pipeline_test_fail_original;
 #include <stdatomic.h>
 extern _Atomic uint64_t lagfx_pipeline_fallback_tries;   /* rebuilds attempted by lagfx_pipeline_build_fallback (after a retryable failure with something to strip) */
 
+/* OPT-IN -13 retry ladder (env LAGFX_PIPE_RETRY=1, default OFF; with it unset lagfx_pipeline_build_fallback behaves exactly as before). When the original build AND the variants above failed with VK_ERROR_UNKNOWN (-13)
+ * the pipeline is rebuilt through an ordered, bounded list of the existing cause-isolation SPIR-V rewrites, cumulative, one driver call per rung that changes the module:
+ *   S1-sink    fragment Input loads sunk to their use block                    SEMANTIC-PRESERVING (Input is read-only)
+ *   S2-dce     unused globals / dead OpUndef / unread Inputs removed (both)    SEMANTIC-PRESERVING
+ *   S3-idx32   64-bit dynamic vector indices -> 32-bit                         SEMANTIC-PRESERVING for in-range indices
+ *   S4-spv13   SPIR-V 1.4 -> 1.3 (when nothing 1.4-only is used)               SEMANTIC-PRESERVING
+ *   A1-undef0  composite OpUndef -> OpConstantNull                             APPROXIMATE (undefined -> zero)   } only with LAGFX_PIPE_RETRY_APPROX=1
+ *   A2-nanmax  FMin/FMax/FClamp -> NMin/NMax/NClamp                            APPROXIMATE (NaN operands only)   }
+ *   A3-fetch0  framebuffer-fetch reads -> (0,0,0,0), attachments + ROAA flag dropped  APPROXIMATE (exact only where the attachment reads 0) }
+ * Each rung logs "g7-pipe-retry: rung=<id> ... vr=<VkResult>". Bounds: LAGFX_PIPE_RETRY_MAX (rungs that reach the driver, default 8, 1..16), LAGFX_PIPE_RETRY_BUDGET_MS (default 60000, checked BEFORE each rung: a driver call
+ * in flight cannot be interrupted). The first success is cached per pipeline key (vs/fs hash + attachment / raster state): a later build of the same key goes straight to that rung (the failing original is not
+ * compiled again); a key whose whole ladder failed is not walked again. VK_ERROR_DEVICE_LOST (or any VkResult other than -13) ends the ladder at once and is what lagfx_pipeline_build_last_result() keeps reporting, so the
+ * callers' sticky device-lost latch still fires. *variant = 3 when a rung built. Whether any rung builds on an Adreno is NOT known. */
+typedef struct {
+    _Atomic uint64_t ladders;       /* ladders started (a -13 survived the other variants) */
+    _Atomic uint64_t rungs_tried;   /* rungs that reached the driver */
+    _Atomic uint64_t rungs_na;      /* rungs skipped: the rewrite changed nothing (same module as before) or did not apply */
+    _Atomic uint64_t built;         /* ladders / cached rungs that produced a pipeline */
+    _Atomic uint64_t exhausted;     /* ladders where every rung failed with -13 (or ran out of rungs) */
+    _Atomic uint64_t cache_hits;    /* builds that went straight to the cached rung and built */
+    _Atomic uint64_t cache_skips;   /* keys known to be exhausted: ladder not walked again */
+    _Atomic uint64_t stop_lost;     /* ended by VK_ERROR_DEVICE_LOST */
+    _Atomic uint64_t stop_other;    /* ended by another non -13 VkResult */
+    _Atomic uint64_t stop_bound;    /* ended by LAGFX_PIPE_RETRY_MAX / LAGFX_PIPE_RETRY_BUDGET_MS */
+} lagfx_pipe_retry_stats_t;
+extern lagfx_pipe_retry_stats_t lagfx_pipe_retry_stats;
+/* Forgets the success / exhausted cache and zeroes the counters (tests). */
+void lagfx_pipe_retry_reset(void);
+/* TEST HOOK (NULL in production): called before each rung's driver call with the rung id / index; a non-zero return is the VkResult that rung reports INSTEAD of calling the driver (an injected -13 / DEVICE_LOST). */
+extern int32_t (*lagfx_pipe_retry_test_rung_vr)(const char *rung_id, unsigned rung_index);
+
 /* VkResult of the calling thread's last vkCreateGraphicsPipelines inside lagfx_pipeline_build() (lagfx_pipeline_build itself only returns LAGFX_ERR_BACKEND). */
 int32_t lagfx_pipeline_build_last_result(void);
 

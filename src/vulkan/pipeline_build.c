@@ -776,6 +776,41 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
 int lagfx_pipeline_test_fail_original = 0;
 _Atomic uint64_t lagfx_pipeline_fallback_tries;
 
+/* ---- opt-in -13 retry ladder: counters + per-key result cache (pipeline_build.h) ---- */
+lagfx_pipe_retry_stats_t lagfx_pipe_retry_stats;
+int32_t (*lagfx_pipe_retry_test_rung_vr)(const char *rung_id, unsigned rung_index);
+#define PR_CACHE_N 64u
+static struct { uint64_t key; int8_t rung; bool used; } g_pr_cache[PR_CACHE_N];   /* rung >= 0: the first rung that built; -1: every rung failed */
+static unsigned g_pr_next;
+static pthread_mutex_t g_pr_mu = PTHREAD_MUTEX_INITIALIZER;
+static int pr_cache_get(uint64_t key, int *rung) {
+    int hit = 0;
+    pthread_mutex_lock(&g_pr_mu);
+    for (unsigned i = 0; i < PR_CACHE_N; i++) if (g_pr_cache[i].used && g_pr_cache[i].key == key) { *rung = g_pr_cache[i].rung; hit = 1; break; }
+    pthread_mutex_unlock(&g_pr_mu);
+    return hit;
+}
+static void pr_cache_put(uint64_t key, int rung) {   /* rung -2 = forget the key */
+    pthread_mutex_lock(&g_pr_mu);
+    unsigned slot = PR_CACHE_N;
+    for (unsigned i = 0; i < PR_CACHE_N; i++) if (g_pr_cache[i].used && g_pr_cache[i].key == key) { slot = i; break; }
+    if (rung == -2) { if (slot != PR_CACHE_N) g_pr_cache[slot].used = false; }
+    else {
+        if (slot == PR_CACHE_N) slot = g_pr_next++ % PR_CACHE_N;
+        g_pr_cache[slot].key = key, g_pr_cache[slot].rung = (int8_t)rung, g_pr_cache[slot].used = true;
+    }
+    pthread_mutex_unlock(&g_pr_mu);
+}
+void lagfx_pipe_retry_reset(void) {
+    pthread_mutex_lock(&g_pr_mu);
+    memset(g_pr_cache, 0, sizeof g_pr_cache); g_pr_next = 0;
+    pthread_mutex_unlock(&g_pr_mu);
+    atomic_store(&lagfx_pipe_retry_stats.ladders, 0); atomic_store(&lagfx_pipe_retry_stats.rungs_tried, 0); atomic_store(&lagfx_pipe_retry_stats.rungs_na, 0);
+    atomic_store(&lagfx_pipe_retry_stats.built, 0); atomic_store(&lagfx_pipe_retry_stats.exhausted, 0); atomic_store(&lagfx_pipe_retry_stats.cache_hits, 0);
+    atomic_store(&lagfx_pipe_retry_stats.cache_skips, 0); atomic_store(&lagfx_pipe_retry_stats.stop_lost, 0); atomic_store(&lagfx_pipe_retry_stats.stop_other, 0);
+    atomic_store(&lagfx_pipe_retry_stats.stop_bound, 0);
+}
+
 #ifdef LAGFX_HAVE_VULKAN   /* retries ATTEMPTED (a module rewrite applied and a rebuild made) */
 
 /* One quiet rebuild of `desc` with other modules (and optionally without the rasterization-order flag). The modules live only for the call. */
@@ -800,13 +835,146 @@ static lagfx_status_t build_with_modules(VkDevice device, const lagfx_pipeline_d
     return st;
 }
 
+/* ---- opt-in -13 retry ladder (see pipeline_build.h) ---- */
+enum { PR_NSTEP = 7, PR_NEXACT = 4 };
+static const char *const k_pr_id[PR_NSTEP] = { "S1-sink", "S2-dce", "S3-idx32", "S4-spv13", "A1-undef0", "A2-nanmax", "A3-fetch0" };
+
+static bool pr_enabled(void) { const char *e = getenv("LAGFX_PIPE_RETRY"); return e && e[0] == '1' && !e[1]; }
+static long pr_env_long(const char *name, long def, long lo, long hi) {
+    const char *e = getenv(name); if (!e || !e[0]) return def;
+    char *end = NULL; long v = strtol(e, &end, 10);
+    if (end == e) return def;
+    return v < lo ? lo : v > hi ? hi : v;
+}
+static uint64_t pr_key(const lagfx_pipeline_desc_t *d) {
+    uint64_t h = lagfx_pipeline_spv_hash(d->vertex_spv, d->vertex_spv_bytes), f = lagfx_pipeline_spv_hash(d->fragment_spv, d->fragment_spv_bytes);
+    uint64_t st[12] = { d->color_format, d->n_color, d->color_formats[0], d->color_formats[1], d->color_formats[2], d->color_formats[3], d->ds_depth_format, d->ds_stencil_format,
+                        d->raster_order_access, d->topology_plus1, (uint64_t)d->no_color | ((uint64_t)d->dyn_state << 8) | ((uint64_t)d->independent_blend << 16), 0 };
+    uint64_t k = h * 1099511628211ull ^ f;
+    return lagfx_pipeline_spv_hash(st, sizeof st) ^ (k * 0x9e3779b97f4a7c15ull);
+}
+static uint64_t pr_pair_hash(const uint32_t *vs, size_t vn, const uint32_t *fs, size_t fn, bool roaa_drop) {
+    return lagfx_pipeline_spv_hash(vs, vn * 4u) * 31u ^ lagfx_pipeline_spv_hash(fs, fn * 4u) ^ (roaa_drop ? 0x5bd1e995u : 0);
+}
+
+typedef struct { const uint32_t *vs, *fs; size_t vn, fn; uint32_t *ovs, *ofs; bool roaa_drop; } pr_mods_t;   /* current modules; ovs / ofs = the owned buffers (NULL while still the caller's) */
+typedef int (*pr_rewrite_fn)(const uint32_t *, size_t, uint32_t **, size_t *, char *, size_t);
+
+static void pr_apply(pr_mods_t *m, pr_rewrite_fn fn, bool on_vs, bool on_fs) {
+    for (int stage = 0; stage < 2; stage++) {
+        if (stage == 0 ? !on_vs : !on_fs) continue;
+        const uint32_t *in = stage == 0 ? m->vs : m->fs; size_t n = stage == 0 ? m->vn : m->fn;
+        uint32_t *o = NULL; size_t on = 0;
+        if (fn(in, n, &o, &on, NULL, 0) > 0 && o) {
+            if (stage == 0) { free(m->ovs); m->ovs = o; m->vs = o; m->vn = on; } else { free(m->ofs); m->ofs = o; m->fs = o; m->fn = on; }
+        } else free(o);
+    }
+}
+/* applies step `step` on top of m (cumulative). false = the step does not apply at all (A3 without a framebuffer-fetch read). */
+static bool pr_step(pr_mods_t *m, unsigned step) {
+    switch (step) {
+    case 0: pr_apply(m, lagfx_spv_variant_sink_input_loads, false, true); return true;
+    case 1: pr_apply(m, lagfx_spv_variant_dce_globals, true, true); pr_apply(m, lagfx_spv_variant_drop_dead_undef, false, true); pr_apply(m, lagfx_spv_variant_drop_unused_inputs, false, true); return true;
+    case 2: pr_apply(m, lagfx_spv_variant_index32, false, true); return true;
+    case 3: pr_apply(m, lagfx_spv_variant_downgrade13, true, true); return true;
+    case 4: pr_apply(m, lagfx_spv_variant_undef_composites, false, true); return true;
+    case 5: pr_apply(m, lagfx_spv_variant_nanmax, false, true); return true;
+    case 6: {
+        uint32_t *xo = NULL; size_t xn = 0; uint32_t nr32 = 0;
+        int x = lagfx_cause_fetch(m->fs, m->fn, LAGFX_CAUSE_FETCH_ZERO_DROP, 0, &xo, &xn, &nr32, NULL, 0);
+        if (x == 1 && xo) { free(m->ofs); m->ofs = xo; m->fs = xo; m->fn = xn; m->roaa_drop = true; return true; }
+        free(xo); return false;
+    }
+    }
+    return false;
+}
+static void pr_free(pr_mods_t *m) { free(m->ovs); free(m->ofs); m->ovs = m->ofs = NULL; }
+
+/* One rung's driver call (or the injected result). Leaves g_last_vr = this rung's VkResult. */
+static lagfx_status_t pr_build(VkDevice device, const lagfx_pipeline_desc_t *desc, const pr_mods_t *m, const char *id, unsigned idx, VkPipeline *out, int32_t *vr_out) {
+    lagfx_status_t st;
+    int32_t inj = lagfx_pipe_retry_test_rung_vr ? lagfx_pipe_retry_test_rung_vr(id, idx) : 0;
+    if (inj) { g_last_vr = inj; st = LAGFX_ERR_BACKEND; }
+    else st = build_with_modules(device, desc, m->vs, m->vn * 4u, m->fs, m->fn * 4u, m->roaa_drop, out);
+    *vr_out = g_last_vr;
+    return st;
+}
+
+static long long pr_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000ll + t.tv_nsec / 1000000ll; }
+
+/* Walks the ladder (only >= 0: replays the cumulative steps and builds just that rung, the cached winner). b* = module pair after the unused-capability strip (what variant 1 already tried). */
+static lagfx_status_t pr_ladder(VkDevice device, const lagfx_pipeline_desc_t *desc, const uint32_t *bvs, size_t bvn, const uint32_t *bfs, size_t bfn, uint64_t key, int only, VkPipeline *out) {
+    lagfx_pipe_retry_stats_t *S = &lagfx_pipe_retry_stats;
+    const char *ap = getenv("LAGFX_PIPE_RETRY_APPROX");
+    const unsigned nsteps = (ap && ap[0] == '1') || only >= (int)PR_NEXACT ? PR_NSTEP : PR_NEXACT;
+    const long maxr = pr_env_long("LAGFX_PIPE_RETRY_MAX", 8, 1, 16), budget = pr_env_long("LAGFX_PIPE_RETRY_BUDGET_MS", 60000, 1, 600000);
+    const long long t0 = pr_now_ms();
+    pr_mods_t m = { .vs = bvs, .fs = bfs, .vn = bvn, .fn = bfn };
+    uint64_t prev = pr_pair_hash(m.vs, m.vn, m.fs, m.fn, false);
+    long tried = 0; int32_t vr = VK_ERROR_UNKNOWN;
+    lagfx_status_t st = LAGFX_ERR_BACKEND;
+    bool ended_by_error = false;
+    if (only < 0) atomic_fetch_add(&S->ladders, 1u);
+    for (unsigned step = 0; step < nsteps; step++) {
+        const bool applicable = pr_step(&m, step);
+        if (only >= 0 && (int)step != only) continue;
+        const uint64_t h = pr_pair_hash(m.vs, m.vn, m.fs, m.fn, m.roaa_drop);
+        if (!applicable || (only < 0 && h == prev)) {   /* the rewrite changed nothing: the driver would see the module it already refused */
+            atomic_fetch_add(&S->rungs_na, 1u);
+            LAGFX_WARN("g7-pipe-retry: rung=%s skipped (no change to the module) key=%016llx", k_pr_id[step], (unsigned long long)key);
+            continue;
+        }
+        prev = h;
+        if (tried >= maxr || pr_now_ms() - t0 >= budget) {
+            atomic_fetch_add(&S->stop_bound, 1u);
+            LAGFX_WARN("g7-pipe-retry: stop before rung=%s: bound reached (rungs=%ld/%ld, %lld/%ld ms) key=%016llx", k_pr_id[step], tried, maxr, pr_now_ms() - t0, budget, (unsigned long long)key);
+            ended_by_error = true;
+            break;
+        }
+        tried++; atomic_fetch_add(&S->rungs_tried, 1u); atomic_fetch_add(&lagfx_pipeline_fallback_tries, 1u);
+        const long long r0 = pr_now_ms();
+        st = pr_build(device, desc, &m, k_pr_id[step], step, out, &vr);
+        LAGFX_WARN("g7-pipe-retry: rung=%s %s vr=%d ms=%lld key=%016llx fs=%zu B%s", k_pr_id[step], step < PR_NEXACT ? "exact" : "APPROX", (int)vr, pr_now_ms() - r0, (unsigned long long)key, m.fn * 4u, st == LAGFX_OK ? " BUILT" : "");
+        if (st == LAGFX_OK) {
+            pr_cache_put(key, (int)step);
+            atomic_fetch_add(&S->built, 1u);
+            if (step >= PR_NEXACT) LAGFX_WARN("g7-pipe-retry: BUILT by the APPROXIMATE rung %s: the pipeline is not guaranteed to compute what the original shader does", k_pr_id[step]);
+            pr_free(&m);
+            return LAGFX_OK;
+        }
+        if (vr == VK_ERROR_DEVICE_LOST) { atomic_fetch_add(&S->stop_lost, 1u); LAGFX_ERR("g7-pipe-retry: VK_ERROR_DEVICE_LOST at rung=%s: ladder stopped, the caller's device-lost latch applies", k_pr_id[step]); ended_by_error = true; break; }
+        if (vr != VK_ERROR_UNKNOWN) { atomic_fetch_add(&S->stop_other, 1u); LAGFX_WARN("g7-pipe-retry: rung=%s ended with VkResult %d (not -13): ladder stopped", k_pr_id[step], (int)vr); ended_by_error = true; break; }
+        if (only >= 0) break;
+    }
+    pr_free(&m);
+    if (only < 0 && !ended_by_error) { atomic_fetch_add(&S->exhausted, 1u); pr_cache_put(key, -1); LAGFX_WARN("g7-pipe-retry: ladder exhausted without a build (rungs=%ld) key=%016llx", tried, (unsigned long long)key); g_last_vr = VK_ERROR_UNKNOWN; }
+    return st;
+}
+
 lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeline_desc_t *desc, VkPipeline *out, uint32_t *variant) {
     if (variant) *variant = 0;
     lagfx_status_t st;
+    const bool pr_on = pr_enabled() && desc && desc->vertex_spv && desc->vertex_spv_bytes && desc->fragment_spv && desc->fragment_spv_bytes && !(desc->vertex_spv_bytes & 3u) && !(desc->fragment_spv_bytes & 3u);
+    uint64_t pr_k = 0;
+    if (pr_on) {   /* a key whose ladder already built goes straight to that rung (the failing original is not compiled again); an exhausted key is not walked again (below) */
+        int rg = 0; pr_k = pr_key(desc);
+        if (pr_cache_get(pr_k, &rg) && rg >= 0) {
+            uint32_t *vo0 = NULL, *fo0 = NULL; size_t von0 = 0, fon0 = 0;
+            int a0 = lagfx_spv_variant_strip_caps(desc->vertex_spv, desc->vertex_spv_bytes / 4u, &vo0, &von0, NULL, 0);
+            int b0 = lagfx_spv_variant_strip_caps(desc->fragment_spv, desc->fragment_spv_bytes / 4u, &fo0, &fon0, NULL, 0);
+            lagfx_status_t cs = pr_ladder(device, desc, a0 > 0 ? vo0 : desc->vertex_spv, a0 > 0 ? von0 : desc->vertex_spv_bytes / 4u, b0 > 0 ? fo0 : desc->fragment_spv,
+                                          b0 > 0 ? fon0 : desc->fragment_spv_bytes / 4u, pr_k, rg, out);
+            free(vo0); free(fo0);
+            if (cs == LAGFX_OK) { atomic_fetch_add(&lagfx_pipe_retry_stats.cache_hits, 1u); if (variant) *variant = 3; LAGFX_WARN("g7-pipe-retry: cached rung=%s built directly key=%016llx", k_pr_id[rg], (unsigned long long)pr_k); return LAGFX_OK; }
+            if (g_last_vr == VK_ERROR_DEVICE_LOST) return cs;   /* never mask a device loss */
+            pr_cache_put(pr_k, -2);   /* the cached rung no longer builds: forget it and take the normal path (the ladder may walk once more) */
+        }
+    }
     g_last_vr = VK_SUCCESS;   /* stays VK_SUCCESS when the build failed before vkCreateGraphicsPipelines (bad vertex input / protocol): nothing a module rewrite can fix */
     if (lagfx_pipeline_test_fail_original) { st = LAGFX_ERR_BACKEND; g_last_vr = VK_ERROR_UNKNOWN; }
     else st = lagfx_pipeline_build(device, desc, out);
     if (st == LAGFX_OK) return st;
+    const int32_t orig_vr = g_last_vr;
     {   /* retry only for the results a module rewrite can plausibly change: a compile / feature-style refusal. Device loss, out of memory, a failure before Vulkan, a stale cache: never. */
         const int32_t vr = g_last_vr;
         if (vr != VK_ERROR_UNKNOWN && vr != VK_ERROR_FEATURE_NOT_PRESENT && vr != VK_ERROR_INITIALIZATION_FAILED && vr != -1000012000 /* VK_ERROR_INVALID_SHADER_NV */) return st;
@@ -853,6 +1021,14 @@ lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeli
                 } else LAGFX_WARN("pipeline-fallback: fetch-strip variant (%u read(s) -> 0) also failed to build", nr32);
             } else LAGFX_WARN("pipeline-fallback: fetch-strip requested but not applicable (%s)", xi[0] ? xi : "no SubpassData read");
             free(xo);
+        }
+    }
+    if (st != LAGFX_OK && pr_on && orig_vr == VK_ERROR_UNKNOWN && g_last_vr != VK_ERROR_DEVICE_LOST) {   /* opt-in -13 ladder, after everything above failed */
+        int rg = 0;
+        if (pr_cache_get(pr_k, &rg) && rg == -1) { atomic_fetch_add(&lagfx_pipe_retry_stats.cache_skips, 1u); LAGFX_WARN("g7-pipe-retry: key=%016llx already exhausted: ladder not walked again", (unsigned long long)pr_k); g_last_vr = VK_ERROR_UNKNOWN; }
+        else if (pr_ladder(device, desc, a > 0 ? vo : desc->vertex_spv, a > 0 ? von : desc->vertex_spv_bytes / 4u, b > 0 ? fo : desc->fragment_spv, b > 0 ? fon : desc->fragment_spv_bytes / 4u, pr_k, -1, out) == LAGFX_OK) {
+            if (variant) *variant = 3;
+            st = LAGFX_OK;
         }
     }
     free(vo); free(fo); free(so);

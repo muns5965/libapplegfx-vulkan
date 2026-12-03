@@ -13,6 +13,7 @@
 #include "../vulkan/command.h"
 #include "../vulkan/render_pass.h"
 #include "../vulkan/caps.h"
+#include "../vulkan/pipeline_build.h"
 #include "../vulkan/sampler_cache.h"
 #include "display_diag.h"
 #include "gap_diag.h"
@@ -381,6 +382,18 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                 LAGFX_LOG("%s", bl);
             }
         }
+    }
+    {   /* opt-in -13 retry ladder (LAGFX_PIPE_RETRY=1): process-wide counters, printed only when the ladder did anything */
+        const lagfx_pipe_retry_stats_t *R = &lagfx_pipe_retry_stats;
+#define RV(f) (unsigned long long)atomic_load(&R->f)
+        if (RV(ladders) || RV(cache_hits) || RV(cache_skips) || RV(rungs_na)) {
+            char rl[360];
+            snprintf(rl, sizeof rl, "g7-pipe-retry-sum: ladders=%llu rungs_tried=%llu rungs_na=%llu built=%llu exhausted=%llu cache_hits=%llu cache_skips=%llu stop[lost=%llu other=%llu bound=%llu]",
+                     RV(ladders), RV(rungs_tried), RV(rungs_na), RV(built), RV(exhausted), RV(cache_hits), RV(cache_skips), RV(stop_lost), RV(stop_other), RV(stop_bound));
+            fprintf(stderr, "%s\n", rl);
+            LAGFX_LOG("%s", rl);
+        }
+#undef RV
     }
     bool legacy_begin_any = false;
     for (unsigned c = 1; c < 12u; c++) if (X->pipe.legacy_begin_why[c]) legacy_begin_any = true;
