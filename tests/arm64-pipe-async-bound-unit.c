@@ -97,7 +97,7 @@ static lagfx_protocol_t *start(int delay_ms, int fail, lagfx_task_entry_t **t) {
     arm(delay_ms, fail); g_nextva = 0xB000;
     return p;
 }
-static void finish(lagfx_protocol_t *p) { lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); free(p); }
+static void finish(lagfx_protocol_t *p) { lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p); }
 static bool ring_empty(uint32_t ch) { return get32(desc_of(ch) + 0x04) == g_wpc[ch]; }
 
 /* (A) FAILURE: a failing build releases the wait of channel 1 AND the order hold on channel 2; both commands complete, nothing stays set */
@@ -189,7 +189,7 @@ static void test_shutdown_clears(void) {
         if (how == 1) { lagfx_a64_exec_free(p); assert(!p->a64_pipe_wait_mask); }                     /* exec free alone (device free path) */
         if (how == 2) { lagfx_protocol_reset(p); assert(!p->a64_pipe_wait_mask && !p->a64_held_chan_mask && !p->a64_pipe_force_sync_mask); }
         assert(lagfx_a64_exec_pipe_inflight(p) == 0);
-        free(p);
+        unmk(p);
     }
     unsetenv("LAGFX_PIPE_JOIN_MS");
     puts("PASS: cq shutdown / exec free / protocol reset each release the wait");

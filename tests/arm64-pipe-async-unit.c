@@ -85,7 +85,7 @@ static void test_defer_and_rerun(void) {
     assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, &w, &h) && px(img, 8, 8) == RED && px(img, 0, 0) == GREEN);
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     puts("PASS: slow build defers the exec, VM side not blocked, re-run gives the synchronous result, one build per key");
 }
 
@@ -108,7 +108,7 @@ static void test_order_preserved(void) {
     assert(px(img, 8, 8) == BLUE && px(img, 0, 0) == BLUE);            /* A then B: B's clear covers A's triangle; the reverse order would leave RED at (8,8) */
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     puts("PASS: command order preserved behind a deferred exec");
 }
 
@@ -132,7 +132,7 @@ static void test_build_failure(void) {
     assert(atomic_load(&g_calls) == 1 && R->exec_deferred_pipe == 1 && R->submits == 2);
     lagfx_a64_exec_drop_task(p, 1);
     lagfx_a64_exec_free(p);
-    free(p);
+    unmk(p);
     puts("PASS: failed async build reported, exec completes, no deadlock");
 }
 
@@ -156,7 +156,7 @@ static void test_shutdown_during_build(void) {
         assert(g_dev->vk->leak_device == (pass == 1));   /* the worker is still in the driver only in the short-bound pass: the VkDevice must then be kept alive at device shutdown */
         g_dev->vk->leak_device = false;                    /* this device is shared with the other tests: the flag is only asserted here */
         p->a64_pipe_wait_mask = 0, p->a64_held_chan_mask = 0;
-        free(p);
+        unmk(p);
         if (pass) usleep(700000);                                      /* the detached worker ends and frees itself */
     }
     unsetenv("LAGFX_PIPE_JOIN_MS");

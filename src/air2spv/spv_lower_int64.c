@@ -9,7 +9,7 @@ enum {
     OP_UNDEF = 1, OP_NAME = 5, OP_CAPABILITY = 17, OP_TYPE_BOOL = 20, OP_TYPE_INT = 21, OP_TYPE_FLOAT = 22, OP_TYPE_POINTER = 32, OP_TYPE_VECTOR = 23, OP_TYPE_MATRIX = 24, OP_TYPE_ARRAY = 28, OP_TYPE_STRUCT = 30,
     OP_CONSTANT = 43, OP_CONSTANT_COMPOSITE = 44, OP_CONSTANT_NULL = 46, OP_SPEC_CONSTANT = 50, OP_FUNCTION_PARAMETER = 55, OP_FUNCTION_CALL = 57, OP_VARIABLE = 59, OP_LOAD = 61, OP_STORE = 62,
     OP_ACCESS_CHAIN = 65, OP_IN_BOUNDS_ACCESS_CHAIN = 66, OP_PTR_ACCESS_CHAIN = 67, OP_IN_BOUNDS_PTR_ACCESS_CHAIN = 70,
-    OP_VECTOR_EXTRACT_DYNAMIC = 77, OP_VECTOR_INSERT_DYNAMIC = 78, OP_COMPOSITE_CONSTRUCT = 80, OP_COMPOSITE_EXTRACT = 81, OP_COMPOSITE_INSERT = 82, OP_COPY_OBJECT = 83, OP_U_CONVERT = 113, OP_S_CONVERT = 114,
+    OP_VECTOR_EXTRACT_DYNAMIC = 77, OP_VECTOR_INSERT_DYNAMIC = 78, OP_COMPOSITE_CONSTRUCT = 80, OP_COMPOSITE_EXTRACT = 81, OP_COMPOSITE_INSERT = 82, OP_COPY_OBJECT = 83, OP_U_CONVERT = 113, OP_S_CONVERT = 114, OP_BITCAST = 124,
     OP_S_NEGATE = 126, OP_I_ADD = 128, OP_I_SUB = 130, OP_I_MUL = 132, OP_U_MUL_EXTENDED = 151, OP_SELECT = 169, OP_PHI = 245, OP_RETURN_VALUE = 254,
     OP_LOGICAL_OR = 166, OP_LOGICAL_AND = 167, OP_I_EQUAL = 170, OP_I_NOT_EQUAL = 171, OP_UGT = 172, OP_SGT = 173, OP_UGE = 174, OP_SGE = 175, OP_ULT = 176, OP_SLT = 177, OP_ULE = 178, OP_SLE = 179,
     OP_SHR_LOGICAL = 194, OP_SHR_ARITH = 195, OP_SHL = 196, OP_BIT_OR = 197, OP_BIT_XOR = 198, OP_BIT_AND = 199, OP_NOT = 200,
@@ -251,11 +251,12 @@ int lagfx_spv_lower_int64(const uint8_t *in, size_t in_len, uint8_t **out, size_
                 if (is64(&l, src) || !sw || sw > 32u) { fail(&l, "unsupported 64-bit conversion source (id %u)", o[1]); break; }
                 uint32_t v = src;
                 if (sw < 32u) v = E(&l, op, l.U32, src, 0, 1);
+                else if (l.ty[src] != l.U32) v = E(&l, OP_BITCAST, l.U32, src, 0, 1);   /* a SIGNED 32-bit source: the uvec2 words are unsigned, same bits (OpCompositeConstruct needs the component type) */
                 Mk(&l, v, op == OP_U_CONVERT ? l.c0 : U(&l, OP_SHR_ARITH, v, l.c31), o[1]);
             } else if (is64(&l, o[2])) {   /* from 64 bits: the low word */
                 uint32_t lo = Ex(&l, o[2], 0);
                 if (rty == l.U32) { uint32_t x[3] = { rty, o[1], lo }; wins(&l.o, OP_COPY_OBJECT, x, 3); }
-                else { uint32_t x[3] = { rty, o[1], lo }; wins(&l.o, OP_U_CONVERT, x, 3); }
+                else { uint32_t x[3] = { rty, o[1], lo }; wins(&l.o, l.isint[rty] && l.width[rty] == 32u ? OP_BITCAST : op, x, 3); }   /* a signed 32-bit result: same width, so a bitcast (a conversion must change the width); narrower: the original conversion (truncation either way; OpUConvert may not have a signed result) */
             } else goto generic;
             break;
         case OP_VECTOR_EXTRACT_DYNAMIC: case OP_VECTOR_INSERT_DYNAMIC: {   /* a 64-bit dynamic index: the same high-word guard as access chains (out of range stays out of range) */
