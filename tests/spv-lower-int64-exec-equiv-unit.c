@@ -15,7 +15,11 @@
  *   - for access chains into a STORAGE BUFFER (robustBufferAccess bounds every access).
  * They are NOT run for access chains into Private / Function variables: nothing bounds those, an index of 0xFFFFFFFF is a wild pointer in the driver's JIT code.
  * A LOWERED / UNFOLDED difference on a UB input fails the test, except where a case is marked X_UB_MAY_DIFFER (the driver treats a constant and a computed out-of-range index differently;
- * the one known place is explained in main).
+ * the one known place is explained in main). Those are reported under their own label, "UNDEFINED IN SOURCE", and counted apart from defects and limitations: the original module has no
+ * defined result there, so there is nothing for the lowering to preserve.
+ *
+ * Every lowered module of every case, on BOTH paths, must pass spirv-val (equiv_case fails otherwise; the summary prints the count). Modules the pass must REFUSE (a struct member index
+ * that is not a usable constant, ...) are checked by refuse_case: rc -1 with the expected reason on both paths, no output.
  *
  * Exit 77 (skip): no Vulkan device with shaderInt64, or spirv-as / spirv-val not installed.
  */
@@ -50,16 +54,19 @@ enum {
     T_UV2_AFTER   = 1u << 3,   /* ... declared after it (hoisted) */
     T_INT16       = 1u << 4,
     T_S32         = 1u << 5,
+    T_GLSL        = 1u << 6,   /* %glsl = OpExtInstImport "GLSL.std.450" */
+    T_RT          = 1u << 7,   /* %rt: a second view of binding 0 as { uint data[]; } (for OpArrayLength: 16 ulongs = 32 uints) */
 };
 
 /* capabilities, interface, types, constants %k0..%k63 (32-bit). `globals`: extra declarations of the case (64-bit constants). */
 static void preamble(sb_t *b, uint32_t tf, const char *globals) {
-    A(b, "OpCapability Shader\nOpCapability Int64\n%s"
+    A(b, "OpCapability Shader\nOpCapability Int64\n%s%s"
          "OpMemoryModel Logical GLSL450\nOpEntryPoint GLCompute %%main \"main\"\nOpExecutionMode %%main LocalSize 1 1 1\n"
          "OpDecorate %%a_q ArrayStride 8\nOpDecorate %%a_r ArrayStride 8\nOpDecorate %%a_w ArrayStride 4\n"
          "OpMemberDecorate %%Sin 0 Offset 0\nOpDecorate %%Sin Block\nOpMemberDecorate %%Sout 0 Offset 0\nOpMemberDecorate %%Sout 1 Offset %u\nOpDecorate %%Sout Block\n"
          "OpDecorate %%in DescriptorSet 0\nOpDecorate %%in Binding 0\nOpDecorate %%out DescriptorSet 0\nOpDecorate %%out Binding 1\n"
-         "%%void = OpTypeVoid\n%%fn = OpTypeFunction %%void\n", (tf & T_INT16) ? "OpCapability Int16\n" : "", NR * 8u);
+         "%s%%void = OpTypeVoid\n%%fn = OpTypeFunction %%void\n", (tf & T_INT16) ? "OpCapability Int16\n" : "", (tf & T_GLSL) ? "%glsl = OpExtInstImport \"GLSL.std.450\"\n" : "", NR * 8u,
+         (tf & T_RT) ? "OpDecorate %a_rt ArrayStride 4\nOpMemberDecorate %Srt 0 Offset 0\nOpDecorate %Srt Block\nOpDecorate %rt DescriptorSet 0\nOpDecorate %rt Binding 0\n" : "");
     const char *ul = (tf & T_SIGNED) ? "%ulong = OpTypeInt 64 1\n" : "%ulong = OpTypeInt 64 0\n";
     if (tf & T_ULONG_FIRST) A(b, "%s", ul);
     A(b, "%%uint = OpTypeInt 32 0\n");
@@ -75,7 +82,8 @@ static void preamble(sb_t *b, uint32_t tf, const char *globals) {
          "%%in = OpVariable %%pSin StorageBuffer\n%%out = OpVariable %%pSout StorageBuffer\n%%p_ul = OpTypePointer StorageBuffer %%ulong\n%%p_u = OpTypePointer StorageBuffer %%uint\n"
          "%%uv4 = OpTypeVector %%uint 4\n%%a_u4 = OpTypeArray %%uint %%k4\n%%pp_arr = OpTypePointer Private %%a_u4\n%%arr = OpVariable %%pp_arr Private\n%%pp_u = OpTypePointer Private %%uint\n"
          "%%pf_uv4 = OpTypePointer Function %%uv4\n%%pf_u = OpTypePointer Function %%uint\n%%pf_ul = OpTypePointer Function %%ulong\n"
-         "%%T = OpTypeStruct %%ulong %%uint\n%%fn2 = OpTypeFunction %%ulong %%ulong %%ulong\n%s", globals ? globals : "");
+         "%%T = OpTypeStruct %%ulong %%uint\n%%fn2 = OpTypeFunction %%ulong %%ulong %%ulong\n%s%s",
+         (tf & T_RT) ? "%a_rt = OpTypeRuntimeArray %uint\n%Srt = OpTypeStruct %a_rt\n%pSrt = OpTypePointer StorageBuffer %Srt\n%rt = OpVariable %pSrt StorageBuffer\n" : "", globals ? globals : "");
 }
 static void Q(sb_t *b, unsigned n) { A(b, "%%qp%u = OpAccessChain %%p_ul %%in %%k0 %%k%u\n%%q%u = OpLoad %%ulong %%qp%u\n", n, n, n, n); }                /* %qN = in.q[N] */
 static void R(sb_t *b, unsigned n, const char *id) { A(b, "%%rp%u = OpAccessChain %%p_ul %%out %%k0 %%k%u\nOpStore %%rp%u %s\n", n, n, n, id); }          /* out.r[N] = id (64-bit) */
@@ -134,9 +142,9 @@ static void build_arith(sb_t *b, uint32_t tf, uint64_t unused) {
 }
 
 /* ------------------------------------------------------------------ case: conversions ------------------------------------------------------------------ */
-enum { CV_16 = 1, CV_FROM_S32, CV_TO_S32, CV_OF_EXTRACT };
+enum { CV_16 = 1, CV_FROM_S32, CV_TO_S32, CV_OF_EXTRACT, CV_OF_ANY, CV_16_OF_EXTRACT };
 static void build_conv(sb_t *b, uint32_t tf, uint64_t which) {
-    preamble(b, tf, NULL); main_open(b); Q(b, 0);
+    preamble(b, tf, which == CV_OF_ANY ? "%m3 = OpConstant %ulong 3\n" : which == CV_16_OF_EXTRACT ? "%sv2 = OpTypeVector %ushort 2\n" : NULL); main_open(b); Q(b, 0);
     switch ((int)which) {
     case CV_16:   /* 64 -> 16 (truncation), 16 -> 64 zero and sign extension */
         A(b, "%%t = OpUConvert %%ushort %%q0\n%%z = OpUConvert %%ulong %%t\n%%s = OpSConvert %%ulong %%t\n%%t32 = OpUConvert %%uint %%t\n"); R(b, 0, "%z"); R(b, 1, "%s"); W(b, 0, "%t32");
@@ -147,7 +155,30 @@ static void build_conv(sb_t *b, uint32_t tf, uint64_t which) {
     case CV_TO_S32:     /* 64 -> a SIGNED 32-bit result */
         A(b, "%%si = OpSConvert %%int %%q0\n%%u = OpBitcast %%uint %%si\n"); W(b, 0, "%u");
         break;
-    default:            /* the 32-bit source is the result of an OpVectorExtractDynamic (an instruction whose result type the pass does not track) */
+    case CV_OF_ANY: {   /* 32-bit sources produced by instructions outside the pass's old fixed list (needs T_GLSL | T_RT): each one zero- AND sign-extended to 64 bits */
+        Q(b, 1); Q(b, 2);
+        A(b, "%%t = OpUConvert %%uint %%q0\n%%u = OpUConvert %%uint %%q1\n%%s = OpUConvert %%uint %%q2\n%%di = OpBitwiseAnd %%uint %%s %%k3\n"
+             "%%v = OpCompositeConstruct %%uv4 %%t %%u %%s %%kAB\n"
+             "%%src0 = OpVectorExtractDynamic %%uint %%v %%di\n"                                         /* run-time 32-bit index */
+             "%%src1 = OpVectorExtractDynamic %%uint %%v %%k1\n"                                         /* constant index */
+             "%%ins = OpVectorInsertDynamic %%uv4 %%v %%k9 %%di\n%%src2 = OpCompositeExtract %%uint %%ins 1\n" /* OpCompositeExtract from a vector (itself an OpVectorInsertDynamic result) */
+             "%%shf = OpVectorShuffle %%uv4 %%v %%ins 7 2 1 4\n%%src3 = OpCompositeExtract %%uint %%shf 0\n"
+             "%%src4 = OpExtInst %%uint %%glsl UMin %%t %%u\n%%src5 = OpExtInst %%uint %%glsl SMax %%t %%u\n%%src6 = OpExtInst %%uint %%glsl FindUMsb %%t\n"   /* FindUMsb(0) = -1: the sign extension matters */
+             "%%src7 = OpBitFieldUExtract %%uint %%t %%k4 %%k9\n%%src8 = OpBitFieldSExtract %%uint %%t %%k4 %%k9\n%%src9 = OpBitCount %%uint %%u\n%%src10 = OpBitReverse %%uint %%t\n"
+             "%%src11 = OpArrayLength %%uint %%rt 0\n"
+             "%%src12 = OpExtInst %%uint %%glsl UClamp %%t %%k5 %%kAB\n"
+             "%%qi = OpBitwiseAnd %%ulong %%q2 %%m3\n%%src13 = OpVectorExtractDynamic %%uint %%v %%qi\n");   /* a 64-bit run-time index (guarded), result converted back up */
+        for (unsigned k = 0; k < 14u; k++) { char id[16];
+            A(b, "%%z%u = OpUConvert %%ulong %%src%u\n%%x%u = OpSConvert %%ulong %%src%u\n", k, k, k, k);
+            snprintf(id, sizeof id, "%%z%u", k); R(b, 2u * k, id); snprintf(id, sizeof id, "%%x%u", k); R(b, 2u * k + 1u, id); }
+        /* a 64-bit shift whose 32-bit amount comes from such an instruction (kept in 0..31) */
+        A(b, "%%amt = OpBitwiseAnd %%uint %%src0 %%k31\n%%shl = OpShiftLeftLogical %%ulong %%q0 %%amt\n%%shr = OpShiftRightArithmetic %%ulong %%q1 %%amt\n"); R(b, 40, "%shl"); R(b, 41, "%shr");
+        break;
+    }
+    case CV_16_OF_EXTRACT:   /* a 16-bit source produced by OpVectorExtractDynamic (needs T_INT16): the narrower-than-32 branch */
+        A(b, "%%t = OpUConvert %%ushort %%q0\n%%v = OpCompositeConstruct %%sv2 %%t %%t\n%%e = OpVectorExtractDynamic %%ushort %%v %%k1\n%%z = OpUConvert %%ulong %%e\n%%x = OpSConvert %%ulong %%e\n"); R(b, 0, "%z"); R(b, 1, "%x");
+        break;
+    default:            /* the 32-bit source is the result of an OpVectorExtractDynamic (an instruction whose result type the pass did not track: it used to refuse this) */
         A(b, "%%t = OpUConvert %%uint %%q0\n%%v = OpCompositeConstruct %%uv4 %%t %%t %%t %%t\n%%e = OpVectorExtractDynamic %%uint %%v %%k1\n%%z = OpUConvert %%ulong %%e\n"); R(b, 0, "%z");
         break;
     }
@@ -204,6 +235,47 @@ static void build_index(sb_t *b, uint32_t tf, uint64_t packed) {
         break;
     }
     default: break;
+    }
+    main_close(b);
+}
+
+/* ------------------------------------------------------------------ case: nested aggregates, 64-bit constants where SPIR-V demands a constant ------------------------------------------------------------------ */
+/* O = { ulong; N[len4] }, N = { uint; uint[len4] } in a Private variable; len4 is a 64-BIT constant array length; every member index is a 64-bit constant (OpConstant or OpConstantNull),
+ * every array index a 64-bit run-time value (q0 & 3, q1 & 3: always in range, the variable is not bounds-checked). which = 1: the 64-bit type is declared first. */
+static void build_nested(sb_t *b, uint32_t tf, uint64_t unused) {
+    (void)unused;
+    preamble(b, tf, "%m1 = OpConstant %ulong 1\n%m0 = OpConstantNull %ulong\n%m0b = OpConstant %ulong 0\n%len4 = OpConstant %ulong 4\n%c3 = OpConstant %ulong 3\n"
+                    "%a64 = OpTypeArray %uint %len4\n%N = OpTypeStruct %uint %a64\n%a_N = OpTypeArray %N %len4\n%O = OpTypeStruct %ulong %a_N\n%ppO = OpTypePointer Private %O\n%o = OpVariable %ppO Private\n"
+                    "%pp_ul = OpTypePointer Private %ulong\n");
+    main_open(b); Q(b, 0); Q(b, 1); Q(b, 2);
+    A(b, "%%i = OpBitwiseAnd %%ulong %%q0 %%c3\n%%j = OpBitwiseAnd %%ulong %%q1 %%c3\n");
+    for (unsigned a = 0; a < 4u; a++) {
+        A(b, "%%fh%u = OpAccessChain %%pp_u %%o %%k1 %%k%u %%k0\nOpStore %%fh%u %%k%u\n", a, a, a, 40u + a);
+        for (unsigned c = 0; c < 4u; c++) A(b, "%%fe%u_%u = OpAccessChain %%pp_u %%o %%k1 %%k%u %%k1 %%k%u\nOpStore %%fe%u_%u %%k%u\n", a, c, a, c, a, c, a * 4u + c + 1u);
+    }
+    A(b, "%%po = OpAccessChain %%pp_ul %%o %%m0\nOpStore %%po %%q2\n"                                          /* member 0 by a 64-bit OpConstantNull */
+         "%%p = OpAccessChain %%pp_u %%o %%m1 %%i %%m1 %%j\n%%e0 = OpLoad %%uint %%p\n"                        /* o.1[i].1[j] */
+         "%%p2 = OpInBoundsAccessChain %%pp_u %%o %%m1 %%j %%m0b\n%%e1 = OpLoad %%uint %%p2\n"                 /* o.1[j].0 */
+         "OpBranch %%l2\n%%l2 = OpLabel\n%%p3 = OpAccessChain %%pp_u %%o %%m1 %%j %%m1 %%i\nOpStore %%p3 %%kAB\n"   /* o.1[j].1[i] = marker, in a second block */
+         "%%po2 = OpAccessChain %%pp_ul %%o %%m0b\n%%ov = OpLoad %%ulong %%po2\n");
+    W(b, 0, "%e0"); W(b, 1, "%e1"); R(b, 0, "%ov");
+    for (unsigned a = 0; a < 4u; a++) for (unsigned c = 0; c < 4u; c++) { char id[24];
+        A(b, "%%dp%u_%u = OpAccessChain %%pp_u %%o %%k1 %%k%u %%k1 %%k%u\n%%dv%u_%u = OpLoad %%uint %%dp%u_%u\n", a, c, a, c, a, c, a, c); snprintf(id, sizeof id, "%%dv%u_%u", a, c); W(b, 2u + a * 4u + c, id); }
+    main_close(b);
+}
+
+/* ------------------------------------------------------------------ case: modules the pass must refuse ------------------------------------------------------------------ */
+/* Invalid SPIR-V on purpose (spirv-as does not validate): the pass must return -1 with a reason, on both paths, instead of a "successful" module that spirv-val rejects. */
+enum { RF_MEMBER_LOADED, RF_MEMBER_HIGH_WORD, RF_MEMBER_TOO_BIG, RF_ARRAY_LEN_HIGH_WORD, RF_COUNT };
+static void build_refuse(sb_t *b, uint32_t tf, uint64_t which) {
+    preamble(b, tf, "%big = OpConstant %ulong 0x100000001\n%five = OpConstant %ulong 5\n%biglen = OpConstant %ulong 0x100000004\n");
+    if (which == RF_ARRAY_LEN_HIGH_WORD) A(b, "%%a_big = OpTypeArray %%uint %%biglen\n%%pp_big = OpTypePointer Private %%a_big\n%%bigv = OpVariable %%pp_big Private\n");
+    main_open(b); Q(b, 0);
+    switch ((int)which) {
+    case RF_MEMBER_LOADED:    A(b, "%%p = OpAccessChain %%p_u %%out %%q0 %%k0\nOpStore %%p %%kAB\n"); break;      /* a struct member selected by a run-time 64-bit value */
+    case RF_MEMBER_HIGH_WORD: A(b, "%%p = OpAccessChain %%p_u %%out %%big %%k0\nOpStore %%p %%kAB\n"); break;     /* ... by a constant whose LOW word (1) would be a valid member */
+    case RF_MEMBER_TOO_BIG:   A(b, "%%p = OpAccessChain %%p_u %%out %%five %%k0\nOpStore %%p %%kAB\n"); break;    /* ... by a constant past the last member */
+    default:                  A(b, "%%p = OpAccessChain %%pp_u %%bigv %%k0\nOpStore %%p %%kAB\n"); break;         /* an array whose 64-bit length has a high word */
     }
     main_close(b);
 }
@@ -331,13 +403,12 @@ static int run_module(const uint8_t *spv, size_t n, const uint64_t (*in)[NQ], co
 /* ------------------------------------------------------------------ the comparison ------------------------------------------------------------------ */
 enum {
     X_REFUSED          = 1u << 0,   /* the pass is expected to REFUSE the module (rc -1): a documented limitation, nothing is executed */
-    X_UNFOLDED_INVALID = 1u << 1,   /* the UNFOLDED variant is expected to be rejected by spirv-val (documented finding); it is not executed */
-    X_UB_MAY_DIFFER    = 1u << 2,   /* undefined inputs: a LOWERED / UNFOLDED difference is reported as a note, not a failure (OpVectorExtractDynamic with a CONSTANT out-of-range index, see main) */
+    X_UB_MAY_DIFFER    = 1u << 2,   /* undefined inputs: a LOWERED / UNFOLDED difference is reported as "UNDEFINED IN SOURCE", not a failure (OpVectorExtractDynamic with a CONSTANT out-of-range index, see main) */
 };
 typedef void (*build_fn)(sb_t *, uint32_t, uint64_t);
 static uint64_t (*g_inp)[NQ]; static bool *g_def, *g_all;
 static uint8_t (*g_o_orig)[OUT_BYTES], (*g_o_low)[OUT_BYTES], (*g_o_unf)[OUT_BYTES];
-static unsigned n_cases, n_agree, n_fail, n_inputs_def, n_inputs_ub, n_known;
+static unsigned n_cases, n_agree, n_fail, n_inputs_def, n_inputs_ub, n_known, n_undef_src, n_validated, n_refuse_ok;
 
 static void show_diff(const char *what, const uint64_t *in, const uint8_t *x, const char *xn, const uint8_t *y, const char *yn) {
     printf("    %s: input q[0..7] =", what); for (unsigned k = 0; k < 8u; k++) printf(" 0x%llx", (unsigned long long)in[k]); printf("\n");
@@ -367,11 +438,9 @@ static int equiv_case(const char *name, build_fn build, uint32_t tf, uint64_t pa
     if (r1 != 1 || r2 != 1) { printf("FAIL[%s]: lowering rc=%d (%s), unfolded rc=%d (%s)\n", name, r1, why, r2, why2); goto out; }
     if (has_cap_int64(low, ln) || has_cap_int64(unf, un)) { printf("FAIL[%s]: a lowered module still declares Int64\n", name); goto out; }
     if (!validate(low, ln, false)) { printf("FAIL[%s]: spirv-val rejected the LOWERED module\n", name); goto out; }
-    bool unf_ok = validate(unf, un, (expect & X_UNFOLDED_INVALID) != 0);
-    if (expect & X_UNFOLDED_INVALID) {
-        if (unf_ok) { printf("FAIL[%s]: the UNFOLDED module was expected to be invalid and is valid: the finding is gone, drop X_UNFOLDED_INVALID\n", name); goto out; }
-        printf("KNOWN[%s]: with folding off the pass returns 1 but emits a module spirv-val rejects (the constant 64-bit struct-member index becomes a run-time OpSelect); UNFOLDED not executed\n", name); n_known++;
-    } else if (!unf_ok) { printf("FAIL[%s]: spirv-val rejected the UNFOLDED (LAGFX_TEST_NO_CONST_FOLD) module\n", name); goto out; }
+    const bool unf_ok = validate(unf, un, false);
+    if (!unf_ok) { printf("FAIL[%s]: spirv-val rejected the UNFOLDED (LAGFX_TEST_NO_CONST_FOLD) module\n", name); goto out; }
+    n_validated += 2u;
     for (size_t k = 0; k < nin; k++) g_all[k] = g_def[k] || ub_ok;
     if (run_module(orig, on, (const uint64_t (*)[NQ])g_inp, g_def, nin, g_o_orig)) goto out;
     if (run_module(low, ln, (const uint64_t (*)[NQ])g_inp, g_all, nin, g_o_low)) goto out;
@@ -389,10 +458,32 @@ static int equiv_case(const char *name, build_fn build, uint32_t tf, uint64_t pa
         }
     }
     n_inputs_def += nd; n_inputs_ub += nu;
-    if (!bad_def && bad_ub && (expect & X_UB_MAY_DIFFER)) { printf("KNOWN[%s]: undefined in the original; the driver gives the folded CONSTANT out-of-range index and the same index computed at run time different results (values above)\n", name); n_known++; rc = 0; goto out; }
+    if (!bad_def && bad_ub && (expect & X_UB_MAY_DIFFER)) { printf("UNDEFINED IN SOURCE[%s]: not a defect: the original has no defined result; the driver gives the folded CONSTANT out-of-range index and the same index computed at run time different results (values above)\n", name); n_undef_src++; rc = 0; goto out; }
     if (bad_def || bad_ub) { printf("MISMATCH[%s]: %u of %u defined inputs differ from the original, %u of %u undefined inputs differ between folded and unfolded\n", name, bad_def, nd, bad_ub, nu); goto out; }
     printf("agree  %-78s %3u defined (orig = lowered%s), %2u UB (lowered = unfolded)\n", name, nd, unf_ok ? " = unfolded" : "", nu);
     n_agree++; rc = 0;
+out:
+    if (rc) n_fail++;
+    free(t.s); free(orig); free(low); free(unf);
+    return rc;
+}
+
+/* the module is invalid input: both paths must refuse it (rc -1, no output) and say why */
+static int refuse_case(const char *name, uint64_t which, const char *want) {
+    n_cases++;
+    sb_t t = { 0 }; build_refuse(&t, 0, which);
+    size_t on = 0, ln = 0, un = 0; uint8_t *orig = assemble(t.s, &on), *low = NULL, *unf = NULL; char why[200] = "", why2[200] = "";
+    int rc = 1;
+    if (!orig) { printf("FAIL[%s]: spirv-as rejected the test module (a bug in this test)\n%s\n", name, t.s); goto out; }
+    unsetenv("LAGFX_TEST_NO_CONST_FOLD");
+    int r1 = lagfx_spv_lower_int64(orig, on, &low, &ln, why, sizeof why);
+    setenv("LAGFX_TEST_NO_CONST_FOLD", "1", 1);
+    int r2 = lagfx_spv_lower_int64(orig, on, &unf, &un, why2, sizeof why2);
+    unsetenv("LAGFX_TEST_NO_CONST_FOLD");
+    if (r1 != -1 || r2 != -1 || low || unf) { printf("FAIL[%s]: invalid input was not refused: rc=%d (folded), %d (unfolded); a module that cannot be valid must never be returned as lowered\n", name, r1, r2); goto out; }
+    if (!strstr(why, want) || !strstr(why2, want)) { printf("FAIL[%s]: refused, but the reason is not the expected one (\"%s\"): folded \"%s\", unfolded \"%s\"\n", name, want, why, why2); goto out; }
+    printf("refuse %-78s both paths: \"%s\"\n", name, why);
+    n_refuse_ok++; rc = 0;
 out:
     if (rc) n_fail++;
     free(t.s); free(orig); free(low); free(unf);
@@ -442,12 +533,25 @@ int main(void) {
     if (int16) equiv_case("convert 64 -> 16 -> 64 (UConvert / SConvert)", build_conv, T_INT16, CV_16, na, false, 0); else puts("note: no shaderInt16: 16-bit conversion case not run");
     equiv_case("convert SIGNED 32 -> 64 (SConvert / UConvert)", build_conv, T_S32, CV_FROM_S32, na, false, 0);
     equiv_case("convert 64 -> SIGNED 32 (SConvert)", build_conv, T_S32, CV_TO_S32, na, false, 0);
-    equiv_case("convert 32 -> 64 of an OpVectorExtractDynamic result", build_conv, 0, CV_OF_EXTRACT, na, false, X_REFUSED);   /* the pass only knows the width of a source produced by the instructions it tracks: refused, never miscomputed */
+    /* sources produced by instructions outside the pass's old fixed result-type list (it used to refuse the first one: "unsupported 64-bit conversion source") */
+    equiv_case("convert 32 -> 64 of an OpVectorExtractDynamic result", build_conv, 0, CV_OF_EXTRACT, na, false, 0);
+    equiv_case("convert 32 -> 64 of ExtractDynamic / InsertDynamic / Shuffle / CompositeExtract / OpExtInst (UMin SMax FindUMsb UClamp) / BitField* / BitCount / OpArrayLength results", build_conv, T_GLSL | T_RT, CV_OF_ANY, na, false, 0);
+    equiv_case("the same, 64-bit type declared first", build_conv, T_GLSL | T_RT | T_ULONG_FIRST, CV_OF_ANY, na, false, 0);
+    if (int16) equiv_case("convert 16 -> 64 of an OpVectorExtractDynamic result", build_conv, T_INT16, CV_16_OF_EXTRACT, na, false, 0);
+    /* 2b. 64-bit constants where SPIR-V requires a constant: struct member indices at two depths (OpConstant and OpConstantNull), a 64-bit array length; run-time 64-bit array indices between them */
+    equiv_case("nested struct / array, 64-bit constant member indices + 64-bit array length", build_nested, 0, 0, na, false, 0);
+    equiv_case("the same, 64-bit type declared first", build_nested, T_ULONG_FIRST, 0, na, false, 0);
+    equiv_case("the same, module has its own uvec2", build_nested, T_UV2_BEFORE, 0, na, false, 0);
+    /* 2c. invalid input the pass must refuse rather than return as a "lowered" module that cannot validate */
+    refuse_case("struct member index = a LOADED 64-bit value", RF_MEMBER_LOADED, "struct member index is a 64-bit value that is not an OpConstant");
+    refuse_case("struct member index = 64-bit constant 0x100000001 (low word alone would be valid)", RF_MEMBER_HIGH_WORD, "64-bit constant struct member index out of range");
+    refuse_case("struct member index = 64-bit constant 5 of a 2-member struct", RF_MEMBER_TOO_BIG, "64-bit constant struct member index out of range");
+    refuse_case("array length = 64-bit constant 0x100000004", RF_ARRAY_LEN_HIGH_WORD, "64-bit array length does not fit 32 bits");
 
     /* 3. 64-bit indices */
     for (int kind = 0; kind < K_COUNT; kind++) {
         char name[160]; const uint32_t lim = K_LIMIT[kind];
-        const uint32_t expect_unf = kind == K_ACC_MEMBER ? X_UNFOLDED_INVALID : 0u;
+        const uint32_t expect_unf = 0u;   /* K_ACC_MEMBER used to be a known invalid-module case on the unfolded path: it is an ordinary must-agree case now */
         /* (i) constants: one input set; defined when the constant is in range */
         for (size_t c = 0; c <= sizeof IDX_K / sizeof IDX_K[0]; c++) {
             const bool null = c == sizeof IDX_K / sizeof IDX_K[0]; const uint64_t v = null ? 0u : IDX_K[c];
@@ -474,8 +578,9 @@ int main(void) {
     char cmd[160]; snprintf(cmd, sizeof cmd, "rm -rf %s", g_tmp); if (system(cmd) != 0) { /* leftover temp dir only */ }
     free(g_inp); free(g_def); free(g_all); free(g_o_orig); free(g_o_low); free(g_o_unf);
     vk_teardown();
-    printf("%u cases: %u agree, %u known limitation notes, %u FAILED; %u defined input sets compared against the original, %u undefined ones compared folded vs unfolded\n",
-           n_cases, n_agree, n_known, n_fail, n_inputs_def, n_inputs_ub);
+    printf("%u cases: %u agree, %u refused as required, %u UNDEFINED IN SOURCE (folded / unfolded differ on input the original leaves undefined; not defects), %u known limitation notes, %u FAILED\n"
+           "%u lowered modules passed spirv-val (every executed case, folded and unfolded path); %u defined input sets compared against the original, %u undefined ones compared folded vs unfolded\n",
+           n_cases, n_agree, n_refuse_ok, n_undef_src, n_known, n_fail, n_validated, n_inputs_def, n_inputs_ub);
     if (n_fail) return 1;
     printf("PASS: every executed module computes the same before lowering, after lowering, and after lowering with constant folding off\n");
     return 0;
