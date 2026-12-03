@@ -3088,3 +3088,16 @@ if fs.is_file(meson.current_source_dir() / 'spv-lower-int64-exec-equiv-unit.c') 
   )
   test('Int64 lowering: original / lowered / lowered-unfolded modules compute the same (unit, lavapipe)', spv_lower_i64_equiv_test, timeout : 600)
 endif
+
+# Int64 lowering RENDER equivalence: vertex + fragment pipelines (64-bit dynamic vector / array indices, 64-bit constant struct member indices and array length, 64-bit position math, flat varying)
+# drawn with the original, the lowered and the lowered-unfolded modules; read-back images bit-identical, the original also checked against C models (lavapipe). Exit 77 without a device / spirv-as.
+if fs.is_file(meson.current_source_dir() / 'spv-lower-int64-render-equiv-unit.c') and vulkan_dep.found()
+  spv_lower_i64_render_test = executable('spv-lower-int64-render-equiv-unit',
+    'spv-lower-int64-render-equiv-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    c_args : ['-D_GNU_SOURCE'],
+    dependencies : pipeline_bundle_deps,
+    build_by_default : true,
+  )
+  test('Int64 lowering: vertex + fragment pipelines render the same image original / lowered / lowered-unfolded (unit, lavapipe)', spv_lower_i64_render_test, timeout : 600)
+endif
