@@ -2934,6 +2934,39 @@ if fs.is_file(meson.current_source_dir() / 'arm64-pipe-stall-unit.c') and vulkan
   test('arm64 exec pipeline compile: stall table, destroy during compile, DEVICE_LOST (unit, lavapipe)', pst_test, timeout : 240)
 endif
 
+# Public lagfx_device_gpu_lost(): NULL / fresh device 0, latched 1 (sticky), polled from a second thread.
+if vulkan_dep.found()
+  gpu_lost_test = executable('gpu-lost-unit',
+    'gpu-lost-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('public gpu-lost query lagfx_device_gpu_lost (unit, lavapipe)', gpu_lost_test)
+endif
+
+# Learned pipeline quarantine (LAGFX_QUARANTINE_FILE): file format / device key / corrupt + oversized files / 256-line cap (no Vulkan device).
+quarantine_unit = executable('quarantine-unit',
+  'quarantine-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep, dependency('threads')],
+  c_args : ['-D_GNU_SOURCE'],
+  build_by_default : true,
+)
+test('pipeline quarantine file: format round trip, device key, corrupt / oversized, cap (unit)', quarantine_unit)
+
+# ... through the ARM64 exec path: device lost during an exec / a pending exec / a compile records the pipelines in use; the next run skips them; env unset = inert.
+if fs.is_file(meson.current_source_dir() / 'arm64-quarantine-unit.c') and vulkan_dep.found()
+  quar_exec_test = executable('arm64-quarantine-unit',
+    'arm64-quarantine-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('arm64 exec learned pipeline quarantine: record on device lost, skip on the next run (unit, lavapipe)', quar_exec_test, timeout : 240)
+endif
+
 # pipeline-repro --draw output judgement (clear-colour comparison per attachment). No GPU.
 if fs.is_file(meson.current_source_dir() / 'repro-draw-verdict-unit.c') and vulkan_dep.found()
   rdv_test = executable('repro-draw-verdict-unit',

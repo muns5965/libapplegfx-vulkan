@@ -72,6 +72,12 @@ lagfx_pipe_async_t *lagfx_pipe_async_new(VkDevice device, uint32_t workers);
 struct lagfx_vk_state;
 void lagfx_pipe_async_set_vk(lagfx_pipe_async_t *pa, struct lagfx_vk_state *vk);
 
+/* Called on the WORKER thread, with the table mutex held, each time a build handed to the driver ended with VK_ERROR_DEVICE_LOST (not for builds skipped because the latch was already set):
+ * desc is the descriptor that was compiled (its pointers are the owner's and valid during the call). The callback must not call back into pa. NULL = none (default). Set to NULL
+ * before the context it uses goes away: after this function returns no worker is inside or will enter the old callback. */
+typedef void (*lagfx_pipe_async_lost_fn)(void *ctx, const lagfx_pipeline_desc_t *desc);
+void lagfx_pipe_async_set_lost_cb(lagfx_pipe_async_t *pa, lagfx_pipe_async_lost_fn fn, void *ctx);
+
 lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *owner, const void *key, size_t klen, const lagfx_pipeline_desc_t *desc,
                                            VkPipeline *out, lagfx_pa_info_t *info);
 

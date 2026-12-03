@@ -41,6 +41,7 @@ struct lagfx_pipe_async {
     pthread_t th[PA_MAX_THREADS]; uint32_t nth, nmax, nexit;
     bool stop, abandoned;
     struct lagfx_vk_state *vk;   /* the latch owner (see lagfx_pipe_async_set_vk), NULL = none */
+    lagfx_pipe_async_lost_fn lost_cb; void *lost_ctx;   /* see lagfx_pipe_async_set_lost_cb; called under mu */
     lagfx_pa_stats_t st;
 };
 
@@ -74,6 +75,12 @@ void lagfx_pipe_async_set_vk(lagfx_pipe_async_t *pa, struct lagfx_vk_state *vk) 
     if (!pa) return;
     pthread_mutex_lock(&pa->mu);
     pa->vk = vk;
+    pthread_mutex_unlock(&pa->mu);
+}
+void lagfx_pipe_async_set_lost_cb(lagfx_pipe_async_t *pa, lagfx_pipe_async_lost_fn fn, void *ctx) {
+    if (!pa) return;
+    pthread_mutex_lock(&pa->mu);
+    pa->lost_cb = fn, pa->lost_ctx = ctx;
     pthread_mutex_unlock(&pa->mu);
 }
 static bool lost_now(const lagfx_pipe_async_t *pa) { return pa->vk && lagfx_vk_device_lost(pa->vk); }
@@ -145,6 +152,7 @@ static void *worker(void *arg) {
             LAGFX_ERR("g7-gpu-lost: the driver answered VK_ERROR_DEVICE_LOST after a %llu ms pipeline compile (worker thread): no GPU work is submitted from now on; queued builds are skipped, commands that need the GPU complete as failed", (unsigned long long)(dt / 1000000ull));
             lagfx_vk_mark_device_lost(pa->vk);
         } else if (devlost && pa->vk) lagfx_vk_mark_device_lost(pa->vk);
+        if (devlost && pa->lost_cb) pa->lost_cb(pa->lost_ctx, &desc);   /* evidence for the learned quarantine (arm64_exec_run.c): THIS pipeline was being compiled when the driver lost the device */
         if (e->orphan) {   /* nobody will ask for this result any more (a synchronous build of the same pipeline replaced it): drop it, do not hold a table slot / VkPipeline until the owner dies */
             entry_unlink(pa, e);
             pa->st.dropped++;

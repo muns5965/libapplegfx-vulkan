@@ -295,6 +295,7 @@ static VkShaderModule g_fs_fetch; static VkDescriptorSetLayout g_fetch_dsl; stat
 static int g_released;
 static int g_uber;   /* resolver: label the pipeline as the Uber pair (AIR hashes b3ff20df / a08c83bf) */
 static int g_bundle_spv;   /* resolver: hand out the SPIR-V (exec-failure bundle test) */
+static int g_quar_spv;     /* resolver: hand out the SPIR-V of exactly the modules it picked (arm64-quarantine-unit.c: the quarantine key is the SPIR-V hash pair, so REF_PIPE and REF_PIPE2 differ) */
 static void rel(void *u) { (void)u; g_released++; }
 static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, uint32_t ref, const uint32_t e[3], lagfx_a64_pipeline_src_t *out) {
     (void)c; (void)t; (void)e;
@@ -370,6 +371,10 @@ static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, 
     if (g_bundle_spv) {   /* the exec-failure bundle needs the modules' SPIR-V (the production resolver keeps it while the capture option is on) */
         out->desc.vertex_spv = k_vs_spv, out->desc.vertex_spv_bytes = sizeof k_vs_spv;
         out->desc.fragment_spv = g_blend.mrt ? k_fs_mrt_spv : k_fs_spv, out->desc.fragment_spv_bytes = g_blend.mrt ? sizeof k_fs_mrt_spv : sizeof k_fs_spv;
+    }
+    if (g_quar_spv) {
+        if (g_ds.on) out->desc.vertex_spv = k_vs3_spv, out->desc.vertex_spv_bytes = sizeof k_vs3_spv; else out->desc.vertex_spv = k_vs_spv, out->desc.vertex_spv_bytes = sizeof k_vs_spv;
+        if (g_ds.on && ref == REF_PIPE2) out->desc.fragment_spv = k_fs_green_spv, out->desc.fragment_spv_bytes = sizeof k_fs_green_spv; else out->desc.fragment_spv = k_fs_spv, out->desc.fragment_spv_bytes = sizeof k_fs_spv;
     }
     if (g_uber && ref == REF_PIPE) out->desc.air_vs_hash32 = 0xb3ff20dfu, out->desc.air_fs_hash32 = 0xa08c83bfu;
     out->release = rel;
