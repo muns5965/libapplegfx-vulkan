@@ -362,7 +362,7 @@ void lagfx_spv_int64_report(const void *spv, size_t bytes, char *out, size_t out
                 else if (op == 61u) mem++;
                 else other++;
             }
-            if (pass == 1 && (op == 65u || op == 66u || op == 67u || op == 68u) && len >= 5u)   /* OpAccessChain / InBounds / PtrAccessChain / InBoundsPtrAccessChain: indices from word 4 on */
+            if (pass == 1 && (op == 65u || op == 66u || op == 67u || op == 70u) && len >= 5u)   /* OpAccessChain / InBounds / PtrAccessChain / InBoundsPtrAccessChain (70; 68 is OpArrayLength): indices from word 4 on */
                 for (size_t k = 4; k < len; k++) { const uint32_t id = w[i + k]; if (id < bound && val64[id]) idx++; }
             i += len;
         }

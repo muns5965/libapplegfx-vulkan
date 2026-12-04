@@ -88,7 +88,7 @@ static void spv_stats_once(const char *stage, const void *spv, size_t bytes) {
     size_t simg = 0, rw = 0, chain = 0;
     for (uint32_t o = 87; o <= 97; o++) simg += cnt[o];   /* OpImageSample*, OpImageFetch (95), OpImageGather (96), OpImageDrefGather (97) */
     rw = cnt[98] + cnt[99];                                /* OpImageRead, OpImageWrite (OpImage 100 is a view cast, not counted) */
-    for (uint32_t o = 65; o <= 68; o++) chain += cnt[o];   /* OpAccessChain, InBounds, PtrAccessChain, InBoundsPtrAccessChain */
+    chain = cnt[65] + cnt[66] + cnt[67] + cnt[70];   /* OpAccessChain, InBoundsAccessChain, PtrAccessChain, InBoundsPtrAccessChain (70; 68 is OpArrayLength) */
     LAGFX_WARN("g7-spv-stats: %s hash=%016llx %zu B words=%zu instrs=%zu functions=%zu calls=%zu blocks=%zu br=%zu br_cond=%zu switch=%zu loop_merge=%zu selection_merge=%zu phi=%zu select=%zu undef=%zu extinst=%zu image_sample_fetch_gather=%zu image_read_write=%zu load=%zu store=%zu access_chain=%zu variable=%zu header_words(before 1st function)=%zu bad=%zu",
                stage, (unsigned long long)h, bytes, nw, ninst, nfunc, cnt[57], cnt[248], cnt[249], cnt[250], cnt[251], cnt[246], cnt[247], cnt[245], cnt[169], cnt[1], cnt[12], simg, rw, cnt[61], cnt[62], chain, cnt[59], hdr_words, nbad);
     {   /* "does this module depend on the subgroup size / invocation order": see lagfx_spv_subgroup_info (operations AND built-ins, truncation shown) */
