@@ -2311,6 +2311,15 @@ atomic_caps_test = executable('vulkan-atomic-caps-unit',
 )
 test('atomic device capabilities (unit, injected features, lavapipe)', atomic_caps_test, workdir : meson.current_source_dir() / '..')
 
+# SPIR-V opcode numbers in the Int64 report counter (OpInBoundsPtrAccessChain is 70, OpArrayLength is 68): hand-assembled module, no device.
+int64_report_test = executable('spv-int64-report-unit',
+  'spv-int64-report-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  build_by_default : true,
+)
+test('Int64 report access-chain index counter: opcode numbers 65/66/67/70 count, 68 does not (unit)', int64_report_test)
+
 # Vulkan < 1.2 feature path (individual per-feature structs, clean refusal without dynamic rendering, BDA entry point): forced on the available ICD; skips (77) without one.
 vulkan_legacy_feat_test = executable('vulkan-legacy-feat-unit',
   'vulkan-legacy-feat-unit.c',
