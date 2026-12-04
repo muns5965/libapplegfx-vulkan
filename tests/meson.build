@@ -3164,3 +3164,14 @@ if fs.is_file(meson.current_source_dir() / 'color-load-op-unit.c') and vulkan_de
   )
   test('colour load op mapping (Clear/Load unchanged, DontCare->Load only with the switch)', color_load_op_test, timeout : 30)
 endif
+
+# Which colour Locations a fragment shader writes (an unwritten attachment gets colorWriteMask 0).
+if fs.is_file(meson.current_source_dir() / 'frag-output-mask-unit.c') and vulkan_dep.found()
+  frag_output_mask_test = executable('frag-output-mask-unit',
+    'frag-output-mask-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('fragment shader colour output mask (captured pass 28 FS writes Location 0 only)', frag_output_mask_test, timeout : 30)
+endif

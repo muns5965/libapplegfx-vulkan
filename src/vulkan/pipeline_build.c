@@ -597,6 +597,11 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
     VkPipelineColorBlendAttachmentState blend_multi[4];
     VkFormat color_fmts[4];
     const uint32_t ncol = (desc->n_color >= 2u && desc->n_color <= 4u) ? desc->n_color : 1u;
+    uint32_t fs_out_mask = 0xffffffffu, unwritten_masked = 0; bool fs_out_known = false;
+    if (ncol > 1u && desc->independent_blend && desc->fragment_spv && !(desc->fragment_spv_bytes & 3u)) {
+        const char *ue = getenv("LAGFX_UNWRITTEN_OUTPUT_MASK");
+        if (!(ue && ue[0] == '0' && !ue[1])) fs_out_known = lagfx_spv_fragment_output_mask(desc->fragment_spv, desc->fragment_spv_bytes / 4u, &fs_out_mask);
+    }
     if (ncol > 1u) {
         for (uint32_t i = 0; i < ncol; i++) {
             blend_multi[i] = blend_att;
@@ -604,6 +609,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
             if (!desc->independent_blend) continue;   /* without the feature every element must be identical (VUID 00605), unused slots included */
             if (color_fmts[i] == VK_FORMAT_UNDEFINED) { blend_multi[i].blendEnable = VK_FALSE; blend_multi[i].colorWriteMask = 0; continue; }
             blend_multi[i].colorWriteMask = desc->masks_valid ? (VkColorComponentFlags)desc->color_write_masks[i] : 0xfu;
+            if (fs_out_known && !(fs_out_mask & (1u << i))) { blend_multi[i].blendEnable = VK_FALSE; blend_multi[i].colorWriteMask = 0; unwritten_masked |= 1u << i; continue; }   /* the shader never writes this attachment: Metal leaves it as it was (see lagfx_spv_fragment_output_mask) */
             if (i >= 1u && desc->blend_set && desc->slot_blend[i].set) {
                 blend_multi[i].blendEnable = desc->slot_blend[i].enable && LAGFX_POLICY("M2_SRCOVER") ? VK_TRUE : VK_FALSE;
                 blend_multi[i].srcColorBlendFactor = (VkBlendFactor)desc->slot_blend[i].src_rgb, blend_multi[i].dstColorBlendFactor = (VkBlendFactor)desc->slot_blend[i].dst_rgb;
@@ -613,6 +619,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
             }
         }
     }
+    if (unwritten_masked) { static _Atomic uint32_t once; if (atomic_exchange(&once, 1u) == 0u) LAGFX_WARN("pipeline: colour attachment mask 0x%x is never written by the fragment shader (outputs 0x%x): colorWriteMask set to 0 for it (Metal leaves it unmodified; Vulkan would write undefined values)", unwritten_masked, fs_out_mask); }
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .flags = desc->raster_order_access ? 0x1u /* VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT (= the ARM bit) */ : 0u,
@@ -814,6 +821,40 @@ void lagfx_pipe_retry_reset(void) {
 #ifdef LAGFX_HAVE_VULKAN   /* retries ATTEMPTED (a module rewrite applied and a rebuild made) */
 
 /* One quiet rebuild of `desc` with other modules (and optionally without the rasterization-order flag). The modules live only for the call. */
+bool lagfx_spv_fragment_output_mask(const uint32_t *spv, size_t words, uint32_t *mask) {
+    *mask = 0xffffffffu;
+    if (!spv || words < 6u || spv[0] != 0x07230203u) return false;
+    enum { MAXV = 64 };
+    uint32_t out_id[MAXV], out_ty[MAXV], nout = 0, loc_id[256], loc_val[256], nloc = 0, bi_id[64], nbi = 0;
+    /* type ids that are plain scalars/vectors: OpTypeFloat 22, OpTypeInt 21, OpTypeVector 23 (of a scalar) */
+    uint32_t scal[512], nscal = 0, vec[512], nvec = 0;
+    for (size_t i = 5; i < words;) {
+        uint32_t op = spv[i] & 0xffffu, wc = spv[i] >> 16;
+        if (!wc || i + wc > words) return false;
+        if ((op == 21u || op == 22u) && wc >= 2u && nscal < 512u) scal[nscal++] = spv[i + 1];
+        else if (op == 23u && wc >= 4u && nvec < 512u) { bool ok = false; for (uint32_t q = 0; q < nscal; q++) ok |= scal[q] == spv[i + 2]; if (ok) vec[nvec++] = spv[i + 1]; }
+        else if (op == 71u && wc >= 4u) {   /* OpDecorate */
+            if (spv[i + 2] == 30u && nloc < 256u) loc_id[nloc] = spv[i + 1], loc_val[nloc++] = spv[i + 3];   /* Location */
+            else if (spv[i + 2] == 11u && nbi < 64u) bi_id[nbi++] = spv[i + 1];                                /* BuiltIn */
+        } else if (op == 59u && wc >= 4u && spv[i + 3] == 3u && nout < MAXV) out_ty[nout] = spv[i + 1], out_id[nout++] = spv[i + 2];   /* OpVariable ... Output */
+        i += wc;
+    }
+    uint32_t m = 0;
+    for (uint32_t k = 0; k < nout; k++) {
+        bool builtin = false; for (uint32_t q = 0; q < nbi; q++) builtin |= bi_id[q] == out_id[k];
+        if (builtin) continue;   /* FragDepth / SampleMask */
+        int32_t loc = -1; for (uint32_t q = 0; q < nloc; q++) if (loc_id[q] == out_id[k]) loc = (int32_t)loc_val[q];
+        if (loc < 0 || loc > 31) return false;
+        /* the variable's type is OpTypePointer(Output, T): T must be a scalar or vector, else give up (arrays occupy several locations) */
+        uint32_t pt = out_ty[k]; bool ok = false;
+        for (size_t i = 5; i < words && !ok;) { uint32_t op = spv[i] & 0xffffu, wc = spv[i] >> 16; if (!wc) break;
+            if (op == 32u && wc >= 4u && spv[i + 1] == pt) { uint32_t t = spv[i + 3]; for (uint32_t q = 0; q < nscal; q++) ok |= scal[q] == t; for (uint32_t q = 0; q < nvec; q++) ok |= vec[q] == t; }
+            i += wc; }
+        if (!ok) return false;
+        m |= 1u << loc;
+    }
+    *mask = m; return true;
+}
 int32_t (*lagfx_pipeline_test_module_vr)(const uint32_t *vs, size_t vs_words, const uint32_t *fs, size_t fs_words);
 static lagfx_status_t build_with_modules(VkDevice device, const lagfx_pipeline_desc_t *desc, const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, bool drop_roaa, VkPipeline *out) {
     if (lagfx_pipeline_test_module_vr) { int32_t tv = lagfx_pipeline_test_module_vr(vs, vsn / 4u, fs, fsn / 4u); if (tv) { g_last_vr = tv; return LAGFX_ERR_BACKEND; } }

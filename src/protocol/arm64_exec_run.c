@@ -1611,10 +1611,12 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
         if (strict && first && lagfx_a64_msaa_obj_samples(t) != r->ms.samples) { reject_pass(r, p, NULL, "colour", (int)slot, "mixed_sample_counts", d.colors[k].texture_ref); return; }
         if (first && lagfx_a64_msaa_obj_samples(t) != r->ms.samples) { CNT(p).extra_attach_ignored++; p->diag2.exec.msaa.attach_mixed_ignored++; continue; }   /* one sample count per pass (Vulkan: every attachment equals rasterizationSamples) */
         uint32_t load = d.colors[k].load_action;   /* MTLLoadAction: 0 DontCare, 1 Load, 2 Clear */
-        VkAttachmentLoadOp lop = lagfx_color_load_op(load, lagfx_color_dontcare_load_enabled());   /* DontCare stays DONT_CARE unless LAGFX_COLOR_DONTCARE_LOAD=1 (color_load_op.h) */
+        const int dcm = lagfx_color_dontcare_mode();
+        VkAttachmentLoadOp lop = lagfx_color_load_op(load, dcm);   /* DontCare stays DONT_CARE unless LAGFX_COLOR_DONTCARE_LOAD=1 (LOAD) / 2 (CLEAR 0); color_load_op.h */
         VkClearValue cv;
         memset(&cv, 0, sizeof cv);
-        if (lop == VK_ATTACHMENT_LOAD_OP_CLEAR) lagfx_fmtcap_clear_color(t->format, d.colors[k].clear_color, &cv.color);   /* the union member follows the format's numeric class (S04) */
+        if (lop == VK_ATTACHMENT_LOAD_OP_CLEAR && load == 2u) lagfx_fmtcap_clear_color(t->format, d.colors[k].clear_color, &cv.color);   /* the union member follows the format's numeric class (S04); a DontCare turned CLEAR (mode 2) keeps the zero value */
+        if (dcm && load == 0u) { static _Atomic uint32_t once; if (atomic_exchange(&once, 1u) == 0u) LAGFX_WARN("color-load: DontCare attachments are mapped to %s (LAGFX_COLOR_DONTCARE_LOAD=%d); first: slot %u ref %u", dcm == 1 ? "LOAD" : "CLEAR(0)", dcm, (unsigned)slot, (unsigned)d.colors[k].texture_ref); }
         VkImageView view; uint32_t w, h;
         if (!(t->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) p->diag2.exec.fmt.target_not_attachable++;   /* the device cannot render to this format (counted: not a silent no_target) */
         if (!lagfx_a64_res_target_begin(r->x, t, &view, &w, &h)) { if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "target_begin_failed", d.colors[k].texture_ref); return; } CNT(p).no_target++, CNT(p).no_target_pass++; continue; }   /* layout GENERAL -> COLOR_ATTACHMENT_OPTIMAL */
