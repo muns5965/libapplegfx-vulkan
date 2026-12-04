@@ -37,6 +37,8 @@
 #include "state.h"
 #include "../device.h"
 #include "../common/log.h"
+#include "gpu_profile.h"
+#include <stdlib.h>
 #ifdef LAGFX_HAVE_VULKAN
 #include "../vulkan/instance.h"
 #include "../vulkan/msaa.h"
@@ -294,7 +296,7 @@ lagfx_handler_status_t lagfx_op_get_device_info_2(lagfx_protocol_t *p,
         { 0x00, 0          }, /* end-of-stream sentinel */
     };
     /* ARM64 vmapple: devices/pvg_lite.c device_info[] verbatim (Apple Henge, research/android-port 53f0d72). */
-    struct { uint32_t key; uint32_t value; } arm64_pairs[] = {   /* not const: key 0x01 (MSAASamples) is clamped to what the host can render below */
+    lagfx_devinfo_pair_t arm64_pairs[] = {   /* not const: key 0x01 (MSAASamples) is clamped to what the host can render below */
         { 0x01, 4 },
         { 0x02, 0 },
         { 0x03, 0x400 },
@@ -356,6 +358,17 @@ lagfx_handler_status_t lagfx_op_get_device_info_2(lagfx_protocol_t *p,
         }
     }
 #endif
+    if (arm64) {
+        /* experimental, ARM64 (VMAPPLE) only: LAGFX_ARM64_GPU_PROFILE. Unset / default changes nothing (the reply stays byte-for-byte the historical one). Only keys 0x17 / 0x18 can change. */
+        const char *prof_txt = getenv("LAGFX_ARM64_GPU_PROFILE");
+        bool prof_ok = true;
+        const lagfx_gpu_profile_t prof = lagfx_gpu_profile_parse(prof_txt, &prof_ok);
+        if (!prof_ok) LAGFX_WARN("CmdGetDeviceInfo2: LAGFX_ARM64_GPU_PROFILE='%s' is not a known profile; using default", prof_txt);
+        const size_t ch = lagfx_gpu_profile_apply(arm64_pairs, sizeof arm64_pairs / sizeof arm64_pairs[0], prof);
+        uint32_t v17 = 0xffffffffu, v18 = 0xffffffffu;
+        for (size_t i = 0; i < sizeof arm64_pairs / sizeof arm64_pairs[0]; i++) { if (arm64_pairs[i].key == LAGFX_DEVINFO_KEY_TILE_SHADERS) v17 = arm64_pairs[i].value; if (arm64_pairs[i].key == LAGFX_DEVINFO_KEY_IMAGE_BLOCKS) v18 = arm64_pairs[i].value; }
+        LAGFX_WARN("CmdGetDeviceInfo2: gpu_profile=%s changed=%zu reported TileShaders(0x17)=%u ImageBlocks(0x18)=%u", lagfx_gpu_profile_name(prof), ch, v17, v18);
+    }
     const size_t n_pairs = arm64 ? sizeof(arm64_pairs) / sizeof(arm64_pairs[0]) : sizeof(pairs) / sizeof(pairs[0]);
 
     /* resp_qwords is in 8-byte units; each pair is 8 bytes, so the

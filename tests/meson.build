@@ -2773,6 +2773,17 @@ surface_422f_test = executable('surface-422f-unit',
 test('422f surface planes as guest-surface transfers (CPU)', surface_422f_test)
 
 # ARM64 information segments (CPU only): InfoDecoder replies into the guest buffer object named by buffer_id.
+# GPU feature profile (LAGFX_ARM64_GPU_PROFILE): the real CmdGetDeviceInfo2 handler, default byte-identical, only keys 0x17 / 0x18 change.
+if fs.is_file(meson.current_source_dir() / 'arm64-gpu-profile-unit.c')
+  gpu_profile_test = executable('arm64-gpu-profile-unit',
+    'arm64-gpu-profile-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 GPU feature profile (device-info reply)', gpu_profile_test)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'arm64-info-unit.c')
   info_a64_test = executable('arm64-info-unit',
     'arm64-info-unit.c',
