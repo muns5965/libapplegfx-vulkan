@@ -3153,3 +3153,14 @@ if fs.is_file(meson.current_source_dir() / 'pipe-retry-unit.c') and vulkan_dep.f
   )
   test('pipeline -13 retry ladder: order, cache, DEVICE_LOST stop, bounds (lavapipe, injected -13)', pipe_retry_test, timeout : 120)
 endif
+
+# Metal colour load action -> Vulkan load op (and the DontCare->Load A/B switch).
+if fs.is_file(meson.current_source_dir() / 'color-load-op-unit.c') and vulkan_dep.found()
+  color_load_op_test = executable('color-load-op-unit',
+    'color-load-op-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [vulkan_dep],
+    build_by_default : true,
+  )
+  test('colour load op mapping (Clear/Load unchanged, DontCare->Load only with the switch)', color_load_op_test, timeout : 30)
+endif

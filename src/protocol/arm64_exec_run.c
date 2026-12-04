@@ -1,6 +1,7 @@
 /*
  * libapplegfx-vulkan — ARM64 GPU exec (0x43 / 0x45): execution of Render segments on Vulkan. See arm64_exec_run.h.
  */
+#include "protocol/color_load_op.h"
 #include "arm64_exec_run.h"
 #include "../air2spv/spv_reflect.h"
 #include "../air2spv/spv_storage_swizzle.h"
@@ -1610,7 +1611,7 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
         if (strict && first && lagfx_a64_msaa_obj_samples(t) != r->ms.samples) { reject_pass(r, p, NULL, "colour", (int)slot, "mixed_sample_counts", d.colors[k].texture_ref); return; }
         if (first && lagfx_a64_msaa_obj_samples(t) != r->ms.samples) { CNT(p).extra_attach_ignored++; p->diag2.exec.msaa.attach_mixed_ignored++; continue; }   /* one sample count per pass (Vulkan: every attachment equals rasterizationSamples) */
         uint32_t load = d.colors[k].load_action;   /* MTLLoadAction: 0 DontCare, 1 Load, 2 Clear */
-        VkAttachmentLoadOp lop = load == 2u ? VK_ATTACHMENT_LOAD_OP_CLEAR : load == 1u ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        VkAttachmentLoadOp lop = lagfx_color_load_op(load, lagfx_color_dontcare_load_enabled());   /* DontCare stays DONT_CARE unless LAGFX_COLOR_DONTCARE_LOAD=1 (color_load_op.h) */
         VkClearValue cv;
         memset(&cv, 0, sizeof cv);
         if (lop == VK_ATTACHMENT_LOAD_OP_CLEAR) lagfx_fmtcap_clear_color(t->format, d.colors[k].clear_color, &cv.color);   /* the union member follows the format's numeric class (S04) */
