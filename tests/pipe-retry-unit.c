@@ -78,6 +78,7 @@ int main(void) {
     mk_fs14();
     lagfx_pipe_retry_test_rung_vr = hook;
     VkPipeline pl = VK_NULL_HANDLE; uint32_t var = 99;
+    setenv("LAGFX_PIPE_FALLBACK_UNUSED_IN", "0", 1);   /* the ladder is the subject here: the default-on unread-input variant (4) would build before it */
     unsetenv("LAGFX_PIPE_RETRY"); unsetenv("LAGFX_PIPE_RETRY_APPROX"); unsetenv("LAGFX_PIPE_RETRY_MAX"); unsetenv("LAGFX_PIPE_RETRY_BUDGET_MS");
     lagfx_pipe_retry_reset(); lagfx_pipeline_test_fail_original = 1;
 

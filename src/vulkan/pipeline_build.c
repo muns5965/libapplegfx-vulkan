@@ -814,7 +814,9 @@ void lagfx_pipe_retry_reset(void) {
 #ifdef LAGFX_HAVE_VULKAN   /* retries ATTEMPTED (a module rewrite applied and a rebuild made) */
 
 /* One quiet rebuild of `desc` with other modules (and optionally without the rasterization-order flag). The modules live only for the call. */
+int32_t (*lagfx_pipeline_test_module_vr)(const uint32_t *vs, size_t vs_words, const uint32_t *fs, size_t fs_words);
 static lagfx_status_t build_with_modules(VkDevice device, const lagfx_pipeline_desc_t *desc, const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, bool drop_roaa, VkPipeline *out) {
+    if (lagfx_pipeline_test_module_vr) { int32_t tv = lagfx_pipeline_test_module_vr(vs, vsn / 4u, fs, fsn / 4u); if (tv) { g_last_vr = tv; return LAGFX_ERR_BACKEND; } }
     VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
     lagfx_status_t st = LAGFX_ERR_BACKEND;
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vsn, .pCode = vs };
@@ -998,6 +1000,28 @@ lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeli
             if (variant) *variant = 1;
             LAGFX_WARN("pipeline-fallback: the original failed; BUILT with unused capability declarations removed (vs: %s | fs: %s) / input loads sunk: %s", vi[0] ? vi : "unchanged", fi[0] ? fi : "unchanged", c > 0 ? si : "no");
             st = LAGFX_OK;
+        }
+    }
+    /* variant 4 (default ON, opt out LAGFX_PIPE_FALLBACK_UNUSED_IN=0): Location Input variables the module never reads are removed (also from the entry-point interface), on top of variant 1. VALUE-PRESERVING:
+     * the pipeline's vertex-input state keeps declaring the attributes (an attribute the shader does not consume is legal). Device evidence (Adreno 730, system driver, run 20261205-000917-246): the small
+     * vertex module vs=bff42686ad34ddb5 (AIR 636d180b, 4 attributes, 2 unread) fails -13 as is, BUILDS with the 2 unread inputs (6 instructions) removed (matrix row M22). Only the failing path pays for it. */
+    if (st != LAGFX_OK) {
+        const char *ui_env = getenv("LAGFX_PIPE_FALLBACK_UNUSED_IN");
+        if (!(ui_env && ui_env[0] == '0' && !ui_env[1])) {
+            const uint32_t *vb = a > 0 ? vo : desc->vertex_spv, *fb = b > 0 ? fo : desc->fragment_spv;
+            const size_t vbn = a > 0 ? von : desc->vertex_spv_bytes / 4u, fbn = b > 0 ? fon : desc->fragment_spv_bytes / 4u;
+            uint32_t *uvo = NULL, *ufo = NULL; size_t uvn = 0, ufn = 0; char uvi[140] = "", ufi[140] = "";
+            int uv = lagfx_spv_variant_drop_unused_inputs(vb, vbn, &uvo, &uvn, uvi, sizeof uvi);
+            int uf = lagfx_spv_variant_drop_unused_inputs(fb, fbn, &ufo, &ufn, ufi, sizeof ufi);
+            if (uv > 0 || uf > 0) {
+                atomic_fetch_add(&lagfx_pipeline_fallback_tries, 1u);
+                if (build_with_modules(device, desc, uv > 0 ? uvo : vb, (uv > 0 ? uvn : vbn) * 4u, uf > 0 ? ufo : fb, (uf > 0 ? ufn : fbn) * 4u, false, out) == LAGFX_OK) {
+                    if (variant) *variant = 4;
+                    LAGFX_WARN("pipeline-fallback: the original failed; BUILT with unread Location inputs removed (vs: %s | fs: %s)", uv > 0 ? uvi : "unchanged", uf > 0 ? ufi : "unchanged");
+                    st = LAGFX_OK;
+                } else LAGFX_WARN("pipeline-fallback: unread-input variant also failed to build (vs: %s | fs: %s)", uv > 0 ? uvi : "unchanged", uf > 0 ? ufi : "unchanged");
+            }
+            free(uvo); free(ufo);
         }
     }
     /* variant 2 (OPT-IN, default OFF: LAGFX_PIPE_FALLBACK_FETCH_STRIP=1; the Henge run option "fetch strip" sets it per run): the fragment module's framebuffer-fetch removed - every SubpassData OpImageRead

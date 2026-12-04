@@ -181,6 +181,8 @@ void lagfx_pipeline_build_quiet(int on);
 lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeline_desc_t *desc, VkPipeline *out, uint32_t *variant);
 /* TEST HOOK (0 in production): while non-zero the unmodified build of lagfx_pipeline_build_fallback is reported as failed without calling Vulkan. */
 extern int lagfx_pipeline_test_fail_original;
+/* TEST SEAM (NULL in production): called with the module pair every fallback variant is about to build; a nonzero VkResult is reported as that variant's driver result without building it (how a host test makes the "driver" refuse a module that still has unread Location inputs). */
+extern int32_t (*lagfx_pipeline_test_module_vr)(const uint32_t *vs, size_t vs_words, const uint32_t *fs, size_t fs_words);
 #include <stdatomic.h>
 extern _Atomic uint64_t lagfx_pipeline_fallback_tries;   /* rebuilds attempted by lagfx_pipeline_build_fallback (after a retryable failure with something to strip) */
 

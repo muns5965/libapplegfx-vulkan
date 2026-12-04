@@ -10,6 +10,7 @@
 #include "vulkan/pipeline_build.h"
 #include <vulkan/vulkan.h>
 #include "arm64-exec-run-shaders.h"
+#include "pipe-unused-in-vs.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,13 @@ static bool cb_map(void *a, lagfx_task_t *t, uint64_t o, const lagfx_physical_ra
 static bool cb_unmap(void *a, lagfx_task_t *t, uint64_t o, uint64_t l) { (void)a; (void)t; (void)o; (void)l; return true; }
 
 static struct lagfx_vk_state *g_vk;
+static const uint32_t *g_vs_src = k_vs_spv; static size_t g_vs_bytes = sizeof k_vs_spv;   /* the vertex module draw() builds from (default: the test VS) */
+/* test seam: the "driver" refuses a vertex module that still declares an Input variable the shader never loads... approximated as: more than one Input OpVariable */
+static int32_t refuse_unread_inputs(const uint32_t *vs, size_t vn, const uint32_t *fs, size_t fn) {
+    (void)fs; (void)fn; int inputs = 0;
+    for (size_t i = 5; i < vn;) { uint32_t op = vs[i] & 0xffffu, wc = vs[i] >> 16; if (!wc) break; if (op == 59 && wc >= 4 && vs[i + 3] == 1u) inputs++; i += wc; }
+    return inputs > 1 ? -13 : 0;
+}
 
 static uint32_t memtype(uint32_t bits, VkMemoryPropertyFlags want) {
     VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(g_vk->phys_device, &mp);
@@ -140,23 +148,39 @@ static void run_path(bool legacy) {
     d.vertex_entry_point = d.fragment_entry_point = "main";
     if (legacy) d.render_pass = (uint64_t)(uintptr_t)rp, d.subpass = 0;
 
-    VkPipeline pa = VK_NULL_HANDLE, pb = VK_NULL_HANDLE; uint32_t var = 99;
+    VkPipeline pa = VK_NULL_HANDLE, pb = VK_NULL_HANDLE, pc = VK_NULL_HANDLE; uint32_t var = 99;
     lagfx_pipeline_test_fail_original = 0;
     assert(lagfx_pipeline_build_fallback(dev, &d, &pa, &var) == LAGFX_OK && pa && var == 0);       /* A: the original modules */
     lagfx_pipeline_test_fail_original = 1; var = 99;
     assert(lagfx_pipeline_build_fallback(dev, &d, &pb, &var) == LAGFX_OK && pb && var == 1);       /* B: the fallback's stripped modules */
     lagfx_pipeline_test_fail_original = 0;
     assert(pa != pb);
+    {   /* C: the Adreno 730 small-VS shape: the vertex module also declares two Input variables nobody reads. The test "driver" refuses any module with more than one Input (-13), the original AND the
+         * capability-stripped variant; only the variant that removes the unread inputs (variant 4) builds - and it must draw the same pixels as A. */
+        uint32_t uvs[sizeof k_vs_unused_spv / 4 + 2];
+        memcpy(uvs, k_vs_unused_spv, 5 * 4); uvs[5] = 0x00020011u, uvs[6] = 9u; memcpy(uvs + 7, k_vs_unused_spv + 5, sizeof k_vs_unused_spv - 5 * 4);
+        lagfx_pipeline_desc_t u = d; u.vertex_spv = uvs, u.vertex_spv_bytes = sizeof uvs;
+        lagfx_pipeline_test_module_vr = refuse_unread_inputs;
+        lagfx_pipeline_test_fail_original = 1; var = 99;
+        assert(lagfx_pipeline_build_fallback(dev, &u, &pc, &var) == LAGFX_OK && pc && var == 4);
+        lagfx_pipeline_test_fail_original = 0;
+        VkPipeline pn = VK_NULL_HANDLE; var = 99;   /* with the variant opted out the same pair stays failed */
+        setenv("LAGFX_PIPE_FALLBACK_UNUSED_IN", "0", 1); lagfx_pipeline_test_fail_original = 1;
+        assert(lagfx_pipeline_build_fallback(dev, &u, &pn, &var) != LAGFX_OK && !pn);
+        lagfx_pipeline_test_fail_original = 0; unsetenv("LAGFX_PIPE_FALLBACK_UNUSED_IN");
+        lagfx_pipeline_test_module_vr = NULL;
+    }
 
     uint32_t ia[W * H], ib[W * H];
-    draw(pa, rp, legacy, ia); draw(pb, rp, legacy, ib);
+    uint32_t ic[W * H]; draw(pa, rp, legacy, ia); draw(pb, rp, legacy, ib); draw(pc, rp, legacy, ic);
     int red = 0, blue = 0;
     for (int i = 0; i < W * H; i++) { if (ia[i] == 0xFFFF0000u) red++; else if (ia[i] == 0xFF0000FFu) blue++; }
     assert(red > 0 && blue > 0 && red + blue == W * H);              /* really drawn (red triangle) over the blue clear: not an all-clear image */
+    assert(memcmp(ia, ic, sizeof ia) == 0);                           /* the unread-input variant (4) renders every pixel identically too */
     assert(memcmp(ia, ib, sizeof ia) == 0);                           /* the fallback pipeline renders every pixel identically */
     printf("PASS: fallback pipeline draws pixel-identical (%s path): %d triangle pixels, %d clear pixels\n", legacy ? "legacy VkRenderPass" : "dynamic rendering", red, blue);
 
-    vkDestroyPipeline(dev, pa, NULL); vkDestroyPipeline(dev, pb, NULL);
+    vkDestroyPipeline(dev, pa, NULL); vkDestroyPipeline(dev, pb, NULL); vkDestroyPipeline(dev, pc, NULL);
     if (rp) vkDestroyRenderPass(dev, rp, NULL);
     vkDestroyShaderModule(dev, vs, NULL); vkDestroyShaderModule(dev, fs, NULL);
 }
