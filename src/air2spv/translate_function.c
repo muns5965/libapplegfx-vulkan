@@ -7151,7 +7151,7 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
                  * only an operand tracked with a DIFFERENT type is replaced, and that is reported below if the mask actually reads it. */
                 v2_replaced = (t2 != LAGFX_AIR_TYPE_NONE && t2 != t1);
                 v2_spv = v2_replaced ? emit_undef(c, srcvec) : resolve_or_undef(c, v2_id, srcvec);
-            } else if (e < n_t && tys[e].kind == LAGFX_AIR_TYPE_INTEGER && tys[e].num_op >= 1u && tys[e].op[0] == 32u && lanes >= 2u && lanes <= 4u) {
+            } else if (e < n_t && tys[e].kind == LAGFX_AIR_TYPE_INTEGER && tys[e].num_op >= 1u && tys[e].op[0] == 32u && lanes >= 2u && lanes <= 4u && !getenv("LAGFX_SHUFFLE_INT_OFF")) {
                 /* a <N x i32> source (an integer texel assembled lane by lane for write_texture): typed as uint vectors, not the float default */
                 uint32_t srcvec = emit_type_vec(c, emit_type_int_w(c, 32u, 0u), lanes);
                 src_int_elem = e;
