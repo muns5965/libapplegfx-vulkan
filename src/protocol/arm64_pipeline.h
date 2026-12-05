@@ -122,4 +122,28 @@ int lagfx_a64_map_stage_bindings(const uint8_t *spv, size_t len, int stage, cons
 bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, const uint32_t entry[3],
                                 lagfx_a64_pipeline_src_t *out);
 
+
+/* ---- in-run pipeline quarantine (pure helpers; arm64_exec_run.c owns the policy hooks) ----
+ * An exec whose fence is NOT signalled after the bounded wait leaves its pipelines (SPIR-V hash pair) as SUSPECTS for the rest of THIS run, before the device is even lost:
+ * are LOGGED (g7-pso-suspect) with their hash pair. Evidence, not proof: the driver does not say which pipeline of the exec hung. NOT a skip: while an exec is pending the compute drain
+ * holds every later command in the ring, so no draw can be made in that window; the skip across runs is the file quarantine (LAGFX_QUARANTINE_FILE + MODE=apply). */
+#define LAGFX_PSUS_MAX 16u
+typedef struct { uint64_t vs, fs; uint32_t ref; } lagfx_psus_key_t;
+typedef struct { lagfx_psus_key_t k[LAGFX_PSUS_MAX]; uint32_t n, dropped; } lagfx_psus_set_t;
+static inline void lagfx_psus_clear(lagfx_psus_set_t *s) { s->n = 0, s->dropped = 0; }
+/* true when (vs, fs) is in the set or was added; false when the set is full (counted in s->dropped) */
+static inline bool lagfx_psus_add(lagfx_psus_set_t *s, uint64_t vs, uint64_t fs, uint32_t ref) {
+    for (uint32_t i = 0; i < s->n; i++) if (s->k[i].vs == vs && s->k[i].fs == fs) return true;
+    if (s->n >= LAGFX_PSUS_MAX) { s->dropped++; return false; }
+    s->k[s->n].vs = vs, s->k[s->n].fs = fs, s->k[s->n].ref = ref, s->n++;
+    return true;
+}
+static inline bool lagfx_psus_has(const lagfx_psus_set_t *s, uint64_t vs, uint64_t fs) {
+    for (uint32_t i = 0; i < s->n; i++) if (s->k[i].vs == vs && s->k[i].fs == fs) return true;
+    return false;
+}
+/* The decision after an exec's submit + bounded wait. st: 0 = DONE, 1 = PENDING (fence not signalled), 2 = FAILED. 1 = the exec's pipelines become suspects (PENDING), 0 = nothing.
+ * A FAILED exec on a lost device is the file quarantine's business (and every draw is refused by the latch anyway). */
+static inline int lagfx_psus_decide(int st, bool enabled, bool was_lost) { return enabled && !was_lost && st == 1; }
+
 #endif /* LAGFX_PROTOCOL_ARM64_PIPELINE_H */

@@ -3263,3 +3263,9 @@ if fs.is_file(meson.current_source_dir() / 'legacy-fetch-accuracy-unit.c') and v
   test('legacy render pass framebuffer fetch pixel accuracy vs CPU (lavapipe + validation)', legacy_fetch_accuracy_test,
        env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'], timeout : 120)
 endif
+
+# In-run PSO suspect bookkeeping (pure logic, no Vulkan): set semantics + the PENDING-only decision.
+pso_quar_test = executable('pso-quarantine-unit', 'pso-quarantine-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  build_by_default : true)
+test('in-run PSO suspect set and decision (unit)', pso_quar_test)

@@ -197,6 +197,9 @@ typedef struct {
      * wait; written to the file if the device is latched lost before that exec finishes, dropped if it finishes. */
     lagfx_quar_t *quar; bool quar_dev;
     struct a64_qkey { uint64_t vs, fs, desc; uint32_t ref; } qx[A64_QUAR_EXEC], qpend[A64_QUAR_EXEC]; uint32_t nqx, nqpend, nqpend_total, qx_dropped, quar_nlog, quar_nlog_pend;
+    /* in-run pipeline quarantine (arm64_pipeline.h lagfx_psus_*): sx = pipelines this exec drew with, susp = suspects after an exec whose fence never signalled. device-lost summary. */
+    lagfx_psus_set_t sx, susp; bool psus_on; uint64_t last_pso_ref;
+    uint64_t lost_refused, lost_first_exec, lost_first_pso; bool lost_seen;
     uint32_t leaked_pipes;   /* pipeline objects deliberately not freed at teardown (leak_pipes), for the one log line */
 } a64_run_t;
 
@@ -340,6 +343,38 @@ static void quar_after_submit(a64_run_t *r, lagfx_protocol_t *p, lagfx_a64_statu
     if (!r->nqx || was_lost || st == LAGFX_A64_DONE) return;
     if (r->vk && lagfx_vk_device_lost(r->vk)) quar_record_set(r, p, r->qx, r->nqx, r->nqx + r->qx_dropped, st == LAGFX_A64_PENDING ? "pending" : "exec");
     else if (st == LAGFX_A64_PENDING) { memcpy(r->qpend, r->qx, sizeof r->qpend); r->nqpend = r->nqx, r->nqpend_total = r->nqx + r->qx_dropped; }   /* not known yet: lagfx_a64_res_poll / the retire path decides (quar_settle) */
+}
+
+/* ---- in-run pipeline quarantine + device-lost fast refusal (arm64_pipeline.h lagfx_psus_*) ---- */
+static bool psus_env_on(void) { const char *e = getenv("LAGFX_PSO_QUARANTINE"); return !(e && e[0] == '0' && !e[1]); }
+static void psus_note_draw(a64_run_t *r, a64_pipe_t *pp) {   /* a draw was recorded with pp: remember its SPIR-V pair for this exec (distinct) */
+    r->last_pso_ref = pp->ref;
+    if (!r->psus_on || !quar_key(pp)) return;
+    (void)lagfx_psus_add(&r->sx, pp->q_vs, pp->q_fs, pp->ref);
+}
+/* after the submit + bounded wait: an exec whose fence is NOT signalled arms its pipelines as suspects for the rest of the run (cleared again by psus_settle if it finishes) */
+static void psus_after_submit(a64_run_t *r, lagfx_a64_status_t st, bool was_lost) {
+    const int code = st == LAGFX_A64_DONE ? 0 : st == LAGFX_A64_PENDING ? 1 : 2;
+    if (!r->sx.n || !lagfx_psus_decide(code, r->psus_on, was_lost)) return;
+    for (uint32_t i = 0; i < r->sx.n; i++) {
+        (void)lagfx_psus_add(&r->susp, r->sx.k[i].vs, r->sx.k[i].fs, r->sx.k[i].ref);
+        LAGFX_WARN("g7-pso-suspect: hash=%016llx/%016llx pipe_ref=%u reason=fence_unsignalled n=%u: the exec that drew with it did not finish after the bounded wait (a suspect, not proof: the driver does not name the pipeline). Nothing else runs while it is pending (the ring holds later commands), so this is a record, not a skip; the cross-run skip is LAGFX_QUARANTINE_FILE + LAGFX_QUARANTINE_MODE=apply. LAGFX_PSO_QUARANTINE=0 turns this line off",
+                   (unsigned long long)r->sx.k[i].vs, (unsigned long long)r->sx.k[i].fs, r->sx.k[i].ref, r->sx.n);
+    }
+}
+static void lost_summary(a64_run_t *r, lagfx_protocol_t *p, const char *when) {
+    uint64_t imgf = 0; for (int i = 0; i < 5; i++) imgf += CNT(p).img_fail_stage[i];
+    LAGFX_WARN("g7-device-lost: first_exec=%llu first_pso=%llu(suspect or last drawn) refused_execs=%llu img_fail=%llu img_fail_device_lost=%llu suspects=%u (pso_skip_draws=%llu: none, see g7-pso-suspect) (%s)",
+               (unsigned long long)r->lost_first_exec, (unsigned long long)r->lost_first_pso, (unsigned long long)r->lost_refused, (unsigned long long)imgf,
+               (unsigned long long)CNT(p).img_fail_lost, r->susp.n, 0ull, when);
+}
+/* exec_begin on a latched-lost device: no resource work (every image creation / upload would only fail again: 4,765 g7-img-fail lines in one run), the command completes FAILED, aggregated counters */
+static void lost_refuse(a64_run_t *r, lagfx_protocol_t *p) {
+    if (!r->lost_seen) { r->lost_seen = true, r->lost_first_exec = CNT(p).execs, r->lost_first_pso = r->susp.n ? r->susp.k[0].ref : r->last_pso_ref; lost_summary(r, p, "first refused exec"); }
+    r->lost_refused++;
+    if (((r->lost_refused - 1u) & 1023u) == 0 && r->lost_refused > 1u) lost_summary(r, p, "every 1024th refusal");
+    CNT(p).submit_failed++;
+    lagfx_arm64_submit_mark_failed(lagfx_arm64_submit_current(p));   /* the stamp completes as failed, in order: never a pretend success */
 }
 
 /* ---- destruction (parked while the GPU may still use the object: a command buffer being recorded or a submission in flight) ---- */
@@ -571,6 +606,7 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
     if (r) {
         r->vk = get_vk(p);
         pass_end(r);                          /* an exec abandoned half-way (nothing submitted) */
+        if (r->lost_seen) lost_summary(r, p, "final, at teardown");
         quar_settle(r, p);                    /* an exec still pending at shutdown on a device that was latched lost meanwhile: record it before the state goes away */
     }
     if (r && r->pa) {   /* queued builds are cancelled, a running driver call is waited for (bounded): before anything it uses is destroyed */
@@ -689,6 +725,8 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     r->conflict = r->have_key = false;
     if (!r->vk) { CNT(p).no_vulkan++; return false; }
     quar_settle(r, p);
+    r->psus_on = psus_env_on(), r->sx.n = 0, r->sx.dropped = 0;
+    if (lagfx_vk_device_lost(r->vk)) { lost_refuse(r, p); return false; }
     flush_deferred(r);   /* an earlier submission may have finished */
     r->task = task;
     memset(r->vb, 0, sizeof r->vb);
@@ -982,8 +1020,9 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         const uint64_t dt_ms = build_ns / 1000000ull;
         if (dt_ms >= 1000ull) {
             bool fb = false; for (uint32_t bi = 0; bi < pp->src.n_bind; bi++) fb |= pp->src.bind[bi].kind == LAGFX_A64_BIND_INPUT;
-            LAGFX_WARN("g7-pipe-slow: build took %llu ms (built=%d variant=%u) pipe_ref=%u framebuffer_fetch=%d n_bind=%u color_slots=%u", (unsigned long long)dt_ms, (int)built, pvar, pp->ref,
-                       (int)fb, pp->src.n_bind, (unsigned)r->nslots);
+            LAGFX_WARN("g7-pipe-slow: build took %llu ms (built=%d variant=%u) pipe_ref=%u framebuffer_fetch=%d n_bind=%u color_slots=%u vs_spirv=%zu fs_spirv=%zu async=%d%s", (unsigned long long)dt_ms, (int)built, pvar, pp->ref,
+                       (int)fb, pp->src.n_bind, (unsigned)r->nslots, (size_t)d.vertex_spv_bytes, (size_t)d.fragment_spv_bytes, (int)have_result,
+                       (!have_result && d.fragment_spv_bytes >= (131072u)) ? " BIG_SYNC (a stage >= 128 KiB was compiled synchronously under the exec lock: see LAGFX_PIPE_ASYNC)" : "");
         }
     }
     if (!built) {
@@ -1503,6 +1542,7 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     }
     r->xd.draws++; r->xd.ref = r->pipe->ref; if (fetch) r->xd.fetch++;
     quar_note_draw(r, r->pipe);
+    psus_note_draw(r, r->pipe);
     /* compared against the last OBSERVED state (not the last stored entry), so a full table does not over-count repeats of one pipeline */
     const int xd_changed = !r->xd.have_last || r->xd.last_ref != r->pipe->ref || r->xd.last_pass != r->xd.pass || r->xd.last_fetch != (uint8_t)fetch;
     r->xd.have_last = 1, r->xd.last_ref = r->pipe->ref, r->xd.last_pass = r->xd.pass, r->xd.last_fetch = (uint8_t)fetch;
@@ -2545,6 +2585,7 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
     const bool q_was_lost = lagfx_vk_device_lost(r->vk);
     lagfx_a64_status_t st = lagfx_a64_res_end(x);   /* submits once, bounded wait (lagfx_vk_wait_bounded), then the flag-0x04 write-backs if DONE */
     quar_after_submit(r, p, st, q_was_lost);
+    psus_after_submit(r, st, q_was_lost);
     lagfx_hold_note(LAGFX_HOLD_EXEC_END, hold_t0, CNT(p).mapped_bytes_down - hold_down0);
     lagfx_arm64_submit_ctx_t *ctx = lagfx_arm64_submit_current(p);
     switch (st) {
