@@ -48,7 +48,7 @@ static uint64_t env_u64(const char *name, uint64_t def) {
     unsigned long long v = strtoull(e, &end, 0);
     return end && !*end && v ? v : def;
 }
-static uint64_t max_obj(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_OBJ", 8ull << 20); }
+static uint64_t max_obj(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_OBJ", 32ull << 20); }
 static uint64_t max_total(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_TOTAL", 128ull << 20); }
 static uint64_t max_exec(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", 64ull << 20); }
 static uint64_t max_draws(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", 256); }

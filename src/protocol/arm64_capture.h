@@ -6,7 +6,7 @@
  * and an open LAGFX_ARM64_DUMP_DIR, plus
  *   LAGFX_ARM64_DUMP_DATA=1            enable draw-data capture
  *   LAGFX_ARM64_DUMP_DATA_PNG=1        also write a PNG of each colour attachment AFTER the pass (8-bit conversion of the raw data; formats it cannot convert are skipped)
- *   LAGFX_ARM64_DUMP_DATA_MAX_OBJ      bytes saved per buffer / image snapshot   (default 8 MiB; more is truncated, see `trunc`)
+ *   LAGFX_ARM64_DUMP_DATA_MAX_OBJ      bytes saved per buffer / image snapshot   (default 32 MiB: a 1920x1080 RGBA16Float image is 15.8 MiB; more is truncated, see `trunc`)
  *   LAGFX_ARM64_DUMP_DATA_MAX_TOTAL    new blob bytes written over the whole run (default 128 MiB; then no blob is written, records still list the draws with blob=0)
  *   LAGFX_ARM64_DUMP_DATA_MAX_DRAWS    draws captured per process               (default 256)
  *   LAGFX_ARM64_DUMP_DATA_MAX_EXEC     bytes of snapshot memory held by ONE exec before it is written (default 64 MiB; beyond: snapshots skipped, counted)

@@ -886,11 +886,12 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
         *ncmp += cmp; *nbad += bad;
         mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " slot%u: %u/%u pixels differ in the captured %u rows (worst %.4g, first %u,%u)", k, bad, cmp, rows, worst, fx, fy);
         if (bad) rc = 1;
+        else if (rows < a->h && rc == 0) { rc = 78; mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " [PARTIAL: captured post image holds %u of %u rows - NOT a full-image match]", rows, a->h); }
         if (outdir) { char path[700]; snprintf(path, sizeof path, "%s/%s_slot%u_captured.png", outdir, nm, k); save_png(path, want, a->w, rows, a->bpp == 8 ? 115 : 80); if (bad) { snprintf(path, sizeof path, "%s/%s_slot%u_diff.png", outdir, nm, k); save_png(path, diff, a->w, rows, 70); } }
         free(diff);
         free(want);
     }
-    printf("%s %s: %u draws, validation msgs %llu;%s\n", rc == 0 ? "PASS" : rc == 77 ? "SKIP" : "FAIL", nm, s.ndraw, (unsigned long long)r.val_msgs, msg);
+    printf("%s %s: %u draws, validation msgs %llu;%s\n", rc == 0 ? "PASS" : rc == 78 ? "PARTIAL" : rc == 77 ? "SKIP" : "FAIL", nm, s.ndraw, (unsigned long long)r.val_msgs, msg);
     rr_obj_free_result(&r);
     for (uint32_t i = 0; i < s.nobj; i++) if (s.obj[i].kind == RR_BUF || s.obj[i].kind == RR_TEX) free((void *)s.obj[i].data);
     return rc;
@@ -899,10 +900,10 @@ static int run_capture(const char *dir, const char *outdir) {
     const char *err = NULL; lagfx_cap_t *c = lagfx_cap_load(dir, &err);
     if (!c) { printf("capture: cannot load %s: %s\n", dir, err ? err : "?"); return 2; }
     static dump_t d; if (!dump_load(&d, dir)) { printf("capture: no index.txt in %s\n", dir); lagfx_cap_free(c); return 2; }
-    uint32_t ncmp = 0, nbad = 0; int fail = 0, skip = 0, pass = 0;
+    uint32_t ncmp = 0, nbad = 0; int fail = 0, skip = 0, pass = 0, partial = 0;
     const char *only = getenv("RR_PASS"); unsigned plo = only ? (unsigned)atoi(only) : 0, phi = only ? (only[strcspn(only, "-")] ? (unsigned)atoi(only + strcspn(only, "-") + 1) : plo) : 0xffffffffu;   /* RR_PASS=N or N-M: replay only these passes (state of skipped passes is NOT chained) */
-    for (size_t i = 0; i < c->npasses; i++) { if (only && (c->passes[i].id < plo || c->passes[i].id > phi)) continue; int rc = cap_replay_pass(c, &d, &c->passes[i], outdir, &ncmp, &nbad); if (rc == 0) pass++; else if (rc == 77) skip++; else fail++; }
-    printf("capture %s: %zu passes: %d pass, %d fail, %d skipped; %u pixels compared byte for byte, %u differ\n", dir, c->npasses, pass, fail, skip, ncmp, nbad);
+    for (size_t i = 0; i < c->npasses; i++) { if (only && (c->passes[i].id < plo || c->passes[i].id > phi)) continue; int rc = cap_replay_pass(c, &d, &c->passes[i], outdir, &ncmp, &nbad); if (rc == 0) pass++; else if (rc == 77) skip++; else if (rc == 78) partial++; else fail++; }
+    printf("capture %s: %zu passes: %d pass (full image), %d PARTIAL (truncated capture, not a full match), %d fail, %d skipped; %u pixels compared byte for byte, %u differ\n", dir, c->npasses, pass, partial, fail, skip, ncmp, nbad);
     lagfx_cap_free(c);
     return fail ? 1 : 0;
 }
