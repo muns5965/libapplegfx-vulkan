@@ -257,8 +257,9 @@ int main(void) {
     size_t ln = 0; uint8_t *lib = slurp("real_vtmts_compute_s23.metallib", &ln);
     if (!lib) { puts("SKIP: fixture real_vtmts_compute_s23.metallib missing"); return 77; }
     assert(ln < 0x4000u);
-    const char *req = getenv("LAGFX_TEST_REQUIRE_REAL_OUTPUT");
-    const bool require_out = req && req[0] == '1';
+    /* strict by default: a kernel that produces no output fails. LAGFX_TEST_ALLOW_GAP=1 restores the old "KNOWN GAP" pass (never to be used to hide a regression). */
+    const char *allow = getenv("LAGFX_TEST_ALLOW_GAP");
+    const bool require_out = !(allow && allow[0] == '1');
 
     /* what the translator emits for the real kernel (independent of the executor) */
     bool has_write = false, has_sample = false;
@@ -270,6 +271,7 @@ int main(void) {
         assert(lagfx_air2spv_translate_module(m, &spv, &sn) == LAGFX_OK && spv);
         has_write = spv_has_op(spv, sn, 99u /* OpImageWrite */);
         has_sample = spv_has_op(spv, sn, 87u /* ImageSampleImplicitLod */) || spv_has_op(spv, sn, 88u /* ImageSampleExplicitLod */);
+        { const char *dp = getenv("LAGFX_TEST_DUMP_SPV"); if (dp && *dp) { FILE *df = fopen(dp, "wb"); if (df) { fwrite(spv, 1, sn, df); fclose(df); } } }
         free(spv); lagfx_air_module_free(m);
     }
     printf("translated SPIR-V: OpImageWrite=%d OpImageSample*=%d\n", has_write, has_sample);
@@ -344,7 +346,7 @@ int main(void) {
         printf("KNOWN GAP: the translated real kernel contains no OpImageWrite%s: air.write_texture_2d.u.v4i32 (texture2d<uint, write>) is dropped by air2spv (translate_function.c: 'Integer texels are not modelled') -> the dispatch runs but writes nothing; %u of %u expected texels are correct (the guest texture is unchanged)\n",
                has_sample ? "" : " and no image sample (the sample result is an OpUndef)", inside_ok, inside_total);
         if (inside_ok) { printf("FAIL: unexpected correct texels without OpImageWrite\n"); rc = 1; }
-        if (require_out) { printf("FAIL: LAGFX_TEST_REQUIRE_REAL_OUTPUT=1 and the kernel's output is not produced\n"); rc = 1; }
+        if (require_out) { printf("FAIL: the kernel (strict mode; LAGFX_TEST_ALLOW_GAP=1 disables)'s output is not produced\n"); rc = 1; }
     }
     free(lib); pfree(p);
     if (!rc) puts(has_write ? "PASS: the real VTMTSComputeFunction dispatched through the segment executor; every written texel equals the CPU reference; nothing outside the extents changed"

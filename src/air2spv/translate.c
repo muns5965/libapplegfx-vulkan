@@ -207,6 +207,35 @@ bool lagfx_air_arg_is_buffer(const lagfx_air_module_t *m, uint32_t arg_idx) {
     return false;
 }
 
+/* Texel class of a written texture argument, from its air.arg_type_name ("texture2d<uint, access::write>" ...): 0 = float/half or unknown, 1 = unsigned integer
+ * (uint/ushort/uchar), 2 = signed integer (int/short/char). The storage image's SPIR-V sampled type must match it (a float image written with integers is invalid). */
+int lagfx_air_arg_texture_texel_class(const lagfx_air_module_t *m, uint32_t arg_idx) {
+    if (!m) return 0;
+    const lagfx_air_metadata_t *named = lagfx_air_module_named_metadata(m, "air.vertex");
+    if (!named) named = lagfx_air_module_named_metadata(m, "air.fragment");
+    if (!named) named = lagfx_air_module_named_metadata(m, "air.kernel");
+    if (!named || named->num_operands < 1u) return 0;
+    const lagfx_air_metadata_t *ep = md_record(m, named->operands[0]);
+    if (!ep || ep->kind != LAGFX_AIR_MD_NODE || ep->num_operands < 3u || ep->operands[2] == 0u) return 0;
+    const lagfx_air_metadata_t *args = md_record(m, ep->operands[2] - 1u);
+    if (!args || args->kind != LAGFX_AIR_MD_NODE || arg_idx >= args->num_operands || args->operands[arg_idx] == 0u) return 0;
+    const lagfx_air_metadata_t *arg = md_record(m, args->operands[arg_idx] - 1u);
+    if (!arg || arg->kind != LAGFX_AIR_MD_NODE) return 0;
+    for (uint32_t j = 0; j < arg->num_operands; j++) {
+        if (arg->operands[j] == 0u) continue;
+        const char *str = md_string(m, arg->operands[j] - 1u);
+        if (!str || strncmp(str, "texture", 7) != 0) continue;
+        const char *lt = strchr(str, '<');
+        if (!lt) return 0;
+        lt++;
+        while (*lt == ' ') lt++;
+        if (strncmp(lt, "uint", 4) == 0 || strncmp(lt, "ushort", 6) == 0 || strncmp(lt, "uchar", 5) == 0) return 1;
+        if (strncmp(lt, "int", 3) == 0 || strncmp(lt, "short", 5) == 0 || strncmp(lt, "char", 4) == 0) return 2;
+        return 0;
+    }
+    return 0;
+}
+
 /* True when entry-point argument `arg_idx` is a `texture3d<...>` (its air.arg_type_name string starts with "texture3d"). Under opaque pointers the LLVM pointee type does not
  * tell texture2d from texture3d, the argument metadata does. */
 bool lagfx_air_arg_is_texture3d(const lagfx_air_module_t *m, uint32_t arg_idx) {

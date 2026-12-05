@@ -324,6 +324,9 @@ typedef struct {
      * 4=storage tex 5=texture3d, 0=none), cached so GEP can tell a buffer var apart for its storage
      * class. */
     uint8_t                   arg_resource_kind[LAGFX_MAX_VERTEX_ARGS];
+    uint32_t                  laid_global[128];   /* AIR types whose cached SPIR-V id already carries its Offset / ArrayStride decorations: decorating one id twice is invalid */
+    uint32_t                  laid_global_n;
+    uint8_t                   arg_arrayed[LAGFX_MAX_VERTEX_ARGS];   /* a struct [[buffer(n)]] arg whose GEPs use a NON-ZERO first index (`ext[1].left`): pointer arithmetic over the struct, so its Block is { struct[] } */
     /* Framebuffer fetch: a fragment input arg keyed "air.render_target:<n>" (Metal `[[color(n)]]` / dest_n) reads the current value of colour attachment n.
      * It becomes an input attachment (OpTypeImage Dim=SubpassData, InputAttachmentIndex n); arg_rt_var[i] is its UniformConstant variable (0 = not one). */
     uint32_t                  arg_rt_var[LAGFX_MAX_VERTEX_ARGS];
@@ -487,6 +490,7 @@ typedef struct {
     uint32_t                  id_ptr_uc_sampler;
     uint32_t                  id_simage_t;       /* the storage OpTypeImage itself */
     uint32_t                  id_ptr_uc_simage;  /* ptr-UniformConstant to a Sampled=2 storage image (kind 4) */
+    int                       simage_class;      /* texel class of the storage image: 0 float, 1 uint, 2 sint (from the written texture args' air.arg_type_name) */
     uint8_t                   cap_siw;           /* OpCapability StorageImageWriteWithoutFormat emitted */
     uint8_t                   cap_atomic64;      /* OpCapability Int64Atomics emitted */
     uint8_t                   cap_atomic_f32add; /* OpCapability AtomicFloat32AddEXT + OpExtension SPV_EXT_shader_atomic_float_add emitted */
@@ -1739,7 +1743,11 @@ static uint32_t emit_type_sampled_image3d(xlate_ctx_t *c) {
 static uint32_t emit_type_ptr_uc_simage(xlate_ctx_t *c) {
     if (c->id_ptr_uc_simage) return c->id_ptr_uc_simage;
     uint32_t img = lagfx_spv_builder_alloc_id(c->b);
-    uint32_t io[] = { img, emit_type_float32(c), LAGFX_SPV_DIM_2D, 0u, 0u, 0u, 2u /*Sampled=2: storage*/, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
+    c->simage_class = 0;
+    for (uint32_t a = 0; a < c->num_args && a < LAGFX_MAX_VERTEX_ARGS; a++)
+        if (frag_resource_kind(c, a) == 4) { int k = lagfx_air_arg_texture_texel_class(c->m, a); if (k) { c->simage_class = k; break; } }
+    uint32_t samp_t = c->simage_class == 1 ? emit_type_int_w(c, 32u, 0u) : c->simage_class == 2 ? emit_type_int_w(c, 32u, 1u) : emit_type_float32(c);
+    uint32_t io[] = { img, samp_t, LAGFX_SPV_DIM_2D, 0u, 0u, 0u, 2u /*Sampled=2: storage*/, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_IMAGE, io, 8);
     c->id_simage_t = img;
     uint32_t id = lagfx_spv_builder_alloc_id(c->b);
@@ -1980,6 +1988,11 @@ static void decorate_nested_layout(xlate_ctx_t *c, uint32_t air_ty,
         if (visited[i] == air_ty) return;
     if (*nvisited < 64u) visited[(*nvisited)++] = air_ty;
     const lagfx_air_type_t *t = &ts[air_ty];
+    if (t->kind == LAGFX_AIR_TYPE_STRUCT_ANON || t->kind == LAGFX_AIR_TYPE_STRUCT_NAMED || t->kind == LAGFX_AIR_TYPE_ARRAY) {
+        for (uint32_t i = 0; i < c->laid_global_n; i++)
+            if (c->laid_global[i] == air_ty) return;   /* its cached id was decorated by an earlier Block */
+        if (c->laid_global_n < 128u) c->laid_global[c->laid_global_n++] = air_ty;
+    }
     if (t->kind == LAGFX_AIR_TYPE_STRUCT_ANON ||
         t->kind == LAGFX_AIR_TYPE_STRUCT_NAMED) {
         uint32_t sid = emit_air_type(c, air_ty);  /* cached id */
@@ -3078,7 +3091,7 @@ static void emit_arg_resource_vars(xlate_ctx_t *c, uint32_t n_args) {
              * type comes from the shared blockptr cache — helper STRUCTBUF
              * params reuse the same id, and duplicate pointer declarations
              * (two args with one struct type) are invalid anyway. */
-            uint32_t ptr_id = emit_type_block_ptr(c, buffer_arg_struct_ty(c, i));
+            uint32_t ptr_id = c->arg_arrayed[i] ? emit_type_arrayed_block_ptr(c, buffer_arg_struct_ty(c, i)) : emit_type_block_ptr(c, buffer_arg_struct_ty(c, i));
             if (!ptr_id) continue;
             uint32_t var_ops[] = { ptr_id, c->arg_resource_var[i],
                                     LAGFX_SPV_STORAGE_STORAGE_BUFFER };
@@ -5947,6 +5960,30 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
         }
     }
 
+    /* === air.pack.unorm4x8.<vty>(v4) -> i32: GLSL PackUnorm4x8 (55) ===
+     * pack_half_to_unorm4x8 / pack_float_to_unorm4x8: clamp each lane to [0,1], round(x*255), byte 0 = x. The GLSL instruction takes float4, so a half4 source is widened first. */
+    if (strncmp(fn_name, "air.pack.unorm4x8.", 18u) == 0 && result_value_id != 0u && inst->num_ops > callee_slot_idx + 1u) {
+        uint32_t u32 = emit_type_int_w(c, 32u, 0u), f4 = emit_type_vec4_f(c);
+        uint32_t aid = resolve_relative((uint32_t)inst->ops[callee_slot_idx + 1u], next_val_id);
+        uint32_t at = value_air_type_idx(c, aid), n_t = 0;
+        const lagfx_air_type_t *tys = lagfx_air_module_types(c->m, &n_t);
+        bool half_src = at < n_t && tys[at].kind == LAGFX_AIR_TYPE_VECTOR && tys[at].num_op >= 2u && tys[at].op[1] < n_t && tys[tys[at].op[1]].kind == LAGFX_AIR_TYPE_HALF;
+        uint32_t a = half_src ? resolve_or_undef(c, aid, emit_type_vec(c, emit_type_half(c), 4u)) : resolve_or_undef(c, aid, f4);
+        if (half_src) {
+            uint32_t w = lagfx_spv_builder_alloc_id(c->b);
+            uint32_t cv[] = { f4, w, a };
+            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_F_CONVERT, cv, 3);
+            a = w;
+        }
+        uint32_t res = lagfx_spv_builder_alloc_id(c->b);
+        uint32_t o[] = { u32, res, c->id_glsl, 55u /* PackUnorm4x8 */, a };
+        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_EXT_INST, o, 5);
+        bind_value_spv(c, result_value_id, res);
+        if (result_ty_air != LAGFX_AIR_TYPE_NONE) set_result_air_type(c, result_value_id, result_ty_air);
+        set_value_spv_type(c, result_value_id, u32);
+        return;
+    }
+
     /* === air.unpack.unorm4x8.<vty>(i32) -> GLSL UnpackUnorm4x8 (+ FConvert to the half result) ===
      * unpack_unorm4x8_to_half(uint): four 8-bit unorm channels, byte 0 = x. GLSL.std.450 UnpackUnorm4x8 (64) is the same
      * definition and yields float4; a half4 result is narrowed with OpFConvert. */
@@ -6353,10 +6390,10 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                 }
                 uint32_t sop = LAGFX_SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD, mask = 0u;
                 uint32_t iops[8]; uint32_t nio = 0u;
-                if (c->stage == LAGFX_XLATE_STAGE_VERTEX) {   /* no derivatives in the vertex stage: implicit LOD is invalid there; Metal samples level 0 */
+                if (c->stage == LAGFX_XLATE_STAGE_VERTEX || c->stage == LAGFX_XLATE_STAGE_COMPUTE) {   /* no derivatives in the vertex stage (and none in a compute stage without a DerivativeGroup execution mode): implicit LOD is invalid there; Metal samples level 0 */
                     sop = 88u /* OpImageSampleExplicitLod */; mask = 0x2u /* Lod */;
                     iops[nio++] = (have_opts && lvl && lod_spv) ? lod_spv : emit_const_float32(c, 0.0f);
-                    if (have_opts && !lvl && !lod_zero) LAGFX_LOG("sample_texture: bias ignored in the vertex stage (level 0)");
+                    if (have_opts && !lvl && !lod_zero) LAGFX_LOG("sample_texture: bias ignored in the vertex/compute stage (level 0)");
                 } else if (have_opts && lvl) {
                     sop = 88u; mask = 0x2u /* Lod */;
                     iops[nio++] = lod_spv ? lod_spv : emit_const_float32(c, 0.0f);
@@ -6417,8 +6454,11 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
         uint32_t col_id = tex_ok ? resolve_relative((uint32_t)inst->ops[col_slot], next_val_id) : 0u;
         uint32_t cat = tex_ok ? value_air_type_idx(c, col_id) : 0u, nt = 0;
         const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+        const bool int_img = c->simage_class != 0;
         bool col_ok = tex_ok && cat < nt && ts[cat].kind == LAGFX_AIR_TYPE_VECTOR && ts[cat].num_op >= 2u && ts[cat].op[0] == 4u && ts[cat].op[1] < nt &&
-                      (ts[ts[cat].op[1]].kind == LAGFX_AIR_TYPE_FLOAT || ts[ts[cat].op[1]].kind == LAGFX_AIR_TYPE_HALF);
+                      (int_img ? ts[ts[cat].op[1]].kind == LAGFX_AIR_TYPE_INTEGER
+                               : (ts[ts[cat].op[1]].kind == LAGFX_AIR_TYPE_FLOAT || ts[ts[cat].op[1]].kind == LAGFX_AIR_TYPE_HALF));
+        if (!col_ok) LAGFX_TRACE("air.write_texture_2d: not lowered (tex_ok=%d cat=%u nt=%u cat_kind=%d int_img=%d)", (int)tex_ok, cat, nt, cat < nt ? (int)ts[cat].kind : -1, (int)int_img);
         if (col_ok) {
             uint32_t u32 = emit_type_int_w(c, 32u, 0u), ivec2 = emit_type_vec(c, u32, 2u), v4f = emit_type_vec4_f(c);
             uint32_t coord_id = resolve_relative((uint32_t)inst->ops[coord_slot], next_val_id);
@@ -6431,8 +6471,27 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_UCONVERT, o, 3);
                 coord = wid;
             }
-            uint32_t col = resolve_or_undef(c, col_id, v4f);
-            if (ts[ts[cat].op[1]].kind == LAGFX_AIR_TYPE_HALF) {
+            uint32_t col;
+            if (int_img) {
+                /* integer texel: v4 of iN -> a 32-bit v4 whose signedness matches the image's sampled type (OpImageWrite requires the exact component type) */
+                uint32_t want_s = c->simage_class == 2 ? 1u : 0u, w32 = emit_type_int_w(c, 32u, want_s), v4i = emit_type_vec(c, w32, 4u);
+                uint32_t u32v4 = emit_type_vec(c, emit_type_int_w(c, 32u, 0u), 4u);
+                uint32_t ew = ts[ts[cat].op[1]].num_op >= 1u ? ts[ts[cat].op[1]].op[0] : 32u;
+                col = resolve_or_undef(c, col_id, u32v4);
+                if (ew < 32u) {   /* narrow texel components: zero-extend (the value is the Metal ushort/uchar texel) */
+                    uint32_t cv = lagfx_spv_builder_alloc_id(c->b);
+                    uint32_t o[] = { u32v4, cv, col };
+                    lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_UCONVERT, o, 3);
+                    col = cv;
+                }
+                if (want_s) {
+                    uint32_t bv = lagfx_spv_builder_alloc_id(c->b);
+                    uint32_t o[] = { v4i, bv, col };
+                    lagfx_spv_builder_emit_op(c->b, 124u /* OpBitcast */, o, 3);
+                    col = bv;
+                }
+            } else col = resolve_or_undef(c, col_id, v4f);
+            if (!int_img && ts[ts[cat].op[1]].kind == LAGFX_AIR_TYPE_HALF) {
                 uint32_t cv = lagfx_spv_builder_alloc_id(c->b);
                 uint32_t o[] = { v4f, cv, col };
                 lagfx_spv_builder_emit_op(c->b, 115 /* OpFConvert */, o, 3);
@@ -6761,6 +6820,7 @@ static uint32_t buffer_arg_runtimearray_elem(xlate_ctx_t *c, uint32_t ptr_value_
     uint32_t a = ptr_value_id - c->arg_id_base;
     if (a >= LAGFX_MAX_VERTEX_ARGS || c->arg_resource_kind[a] != 3u) return 0u;
     uint32_t pointee = buffer_arg_struct_ty(c, a);
+    if (c->arg_arrayed[a]) return pointee;   /* struct array: the GEP's first index is the element index */
     return buffer_arg_nonstruct_pointee(c, pointee);
 }
 
@@ -7073,7 +7133,7 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
      * `OpVectorShuffle %v3float <half4> ...` (spirv-val: "Component Type of Vector 1 must be the same as ResultType"). Both sources take the first
      * operand's type; an operand of another type becomes an undef of it. */
     bool src_half = false, v2_replaced = false;
-    uint32_t src_lanes = 0;
+    uint32_t src_lanes = 0, src_int_elem = LAGFX_AIR_TYPE_NONE;   /* src_int_elem: AIR element type of a 32-bit integer source vector */
     {
         uint32_t n_t = 0;
         const lagfx_air_type_t *tys = lagfx_air_module_types(c->m, &n_t);
@@ -7089,6 +7149,15 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
                 v1_spv = resolve_or_undef(c, v1_id, srcvec);
                 /* LLVM's verifier guarantees both shuffle sources share one type, so an operand whose type we merely failed to track (NONE) is used as it is;
                  * only an operand tracked with a DIFFERENT type is replaced, and that is reported below if the mask actually reads it. */
+                v2_replaced = (t2 != LAGFX_AIR_TYPE_NONE && t2 != t1);
+                v2_spv = v2_replaced ? emit_undef(c, srcvec) : resolve_or_undef(c, v2_id, srcvec);
+            } else if (e < n_t && tys[e].kind == LAGFX_AIR_TYPE_INTEGER && tys[e].num_op >= 1u && tys[e].op[0] == 32u && lanes >= 2u && lanes <= 4u) {
+                /* a <N x i32> source (an integer texel assembled lane by lane for write_texture): typed as uint vectors, not the float default */
+                uint32_t srcvec = emit_type_vec(c, emit_type_int_w(c, 32u, 0u), lanes);
+                src_int_elem = e;
+                src_lanes = lanes;
+                uint32_t t2 = value_air_type_idx(c, v2_id);
+                v1_spv = resolve_or_undef(c, v1_id, srcvec);
                 v2_replaced = (t2 != LAGFX_AIR_TYPE_NONE && t2 != t1);
                 v2_spv = v2_replaced ? emit_undef(c, srcvec) : resolve_or_undef(c, v2_id, srcvec);
             }
@@ -7177,6 +7246,7 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
                        : (shuf_n == 3u) ? emit_type_vec3_f(c)
                        : vec4_f;
     if (src_half) result_ty = emit_type_vec(c, emit_type_half(c), shuf_n);
+    if (src_int_elem != LAGFX_AIR_TYPE_NONE) result_ty = emit_type_vec(c, emit_type_int_w(c, 32u, 0u), shuf_n);
     uint32_t result_id = lagfx_spv_builder_alloc_id(c->b);
     uint32_t ops[8] = {
         result_ty, result_id, v1_spv, v2_spv,
@@ -7187,6 +7257,13 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
     /* Record the result's vector AIR type (float vecN) so a downstream
      * BINOP (e.g. the `v3 * splat` in normalize()) infers the right result
      * width instead of defaulting to vec4. */
+    if (src_int_elem != LAGFX_AIR_TYPE_NONE) {
+        uint32_t n_types = 0, found = LAGFX_AIR_TYPE_NONE;
+        const lagfx_air_type_t *ts2 = lagfx_air_module_types(c->m, &n_types);
+        for (uint32_t i = 0; i < n_types && found == LAGFX_AIR_TYPE_NONE; i++)
+            if (ts2[i].kind == LAGFX_AIR_TYPE_VECTOR && ts2[i].num_op >= 2u && ts2[i].op[0] == shuf_n && ts2[i].op[1] == src_int_elem) found = i;
+        set_result_air_type(c, result_value_id, found);
+    } else
     set_result_air_type(c, result_value_id, src_half ? find_air_vec_type_k(c, shuf_n, 1) : find_air_float_vec_type(c, shuf_n));
 }
 
@@ -10170,6 +10247,23 @@ static lagfx_status_t translate_body(xlate_ctx_t *c) {
  * access type (see the field doc; the VfxXgb `device uchar*`-as-float4
  * login vertex shader). Runs before emit_prologue — uses only arg/type
  * tables and the decoded instruction stream. */
+/* Integer constant value of a value-id straight from the constant tables (function-local range first, then module constants), for the body prescan which runs before the literal side-table is bound. false when it is not an integer/null constant. */
+static bool prescan_const_int(const xlate_ctx_t *c, uint32_t value_id, int64_t *out) {
+    const lagfx_air_constant_t *k = NULL;
+    uint32_t n_lc = 0, lc_base = c->arg_id_base + c->num_args;
+    const lagfx_air_constant_t *lc = lagfx_air_function_body_local_constants(c->body, &n_lc);
+    if (lc && value_id >= lc_base && value_id < lc_base + n_lc) k = &lc[value_id - lc_base];
+    else if (value_id >= c->module_val_count && value_id < c->inst_id_base) {
+        uint32_t n = 0;
+        const lagfx_air_constant_t *mc = lagfx_air_module_constants(c->m, &n);
+        if (mc && value_id - c->module_val_count < n) k = &mc[value_id - c->module_val_count];
+    }
+    if (!k) return false;
+    if (k->kind == LAGFX_AIR_CONST_INTEGER) { *out = k->payload.i64; return true; }
+    if (k->kind == LAGFX_AIR_CONST_NULL) { *out = 0; return true; }
+    return false;
+}
+
 static bool tg_elem_ok(const lagfx_air_type_t *ts, uint32_t n, uint32_t t) {   /* element types a Workgroup array models: i32 / i64 / float */
     if (t >= n) return false;
     return (ts[t].kind == LAGFX_AIR_TYPE_INTEGER && ts[t].num_op >= 1u && (ts[t].op[0] == 32u || ts[t].op[0] == 64u)) || ts[t].kind == LAGFX_AIR_TYPE_FLOAT;
@@ -10218,6 +10312,14 @@ static void prescan_buffer_arg_access_types(xlate_ctx_t *c) {
              * and the element index survives (see the arrayed field doc). */
             {
                 uint32_t pid = resolve_relative(ptr_rel, next_val_id);
+                if (pid < c->value_id_capacity && !vview[pid] && alias[pid] && pid >= c->arg_id_base && pid < c->arg_id_base + c->num_args) {
+                    /* a direct struct-pointer arg indexed by a non-zero first index: it is an array of structs, not a single struct */
+                    uint32_t idx0 = resolve_relative((uint32_t)inst->ops[3], next_val_id);
+                    int64_t lit = 0;
+                    bool nonzero = idx0 >= c->inst_id_base || (prescan_const_int(c, idx0, &lit) && lit != 0);
+                    uint32_t a_ = pid - c->arg_id_base;
+                    if (nonzero && a_ < LAGFX_MAX_VERTEX_ARGS) c->arg_arrayed[a_] = 1u;
+                }
                 if (pid < c->value_id_capacity && vview[pid]) {
                     uint32_t idx0 = resolve_relative((uint32_t)inst->ops[3],
                                                      next_val_id);
