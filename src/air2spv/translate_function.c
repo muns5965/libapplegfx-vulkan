@@ -9517,6 +9517,67 @@ static bool dispatch_acyclic_enabled(void) {
     return !(v && v[0] == '0' && !v[1]);
 }
 
+
+/* g7-air-cfg (diagnostic, cyclic functions only): why the acyclic lowering could not be used. Measures the REAL CFG: back
+ * edges (DFS), non-trivial strongly connected components (Tarjan), and per SCC the number of ENTRY blocks (blocks with a
+ * predecessor outside the SCC) - more than one entry means irreducible control flow (no structured loop exists without
+ * node splitting). Logged once per function that falls back to the block-dispatch loop. */
+typedef struct { const xlate_ctx_t *c; const lagfx_bb_t *bbs; uint32_t n; int32_t *idx, *low; uint8_t *on; uint32_t *stk; uint32_t sp, counter; int32_t *scc; uint32_t nscc; uint32_t *scc_size; } cfgscc_t;
+static void cfgscc_visit(cfgscc_t *t, uint32_t u) {
+    t->idx[u] = t->low[u] = (int32_t)t->counter++; t->stk[t->sp++] = u; t->on[u] = 1;
+    uint32_t sc[64]; uint32_t n = dispatch_succs(t->c, t->bbs, u, sc, 64);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = sc[i]; if (v >= t->n) continue;
+        if (t->idx[v] < 0) { cfgscc_visit(t, v); if (t->low[v] < t->low[u]) t->low[u] = t->low[v]; }
+        else if (t->on[v] && t->idx[v] < t->low[u]) t->low[u] = t->idx[v];
+    }
+    if (t->low[u] == t->idx[u]) {
+        uint32_t id = t->nscc++, sz = 0, w;
+        do { w = t->stk[--t->sp]; t->on[w] = 0; t->scc[w] = (int32_t)id; sz++; } while (w != u);
+        t->scc_size[id] = sz;
+    }
+}
+static void dispatch_cfg_report(const xlate_ctx_t *c, const lagfx_bb_t *bbs, uint32_t nbb) {
+    if (nbb > 20000u) return;
+    cfgscc_t t = { c, bbs, nbb, calloc(nbb, 4), calloc(nbb, 4), calloc(nbb, 1), malloc(nbb * 4), 0, 0, calloc(nbb, 4), 0, calloc(nbb, 4) };
+    if (!t.idx || !t.low || !t.on || !t.stk || !t.scc || !t.scc_size) goto out;
+    for (uint32_t i = 0; i < nbb; i++) t.idx[i] = -1;
+    cfgscc_visit(&t, 0);
+    {
+        uint32_t nontrivial = 0, largest = 0, edges = 0, selfloops = 0, multi_entry = 0, reach = 0;
+        uint32_t *entries = (uint32_t *)calloc(t.nscc ? t.nscc : 1u, 4);
+        uint32_t *has_loop = (uint32_t *)calloc(t.nscc ? t.nscc : 1u, 4);
+        for (uint32_t u = 0; u < nbb; u++) {
+            if (t.idx[u] < 0) continue;
+            reach++;
+            uint32_t sc[64]; uint32_t n = dispatch_succs(c, bbs, u, sc, 64);
+            for (uint32_t i = 0; i < n; i++) { uint32_t v = sc[i]; if (v >= nbb) continue; edges++; if (v == u) selfloops++; if (t.scc[v] == t.scc[u] && entries && v == u) has_loop[t.scc[u]] = 1; }
+        }
+        /* entry blocks: node v in SCC k with a predecessor in another SCC (or v == bb0) */
+        uint8_t *is_entry = (uint8_t *)calloc(nbb, 1);
+        if (entries && is_entry) {
+            if (t.scc[0] >= 0) is_entry[0] = 1;
+            for (uint32_t u = 0; u < nbb; u++) {
+                if (t.idx[u] < 0) continue;
+                uint32_t sc[64]; uint32_t n = dispatch_succs(c, bbs, u, sc, 64);
+                for (uint32_t i = 0; i < n; i++) { uint32_t v = sc[i]; if (v < nbb && t.scc[v] != t.scc[u]) is_entry[v] = 1; }
+            }
+            for (uint32_t v = 0; v < nbb; v++) if (t.idx[v] >= 0 && is_entry[v]) entries[t.scc[v]]++;
+        }
+        for (uint32_t k = 0; k < t.nscc; k++) {
+            if (t.scc_size[k] > 1u || (has_loop && has_loop[k])) { nontrivial++; if (t.scc_size[k] > largest) largest = t.scc_size[k]; if (entries && entries[k] > 1u) multi_entry++; }
+        }
+        uint32_t nfn = 0; const lagfx_air_function_t *fnv = lagfx_air_module_functions(c->m, &nfn);
+        (void)fnv; (void)nfn;
+        const char *nm = (c->fn && c->fn->name_length) ? lagfx_air_module_string(c->m, c->fn->name_offset) : "?";
+        LAGFX_LOG("g7-air-cfg: fn=%s blocks=%u reachable=%u edges=%u self_loops=%u sccs=%u nontrivial_sccs=%u largest_scc=%u irreducible_sccs(multi_entry)=%u -> block-dispatch loop (cap %u)",
+                  nm, nbb, reach, edges, selfloops, t.nscc, nontrivial, largest, multi_entry, 65536u);
+        free(entries); free(has_loop); free(is_entry);
+    }
+out:
+    free(t.idx); free(t.low); free(t.on); free(t.stk); free(t.scc); free(t.scc_size);
+}
+
 static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
     /* Partition on the heap — real compositor fragments reach 474 blocks. */
     uint32_t nterm = 0;
@@ -9593,6 +9654,7 @@ static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
     if (dispatch_acyclic_enabled()) {
         uint32_t *rpo = (uint32_t *)malloc(nbb * sizeof(uint32_t));
         uint32_t nrpo = rpo ? dispatch_acyclic_rpo(c, bbs, nbb, rpo) : 0u;
+        if (nrpo < 1u) dispatch_cfg_report(c, bbs, nbb);
         if (nrpo >= 1u) {
             /* value-id counter at the start of every block (blocks are emitted out of index order) */
             uint32_t *vid0 = (uint32_t *)malloc(nbb * sizeof(uint32_t));
