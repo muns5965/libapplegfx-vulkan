@@ -2297,7 +2297,7 @@ if vulkan_dep.found()
     c_args : ['-D_GNU_SOURCE', '-DSRCDIR="' + meson.current_source_dir() + '"'],
     build_by_default : true,
   )
-  test('spv cause isolation rewrites + ladder rows (uber fixture, lavapipe)', spv_cause_test, timeout : 900)
+  test('spv cause isolation rewrites + ladder rows (uber fixture, lavapipe)', spv_cause_test, timeout : 900, env : {'LAGFX_DISPATCH_ACYCLIC': '0'})
 endif
 
 # Atomic device capabilities: separate buffer / shared 64-bit caps, per-feature float caps (VK_EXT_shader_atomic_float), the SPIR-V scan attribution, the gate on fake devices (injectable feature struct),
@@ -2646,7 +2646,7 @@ if vulkan_dep.found()
     build_by_default : true,
   )
   test('spv ssa promotion (unit + lavapipe equivalence)', spv_ssa_test, timeout : 600,
-    env : ['LAGFX_NO_SPV_DCE=1'],   # pins promotion counters of the raw translation
+    env : ['LAGFX_NO_SPV_DCE=1', 'LAGFX_DISPATCH_ACYCLIC=0'],   # pins promotion counters of the raw translation
     workdir : meson.current_source_dir() / '..')
 endif
 
@@ -3075,7 +3075,7 @@ dispatch_cap_test = executable('dispatch-cap-unit',
   c_args : ['-D_GNU_SOURCE', '-DSRCDIR="' + meson.current_source_dir() + '"'],
   build_by_default : true,
 )
-test('dispatch loop guard cap knob (uber fixture, spirv-val)', dispatch_cap_test, timeout : 300)
+test('dispatch loop guard cap knob (uber fixture, spirv-val)', dispatch_cap_test, timeout : 300, env : {'LAGFX_DISPATCH_ACYCLIC': '0'})
 
 # ABI compatibility with the ORIGINAL public header (tests/abi/upstream_v1.h = git show origin/main:include/libapplegfx-vulkan.h).
 abi_incs = [include_dir, internal_include_dir, include_directories('abi')]
@@ -3269,3 +3269,14 @@ pso_quar_test = executable('pso-quarantine-unit', 'pso-quarantine-unit.c',
   include_directories : [include_dir, internal_include_dir, include_directories('../src')],
   build_by_default : true)
 test('in-run PSO suspect set and decision (unit)', pso_quar_test)
+
+# Acyclic multi-block AIR functions: straight OpSelectionMerge chain, no OpLoop/OpSwitch/65536 guard; LAGFX_DISPATCH_ACYCLIC=0 keeps the loop form for A/B.
+air_cfg_structurize_test = executable('air-cfg-structurize-unit',
+  'air-cfg-structurize-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+  build_by_default : true,
+)
+test('air2spv acyclic CFG structurize (unit)', air_cfg_structurize_test,
+  workdir : meson.current_source_dir() / '..')

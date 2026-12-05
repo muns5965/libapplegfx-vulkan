@@ -9445,6 +9445,78 @@ static uint32_t dispatch_max_iters(void) {
 
 /* The dispatch driver. Returns false when the body isn't partitionable
  * (caller falls to the linear path). */
+
+/* ---- Acyclic CFG: no dispatch loop needed -------------------------------
+ * The relooper-style dispatch loop (translate_body_dispatch) is only required when the CFG
+ * has a back edge. Real fragment shaders (the S26 uber shader: 14 multi-block functions) have
+ * NONE, yet every one used to be wrapped in a loop bounded by DISPATCH_MAX_ITERS (65536) whose
+ * body is an OpSwitch over every block: SPIR-V the Turnip a8xx compiler needed 40 s to build.
+ * For an acyclic CFG the blocks are emitted ONCE, in reverse post-order, each guarded by
+ * "if (blockvar == i)": a predecessor always precedes its successors in RPO, so one pass visits
+ * exactly the blocks the original control flow reaches, in dependency order. Same machinery
+ * (spill variables, phi variables, blockvar stores), no loop, no switch, no iteration cap.
+ * Kill-switch: LAGFX_DISPATCH_ACYCLIC=0 keeps the loop form for A/B. */
+static uint32_t dispatch_succs(const xlate_ctx_t *c, const lagfx_bb_t *bbs, uint32_t b,
+                               uint32_t *out, uint32_t cap) {
+    const lagfx_air_inst_t *t = &c->insts[bbs[b].last_inst];
+    uint32_t n = 0;
+    switch (t->code) {
+        case LAGFX_AIR_INST_BR:
+            if (t->num_ops == 1u) { if (n < cap) out[n++] = (uint32_t)t->ops[0]; }
+            else if (t->num_ops >= 3u) {
+                if (n < cap) out[n++] = (uint32_t)t->ops[0];
+                if (n < cap) out[n++] = (uint32_t)t->ops[1];
+            }
+            break;
+        case LAGFX_AIR_INST_SWITCH:
+            if (t->num_ops >= 3u) {
+                if (n < cap) out[n++] = (uint32_t)t->ops[2];
+                for (uint32_t k = 0; 4u + 2u * k < t->num_ops && n < cap; k++)
+                    out[n++] = (uint32_t)t->ops[4u + 2u * k];
+            }
+            break;
+        default: break;
+    }
+    return n;
+}
+
+/* Fills rpo[] (blocks reachable from bb0, bb0 first) and returns its length, or 0 when the CFG
+ * has a back edge / an out-of-range target (caller then uses the dispatch loop). Iterative. */
+static uint32_t dispatch_acyclic_rpo(const xlate_ctx_t *c, const lagfx_bb_t *bbs, uint32_t nbb,
+                                     uint32_t *rpo) {
+    uint8_t  *color = (uint8_t *)calloc(nbb, 1);
+    uint32_t *stk   = (uint32_t *)malloc(nbb * sizeof(uint32_t));
+    uint32_t *edge  = (uint32_t *)calloc(nbb, sizeof(uint32_t));
+    uint32_t *post  = (uint32_t *)malloc(nbb * sizeof(uint32_t));
+    uint32_t sp = 0, npost = 0, result = 0;
+    bool bad = false;
+    if (!color || !stk || !edge || !post) goto done;
+    stk[sp++] = 0; color[0] = 1;
+    while (sp && !bad) {
+        uint32_t u = stk[sp - 1];
+        uint32_t sc[64];
+        uint32_t n = dispatch_succs(c, bbs, u, sc, 64);
+        if (edge[u] < n) {
+            uint32_t v = sc[edge[u]++];
+            if (v >= nbb) { bad = true; break; }
+            if (color[v] == 1) { bad = true; break; }          /* back edge */
+            if (color[v] == 0) { color[v] = 1; stk[sp++] = v; }
+        } else { color[u] = 2; post[npost++] = u; sp--; }
+    }
+    if (!bad) {
+        for (uint32_t i = 0; i < npost; i++) rpo[i] = post[npost - 1u - i];
+        result = npost;
+    }
+done:
+    free(color); free(stk); free(edge); free(post);
+    return result;
+}
+
+static bool dispatch_acyclic_enabled(void) {
+    const char *v = getenv("LAGFX_DISPATCH_ACYCLIC");
+    return !(v && v[0] == '0' && !v[1]);
+}
+
 static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
     /* Partition on the heap — real compositor fragments reach 474 blocks. */
     uint32_t nterm = 0;
@@ -9516,6 +9588,69 @@ static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
     uint32_t blk_ptr  = dispatch_ptr_type(c, LAGFX_AIR_TYPE_NONE - 2u, uint_spv);
     uint32_t blockvar = lagfx_spv_builder_alloc_id(c->b);
     lagfx_spv_builder_emit_local_var(c->b, blk_ptr, blockvar);
+
+    /* Acyclic CFG: no loop, no switch, no iteration cap (see dispatch_acyclic_rpo). */
+    if (dispatch_acyclic_enabled()) {
+        uint32_t *rpo = (uint32_t *)malloc(nbb * sizeof(uint32_t));
+        uint32_t nrpo = rpo ? dispatch_acyclic_rpo(c, bbs, nbb, rpo) : 0u;
+        if (nrpo >= 1u) {
+            /* value-id counter at the start of every block (blocks are emitted out of index order) */
+            uint32_t *vid0 = (uint32_t *)malloc(nbb * sizeof(uint32_t));
+            uint32_t *lbl_bb2 = (uint32_t *)calloc(nbb, sizeof(uint32_t));
+            uint32_t *lbl_m   = (uint32_t *)calloc(nrpo + 1u, sizeof(uint32_t));
+            if (!vid0 || !lbl_bb2 || !lbl_m) {
+                free(rpo); free(vid0); free(lbl_bb2); free(lbl_m); free(bbs);
+                *out_st = LAGFX_ERR_OUT_OF_MEMORY; return true;
+            }
+            { uint32_t vid = c->inst_id_base, b = 0;
+              vid0[0] = vid;
+              for (uint32_t i = 0; i < c->num_insts; i++) {
+                  if (inst_produces_value(c, &c->insts[i])) vid++;
+                  if (inst_is_terminator(c->insts[i].code)) { b++; if (b < nbb) vid0[b] = vid; }
+              } }
+            for (uint32_t k = 1; k < nrpo; k++) lbl_bb2[rpo[k]] = lagfx_spv_builder_alloc_id(c->b);
+            for (uint32_t k = 1; k <= nrpo; k++) lbl_m[k] = lagfx_spv_builder_alloc_id(c->b);
+            /* bb0 straight into the entry block, then fall into the first guard. */
+            uint32_t val_id = vid0[0];
+            dispatch_emit_block(c, bbs, 0, &val_id);
+            dispatch_lower_terminator(c, bbs, nbb, 0, &c->insts[bbs[0].last_inst],
+                                      val_id, blockvar, lbl_m[1]);
+            for (uint32_t k = 1; k < nrpo; k++) {
+                uint32_t b = rpo[k];
+                { uint32_t o[] = { lbl_m[k] };
+                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+                uint32_t cur = lagfx_spv_builder_alloc_id(c->b);
+                { uint32_t o[] = { uint_spv, cur, blockvar };
+                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, o, 3); }
+                uint32_t eq = lagfx_spv_builder_alloc_id(c->b);
+                { uint32_t o[] = { emit_type_bool(c), eq, cur, emit_const_uint32(c, b) };
+                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_IEQUAL, o, 4); }
+                { uint32_t o[] = { lbl_m[k + 1u], 0u /* SelectionControl None */ };
+                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_SELECTION_MERGE, o, 2); }
+                { uint32_t o[] = { eq, lbl_bb2[b], lbl_m[k + 1u] };
+                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BRANCH_CONDITIONAL, o, 3); }
+                { uint32_t o[] = { lbl_bb2[b] };
+                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+                c->dispatch_cur_bb = b;
+                val_id = vid0[b];
+                dispatch_emit_block(c, bbs, b, &val_id);
+                dispatch_lower_terminator(c, bbs, nbb, b, &c->insts[bbs[b].last_inst],
+                                          val_id, blockvar, lbl_m[k + 1u]);
+            }
+            { uint32_t o[] = { lbl_m[nrpo] };
+              lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+            /* every path returned inside its block: the end is unreachable */
+            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_UNREACHABLE, NULL, 0);
+            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_FUNCTION_END, NULL, 0);
+            LAGFX_TRACE("translate_function: acyclic block control flow (%u of %u blocks, no loop)", nrpo, nbb);
+            c->dispatch_mode = false;
+            free(rpo); free(vid0); free(lbl_bb2); free(lbl_m); free(bbs);
+            *out_st = LAGFX_OK;
+            return true;
+        }
+        free(rpo);
+    }
+
     uint32_t itervar = lagfx_spv_builder_alloc_id(c->b);
     lagfx_spv_builder_emit_local_var(c->b, blk_ptr, itervar);
     { uint32_t so[] = { itervar, emit_const_uint32(c, 0u) };
