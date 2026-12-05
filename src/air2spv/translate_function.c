@@ -10318,7 +10318,7 @@ static void prescan_buffer_arg_access_types(xlate_ctx_t *c) {
                     int64_t lit = 0;
                     bool nonzero = idx0 >= c->inst_id_base || (prescan_const_int(c, idx0, &lit) && lit != 0);
                     uint32_t a_ = pid - c->arg_id_base;
-                    if (nonzero && a_ < LAGFX_MAX_VERTEX_ARGS) c->arg_arrayed[a_] = 1u;
+                    if (nonzero && a_ < LAGFX_MAX_VERTEX_ARGS) { if (!c->arg_arrayed[a_]) LAGFX_LOG("g7-gep-structarray: buffer arg %u is indexed with a non-zero first GEP index (struct array Block)", a_); c->arg_arrayed[a_] = 1u; }
                 }
                 if (pid < c->value_id_capacity && vview[pid]) {
                     uint32_t idx0 = resolve_relative((uint32_t)inst->ops[3],
