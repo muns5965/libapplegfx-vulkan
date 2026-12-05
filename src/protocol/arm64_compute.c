@@ -118,13 +118,16 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 #include "../air2spirv/metallib_extract.h"
 #include "../air2spv/constexpr_sampler.h"
 #include "../vulkan/sampler_cache.h"
+#include "arm64_sampler.h"
 
 #define KCACHE 8u
 #define PCACHE 16u
 typedef struct { bool used; uint32_t task, ref; lagfx_a64_cmp_kernel_t k; } kcache_t;
 typedef struct { lagfx_a64_cmp_kernel_t *k; uint32_t local[3]; uint32_t tgkey[LAGFX_A64_CMP_MAX_SLOTS]; uint32_t ntg; lagfx_cx_pipe_t *pipe; } pcache_t;
+#define SCACHE 16u
+typedef struct { bool used, unnorm; uint32_t key[3]; VkSampler s; } scache_t;   /* key = the three sampler-state words the decoder reads: state, lod min, lod max */
 struct lagfx_a64_cmp {
-    struct lagfx_vk_state *vk;
+    scache_t sc[SCACHE]; struct lagfx_vk_state *vk;
     lagfx_a64_cmp_resolver_t resolver; void *rctx;
     kcache_t kc[KCACHE]; uint32_t kn;
     pcache_t pc[PCACHE]; uint32_t pn;
@@ -146,6 +149,7 @@ static void drop_pipes(lagfx_a64_cmp_t *c, const lagfx_a64_cmp_kernel_t *only) {
 void lagfx_a64_cmp_free(lagfx_a64_cmp_t *c) {
     if (!c) return;
     drop_pipes(c, NULL);
+    for (uint32_t i = 0; i < SCACHE; i++) if (c->sc[i].used && c->sc[i].s != VK_NULL_HANDLE && c->vk && c->vk->device) vkDestroySampler(c->vk->device, c->sc[i].s, NULL);
     for (uint32_t i = 0; i < c->kn; i++) free(c->kc[i].k.spv);
     free(c);
 }
@@ -240,6 +244,43 @@ static VkDescriptorType bind_type(uint8_t kind) {
            kind == LAGFX_A64_BIND_STORAGE_IMAGE ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 }
 
+/* ---- runtime sampler table (tag 204) ----
+ * ASSUMPTIONS (nothing here is device-verified): tag 204 = {u32 first, u32 count, count x u32 ref} indexed by the Metal sampler index (device census: 20 B, payload 0,1,2; the
+ * capture lists that ref as a sampler); the ref names a serialized object (entry type LAGFX_A64_OBJ_SERIALIZED) whose payload starts with u32 tag 3 and is decoded by
+ * lagfx_a64_sampler_decode_ex (arm64_sampler.h: state word bit 31 = normalized coordinates, [1:0] min / [3:2] mag filter 0 nearest 1 linear, [10:8] / [14:12] address S / T,
+ * 0 clamp to edge, 1 mirror clamp to edge, 2 repeat, 3 mirror repeat, 4 / 5 clamp to zero / border; every position is INFER). A VkSampler per distinct (state, lod min, lod max). A
+ * sampler that is not in the table, or whose object cannot be read / is not a tag-3 payload, is replaced by the DEFAULT sampler (linear, clamp to edge, normalized) and counted in
+ * lagfx_a64_cmp_sampler_stats(): the dispatch still runs, with a state that is NOT the guest's. */
+static lagfx_a64_cmp_sampler_stats_t g_sstat;
+const lagfx_a64_cmp_sampler_stats_t *lagfx_a64_cmp_sampler_stats(void) { return &g_sstat; }
+void lagfx_a64_cmp_sampler_stats_reset(void) { memset(&g_sstat, 0, sizeof g_sstat); }
+
+/* *out = the sampler of Metal sampler index mi (VK_NULL_HANDLE = use the default one), *unnorm = it samples unnormalized (texel) coordinates. false = Vulkan refused to create one. */
+static bool table_sampler(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, const lagfx_a64_cmp_state_t *st, int mi, VkSampler *out, bool *unnorm) {
+    struct lagfx_vk_state *vk = c->vk;
+    *out = VK_NULL_HANDLE; *unnorm = false;
+    if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->aux[0][mi].set) { g_sstat.default_unset++; return true; }
+    uint32_t e[3], len = 0, full = 0;
+    if (!lagfx_a64_objects_read_entry(p, task, st->aux[0][mi].ref, e) || (e[0] & 0xffu) != LAGFX_A64_OBJ_SERIALIZED || (e[0] >> 8) < 20u) { g_sstat.default_unreadable++; return true; }
+    uint8_t *d = lagfx_a64_read_payload(p, task, e, &len, &full);
+    if (!d || len < 20u || lagfx_le32(d) != 3u) { free(d); g_sstat.default_unreadable++; return true; }
+    uint8_t b[32]; memset(b, 0, sizeof b); memcpy(b, d, len < sizeof b ? len : sizeof b);
+    uint32_t n = len < sizeof b ? len : (uint32_t)sizeof b; free(d);
+    uint32_t key[3] = { lagfx_le32(b + 12), n >= 24u ? lagfx_le32(b + 20) : 0u, n >= 28u ? lagfx_le32(b + 24) : 0x7f7fffffu };
+    for (uint32_t i = 0; i < SCACHE; i++) if (c->sc[i].used && !memcmp(c->sc[i].key, key, sizeof key)) { *out = c->sc[i].s; *unnorm = c->sc[i].unnorm; g_sstat.table_binds++; return true; }
+    uint32_t slot = 0; while (slot < SCACHE && c->sc[slot].used) slot++;
+    if (slot == SCACHE) { g_sstat.cache_full++; return true; }   /* never evicting a sampler a recorded descriptor set may use: the default one */
+    VkSamplerCreateInfo ci;
+    uint32_t sf = lagfx_a64_sampler_decode_ex(b, n, vk->have_sampler_anisotropy, vk->phys_props.limits.maxSamplerAnisotropy, vk->have_sampler_mirror_clamp, &ci);
+    VkSampler s = VK_NULL_HANDLE;
+    if (vkCreateSampler(vk->device, &ci, NULL, &s) != VK_SUCCESS) return false;
+    c->sc[slot] = (scache_t){ true, (sf & LAGFX_A64_SAMP_UNNORM_APPLIED) != 0, { key[0], key[1], key[2] }, s };
+    g_sstat.samplers_created++;
+    if (c->sc[slot].unnorm) g_sstat.unnormalized++;
+    *out = s; *unnorm = c->sc[slot].unnorm; g_sstat.table_binds++;
+    return true;
+}
+
 static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_rec_t *d) {
     dctx_t *k = vctx; lagfx_a64_cmp_t *c = k->c; lagfx_protocol_t *p = k->p; struct lagfx_vk_state *vk = c->vk;
     const VkPhysicalDeviceLimits *lim = &vk->phys_props.limits;
@@ -281,15 +322,25 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
     lagfx_cx_res_t res[LAGFX_A64_MAX_BINDINGS]; lagfx_a64_obj_t *wobj[LAGFX_A64_MAX_BINDINGS]; uint32_t nw = 0;
     VkDeviceSize al = lim->minStorageBufferOffsetAlignment ? lim->minStorageBufferOffsetAlignment : 1;
     uint32_t nb_tex = 0, nb_samp = 0, nb_simg = 0;
+    VkSampler tsamp[LAGFX_A64_MAX_BINDINGS]; bool any_unnorm = false;   /* runtime samplers from the tag-204 table; a view sampled with an unnormalized sampler must be level 0 / layer 0 */
+    for (uint32_t i = 0; i < kn->n_bind; i++) {
+        tsamp[i] = VK_NULL_HANDLE;
+        if (kn->bind[i].kind == LAGFX_A64_BIND_SAMPLER && !kn->bind[i].cxs) {
+            bool un = false;
+            if (!table_sampler(c, p, k->task, st, kn->bind[i].metal_index, &tsamp[i], &un)) { CNTC(p, skip_tex); return false; }
+            any_unnorm = any_unnorm || un;
+        }
+    }
     lagfx_a64_obj_t *sampled[LAGFX_A64_MAX_BINDINGS], *stored[LAGFX_A64_MAX_BINDINGS]; uint32_t nsm = 0, nst = 0;
     for (uint32_t i = 0; i < kn->n_bind; i++) {
         int mi = kn->bind[i].metal_index;
         const uint8_t kd = kn->bind[i].kind;
         if (kd == LAGFX_A64_BIND_SAMPLER) {
-            /* constexpr sampler: its own state; a runtime sampler argument: no sampler table of a compute segment is decoded (tags 204 / 206 are unknown), so the DEFAULT sampler
-             * (LINEAR, clamp-to-edge, as the tile executor) is used: a kernel whose result depends on the runtime sampler's state is not covered. */
+            /* constexpr sampler: its own state; a runtime sampler argument: the state of the tag-204 table entry of its Metal sampler index (table_sampler above); when there is none
+             * (not in the table / object unreadable: counted in lagfx_a64_cmp_sampler_stats) the DEFAULT sampler (LINEAR, clamp-to-edge, as the tile executor). */
             lagfx_sampler_state_t ss = lagfx_sampler_state_default();
             if (kn->bind[i].cxs) { lagfx_constexpr_sampler_t cs; if (lagfx_constexpr_sampler_decode(kn->bind[i].cxs_raw, &cs)) ss = lagfx_sampler_state_from_constexpr_norm(&cs); }
+            if (tsamp[i] != VK_NULL_HANDLE) { res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .sampler = tsamp[i] }; nb_samp++; continue; }
             if (vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy);
             VkSampler sv = lagfx_sampler_cache_get(&vk->sampler_cache, &ss);
             if (!sv) { CNTC(p, skip_tex); return false; }
@@ -300,7 +351,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
         if (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_STORAGE_IMAGE) {
             /* Tag 206 ("table B": {first, count, count x u32 ref}) is the TEXTURE table, indexed by the Metal texture index. Device evidence (S23 capture, kernel VTMTSComputeFunction:
              * 2 textures + 1 sampler): a segment carries two 206 records (first 0 -> ref 8, first 1 -> ref 7; refs 7 / 8 are registry textures) and one 204 record (first 0 -> ref 3,
-             * which the capture lists as a SAMPLER). Tag 204 is therefore the SAMPLER table (not applied: the default sampler is used below). Before this the roles were swapped. */
+             * which the capture lists as a SAMPLER). Tag 204 is therefore the SAMPLER table (applied by table_sampler). Before this the roles were swapped. */
             if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->aux[1][mi].set) { CNTC(p, skip_unbound); return false; }
             const uint32_t tref = st->aux[1][mi].ref;
             if (!lagfx_a64_res_prepare_sampled(k->x, tref)) { CNTC(p, skip_tex); return false; }   /* resolves / creates the texture, takes the guest's bytes on first use */
@@ -309,7 +360,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
             VkImageView v;
             if (kd == LAGFX_A64_BIND_IMAGE) {
                 uint32_t svf = 0;
-                v = lagfx_a64_res_sample_view_for(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, false, &svf);
+                v = lagfx_a64_res_sample_view_for(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, any_unnorm && !kn->bind[i].dim3 && !kn->bind[i].arr, &svf);
                 sampled[nsm++] = o; nb_tex++;
             } else {
                 if (o->linear || o->st_surr) { CNTC(p, skip_tex); return false; }   /* buffer-backed textures and BGRA8 surrogates (shader swizzle needed) cannot be written */

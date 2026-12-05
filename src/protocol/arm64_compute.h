@@ -26,7 +26,7 @@
  *   204  0xcc  "table A"                     {u32 first, u32 count, count x u32 ref}  (20 B total for count 1)                       SHAPE ASSUMED from the device census (g7-seg-census: tag 204 = SAMPLER table per device evidence, 20 B, payload u32 0,1,2; present in
  *                                                                                                                              120 of 153 segments, 160 of 204 in the larger runs); WHAT it binds (textures? offsets?) is NOT known
  *   206  0xce  "table B"                     same shape                                                                         device census: tag 206, 20 B, payload u32 0,1,12; twice per segment (306 / 153)
- *                                              Both are recorded and do NOT taint: before this change they did, so EVERY real segment (which carries 204 / 206 next to 200 / 203 / 208 / 219)
+ *                                              204 is APPLIED to runtime sampler arguments (the ref is read as a serialized tag-3 sampler object, arm64_sampler.h; nothing device-verified); 206 is the texture table. Both are recorded and do NOT taint: before this change they did, so EVERY real segment (which carries 204 / 206 next to 200 / 203 / 208 / 219)
  *                                              was skipped as skip_bad_rec and zero dispatches ran. Safety argument: a kernel with any texture / sampler binding is refused (pipe_failed, buffers
  *                                              only), so a table that names textures / samplers is never consumed. NOT covered: if one of the tables were really buffer offsets the dispatch would
  *                                              use the offset of tag 203 only. A shape that does not match (count / length) still taints.
@@ -95,7 +95,7 @@ typedef struct {
     bool have_pipe; uint32_t pipe_ref;
     struct { bool bound; uint32_t ref; uint64_t off; } buf[LAGFX_A64_CMP_MAX_SLOTS];
     struct { bool set; uint64_t len; } tg[LAGFX_A64_CMP_MAX_SLOTS];
-    struct { bool set; uint32_t ref; } aux[2][LAGFX_A64_CMP_MAX_SLOTS];   /* [0] = tag 204 = SAMPLER table (recorded, not applied: default sampler), [1] = tag 206 = TEXTURE table (bound by Metal texture index; device evidence in arm64_compute.c) */
+    struct { bool set; uint32_t ref; } aux[2][LAGFX_A64_CMP_MAX_SLOTS];   /* [0] = tag 204 = SAMPLER table (applied to runtime sampler arguments: arm64_compute.c table_sampler; default sampler when absent), [1] = tag 206 = TEXTURE table (bound by Metal texture index; device evidence in arm64_compute.c) */
     uint32_t dispatch_type;
     bool tainted;
 } lagfx_a64_cmp_state_t;
@@ -110,8 +110,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 /* LAGFX_ARM64_COMPUTE=1 (read at every call). */
 bool lagfx_a64_cmp_enabled(void);
 /* LAGFX_ARM64_COMPUTE_TEX=1 (read at every call; default OFF, only meaningful with LAGFX_ARM64_COMPUTE=1): kernels with sampled textures, samplers and written textures (storage images)
- * are accepted next to buffers. Assumptions (nothing device-verified): textures come from tag 204 (indexed by the Metal texture index), a runtime sampler argument gets the default
- * sampler, a written texture reaches the guest only through the exec's resource list flag 0x04 (as a render target does). */
+ * are accepted next to buffers. Assumptions (nothing device-verified): textures come from tag 206 (indexed by the Metal texture index), a runtime sampler argument gets the sampler of its tag-204 table entry (default sampler when absent), a written texture reaches the guest only through the exec's resource list flag 0x04 (as a render target does). */
 bool lagfx_a64_cmp_tex_enabled(void);
 
 #ifdef LAGFX_HAVE_VULKAN
@@ -157,6 +156,18 @@ void lagfx_a64_cmp_probe_segment(lagfx_protocol_t *p, const lagfx_task_entry_t *
 typedef struct { uint32_t pipelines, kernels, buffers_only, no_kernel; } lagfx_a64_cmp_probe_stats_t;   /* pipelines probed / KERNEL-stage functions found / of those buffers_only / pipelines with none */
 const lagfx_a64_cmp_probe_stats_t *lagfx_a64_cmp_probe_stats(void);
 void lagfx_a64_cmp_probe_reset(void);   /* tests */
+
+/* Runtime sampler table (tag 204) bookkeeping, process-wide (tests / diagnostics). The layout of the table and of the sampler object is ASSUMED (see arm64_compute.c table_sampler). */
+typedef struct {
+    uint32_t table_binds;          /* runtime sampler arguments bound to a sampler decoded from the table */
+    uint32_t samplers_created;     /* distinct VkSamplers created from table entries */
+    uint32_t unnormalized;         /* of those, with unnormalized (texel) coordinates (Vulkan restrictions applied, see arm64_sampler.h) */
+    uint32_t default_unset;        /* runtime sampler arguments with no entry in the table: the default sampler was used */
+    uint32_t default_unreadable;   /* entry present but the object is missing / not serialized / not a tag-3 payload: the default sampler was used */
+    uint32_t cache_full;           /* more than 16 distinct sampler states: the default sampler was used */
+} lagfx_a64_cmp_sampler_stats_t;
+const lagfx_a64_cmp_sampler_stats_t *lagfx_a64_cmp_sampler_stats(void);
+void lagfx_a64_cmp_sampler_stats_reset(void);
 
 /* Installs a resolver on the protocol's executor (creates it if needed); tests. */
 void lagfx_a64_exec_set_compute_resolver(lagfx_protocol_t *p, lagfx_a64_cmp_resolver_t fn, void *ctx);

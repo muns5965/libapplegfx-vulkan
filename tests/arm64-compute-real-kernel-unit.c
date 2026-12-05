@@ -5,8 +5,8 @@
  * reference of the kernel's source (readCombinedBlock / readPixel / writePixelCombined, read from the AIR with llvm-dis): per thread (gid) two rows of a texel (x = dst.offset.x/4 + gid.x,
  * y = dst.offset.y + 2*gid.y + {0,1}) holding four packed RGBA8 pixels (unorm4x8 of a YCbCr->RGB conversion of 4 samples of the source), written only inside the extents
  * [left,right] x [top,bottom] read from buffer 1 element 1.
- * The source texture is UNIFORM, so the reference does not depend on the runtime sampler's coordinate mode / filter / address mode (which the executor does not decode: tag 204 is not
- * applied, the default sampler is used). That limits what is proven: buffer binding order, texture table, region logic, the YCbCr math, the write path. NOT proven: non-uniform
+ * The source texture is UNIFORM, so the reference does not depend on the runtime sampler's coordinate mode / filter / address mode (here REF_SAMP names no sampler object, so the
+ * executor falls back to the default sampler; the applied sampler table is covered with non-uniform sources by arm64-compute-real-kernel-sampler-unit.c). That limits what is proven: buffer binding order, texture table, region logic, the YCbCr math, the write path. NOT proven: non-uniform
  * sampling with the guest's real sampler state (pixel coordinates!), the 3840x2160 / BGRA surfaces of the device.
  * The translated SPIR-V is scanned for OpImageWrite: when the translator does not emit it (integer texel writes are "not modelled" in air2spv), the output cannot match; the test then
  * reports KNOWN GAP and checks the weaker, still meaningful facts (the dispatch ran, the guest-visible texture is untouched, no validation message). With
@@ -303,7 +303,7 @@ int main(void) {
     { uint32_t d = 0; rec(219, &d, 4); }
     { uint8_t r[8 + 48]; w32(r, 0); w32(r + 4, 4); const uint32_t refs[4] = { REF_B0, REF_B1, REF_B2, REF_B3 };
       for (int i = 0; i < 4; i++) w32(r + 8 + 12 * i, refs[i]), w64(r + 12 + 12 * i, 0); rec(203, r, sizeof r); }
-    { uint8_t r[12]; w32(r, 0); w32(r + 4, 1); w32(r + 8, REF_SAMP); rec(204, r, 12); }                          /* sampler table (recorded, not applied) */
+    { uint8_t r[12]; w32(r, 0); w32(r + 4, 1); w32(r + 8, REF_SAMP); rec(204, r, 12); }                          /* sampler table (ref names no object: default sampler) */
     { uint8_t r[16]; w32(r, 0); w32(r + 4, 2); w32(r + 8, REF_SRC); w32(r + 12, REF_DST); rec(206, r, 16); }   /* texture table: 0 = src (sample), 1 = dst (write) */
     { uint8_t r[48] = {0}; w64(r, 1); w64(r + 8, 1); w64(r + 16, 1); w64(r + 24, 32); w64(r + 32, 32); w64(r + 40, 1); rec(200, r, 48); }
     w32(g_seg, g_segn); w32(g_seg + 4, 1); va_write(VA_CMD, g_seg, g_segn);

@@ -3292,3 +3292,28 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-real-kernel-unit.c') a
   )
   test('arm64 real S23 compute kernel executed through the segment executor (lavapipe, CPU reference)', compute_real_a64_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
+
+# Struct buffer args with non-zero / dynamic first GEP index + <N x i32> shufflevector (buffer stores, integer texture writes): translated, executed on lavapipe, every element vs a CPU reference. Skips (77) without a device.
+if fs.is_file(meson.current_source_dir() / 'air-gep-int-lavapipe-unit.c') and vulkan_dep.found()
+  air_gep_int_test = executable('air-gep-int-lavapipe-unit',
+    'air-gep-int-lavapipe-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"', '-D_GNU_SOURCE'],
+    build_by_default : true,
+  )
+  test('air2spv struct-buffer GEP first index + int shufflevector vs CPU (lavapipe)', air_gep_int_test,
+    workdir : meson.current_source_dir() / '..', timeout : 120)
+endif
+
+# The REAL S23 compute kernel with NON-UNIFORM source textures and the tag-204 runtime sampler table applied (coordinate mode, filter, address mode), every output texel compared with a CPU reference derived from the kernel AIR.
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-real-kernel-sampler-unit.c') and vulkan_dep.found()
+  compute_real_samp_a64_test = executable('arm64-compute-real-kernel-sampler-unit',
+    'arm64-compute-real-kernel-sampler-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 real S23 compute kernel, non-uniform textures + sampler table (lavapipe, CPU reference)', compute_real_samp_a64_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
