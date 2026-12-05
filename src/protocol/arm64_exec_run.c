@@ -1595,7 +1595,10 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
     lagfx_a64_obj_t *first = NULL;
     uint32_t fw = 0, fh = 0, nslots = 0;
     uint32_t cap_load[4] = {0}; double cap_clear[4][4]; memset(cap_clear, 0, sizeof cap_clear);
-    const bool capw = r->cap && lagfx_a64_cap_pass_wanted(r->cap);
+    uint32_t cap_refs[LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS + 1u], ncap_refs = 0;
+    if (r->cap) { for (uint32_t k = 0; k < d.color_attachment_count && k < LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS; k++) cap_refs[ncap_refs++] = d.colors[k].texture_ref; cap_refs[ncap_refs++] = d.depth_texture_ref; }
+    const bool capw = r->cap && lagfx_a64_cap_pass_wanted_sel(r->cap, cap_refs, ncap_refs);
+    lagfx_a64_exec_trace("pass", "colour_attachments=%u first_ref=%u depth_ref=%u captured=%d", d.color_attachment_count, d.color_attachment_count ? d.colors[0].texture_ref : 0u, d.depth_texture_ref, capw ? 1 : 0);
     if (capw) {   /* capture: contents BEFORE the pass, copied while the attachments are still in GENERAL (nothing is recorded otherwise) */
         for (uint32_t k = 0; k < d.color_attachment_count && k < LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS; k++)
             if (d.colors[k].slot < 4u) lagfx_a64_cap_pre(r->cap, look.c[k]);
@@ -2096,6 +2099,7 @@ static void draw_cmd(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint
     draw_cmd_plain(r, p, tag, rec, n);
 }
 static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n) {
+    lagfx_a64_exec_trace("draw", "tag=%u pipe=%u executed_so_far=%llu skipped_so_far=%llu swaps=%llu", tag, r->pipe ? r->pipe->ref : r->pipe_req_ref, (unsigned long long)CNT(p).draws, (unsigned long long)CNT(p).draws_skipped, (unsigned long long)CNT(p).swap_events);
     if (!r->cap) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
     bool sel = false;
     uint32_t dn = lagfx_a64_cap_draw_enter(r->cap, r->pipe ? r->pipe->ref : r->pipe_req_ref, &sel);

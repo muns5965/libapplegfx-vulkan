@@ -20,6 +20,62 @@ bool lagfx_a64_capture_enabled(void) {
     return lagfx_a64_dump_enabled() && e && e[0] == '1' && !e[1];
 }
 
+
+/* ---------------------------------------------------------------- always-on census + optional metadata trace ---- */
+/* Cheap counters only (no blobs): independent of every LAGFX_ARM64_DUMP_DATA limit, so a report can always state the capture rate. */
+int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n) {
+    if (!p || !buf || !n) return 0;
+    const __typeof__(p->diag2.exec) *X = &p->diag2.exec;
+    const __typeof__(X->run) *R = &X->run;
+    const __typeof__(X->pipe) *P = &X->pipe;
+    uint64_t dreq = R->draws + R->draws_skipped;
+    double dpct = dreq ? 100.0 * (double)P->cap_draws / (double)dreq : 0.0;
+    double ppct = R->passes ? 100.0 * (double)P->cap_passes / (double)R->passes : 0.0;
+    return snprintf(buf, n,
+        "g7-exec-census: draw_total=%llu draw_executed=%llu draw_skipped=%llu draw_captured=%llu draw_pct=%.1f pass_total=%llu pass_captured=%llu pass_pct=%.1f "
+        "compute_dispatches=%llu compute_segments=%llu tile_dispatches=%llu blit_segments=%llu swaps=%llu "
+        "pso_resolved=%llu pso_resolve_failed=%llu pso_built=%llu pso_build_failed=%llu shader_translated_air2spv=%llu shader_translate_failed=%llu "
+        "mapped_created=%llu mapped_uploaded=%llu mapped_written_back=%llu mapped_unsupported=%llu objects_created=%llu objects_live=%llu "
+        "cap_skipped_cap=%llu cap_failed=%llu trace_dropped=%llu (pct = captured/total; the pixel dump budget does not limit these counters)",
+        (unsigned long long)dreq, (unsigned long long)R->draws, (unsigned long long)R->draws_skipped, (unsigned long long)P->cap_draws, dpct,
+        (unsigned long long)R->passes, (unsigned long long)P->cap_passes, ppct,
+        (unsigned long long)X->cmp.dispatches, (unsigned long long)X->cmp.segments, (unsigned long long)X->tile.dispatches, (unsigned long long)R->seg_blit, (unsigned long long)R->swap_events,
+        (unsigned long long)P->resolved, (unsigned long long)P->resolve_failed, (unsigned long long)P->pipes_built, (unsigned long long)P->pipe_build_failed,
+        (unsigned long long)P->xlate_air2spv, (unsigned long long)P->rf_translate,
+        (unsigned long long)R->mapped_created, (unsigned long long)R->mapped_uploaded, (unsigned long long)R->mapped_written_back, (unsigned long long)R->mapped_unsupported,
+        (unsigned long long)P->obj_created, (unsigned long long)P->obj_live,
+        (unsigned long long)P->cap_skipped_cap, (unsigned long long)P->cap_failed, (unsigned long long)lagfx_a64_exec_trace_dropped());
+}
+
+/* LAGFX_EXEC_TRACE=1 (file exec_trace.txt in the dump directory) or =/abs/path: one metadata line per pass / draw / compute / blit / swap, bounded at 8 MiB (drops counted). */
+#define TRACE_CAP (8ull << 20)
+static struct { int fd; bool tried; uint64_t bytes, dropped, lines; } T;
+void lagfx_a64_exec_trace(const char *kind, const char *fmt, ...) {
+    const char *e = getenv("LAGFX_EXEC_TRACE");
+    if (!e || !e[0] || !strcmp(e, "0")) return;
+    if (!T.tried) {
+        T.tried = true; T.fd = -1;
+        if (e[0] == '/') T.fd = open(e, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+        else { int dfd = lagfx_a64_dump_dir_fd(); if (dfd >= 0) T.fd = openat(dfd, "exec_trace.txt", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600); }
+    }
+    if (T.fd < 0) return;
+    char l[320];
+    int o = snprintf(l, sizeof l, "%llu %s ", (unsigned long long)++T.lines, kind);
+    va_list ap;
+    va_start(ap, fmt);
+    int m = vsnprintf(l + o, sizeof l - (size_t)o - 1, fmt, ap);
+    va_end(ap);
+    if (m < 0) return;
+    int len = o + (m > (int)(sizeof l - (size_t)o - 2) ? (int)(sizeof l - (size_t)o - 2) : m);
+    l[len++] = '\n';
+    if (T.bytes + (uint64_t)len > TRACE_CAP) {
+        if (!T.dropped++) { static const char msg[] = "# trace cap reached: further lines dropped (count: trace_dropped in g7-exec-census)\n"; if (write(T.fd, msg, sizeof msg - 1) < 0) { /* best effort */ } }
+        return;
+    }
+    if (write(T.fd, l, (size_t)len) > 0) T.bytes += (uint64_t)len;
+}
+uint64_t lagfx_a64_exec_trace_dropped(void) { return T.dropped; }
+
 #ifndef LAGFX_HAVE_VULKAN
 void lagfx_a64_capture_reset(void) {}
 #else
@@ -37,7 +93,17 @@ static struct {
     uint64_t total;             /* new blob bytes written */
     struct { uint64_t hash, bytes, full; uint32_t id; } blobs[BLOB_TAB];
     uint32_t nblobs;
+    /* capture-window diagnostics (index.txt `cap_window*`, log `g7-capture-window`) */
+    int stop;                   /* STOP_*, set at first occurrence */
+    uint32_t drop_total, drop_exec, drop_obj;   /* blobs skipped: max_total / max_exec / truncated by max_obj */
+    bool win;                   /* a draw was written */
+    uint32_t start_n, start_pass, start_exec, end_n, end_pass, end_exec;
+    uint32_t pass_n;            /* process-wide pass number (1-based) of every pass the executor reached while capture is on (selection LAGFX_ARM64_DUMP_DATA_PASSES) */
 } C;
+
+enum { STOP_NONE = 0, STOP_DRAW_CAP, STOP_TOTAL_CAP, STOP_EXEC_CAP, STOP_RANGE_END, STOP_SEL_END };
+static const char *const stop_names[] = { "still_running", "draw_cap", "total_cap", "exec_cap", "range_end", "selection_end" };
+static void set_stop(int why) { if (!C.stop) C.stop = why; }
 
 void lagfx_a64_capture_reset(void) { memset(&C, 0, sizeof C); }
 
@@ -63,6 +129,34 @@ static bool draw_range(uint64_t *lo, uint64_t *hi) {
     if (*end == '-') { end++; if (*end) *hi = strtoull(end, NULL, 10); }
     else *hi = *lo;
     return true;
+}
+
+/* "a-b" / "a-" / "a" from an env var; false = unset */
+static bool env_range(const char *name, uint64_t *lo, uint64_t *hi) {
+    const char *e = getenv(name);
+    *lo = 0, *hi = UINT64_MAX;
+    if (!e || !e[0]) return false;
+    char *end;
+    *lo = strtoull(e, &end, 10);
+    if (*end == '-') { end++; if (*end) *hi = strtoull(end, NULL, 10); }
+    else *hi = *lo;
+    return true;
+}
+/* LAGFX_ARM64_DUMP_DATA_REFS="r1,r2": true when unset or any of refs[] is listed */
+static bool refs_filter_ok(const uint32_t *refs, uint32_t n) {
+    const char *e = getenv("LAGFX_ARM64_DUMP_DATA_REFS");
+    if (!e || !e[0]) return true;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!refs[i]) continue;
+        for (const char *q = e; *q;) {
+            char *end;
+            if ((uint32_t)strtoul(q, &end, 10) == refs[i]) return true;
+            if (end == q) break;
+            q = *end == ',' ? end + 1 : end;
+            if (end == q && *q) break;
+        }
+    }
+    return false;
 }
 static bool pipe_filter_ok(uint32_t ref) {
     const char *e = getenv("LAGFX_ARM64_DUMP_DATA_PIPE");
@@ -163,7 +257,7 @@ static uint32_t put_blob(lagfx_protocol_t *p, const void *data, uint64_t bytes, 
     uint64_t h = lagfx_a64_hash64(data, (size_t)bytes);
     for (uint32_t i = 0; i < C.nblobs; i++)
         if (C.blobs[i].hash == h && C.blobs[i].bytes == bytes && C.blobs[i].full == full) { p->diag2.exec.pipe.cap_blobs_dedup++; return C.blobs[i].id; }
-    if (C.total + bytes > max_total()) { p->diag2.exec.pipe.cap_skipped_cap++; return 0; }
+    if (C.total + bytes > max_total()) { p->diag2.exec.pipe.cap_skipped_cap++; C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
     char name[64];
     snprintf(name, sizeof name, "cap_%016llx.bin", (unsigned long long)h);
     bool existed;
@@ -237,6 +331,7 @@ static bool write_png(lagfx_protocol_t *p, uint32_t vkfmt, uint32_t w, uint32_t 
     uint64_t hh = lagfx_a64_hash64(png, po);
     snprintf(name, cap, "cap_%016llx.png", (unsigned long long)hh);
     bool existed, ok = C.total + po <= max_total() && write_file(name, png, po, &existed);
+    if (C.total + po > max_total()) C.drop_total++, set_stop(STOP_TOTAL_CAP);
     if (ok && !existed) C.total += po, p->diag2.exec.pipe.cap_bytes += po;
     free(rawb), free(z), free(png);
     return ok;
@@ -261,8 +356,29 @@ bool lagfx_a64_cap_pass_wanted(lagfx_a64_cap_t *c) {
     for (uint32_t i = 0; i < c->nsnaps; i++) if (c->snaps[i].pass == UINT32_MAX) c->snaps[i].pass = UINT32_MAX - 1u;   /* pre snapshots of an earlier pass that never opened: orphans */
     uint64_t lo, hi;
     draw_range(&lo, &hi);
-    if (C.next_n > hi || C.recorded >= max_draws()) return false;
+    if (C.next_n > hi) { set_stop(STOP_RANGE_END); return false; }
+    if (C.recorded >= max_draws()) { set_stop(STOP_DRAW_CAP); return false; }
     return true;
+}
+
+
+/* Selective capture (AND with the draw range): LAGFX_ARM64_DUMP_DATA_SWAPS="a-b" (swaps completed so far, run.swap_events), LAGFX_ARM64_DUMP_DATA_PASSES="a-b"
+ * (process-wide pass number, 1-based), LAGFX_ARM64_DUMP_DATA_REFS="r,.." (a pass whose colour / depth attachment texture ref is listed). Sampled refs are not known yet. */
+bool lagfx_a64_cap_pass_wanted_sel(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs) {
+    if (!c) return false;
+    uint32_t pn = ++C.pass_n;
+    if (!lagfx_a64_cap_pass_wanted(c)) return false;
+    uint64_t lo, hi;
+    if (env_range("LAGFX_ARM64_DUMP_DATA_SWAPS", &lo, &hi)) {
+        uint64_t sw = c->p->diag2.exec.run.swap_events;
+        if (sw > hi) { set_stop(STOP_SEL_END); return false; }
+        if (sw < lo) return false;
+    }
+    if (env_range("LAGFX_ARM64_DUMP_DATA_PASSES", &lo, &hi)) {
+        if (pn > hi) { set_stop(STOP_SEL_END); return false; }
+        if (pn < lo) return false;
+    }
+    return refs_filter_ok(refs, nrefs);
 }
 
 static int snap_find(lagfx_a64_cap_t *c, lagfx_a64_obj_t *o, int mode, uint32_t pass) {
@@ -286,10 +402,15 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
         want = full < max_obj() ? full : max_obj();
     }
     s->done = true;
-    if (!want || c->mem + want > max_exec()) { c->p->diag2.exec.pipe.cap_skipped_cap++; return; }
+    if (!want || c->mem + want > max_exec()) {
+        c->p->diag2.exec.pipe.cap_skipped_cap++;
+        if (want) C.drop_exec++, set_stop(STOP_EXEC_CAP);
+        return;
+    }
     bool ok = s->mode == M_BUF ? lagfx_a64_res_snap_buffer(c->x, s->o, off, max_obj(), &s->s)
                                : lagfx_a64_res_snap_texture(c->x, s->o, s->mode == M_TEX_TIGHT, max_obj(), &s->s);
     if (!ok) { c->p->diag2.exec.pipe.cap_failed++; return; }
+    if (s->s.bytes < s->s.full) C.drop_obj++;   /* truncated by max_obj */
     c->mem += s->s.bytes;
     s->ok = true;
     c->p->diag2.exec.pipe.cap_snaps++;
@@ -330,6 +451,8 @@ uint32_t lagfx_a64_cap_draw_enter(lagfx_a64_cap_t *c, uint32_t pipe_ref, bool *s
     uint64_t lo, hi;
     draw_range(&lo, &hi);
     bool sel = c && c->pass_open && n >= lo && n <= hi && pipe_filter_ok(pipe_ref) && C.recorded < max_draws();
+    if (c && c->pass_open && n > hi) set_stop(STOP_RANGE_END);
+    else if (c && c->pass_open && n >= lo && C.recorded >= max_draws()) set_stop(STOP_DRAW_CAP);
     if (c && !sel) c->p->diag2.exec.pipe.cap_skipped_filter++;
     *selected = sel;
     return n;
@@ -351,7 +474,7 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const 
     if (!c || !d || !c->pass_open) return;
     int fm = fail_mode();
     if ((skip && fm == 0) || (!skip && fm == 2)) { c->p->diag2.exec.pipe.cap_skipped_filter++; return; }
-    if (C.recorded >= max_draws()) { c->p->diag2.exec.pipe.cap_skipped_cap++; return; }
+    if (C.recorded >= max_draws()) { c->p->diag2.exec.pipe.cap_skipped_cap++; set_stop(STOP_DRAW_CAP); return; }
     if (c->ndraws == c->capdraws) {
         uint32_t nc = c->capdraws ? c->capdraws * 2u : 16u;
         void *t = realloc(c->draws, nc * sizeof *c->draws);
@@ -481,12 +604,26 @@ static void write_all(lagfx_a64_cap_t *c) {
         C.header = true;
         C.next_blob = C.next_img = C.next_buf = C.next_samp = C.next_pass = 0, C.nblobs = 0;
         iline("cap_header version=%d byte_order=le", LAGFX_CAP_VERSION);
+        uint64_t rlo, rhi;
+        bool rng = draw_range(&rlo, &rhi);
+        iline("cap_window_cfg max_obj=%llu max_total=%llu max_exec=%llu max_draws=%llu draw_range=%s draw_lo=%llu draw_hi=%llu", (unsigned long long)max_obj(), (unsigned long long)max_total(),
+              (unsigned long long)max_exec(), (unsigned long long)max_draws(), rng ? "set" : "none", (unsigned long long)rlo, rng && rhi != UINT64_MAX ? (unsigned long long)rhi : 0ull);
+        {
+            uint64_t slo, shi, plo, phi;
+            bool sw = env_range("LAGFX_ARM64_DUMP_DATA_SWAPS", &slo, &shi), ps = env_range("LAGFX_ARM64_DUMP_DATA_PASSES", &plo, &phi);
+            const char *rf = getenv("LAGFX_ARM64_DUMP_DATA_REFS");
+            iline("cap_window_sel swaps=%s swap_lo=%llu swap_hi=%llu passes=%s pass_lo=%llu pass_hi=%llu refs=%s (selection = AND with draw_range; swap_hi/pass_hi 0 = open end)",
+                  sw ? "set" : "none", (unsigned long long)slo, sw && shi != UINT64_MAX ? (unsigned long long)shi : 0ull, ps ? "set" : "none", (unsigned long long)plo,
+                  ps && phi != UINT64_MAX ? (unsigned long long)phi : 0ull, rf && rf[0] ? rf : "none");
+        }
     }
     bool png = getenv("LAGFX_ARM64_DUMP_DATA_PNG") && getenv("LAGFX_ARM64_DUMP_DATA_PNG")[0] == '1';
     for (uint32_t pi = 0; pi < c->npasses; pi++) {
         cpass_t *q = &c->passes[pi];
         if (!q->ndraw) continue;
         q->id = ++C.next_pass;
+        if (!C.win) C.win = true, C.start_pass = q->id, C.start_exec = c->exec, C.start_n = UINT32_MAX;
+        C.end_pass = q->id, C.end_exec = c->exec;
         iline("cap_pass id=%u seq=%u exec=%u task=%u w=%u h=%u ncolor=%u depth=%d depth_ref=%u depth_vkfmt=%u depth_load=%u depth_clear=%.9g stencil=%d stencil_load=%u stencil_clear=%u",
               q->id, q->seq, c->exec, c->task, q->in.w, q->in.h, q->natt, q->in.depth, q->in.depth_ref, q->in.depth_vkfmt, q->in.depth_load, (double)q->in.depth_clear, q->in.stencil, q->in.stencil_load, q->in.stencil_clear);
         for (uint32_t i = 0; i < q->natt; i++) {
@@ -504,6 +641,8 @@ static void write_all(lagfx_a64_cap_t *c) {
         for (uint32_t di = q->first_draw; di < c->ndraws; di++) {
             cdraw_t *d = &c->draws[di];
             if (d->pass != pi) continue;
+            if (d->n < C.start_n) C.start_n = d->n;
+            if (d->n > C.end_n) C.end_n = d->n;
             const lagfx_a64_cap_draw_in_t *in = &d->in;
             uint32_t vb = d->vb_snap >= 0 ? emit_buf(c, &c->snaps[d->vb_snap], q->id) : 0, ib = d->ib_snap >= 0 ? emit_buf(c, &c->snaps[d->ib_snap], q->id) : 0;
             uint32_t bid[LAGFX_A64_MAX_BINDINGS], sid[LAGFX_A64_MAX_BINDINGS];
@@ -538,9 +677,28 @@ static void write_all(lagfx_a64_cap_t *c) {
     }
 }
 
+/* cumulative window summary after every written exec: the last `cap_window` line of index.txt is the final one */
+static void emit_window(lagfx_a64_cap_t *c) {
+    if (!C.win) return;
+    const __typeof__(c->p->diag2.exec.pipe) *dp = &c->p->diag2.exec.pipe;
+    const char *why = stop_names[C.stop];
+    uint32_t dropped = C.drop_total + C.drop_exec + C.drop_obj;
+    iline("cap_window capture_start_draw=%u capture_start_pass=%u capture_end_draw=%u capture_end_pass=%u capture_start_exec=%u capture_end_exec=%u capture_bytes=%llu capture_stop_reason=%s "
+          "dropped_blobs=%u dropped_total=%u dropped_exec=%u dropped_obj=%u skipped_resources=%llu failed_resources=%llu",
+          C.start_n, C.start_pass, C.end_n, C.end_pass, C.start_exec, C.end_exec, (unsigned long long)C.total, why, dropped, C.drop_total, C.drop_exec, C.drop_obj,
+          (unsigned long long)dp->cap_skipped_cap, (unsigned long long)dp->cap_failed);
+    uint64_t rlo, rhi;
+    bool rng = draw_range(&rlo, &rhi);
+    LAGFX_LOG("g7-capture-window: start_draw=%u start_pass=%u end_draw=%u end_pass=%u start_exec=%u end_exec=%u bytes=%llu stop_reason=%s dropped_blobs=%u (total=%u exec=%u obj=%u) skipped_resources=%llu failed_resources=%llu "
+              "limits: max_obj=%llu max_total=%llu max_exec=%llu max_draws=%llu draw_range=%s%llu-%llu",
+              C.start_n, C.start_pass, C.end_n, C.end_pass, C.start_exec, C.end_exec, (unsigned long long)C.total, why, dropped, C.drop_total, C.drop_exec, C.drop_obj,
+              (unsigned long long)dp->cap_skipped_cap, (unsigned long long)dp->cap_failed, (unsigned long long)max_obj(), (unsigned long long)max_total(), (unsigned long long)max_exec(),
+              (unsigned long long)max_draws(), rng ? "" : "none:", (unsigned long long)rlo, (unsigned long long)(rhi == UINT64_MAX ? 0 : rhi));
+}
+
 static void on_finish(void *ctx, bool done) {
     lagfx_a64_cap_t *c = ctx;
-    if (done) write_all(c);
+    if (done) write_all(c), emit_window(c);
     else c->p->diag2.exec.pipe.cap_failed++;
     cap_free(c);
 }

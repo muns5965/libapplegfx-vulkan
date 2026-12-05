@@ -18,6 +18,7 @@
  *                                      FAIL=only records only skipped draws.
  * A pass is written only if one of its draws was selected (its cap_att / pre / post images are then included); skipped-by-filter / by-cap work is counted in
  * diag2.exec.pipe.cap_skipped_filter / cap_skipped_cap / cap_failed. Identical blobs are written once (content hash).
+ * Window diagnostics: index.txt `cap_window_cfg` (limits, after cap_header) and `cap_window` (cumulative, last line wins; start/end draw/pass/exec, bytes, stop_reason draw_cap|total_cap|exec_cap|range_end|still_running, dropped_blobs); loaders ignore them (lines_unknown). Same data in LAGFX_LOG g7-capture-window.
  * Everything lands in LAGFX_ARM64_DUMP_DIR next to the existing dump (index.txt is appended to; the existing `draw` / `obj` / `fn` / `pso` lines are untouched).
  * Counters: diag2.exec.pipe.cap_* (draws, passes, snapshots, bytes, truncated, skipped by cap / failed).
  *
@@ -181,6 +182,11 @@ uint8_t *lagfx_cap_read_blob(const lagfx_cap_t *c, uint32_t id, size_t *len);
 /* ---------------------------------------------------------------- writer side (used by arm64_exec_run.c) ---- */
 #include "state.h"
 bool lagfx_a64_capture_enabled(void);   /* LAGFX_ARM64_DUMP=1 && LAGFX_ARM64_DUMP_DATA=1, read at every call */
+/* Always-on census line 'g7-exec-census: ...' (draw/pass totals vs captured, compute/blit/swap/PSO/shader/mapping counters): returns snprintf's length. */
+int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n);
+/* LAGFX_EXEC_TRACE=1|/path: one metadata line per event, bounded at 8 MiB; no-op when unset. */
+void lagfx_a64_exec_trace(const char *kind, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+uint64_t lagfx_a64_exec_trace_dropped(void);
 void lagfx_a64_capture_reset(void);     /* tests / a new run: forgets the counters and the header marker */
 
 #endif
