@@ -124,7 +124,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 #define PCACHE 16u
 typedef struct { bool used; uint32_t task, ref; lagfx_a64_cmp_kernel_t k; } kcache_t;
 typedef struct { lagfx_a64_cmp_kernel_t *k; uint32_t local[3]; uint32_t tgkey[LAGFX_A64_CMP_MAX_SLOTS]; uint32_t ntg; lagfx_cx_pipe_t *pipe; } pcache_t;
-#define SCACHE 16u
+#define SCACHE 64u
 typedef struct { bool used, unnorm; uint32_t key[3]; VkSampler s; } scache_t;   /* key = the three sampler-state words the decoder reads: state, lod min, lod max */
 struct lagfx_a64_cmp {
     scache_t sc[SCACHE]; struct lagfx_vk_state *vk;
@@ -221,16 +221,25 @@ bool lagfx_a64_cmp_kernel_finish(struct lagfx_vk_state *vk, uint8_t *spv, size_t
     return true;
 }
 
+/* every refused kernel says why, once per (task, ref) up to 16 lines (a refusal repeats for every segment: 204 on the S26 21:27 run, silently) */
+static void reject_log(uint32_t task, uint32_t ref, const char *why, int kind) {
+    static uint32_t seen[16][2]; static int n; static uint64_t total;
+    total++;
+    for (int i = 0; i < n; i++) if (seen[i][0] == task && seen[i][1] == ref) return;
+    if (n < 16) { seen[n][0] = task; seen[n][1] = ref; n++;
+        LAGFX_LOG("g7-gpu-compute-reject: task=%u kernel_ref=%u compute_tex=%s binding_kind=%d reason=%s (refusals so far %llu)", task, ref, lagfx_a64_cmp_tex_enabled() ? "ON" : "OFF", kind, why, (unsigned long long)total); }
+}
+
 static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref) {
     for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].task == task->id && c->kc[i].ref == ref) return &c->kc[i].k;
     if (c->kn == KCACHE) { CNTC(p, pipe_failed); return NULL; }   /* full: refused, never evicting a kernel a cached VkPipeline points at */
     kcache_t *s = &c->kc[c->kn];
     memset(s, 0, sizeof *s);
-    if (!c->resolver(c->rctx, p, task, ref, &s->k) || !s->k.spv) { CNTC(p, pipe_failed); return NULL; }
+    if (!c->resolver(c->rctx, p, task, ref, &s->k) || !s->k.spv) { CNTC(p, pipe_failed); reject_log(task->id, ref, "resolver/translate/binding-map failed (no kernel from the metallib, air2spv failure, or a resource with no Metal argument)", 0); return NULL; }
     for (uint32_t i = 0; i < s->k.n_bind; i++) {   /* buffers always; images / samplers / storage images only with LAGFX_ARM64_COMPUTE_TEX=1 (checked again at every dispatch, the cache outlives the variable) */
         uint8_t kd = s->k.bind[i].kind;
         bool ok = kd == LAGFX_A64_BIND_BUFFER || (lagfx_a64_cmp_tex_enabled() && (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_SAMPLER || kd == LAGFX_A64_BIND_STORAGE_IMAGE));
-        if (!ok) { free(s->k.spv); CNTC(p, pipe_failed); return NULL; }
+        if (!ok) { free(s->k.spv); CNTC(p, pipe_failed); reject_log(task->id, ref, "kernel has image / sampler / storage-image bindings but LAGFX_ARM64_COMPUTE_TEX is not 1", kd); return NULL; }
     }
     s->used = true, s->task = task->id, s->ref = ref, c->kn++;
     CNTC(p, pipes);

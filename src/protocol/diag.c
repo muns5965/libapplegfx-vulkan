@@ -7,6 +7,7 @@
 #include "draw_diag.h"
 #include "state.h"
 #include "arm64_completion.h"
+#include "arm64_compute.h"
 #include "arm64_resources.h"
 #include "arm64_capture.h"
 #include "../device.h"
@@ -484,6 +485,14 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
 #undef U
         fprintf(stderr, "%s\n", cl);
         LAGFX_LOG("%s", cl);
+        {   /* runtime sampler table (tag 204): did the new path apply on this device? (layouts ASSUMED) */
+            const lagfx_a64_cmp_sampler_stats_t *ss = lagfx_a64_cmp_sampler_stats();
+            char sl[260];
+            snprintf(sl, sizeof sl, "g7-gpu-compute-sampler: compute_tex=%s table_binds=%llu samplers_created=%llu unnormalized=%llu default_unset=%llu default_unreadable=%llu cache_full=%llu", lagfx_a64_cmp_tex_enabled() ? "ON" : "OFF",
+                     (unsigned long long)ss->table_binds, (unsigned long long)ss->samplers_created, (unsigned long long)ss->unnormalized, (unsigned long long)ss->default_unset, (unsigned long long)ss->default_unreadable, (unsigned long long)ss->cache_full);
+            fprintf(stderr, "%s\n", sl);
+            LAGFX_LOG("%s", sl);
+        }
         {   /* bounded histogram (<= 3 x 64 tags + overflow) of the compute records that were NOT applied, by inner tag: answers "which opcodes are missing" from one device run */
             static const char *const cn[3] = { "unsup", "taint", "bad" };
             char hl[900]; size_t ho = (size_t)snprintf(hl, sizeof hl, "g7-gpu-compute-unsup:");
