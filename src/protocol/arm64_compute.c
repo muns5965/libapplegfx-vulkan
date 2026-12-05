@@ -298,9 +298,11 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
             continue;
         }
         if (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_STORAGE_IMAGE) {
-            /* ASSUMED: tag 204 ("table A": {first, count, count x u32 ref}) is the texture table, indexed by the Metal texture index; 206 is not read */
-            if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->aux[0][mi].set) { CNTC(p, skip_unbound); return false; }
-            const uint32_t tref = st->aux[0][mi].ref;
+            /* Tag 206 ("table B": {first, count, count x u32 ref}) is the TEXTURE table, indexed by the Metal texture index. Device evidence (S23 capture, kernel VTMTSComputeFunction:
+             * 2 textures + 1 sampler): a segment carries two 206 records (first 0 -> ref 8, first 1 -> ref 7; refs 7 / 8 are registry textures) and one 204 record (first 0 -> ref 3,
+             * which the capture lists as a SAMPLER). Tag 204 is therefore the SAMPLER table (not applied: the default sampler is used below). Before this the roles were swapped. */
+            if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->aux[1][mi].set) { CNTC(p, skip_unbound); return false; }
+            const uint32_t tref = st->aux[1][mi].ref;
             if (!lagfx_a64_res_prepare_sampled(k->x, tref)) { CNTC(p, skip_tex); return false; }   /* resolves / creates the texture, takes the guest's bytes on first use */
             lagfx_a64_obj_t *o = lagfx_a64_res_object(k->x, tref);
             if (!o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u) { CNTC(p, skip_tex); return false; }

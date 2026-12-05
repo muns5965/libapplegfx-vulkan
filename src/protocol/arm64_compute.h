@@ -23,7 +23,7 @@
  *   211  0xd3  setThreadgroupMemoryLength    {u64 length, u32 index}  (20 B total)                                            documented (pvg-vulkan oracle + Henge, henge docs/research/oss-opcodes.md 2.4)
  *   219  0xdb  writeDescriptor               {u32 dispatchType 0 serial / 1 concurrent} (12 B total)                          documented (same); recorded, dispatches stay serial (a valid refinement of concurrent)
  *   212..215 0xd4..0xd7 fences / barriers, 0xd8 imageblock size, 0xe3 compressed texture flush: no-ops here (every dispatch is bracketed by full barriers).
- *   204  0xcc  "table A"                     {u32 first, u32 count, count x u32 ref}  (20 B total for count 1)                       SHAPE ASSUMED from the device census (g7-seg-census: tag 204, 20 B, payload u32 0,1,2; present in
+ *   204  0xcc  "table A"                     {u32 first, u32 count, count x u32 ref}  (20 B total for count 1)                       SHAPE ASSUMED from the device census (g7-seg-census: tag 204 = SAMPLER table per device evidence, 20 B, payload u32 0,1,2; present in
  *                                                                                                                              120 of 153 segments, 160 of 204 in the larger runs); WHAT it binds (textures? offsets?) is NOT known
  *   206  0xce  "table B"                     same shape                                                                         device census: tag 206, 20 B, payload u32 0,1,12; twice per segment (306 / 153)
  *                                              Both are recorded and do NOT taint: before this change they did, so EVERY real segment (which carries 204 / 206 next to 200 / 203 / 208 / 219)
@@ -95,7 +95,7 @@ typedef struct {
     bool have_pipe; uint32_t pipe_ref;
     struct { bool bound; uint32_t ref; uint64_t off; } buf[LAGFX_A64_CMP_MAX_SLOTS];
     struct { bool set; uint64_t len; } tg[LAGFX_A64_CMP_MAX_SLOTS];
-    struct { bool set; uint32_t ref; } aux[2][LAGFX_A64_CMP_MAX_SLOTS];   /* tags 204 / 206 (meaning unknown; a kernel with a non-buffer binding is refused anyway, so these are never bound) */
+    struct { bool set; uint32_t ref; } aux[2][LAGFX_A64_CMP_MAX_SLOTS];   /* [0] = tag 204 = SAMPLER table (recorded, not applied: default sampler), [1] = tag 206 = TEXTURE table (bound by Metal texture index; device evidence in arm64_compute.c) */
     uint32_t dispatch_type;
     bool tainted;
 } lagfx_a64_cmp_state_t;

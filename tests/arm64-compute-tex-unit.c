@@ -1,7 +1,7 @@
 /* ARM64 compute segments with TEXTURES (LAGFX_ARM64_COMPUTE_TEX=1) executed on lavapipe, checked pixel by pixel against a CPU reference.
  * Kernel: tests/fixtures/cmp_tex_scale.air.bc, a HAND-WRITTEN AIR compute kernel (llvm-as, NOT Apple output; the repo has no real Apple compute kernel with textures):
  * dst.write(src.sample(s, uv, level(0)) * scale[0], gid) with a sampled texture2d, a runtime sampler, a write-only texture2d and a buffer. It is wrapped in a synthetic MTLB and
- * referenced by a synthetic serialized pipeline; the segment sets the pipeline (208), the scale buffer (203), the texture table (tag 204: ASSUMED to be the texture table) and
+ * referenced by a synthetic serialized pipeline; the segment sets the pipeline (208), the scale buffer (203), the texture table (tag 206, device evidence: 204 is the sampler table; texture table) and
  * dispatches (200). The written texture reaches the guest through exec flag 0x04. Also checked: the REAL Apple tile_simd_blur_15 is refused by the compute executor (its imageblock
  * image has no Metal argument: it only exists in a render encoder), the TEX gate OFF refuses the textured kernel, a missing texture table refuses the dispatch.
  * SPDX-License-Identifier: MIT */
@@ -253,7 +253,7 @@ static int run_case(const run_t *rc, const uint8_t *bc, size_t bn) {
     g_segn = 8;
     { uint32_t ref = REF_PIPE; rec(208, &ref, 4); }
     { uint8_t r[20]; w32(r, 0); w32(r + 4, 1); w32(r + 8, REF_SCALE); w64(r + 12, 0); rec(203, r, 20); }
-    if (rc->tex_table) { uint8_t r[16]; w32(r, 0); w32(r + 4, 2); w32(r + 8, REF_SRC); w32(r + 12, REF_DST); rec(204, r, 16); }   /* texture indices 0 (src) and 1 (dst) */
+    if (rc->tex_table) { uint8_t r[16]; w32(r, 0); w32(r + 4, 2); w32(r + 8, REF_SRC); w32(r + 12, REF_DST); rec(206, r, 16); }   /* texture indices 0 (src) and 1 (dst): tag 206 is the texture table (device evidence) */
     { uint8_t r[48] = {0}; w64(r, IMG / 4); w64(r + 8, IMG / 4); w64(r + 16, 1); w64(r + 24, 4); w64(r + 32, 4); w64(r + 40, 1); rec(200, r, 48); }
     { uint32_t info = 1; w32(g_seg, g_segn); w32(g_seg + 4, info); va_write(VA_CMD, g_seg, g_segn); }
     if (rc->tex_gate) setenv("LAGFX_ARM64_COMPUTE_TEX", "1", 1); else unsetenv("LAGFX_ARM64_COMPUTE_TEX");
@@ -316,7 +316,7 @@ int main(void) {
     rc |= classify("cmp_tex_scale.air.bc", false, false, "needs_storage_image");      /* gate off: the storage image is not mappable */
     rc |= classify("tile_simd_blur_15.air.bc", true, false, "needs_texture_or_sampler");   /* the REAL Apple kernel: the imageblock image has no Metal argument */
     const run_t cases[] = {
-        { .tex_table = true, .tex_gate = true, .expect_run = true, .name = "textured kernel, gate on, texture table 204" },
+        { .tex_table = true, .tex_gate = true, .expect_run = true, .name = "textured kernel, gate on, texture table 206" },
         { .tex_table = true, .tex_gate = false, .expect_run = false, .name = "textured kernel, gate off: refused" },
         { .tex_table = false, .tex_gate = true, .expect_run = false, .name = "textured kernel, gate on, NO texture table: dispatch refused (unbound)" },
     };
