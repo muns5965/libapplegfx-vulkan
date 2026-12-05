@@ -3186,6 +3186,17 @@ if fs.is_file(meson.current_source_dir() / 'mrt-unwritten-output-lavapipe.c') an
   test('two colour attachments: a fragment shader writing only Location 0 leaves attachment 1 untouched (legacy + dynamic rendering, lavapipe)', mrt_test, timeout : 120)
 endif
 
+foreach t : ['attachment-preserve-lavapipe', 'mixed-format-mrt-lavapipe']
+  if fs.is_file(meson.current_source_dir() / (t + '.c')) and vulkan_dep.found()
+    px_exe = executable(t, t + '.c',
+      include_directories : [include_dir, internal_include_dir],
+      dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+      build_by_default : true,
+    )
+    test(t == 'attachment-preserve-lavapipe' ? 'LOAD/STORE preservation, explicit bytes, BGRA8 + RGBA16Float, legacy vs dynamic (lavapipe)' : 'mixed BGRA8 + RGBA16Float MRT, explicit bytes per slot, legacy vs dynamic (lavapipe)', px_exe, timeout : 120)
+  endif
+endforeach
+
 # Render backend selection policy (auto legacy on a device with dynamic rendering but no local read).
 if fs.is_file(meson.current_source_dir() / 'render-backend-select-unit.c') and vulkan_dep.found()
   render_backend_select_test = executable('render-backend-select-unit',
