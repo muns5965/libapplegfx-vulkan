@@ -97,7 +97,7 @@ typedef struct {
 typedef enum { LAGFX_FORGET_OK = 0, LAGFX_FORGET_DEFERRED = 1 } lagfx_forget_t;
 
 /* The backend of a device: fixed at lagfx_vk_init (LAGFX_VK_FORCE_LEGACY_RENDERPASS is read there, once); changing the variable later has no effect on an existing device. */
-lagfx_render_backend_t lagfx_vk_render_backend_select(bool have_dynamic_rendering);
+lagfx_render_backend_t lagfx_vk_render_backend_select(bool have_dynamic_rendering, bool have_local_read);
 lagfx_render_backend_t lagfx_vk_render_backend(const struct lagfx_vk_state *vk);
 /* Framebuffer fetch (a colour attachment read back by the fragment shader as an input attachment) per backend:
  *   DYNAMIC: VK_KHR_dynamic_rendering_local_read (vk->have_local_read); attachments in the RENDERING_LOCAL_READ layout; rasterization order from the EXT when present.

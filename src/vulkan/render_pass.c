@@ -42,9 +42,14 @@ static unsigned env_limit(const char *name, unsigned def) {
 }
 
 /* Chosen once, when the device is created (lagfx_vk_init), and never changed afterwards: pipelines, begin and end must all see the same backend. */
-lagfx_render_backend_t lagfx_vk_render_backend_select(bool have_dynamic_rendering) {
+lagfx_render_backend_t lagfx_vk_render_backend_select(bool have_dynamic_rendering, bool have_local_read) {
     const char *f = getenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS");
     if (f && !strcmp(f, "1")) return LAGFX_RENDER_LEGACY;
+    /* A device with dynamic rendering but WITHOUT dynamic-rendering local read (Adreno 740 system driver) cannot run framebuffer-fetch pipelines on the dynamic backend (no_local_read:
+     * the draws are dropped). Opt-in LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ=1 picks the VkRenderPass backend there, whose fetch uses input attachments (GENERAL layout, overlapping primitives split). Off by
+     * default: it changes how EVERY draw is recorded on such a device and has run on lavapipe only. */
+    const char *al = getenv("LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ");
+    if (have_dynamic_rendering && !have_local_read && al && !strcmp(al, "1")) return LAGFX_RENDER_LEGACY;
     return have_dynamic_rendering ? LAGFX_RENDER_DYNAMIC : LAGFX_RENDER_LEGACY;
 }
 
