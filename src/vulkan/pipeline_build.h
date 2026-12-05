@@ -180,10 +180,11 @@ void lagfx_pipeline_build_quiet(int on);
  * Stub stages, dropped features and changed formats are NOT variants of this function. */
 lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeline_desc_t *desc, VkPipeline *out, uint32_t *variant);
 /* TEST HOOK (0 in production): while non-zero the unmodified build of lagfx_pipeline_build_fallback is reported as failed without calling Vulkan. */
-/* Fragment-shader colour outputs: bit i of *mask = the module declares an Output variable at Location i. Returns false (mask all ones: assume every output is written) when the module has an Output
- * the scan cannot place (no Location, array/struct/matrix type) or is not SPIR-V. A colour attachment whose bit is clear is never written by the shader: Metal leaves such an attachment unmodified,
+/* Fragment-shader colour outputs: bit i of *mask = the module declares an Output variable at Location i. Only the Output variables in the interface of the named Fragment entry point (NULL = "main") count. Declaration based: it does not follow OpStore. Returns false (mask all ones: assume every output is written) when the entry is missing, an Output cannot be placed (no Location, array/struct/matrix type, Component decoration), a table limit is hit, or the module is not SPIR-V. A colour attachment whose bit is clear is never written by the shader: Metal leaves such an attachment unmodified,
  * Vulkan writes UNDEFINED values into it unless its colorWriteMask is 0 (Adreno 730: NaN/Inf in a blended RGBA16F attachment, pass 28 slot1). */
-bool lagfx_spv_fragment_output_mask(const uint32_t *spv, size_t words, uint32_t *mask);
+bool lagfx_spv_fragment_output_mask(const uint32_t *spv, size_t words, const char *entry, uint32_t *mask);
+/* counters: pipelines / attachments whose write was masked off; multi-attachment pipelines left alone because independentBlend is missing; scans that gave up (conservative: nothing masked) */
+extern _Atomic uint64_t lagfx_pipeline_unwritten_masked_pipes, lagfx_pipeline_unwritten_masked_attachments, lagfx_pipeline_unwritten_skipped_no_indep_blend, lagfx_pipeline_unwritten_scan_gave_up;
 extern int lagfx_pipeline_test_fail_original;
 /* TEST SEAM (NULL in production): called with the module pair every fallback variant is about to build; a nonzero VkResult is reported as that variant's driver result without building it (how a host test makes the "driver" refuse a module that still has unread Location inputs). */
 extern int32_t (*lagfx_pipeline_test_module_vr)(const uint32_t *vs, size_t vs_words, const uint32_t *fs, size_t fs_words);

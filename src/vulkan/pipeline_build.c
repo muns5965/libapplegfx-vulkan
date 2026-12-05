@@ -598,9 +598,10 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
     VkFormat color_fmts[4];
     const uint32_t ncol = (desc->n_color >= 2u && desc->n_color <= 4u) ? desc->n_color : 1u;
     uint32_t fs_out_mask = 0xffffffffu, unwritten_masked = 0; bool fs_out_known = false;
+    if (ncol > 1u && !desc->independent_blend && desc->fragment_spv) atomic_fetch_add(&lagfx_pipeline_unwritten_skipped_no_indep_blend, 1u);   /* without independentBlend the per-attachment mask cannot differ: the fix is NOT applied there */
     if (ncol > 1u && desc->independent_blend && desc->fragment_spv && !(desc->fragment_spv_bytes & 3u)) {
         const char *ue = getenv("LAGFX_UNWRITTEN_OUTPUT_MASK");
-        if (!(ue && ue[0] == '0' && !ue[1])) fs_out_known = lagfx_spv_fragment_output_mask(desc->fragment_spv, desc->fragment_spv_bytes / 4u, &fs_out_mask);
+        if (!(ue && ue[0] == '0' && !ue[1])) { fs_out_known = lagfx_spv_fragment_output_mask(desc->fragment_spv, desc->fragment_spv_bytes / 4u, desc->fragment_entry_point, &fs_out_mask); if (!fs_out_known) atomic_fetch_add(&lagfx_pipeline_unwritten_scan_gave_up, 1u); }
     }
     if (ncol > 1u) {
         for (uint32_t i = 0; i < ncol; i++) {
@@ -619,7 +620,10 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
             }
         }
     }
-    if (unwritten_masked) { static _Atomic uint32_t once; if (atomic_exchange(&once, 1u) == 0u) LAGFX_WARN("pipeline: colour attachment mask 0x%x is never written by the fragment shader (outputs 0x%x): colorWriteMask set to 0 for it (Metal leaves it unmodified; Vulkan would write undefined values)", unwritten_masked, fs_out_mask); }
+    if (unwritten_masked) {
+        atomic_fetch_add(&lagfx_pipeline_unwritten_masked_pipes, 1u); atomic_fetch_add(&lagfx_pipeline_unwritten_masked_attachments, (uint64_t)__builtin_popcount(unwritten_masked));
+        static _Atomic uint32_t logged; if (atomic_fetch_add(&logged, 1u) < 8u) LAGFX_WARN("pipeline: colour attachment mask 0x%x is never written by the fragment shader (declared outputs 0x%x): colorWriteMask set to 0 for it (Metal leaves it unmodified; Vulkan would write undefined values)", unwritten_masked, fs_out_mask);
+    }
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .flags = desc->raster_order_access ? 0x1u /* VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT (= the ARM bit) */ : 0u,
@@ -821,31 +825,41 @@ void lagfx_pipe_retry_reset(void) {
 #ifdef LAGFX_HAVE_VULKAN   /* retries ATTEMPTED (a module rewrite applied and a rebuild made) */
 
 /* One quiet rebuild of `desc` with other modules (and optionally without the rasterization-order flag). The modules live only for the call. */
-bool lagfx_spv_fragment_output_mask(const uint32_t *spv, size_t words, uint32_t *mask) {
+bool lagfx_spv_fragment_output_mask(const uint32_t *spv, size_t words, const char *entry, uint32_t *mask) {
     *mask = 0xffffffffu;
     if (!spv || words < 6u || spv[0] != 0x07230203u) return false;
-    enum { MAXV = 64 };
-    uint32_t out_id[MAXV], out_ty[MAXV], nout = 0, loc_id[256], loc_val[256], nloc = 0, bi_id[64], nbi = 0;
-    /* type ids that are plain scalars/vectors: OpTypeFloat 22, OpTypeInt 21, OpTypeVector 23 (of a scalar) */
-    uint32_t scal[512], nscal = 0, vec[512], nvec = 0;
+    if (!entry || !entry[0]) entry = "main";
+    enum { MAXV = 128, MAXL = 512, MAXT = 1024 };
+    uint32_t out_id[MAXV], out_ty[MAXV], nout = 0, loc_id[MAXL], loc_val[MAXL], nloc = 0, bi_id[MAXV], nbi = 0, scal[MAXT], nscal = 0, vec[MAXT], nvec = 0, iface[MAXV * 2], niface = 0;
+    bool entry_found = false;
     for (size_t i = 5; i < words;) {
         uint32_t op = spv[i] & 0xffffu, wc = spv[i] >> 16;
         if (!wc || i + wc > words) return false;
-        if ((op == 21u || op == 22u) && wc >= 2u && nscal < 512u) scal[nscal++] = spv[i + 1];
-        else if (op == 23u && wc >= 4u && nvec < 512u) { bool ok = false; for (uint32_t q = 0; q < nscal; q++) ok |= scal[q] == spv[i + 2]; if (ok) vec[nvec++] = spv[i + 1]; }
+        if (op == 15u && wc >= 4u && spv[i + 1] == 4u) {   /* OpEntryPoint Fragment <id> "name" interface... : only the selected entry's interface counts */
+            const char *nm = (const char *)&spv[i + 3]; size_t maxn = (size_t)(wc - 3u) * 4u, nl = strnlen(nm, maxn);
+            if (nl < maxn && !strcmp(nm, entry) && !entry_found) {
+                entry_found = true; size_t k = i + 3u + (nl / 4u + 1u);
+                for (; k < i + wc; k++) { if (niface >= MAXV * 2u) return false; iface[niface++] = spv[k]; }
+            }
+        } else if ((op == 21u || op == 22u) && wc >= 2u) { if (nscal >= MAXT) return false; scal[nscal++] = spv[i + 1]; }
+        else if (op == 23u && wc >= 4u) { bool ok = false; for (uint32_t q = 0; q < nscal; q++) ok |= scal[q] == spv[i + 2]; if (ok) { if (nvec >= MAXT) return false; vec[nvec++] = spv[i + 1]; } }
         else if (op == 71u && wc >= 4u) {   /* OpDecorate */
-            if (spv[i + 2] == 30u && nloc < 256u) loc_id[nloc] = spv[i + 1], loc_val[nloc++] = spv[i + 3];   /* Location */
-            else if (spv[i + 2] == 11u && nbi < 64u) bi_id[nbi++] = spv[i + 1];                                /* BuiltIn */
-        } else if (op == 59u && wc >= 4u && spv[i + 3] == 3u && nout < MAXV) out_ty[nout] = spv[i + 1], out_id[nout++] = spv[i + 2];   /* OpVariable ... Output */
+            if (spv[i + 2] == 30u) { if (nloc >= MAXL) return false; loc_id[nloc] = spv[i + 1], loc_val[nloc++] = spv[i + 3]; }   /* Location */
+            else if (spv[i + 2] == 11u) { if (nbi >= MAXV) return false; bi_id[nbi++] = spv[i + 1]; }                          /* BuiltIn */
+            else if (spv[i + 2] == 31u) return false;                                                                           /* Component: partial-location outputs are not analysed */
+        } else if (op == 59u && wc >= 4u && spv[i + 3] == 3u) { if (nout >= MAXV) return false; out_ty[nout] = spv[i + 1], out_id[nout++] = spv[i + 2]; }   /* OpVariable ... Output */
         i += wc;
     }
+    if (!entry_found) return false;
     uint32_t m = 0;
     for (uint32_t k = 0; k < nout; k++) {
+        bool in_iface = false; for (uint32_t q = 0; q < niface; q++) in_iface |= iface[q] == out_id[k];
+        if (!in_iface) continue;   /* declared (SPIR-V >= 1.4 lists every global) but not part of this entry's interface */
         bool builtin = false; for (uint32_t q = 0; q < nbi; q++) builtin |= bi_id[q] == out_id[k];
         if (builtin) continue;   /* FragDepth / SampleMask */
         int32_t loc = -1; for (uint32_t q = 0; q < nloc; q++) if (loc_id[q] == out_id[k]) loc = (int32_t)loc_val[q];
         if (loc < 0 || loc > 31) return false;
-        /* the variable's type is OpTypePointer(Output, T): T must be a scalar or vector, else give up (arrays occupy several locations) */
+        /* the variable's type is OpTypePointer(Output, T): T must be a scalar or vector, else give up (arrays / structs / matrices occupy several locations) */
         uint32_t pt = out_ty[k]; bool ok = false;
         for (size_t i = 5; i < words && !ok;) { uint32_t op = spv[i] & 0xffffu, wc = spv[i] >> 16; if (!wc) break;
             if (op == 32u && wc >= 4u && spv[i + 1] == pt) { uint32_t t = spv[i + 3]; for (uint32_t q = 0; q < nscal; q++) ok |= scal[q] == t; for (uint32_t q = 0; q < nvec; q++) ok |= vec[q] == t; }
@@ -855,6 +869,7 @@ bool lagfx_spv_fragment_output_mask(const uint32_t *spv, size_t words, uint32_t 
     }
     *mask = m; return true;
 }
+_Atomic uint64_t lagfx_pipeline_unwritten_masked_pipes, lagfx_pipeline_unwritten_masked_attachments, lagfx_pipeline_unwritten_skipped_no_indep_blend, lagfx_pipeline_unwritten_scan_gave_up;
 int32_t (*lagfx_pipeline_test_module_vr)(const uint32_t *vs, size_t vs_words, const uint32_t *fs, size_t fs_words);
 static lagfx_status_t build_with_modules(VkDevice device, const lagfx_pipeline_desc_t *desc, const uint32_t *vs, size_t vsn, const uint32_t *fs, size_t fsn, bool drop_roaa, VkPipeline *out) {
     if (lagfx_pipeline_test_module_vr) { int32_t tv = lagfx_pipeline_test_module_vr(vs, vsn / 4u, fs, fsn / 4u); if (tv) { g_last_vr = tv; return LAGFX_ERR_BACKEND; } }
