@@ -32,6 +32,9 @@ typedef enum {
     LAGFX_HOLD_X_SUBMIT,     /* inside exec_end: vkEndCommandBuffer + fence create + vkQueueSubmit (a queue mutex / driver stall shows here) */
     LAGFX_HOLD_X_WAIT,       /* inside exec_end: the bounded fence wait (GPU execution time the lock is held across) */
     LAGFX_HOLD_X_FINISH,     /* inside exec_end: after the fence: write-backs into guest memory, capture hooks, object retirement (bytes = written back) */
+    LAGFX_HOLD_F_WB,         /* inside x_finish: the write-back loop into guest memory (surface xfer + linear/texture downloads; bytes = written back) */
+    LAGFX_HOLD_F_HOOK,       /* inside x_finish: capture hook (snapshots readable) */
+    LAGFX_HOLD_F_FREE,       /* inside x_finish: exec_free + dead_flush (object retirement) */
     LAGFX_HOLD_COUNT
 } lagfx_hold_phase_t;
 

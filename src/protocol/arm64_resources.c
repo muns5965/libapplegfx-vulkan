@@ -490,11 +490,13 @@ static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_
     o->life.up_n++, o->life.up_hash = life_hash4k(o->map);
 }
 
+static _Atomic uint64_t g_dl_bytes;   /* bytes guest_download wrote into guest pages (hold ledger: f_wb / x_finish bytes) */
 static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
     if (!o->has_pages) return;
     for (uint64_t off = 0; off < o->length; off += 0x4000u)
         if (!lagfx_arm64_task_write(p, t, (o->vpage << 14) + off, o->map + off, 0x4000u)) m->st.unmapped_pages++;
     m->st.downloads++;
+    atomic_fetch_add_explicit(&g_dl_bytes, o->length, memory_order_relaxed);
     o->life.dn_n++, o->life.dn_hash = life_hash4k(o->map);
 }
 
@@ -1799,6 +1801,7 @@ static void exec_free(lagfx_a64_rexec_t *x) {
 
 /* The GPU is done with x: bring flag-4 resources back to the guest and release x. */
 static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
+    const uint64_t hf_t0 = lagfx_hold_now_ns(), hf_b0 = MRUN(x->p).mapped_bytes_down + atomic_load_explicit(&g_dl_bytes, memory_order_relaxed);
     const lagfx_task_entry_t *t = lagfx_protocol_find_task(x->p, x->t->id);   /* the task may have been torn down while the GPU worked: then there is nowhere to write */
     for (uint32_t i = 0; i < x->nres; i++) {
         lagfx_a64_obj_t *o = x->res[i].o;
@@ -1813,12 +1816,21 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
         }
         o->guest_stale = false;
     }
+    const uint64_t hf_wb = MRUN(x->p).mapped_bytes_down + atomic_load_explicit(&g_dl_bytes, memory_order_relaxed) - hf_b0;
+    lagfx_hold_note(LAGFX_HOLD_F_WB, hf_t0, hf_wb);
     mgr2_t *m = x->m;
     struct lagfx_vk_state *vk = x->vk;
+    lagfx_protocol_t *hp = x->p;
+    const uint64_t hk0 = lagfx_hold_now_ns();
     exec_hook(x, true);   /* the GPU is done: capture snapshots are readable now */
+    lagfx_hold_note(LAGFX_HOLD_F_HOOK, hk0, 0);
     if (m->pending == x) m->pending = NULL;
+    const uint64_t hr0 = lagfx_hold_now_ns();
     exec_free(x);
     dead_flush(m, vk);   /* the fence signalled: objects replaced / dropped meanwhile can go now */
+    lagfx_hold_note(LAGFX_HOLD_F_FREE, hr0, 0);
+    (void)hp;
+    lagfx_hold_note(LAGFX_HOLD_X_FINISH, hf_t0, hf_wb);
     return LAGFX_A64_DONE;
 }
 
@@ -1877,7 +1889,7 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) {
     lagfx_hold_note(LAGFX_HOLD_X_WAIT, hw0, 0);
     if (lagfx_a64_test_hook == 5) lagfx_a64_test_hook = 0, r = LAGFX_VK_WAIT_FAILED;
     else if (lagfx_a64_test_hook == 7) lagfx_a64_test_hook = 10, r = LAGFX_VK_WAIT_TIMEOUT;   /* 10 = hold: the pending exec keeps reporting a timeout until the test resets the hook */
-    if (r == LAGFX_VK_WAIT_OK) { const uint64_t hf0 = lagfx_hold_now_ns(); lagfx_a64_status_t fs = exec_finish(x); lagfx_hold_note(LAGFX_HOLD_X_FINISH, hf0, 0); return fs; }
+    if (r == LAGFX_VK_WAIT_OK) return exec_finish(x);
     if (r == LAGFX_VK_WAIT_TIMEOUT) {   /* NOT finished, NOT failed: keep everything alive, the caller polls */
         m->st.gpu_timeout++;
         m->pending = x;
