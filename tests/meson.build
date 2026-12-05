@@ -3280,3 +3280,15 @@ air_cfg_structurize_test = executable('air-cfg-structurize-unit',
 )
 test('air2spv acyclic CFG structurize (unit)', air_cfg_structurize_test,
   workdir : meson.current_source_dir() / '..')
+
+# The REAL S23 compute kernel (VTMTSComputeFunction) executed through the ARM64 compute segment executor on lavapipe, output compared with a CPU reference (see the file header for what is / is not proven).
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-real-kernel-unit.c') and vulkan_dep.found()
+  compute_real_a64_test = executable('arm64-compute-real-kernel-unit',
+    'arm64-compute-real-kernel-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 real S23 compute kernel executed through the segment executor (lavapipe, CPU reference)', compute_real_a64_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
