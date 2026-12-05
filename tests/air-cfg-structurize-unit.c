@@ -71,7 +71,8 @@ int main(void) {
     if (m1 < 1) { printf("FAIL: no OpSelectionMerge in acyclic form\n"); rc = 1; }
     rc |= xlate("uber_a2xghfc_231501.air.bc", 0, &l0, &s0, &m0, &b0);
     rc |= xlate("uber_a2xghfc_231501.air.bc", 1, &l1, &s1, &m1, &b1);
-    if (l1 >= l0 || l1 > 1) { printf("FAIL: Uber loops %d -> %d (expected <=1: only the real source loop)\n", l0, l1); rc = 1; }
+    /* natural-loop structuring: the loops that remain are the REAL source loops (structured OpLoopMerge); no OpSwitch state machine and no iteration cap are left */
+    if (s1 != 0 || l1 > l0) { printf("FAIL: Uber loops %d -> %d, switches %d -> %d (expected: no OpSwitch dispatch, loops <= before)\n", l0, l1, s0, s1); rc = 1; }
     printf(rc ? "FAIL\n" : "OK\n");
     return rc;
 }

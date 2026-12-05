@@ -176,3 +176,13 @@ executable('spv-ssa',
   dependencies : libapplegfx_vulkan_dep,
   build_by_default : true,
 )
+
+# spv-pixel-equiv — pixel equivalence of two SPIR-V translations of one captured AIR pair (seeded synthetic inputs, lavapipe), see the file header.
+if vulkan_dep.found()
+  executable('spv-pixel-equiv',
+    'spv-pixel-equiv.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, meson.get_compiler('c').find_library('m', required : false)],
+    build_by_default : true,
+  )
+endif

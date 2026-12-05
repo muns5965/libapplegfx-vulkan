@@ -9578,6 +9578,192 @@ out:
     free(t.idx); free(t.low); free(t.on); free(t.stk); free(t.scc); free(t.scc_size);
 }
 
+
+/* ---- Natural loops: structured OpLoopMerge instead of the block-dispatch loop ---------------------------------------------
+ * A function whose CFG is reducible and whose natural loops nest properly (every loop single-entry, found by g7-air-cfg) does
+ * not need ONE giant 65536-iteration state machine. The guard-chain of dispatch_acyclic is kept: blocks are emitted once in a
+ * topological order, each guarded by `if (blockvar == b)`. The order is chosen so every natural loop is a CONTIGUOUS range
+ * whose header comes first; that range is wrapped in a real structured loop
+ *     hdr: OpLoopMerge M C ; body: <guard chain of the loop's blocks> ; C: if (blockvar == header) -> hdr else M
+ * One pass over a loop body follows the forward edges (blockvar set by each terminator); a back edge leaves blockvar == header
+ * (go round again), any exit leaves a block outside the loop (the pass falls through to M and the outer chain picks it up).
+ * No iteration cap, no giant switch: the real program decides when a loop ends. Returns false (nothing emitted) when the shape
+ * is not supported (irreducible, partially overlapping loops, bb0 is a loop header, order not contiguous). Kill-switch
+ * LAGFX_DISPATCH_LOOPS=0. */
+static bool dispatch_loops_enabled(void) {
+    const char *v = getenv("LAGFX_DISPATCH_LOOPS");
+    return !(v && v[0] == '0' && !v[1]);
+}
+static bool dispatch_loops_structured(xlate_ctx_t *c, const lagfx_bb_t *bbs, uint32_t nbb, uint32_t blockvar,
+                                      uint32_t uint_spv, lagfx_status_t *out_st) {
+    if (nbb < 2u || nbb > 2048u) return false;
+    bool ok = false;
+    uint8_t *color = calloc(nbb, 1), *back_to = NULL;
+    uint32_t *stk = malloc(nbb * 4u), *edgei = calloc(nbb, 4u), *eu = NULL, *ev = NULL, *order = malloc(nbb * 4u);
+    uint32_t *indeg = calloc(nbb, 4u), *hdr_of = NULL, *loop_h = malloc(nbb * 4u), *lstart = NULL, *lend = NULL;
+    uint8_t *bodies = NULL, *emitted = calloc(nbb, 1), *reach = calloc(nbb, 1), *isback = NULL;
+    uint32_t ne = 0, cap_e = 0, nl = 0, n_order = 0, sp = 0;
+    (void)back_to; (void)hdr_of;
+    if (!color || !stk || !edgei || !order || !indeg || !loop_h || !emitted || !reach) goto done;
+    /* count edges, allocate */
+    for (uint32_t u = 0; u < nbb; u++) { uint32_t sc[64]; cap_e += dispatch_succs(c, bbs, u, sc, 64); }
+    eu = malloc((cap_e + 1u) * 4u); ev = malloc((cap_e + 1u) * 4u); isback = calloc(cap_e + 1u, 1);
+    if (!eu || !ev || !isback) goto done;
+    for (uint32_t u = 0; u < nbb; u++) { uint32_t sc[64]; uint32_t n = dispatch_succs(c, bbs, u, sc, 64);
+        for (uint32_t i = 0; i < n; i++) { if (sc[i] >= nbb) goto done; eu[ne] = u; ev[ne] = sc[i]; ne++; } }
+    /* DFS from bb0 marks back edges */
+    {
+        uint32_t *first = calloc(nbb + 1u, 4u), *adj = malloc((ne + 1u) * 4u), *fill = calloc(nbb, 4u);
+        if (!first || !adj || !fill) { free(first); free(adj); free(fill); goto done; }
+        for (uint32_t e = 0; e < ne; e++) first[eu[e] + 1u]++;
+        for (uint32_t u = 0; u < nbb; u++) first[u + 1u] += first[u];
+        for (uint32_t e = 0; e < ne; e++) adj[first[eu[e]] + fill[eu[e]]++] = e;   /* edge ids grouped by source, in source order */
+        stk[sp++] = 0; color[0] = 1; reach[0] = 1;
+        while (sp) {
+            uint32_t u = stk[sp - 1];
+            if (edgei[u] < first[u + 1u] - first[u]) {
+                uint32_t e = adj[first[u] + edgei[u]++]; uint32_t v = ev[e];
+                if (color[v] == 1) isback[e] = 1;
+                else if (color[v] == 0) { color[v] = 1; reach[v] = 1; stk[sp++] = v; }
+            } else { color[u] = 2; sp--; }
+        }
+        free(first); free(adj); free(fill);
+    }
+    /* loop headers (one loop per header) */
+    for (uint32_t e = 0; e < ne; e++) if (isback[e]) {
+        bool dup = false; for (uint32_t l = 0; l < nl; l++) if (loop_h[l] == ev[e]) dup = true;
+        if (!dup) loop_h[nl++] = ev[e];
+    }
+    if (nl == 0u) goto done;               /* acyclic: handled by the caller's other path */
+    for (uint32_t l = 0; l < nl; l++) if (loop_h[l] == 0u) goto done;   /* bb0 is a loop header: not supported */
+    bodies = calloc((size_t)nl * nbb, 1);
+    if (!bodies) goto done;
+    {
+        uint32_t *wl = malloc(nbb * 4u);
+        if (!wl) goto done;
+        for (uint32_t l = 0; l < nl; l++) {
+            uint8_t *b = bodies + (size_t)l * nbb; uint32_t h = loop_h[l], w = 0;
+            b[h] = 1;
+            for (uint32_t e = 0; e < ne; e++) if (isback[e] && ev[e] == h && !b[eu[e]]) { b[eu[e]] = 1; wl[w++] = eu[e]; }
+            while (w) {   /* backward walk from the back-edge sources, stopping at the header */
+                uint32_t x = wl[--w];
+                for (uint32_t e = 0; e < ne; e++) if (ev[e] == x && reach[eu[e]] && !isback[e] && !b[eu[e]]) { b[eu[e]] = 1; wl[w++] = eu[e]; }
+            }
+            /* single entry: every non-back predecessor of a non-header body block is in the body */
+            for (uint32_t e = 0; e < ne; e++) if (b[ev[e]] && ev[e] != h && reach[eu[e]] && !b[eu[e]]) { free(wl); goto done; }
+        }
+        free(wl);
+    }
+    /* proper nesting */
+    for (uint32_t i = 0; i < nl; i++) for (uint32_t j = i + 1u; j < nl; j++) {
+        uint32_t si = 0, sj = 0, both = 0;
+        for (uint32_t x = 0; x < nbb; x++) { uint8_t a = bodies[(size_t)i * nbb + x], b = bodies[(size_t)j * nbb + x]; si += a; sj += b; both += (a & b); }
+        if (both && both != si && both != sj) goto done;
+    }
+    /* topological order (forward edges only), preferring the deepest loop shared with the last emitted block */
+    for (uint32_t e = 0; e < ne; e++) if (!isback[e] && reach[eu[e]]) indeg[ev[e]]++;
+    {
+        uint32_t last = 0;
+        uint32_t nreach = 0; for (uint32_t x = 0; x < nbb; x++) nreach += reach[x];
+        if (indeg[0] != 0u) goto done;
+        while (n_order < nreach) {
+            int64_t best = -1; uint32_t bestscore = 0;
+            for (uint32_t x = 0; x < nbb; x++) {
+                if (!reach[x] || emitted[x] || indeg[x] != 0u) continue;
+                uint32_t sc = 0; for (uint32_t l = 0; l < nl; l++) if (bodies[(size_t)l * nbb + x] && bodies[(size_t)l * nbb + last]) sc++;
+                if (best < 0 || sc > bestscore) { best = x; bestscore = sc; }
+            }
+            if (best < 0) goto done;       /* a cycle remains among forward edges */
+            uint32_t x = (uint32_t)best;
+            order[n_order++] = x; emitted[x] = 1; last = x;
+            for (uint32_t e = 0; e < ne; e++) if (eu[e] == x && !isback[e]) indeg[ev[e]]--;
+        }
+        if (order[0] != 0u) goto done;
+    }
+    /* every loop: contiguous, header first */
+    lstart = malloc(nl * 4u); lend = malloc(nl * 4u);
+    if (!lstart || !lend) goto done;
+    for (uint32_t l = 0; l < nl; l++) {
+        uint32_t lo = 0xFFFFFFFFu, hi = 0, cnt = 0, tot = 0;
+        for (uint32_t k = 0; k < n_order; k++) if (bodies[(size_t)l * nbb + order[k]]) { if (lo == 0xFFFFFFFFu) lo = k; hi = k; cnt++; }
+        for (uint32_t x = 0; x < nbb; x++) tot += bodies[(size_t)l * nbb + x];
+        if (cnt != tot || hi - lo + 1u != cnt || order[lo] != loop_h[l]) goto done;
+        lstart[l] = lo; lend[l] = hi;
+    }
+    /* ---- emit ---- */
+    {
+        uint32_t *vid0 = malloc(nbb * 4u), *lbl_bb2 = calloc(nbb, 4u), *lbl_m = calloc(n_order + 2u, 4u);
+        uint32_t *l_hdr = calloc(nl, 4u), *l_cont = calloc(nl, 4u), *l_merge = calloc(nl, 4u), *l_body = calloc(nl, 4u);
+        if (!vid0 || !lbl_bb2 || !lbl_m || !l_hdr || !l_cont || !l_merge || !l_body) { free(vid0); free(lbl_bb2); free(lbl_m); free(l_hdr); free(l_cont); free(l_merge); free(l_body); goto done; }
+        { uint32_t vid = c->inst_id_base, b = 0; vid0[0] = vid;
+          for (uint32_t i = 0; i < c->num_insts; i++) {
+              if (inst_produces_value(c, &c->insts[i])) vid++;
+              if (inst_is_terminator(c->insts[i].code)) { b++; if (b < nbb) vid0[b] = vid; } } }
+        for (uint32_t k = 1; k < n_order; k++) lbl_bb2[order[k]] = lagfx_spv_builder_alloc_id(c->b);
+        for (uint32_t k = 1; k <= n_order; k++) lbl_m[k] = lagfx_spv_builder_alloc_id(c->b);
+        for (uint32_t l = 0; l < nl; l++) { l_hdr[l] = lagfx_spv_builder_alloc_id(c->b); l_cont[l] = lagfx_spv_builder_alloc_id(c->b); l_merge[l] = lagfx_spv_builder_alloc_id(c->b); l_body[l] = lagfx_spv_builder_alloc_id(c->b); }
+        uint32_t val_id = vid0[0];
+        dispatch_emit_block(c, bbs, 0, &val_id);
+        dispatch_lower_terminator(c, bbs, nbb, 0, &c->insts[bbs[0].last_inst], val_id, blockvar, lbl_m[1]);
+        bool cur_open = false;
+        uint32_t bool_t = emit_type_bool(c);
+        for (uint32_t k = 1; k < n_order; k++) {
+            uint32_t b = order[k];
+            if (!cur_open) { uint32_t o[] = { lbl_m[k] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); cur_open = true; }
+            for (uint32_t l = 0; l < nl; l++) if (lstart[l] == k) {          /* open the loop whose header is this block */
+                { uint32_t o[] = { l_hdr[l] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BRANCH, o, 1); }
+                { uint32_t o[] = { l_hdr[l] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+                { uint32_t o[] = { l_merge[l], l_cont[l], 0u }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOOP_MERGE, o, 3); }
+                { uint32_t o[] = { l_body[l] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BRANCH, o, 1); }
+                { uint32_t o[] = { l_body[l] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+            }
+            uint32_t cur = lagfx_spv_builder_alloc_id(c->b);
+            { uint32_t o[] = { uint_spv, cur, blockvar }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, o, 3); }
+            uint32_t eq = lagfx_spv_builder_alloc_id(c->b);
+            { uint32_t o[] = { bool_t, eq, cur, emit_const_uint32(c, b) }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_IEQUAL, o, 4); }
+            { uint32_t o[] = { lbl_m[k + 1u], 0u }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_SELECTION_MERGE, o, 2); }
+            { uint32_t o[] = { eq, lbl_bb2[b], lbl_m[k + 1u] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BRANCH_CONDITIONAL, o, 3); }
+            { uint32_t o[] = { lbl_bb2[b] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+            c->dispatch_cur_bb = b;
+            val_id = vid0[b];
+            dispatch_emit_block(c, bbs, b, &val_id);
+            dispatch_lower_terminator(c, bbs, nbb, b, &c->insts[bbs[b].last_inst], val_id, blockvar, lbl_m[k + 1u]);
+            cur_open = false;
+            /* close, innermost first, every loop whose range ends at this block */
+            for (int32_t l = -1; ; ) {
+                int32_t pick = -1; uint32_t pick_start = 0;
+                for (uint32_t q = 0; q < nl; q++) if (lend[q] == k && !(l >= 0 && 0) ) { if (pick < 0 || lstart[q] > pick_start) { pick = (int32_t)q; pick_start = lstart[q]; } }
+                /* mark done by clearing lend */
+                if (pick < 0) break;
+                if (!cur_open) { uint32_t o[] = { lbl_m[k + 1u] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); cur_open = true; }
+                { uint32_t o[] = { l_cont[pick] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BRANCH, o, 1); }
+                { uint32_t o[] = { l_cont[pick] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+                uint32_t cur2 = lagfx_spv_builder_alloc_id(c->b);
+                { uint32_t o[] = { uint_spv, cur2, blockvar }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, o, 3); }
+                uint32_t eq2 = lagfx_spv_builder_alloc_id(c->b);
+                { uint32_t o[] = { bool_t, eq2, cur2, emit_const_uint32(c, loop_h[pick]) }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_IEQUAL, o, 4); }
+                { uint32_t o[] = { eq2, l_hdr[pick], l_merge[pick] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BRANCH_CONDITIONAL, o, 3); }
+                { uint32_t o[] = { l_merge[pick] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+                lend[pick] = 0xFFFFFFFEu;      /* closed */
+                (void)l;
+                l = pick;
+            }
+        }
+        if (!cur_open) { uint32_t o[] = { lbl_m[n_order] }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LABEL, o, 1); }
+        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_UNREACHABLE, NULL, 0);
+        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_FUNCTION_END, NULL, 0);
+        LAGFX_TRACE("translate_function: structured natural loops (%u loops, %u of %u blocks)", nl, n_order, nbb);
+        c->dispatch_mode = false;
+        free(vid0); free(lbl_bb2); free(lbl_m); free(l_hdr); free(l_cont); free(l_merge); free(l_body);
+        *out_st = LAGFX_OK;
+        ok = true;
+    }
+done:
+    free(color); free(stk); free(edgei); free(eu); free(ev); free(order); free(indeg); free(loop_h); free(lstart); free(lend);
+    free(bodies); free(emitted); free(reach); free(isback);
+    return ok;
+}
+
 static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
     /* Partition on the heap — real compositor fragments reach 474 blocks. */
     uint32_t nterm = 0;
@@ -9655,6 +9841,10 @@ static bool translate_body_dispatch(xlate_ctx_t *c, lagfx_status_t *out_st) {
         uint32_t *rpo = (uint32_t *)malloc(nbb * sizeof(uint32_t));
         uint32_t nrpo = rpo ? dispatch_acyclic_rpo(c, bbs, nbb, rpo) : 0u;
         if (nrpo < 1u) dispatch_cfg_report(c, bbs, nbb);
+        if (nrpo < 1u && dispatch_loops_enabled() && dispatch_loops_structured(c, bbs, nbb, blockvar, uint_spv, out_st)) {
+            free(rpo); free(bbs);
+            return true;
+        }
         if (nrpo >= 1u) {
             /* value-id counter at the start of every block (blocks are emitted out of index order) */
             uint32_t *vid0 = (uint32_t *)malloc(nbb * sizeof(uint32_t));
