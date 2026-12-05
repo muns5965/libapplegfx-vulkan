@@ -2115,7 +2115,7 @@ static void dd_report(a64_run_t *r, lagfx_protocol_t *p, struct lagfx_draw_diag 
     if (r->rts[0]) ev.rt_w = r->rts[0]->width, ev.rt_h = r->rts[0]->height, ev.rt_fmt = (uint32_t)r->rts[0]->format;
 #define CH(i) (a[i] != b[i])
     if (CH(DD_C_DRAWS)) ev.reason = LAGFX_DD_OK;
-    else if (CH(DD_C_NOPIPE)) ev.reason = LAGFX_DD_NO_PIPELINE, ev.why = !r->pipe_set ? "none_set" : r->pipe_failed ? "unresolved" : "vk_build_or_bind";
+    else if (CH(DD_C_NOPIPE)) ev.reason = LAGFX_DD_NO_PIPELINE, ev.why = r->pipe_failed ? "unresolved" : !r->pipe_set ? "none_set" : "vk_build_or_bind";   /* set_pipeline leaves pipe_set false when tag 116's pipeline did not resolve: pipe_failed has to be asked first or every unresolved pipeline reads as "none_set" */
     else if (CH(DD_C_UB_BUF) || CH(DD_C_UB_TEX) || CH(DD_C_UB_VIEW) || CH(DD_C_UB_IN) || CH(DD_C_UB_SI) || CH(DD_C_UB_SAMP)) {
         ev.reason = CH(DD_C_UB_BUF) ? LAGFX_DD_UNBOUND_BUF : (CH(DD_C_UB_SAMP) && !CH(DD_C_UB_TEX) && !CH(DD_C_UB_VIEW)) ? LAGFX_DD_OTHER : LAGFX_DD_UNBOUND_TEX;
         if (ev.reason == LAGFX_DD_OTHER) ev.why = "unbound_sampler";

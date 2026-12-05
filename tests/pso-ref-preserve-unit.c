@@ -33,6 +33,8 @@ int main(void) {
         assert(lagfx_draw_diag_flush(p, true) > 0);
         assert(lines_with(path, "pso=3 ", "reason=no_pipeline") >= 1);        /* the requested ref survived the failed resolution */
         assert(lines_with(path, "pso=0 ", "reason=no_pipeline") == 0);        /* pre-fix this was pso=0 (r->pipe NULL -> ev.pso 0) */
+        assert(lines_with(path, "pso=3 ", "reason=no_pipeline(unresolved)") >= 1);   /* tag 116 named a pipeline the resolver could not make: "unresolved", not "none_set" (that is a draw with no tag 116 at all) */
+        assert(lines_with(path, "pso=3 ", "reason=no_pipeline(none_set)") == 0);
         lagfx_a64_exec_free(p); unmk(p);
     }
     /* (2) resolvable: a normal draw still reports its ref (the harness resolver has no source hashes, so vs/fs are 0 here) */
