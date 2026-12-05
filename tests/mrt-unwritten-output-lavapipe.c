@@ -23,6 +23,7 @@
 
 static uint8_t g_mem[MEM];
 static VkFormat g_fmt; static unsigned g_bpp;   /* the colour format under test (BGRA8 and RGBA16Float: the S23 log's render targets are RGBA16Float) */
+static bool g_nan1;                       /* attachment 1 is cleared to FP16 NaN instead of blue (NaN propagation tests, S23 pass 28-38 slot 1) */
 static uint8_t g_blue[8], g_red[8];       /* explicit expected pixel bytes of the clear colour (0,0,1,1) and of the FS colour (1,0,0,1) in g_fmt */
 static bool rd(void *o, uint64_t gpa, uint64_t len, void *dst) { (void)o; if (gpa + len > MEM) return false; memcpy(dst, g_mem + gpa, len); return true; }
 static bool wr(void *o, uint64_t gpa, uint64_t len, const void *src) { (void)o; if (gpa + len > MEM) return false; memcpy(g_mem + gpa, src, len); return true; }
@@ -71,7 +72,8 @@ static void draw2(VkPipeline pipe, VkRenderPass rp, bool legacy, uint8_t *out0, 
     VkCommandBufferAllocateInfo ca = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_vk->cmd_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
     VkCommandBuffer cb; assert(vkAllocateCommandBuffers(dev, &ca, &cb) == VK_SUCCESS);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; assert(vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
-    const VkClearValue clr[2] = { { .color = { .float32 = { 0.f, 0.f, 1.f, 1.f } } }, { .color = { .float32 = { 0.f, 0.f, 1.f, 1.f } } } };   /* both blue */
+    VkClearValue clr[2] = { { .color = { .float32 = { 0.f, 0.f, 1.f, 1.f } } }, { .color = { .float32 = { 0.f, 0.f, 1.f, 1.f } } } };
+    if (g_nan1) clr[1].color.float32[0] = clr[1].color.float32[1] = clr[1].color.float32[2] = clr[1].color.float32[3] = __builtin_nanf("");
     VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     PFN_vkCmdBeginRendering begin = NULL; PFN_vkCmdEndRendering end = NULL;
     if (legacy) { VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { W, H } }, .clearValueCount = 2, .pClearValues = clr };
@@ -102,7 +104,7 @@ static void draw2(VkPipeline pipe, VkRenderPass rp, bool legacy, uint8_t *out0, 
     if (fb) vkDestroyFramebuffer(dev, fb, NULL);
 }
 
-static VkPipeline build2(bool legacy, VkRenderPass rp, const uint32_t *fs_spv, size_t fs_bytes, bool blend) {
+static VkPipeline build2(bool legacy, VkRenderPass rp, const uint32_t *fs_spv, size_t fs_bytes, int blend) {   /* blend: 0 = state not decoded (policy default: premultiplied src-over ON), 1 = explicit SRC_ALPHA/1-SRC_ALPHA add, 2 = explicit blend OFF */
     VkDevice dev = g_vk->device; VkShaderModule vs, fs;
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof k_vs_spv, .pCode = k_vs_spv };
     assert(vkCreateShaderModule(dev, &ci, NULL, &vs) == VK_SUCCESS); ci.codeSize = fs_bytes, ci.pCode = fs_spv; assert(vkCreateShaderModule(dev, &ci, NULL, &fs) == VK_SUCCESS);
@@ -112,7 +114,8 @@ static VkPipeline build2(bool legacy, VkRenderPass rp, const uint32_t *fs_spv, s
     d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8; d.vertex_entry_point = d.fragment_entry_point = "main";
     d.n_color = 2, d.independent_blend = 1, d.color_formats[0] = d.color_formats[1] = g_fmt, d.masks_valid = 1, d.color_write_masks[0] = d.color_write_masks[1] = 0xf;
     d.color_write_mask = 0xf;
-    if (blend) { d.blend_set = 1, d.blend_enable = 1, d.blend_src_rgb = VK_BLEND_FACTOR_SRC_ALPHA, d.blend_dst_rgb = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, d.blend_op_rgb = VK_BLEND_OP_ADD;
+    if (blend == 2) d.blend_set = 1, d.blend_enable = 0;
+    else if (blend) { d.blend_set = 1, d.blend_enable = 1, d.blend_src_rgb = VK_BLEND_FACTOR_SRC_ALPHA, d.blend_dst_rgb = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, d.blend_op_rgb = VK_BLEND_OP_ADD;
                  d.blend_src_a = VK_BLEND_FACTOR_ONE, d.blend_dst_a = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, d.blend_op_a = VK_BLEND_OP_ADD; }
     if (legacy) d.render_pass = (uint64_t)(uintptr_t)rp, d.subpass = 0;
     VkPipeline p = VK_NULL_HANDLE; assert(lagfx_pipeline_build(dev, &d, &p) == LAGFX_OK && p); return p;
@@ -148,6 +151,25 @@ static void run_path(bool legacy) {
     /* opt-out: the same one-output pipeline keeps colorWriteMask 0xf (what the shader leaves undefined is then up to the driver; the test only checks the switch is honoured through the counter) */
     uint64_t before = lagfx_pipeline_unwritten_masked_pipes; setenv("LAGFX_UNWRITTEN_OUTPUT_MASK", "0", 1);
     VkPipeline o = build2(legacy, rp, k_fs_spv, sizeof k_fs_spv, 0); assert(lagfx_pipeline_unwritten_masked_pipes == before); vkDestroyPipeline(dev, o, NULL); unsetenv("LAGFX_UNWRITTEN_OUTPUT_MASK");
+    if (g_bpp == 8) {
+        /* NAN-01/03: attachment 1 starts as FP16 NaN (what an undefined Adreno attachment looked like in the capture).
+         * One-output shader (slot1 masked): slot1 must stay NaN everywhere (defined: nothing wrote it). Two-output shader + destination-reading blend: the triangle pixels are
+         * allowed to turn finite or NaN (IEEE: NaN*0 = NaN) - recorded, not asserted for the value, only that pixels OUTSIDE the triangle stay NaN. Control: clear 0 -> every pixel finite. */
+        g_nan1 = true;
+        for (int mode = 0; mode < 2; mode++) {
+            const int blend = mode == 0 ? 2 : 1;
+            VkPipeline p1 = build2(legacy, rp, k_fs_spv, sizeof k_fs_spv, blend); draw2(p1, rp, legacy, a0, a1); vkDestroyPipeline(dev, p1, NULL);
+            uint32_t nan1 = 0; for (int i = 0; i < W * H; i++) { uint16_t h[4]; memcpy(h, a1 + (size_t)i * 8, 8); for (int c = 0; c < 4; c++) if ((h[c] & 0x7c00u) == 0x7c00u && (h[c] & 0x3ffu)) { nan1++; break; } }
+            assert(nan1 == W * H);                                  /* NAN-03: untouched NaN attachment keeps every pixel NaN (blend off/on) */
+            VkPipeline p2 = build2(legacy, rp, k_fs_two_output_spv, sizeof k_fs_two_output_spv, blend); draw2(p2, rp, legacy, a0, a1); vkDestroyPipeline(dev, p2, NULL);
+            uint32_t nan2 = 0; for (int i = 0; i < W * H; i++) { uint16_t h[4]; memcpy(h, a1 + (size_t)i * 8, 8); for (int c = 0; c < 4; c++) if ((h[c] & 0x7c00u) == 0x7c00u && (h[c] & 0x3ffu)) { nan2++; break; } }
+            assert(nan2 >= (uint32_t)(W * H) / 2u && nan2 <= W * H);               /* outside the triangle the NaN clear survives store */
+            printf("NAN-01 %s blend=%d: slot1 NaN pixels after a two-output draw = %u of %u (triangle pixels %s)\n", legacy ? "legacy" : "dynamic", blend == 1, nan2, (unsigned)(W * H), nan2 == W * H ? "stay NaN: destination NaN propagates through the blend" : "became finite: no destination read");
+            if (blend == 2) assert(nan2 < W * H);                   /* NAN-02/08: blend explicitly OFF -> the triangle overwrites the NaN (finite), the rest stays NaN */
+            else assert(nan2 == W * H);                             /* NAN-01: destination-reading blend with dst factor 1-src_alpha=0: NaN*0 = NaN, the triangle stays NaN */                       /* blend off: the triangle overwrites the NaN, so NaN cannot propagate */
+        }
+        g_nan1 = false;
+    }
     if (rp) vkDestroyRenderPass(dev, rp, NULL);
     printf("PASS: %s, %s: a shader writing only Location 0 leaves attachment 1 untouched (blend off/on); a two-output shader still writes both\n", legacy ? "legacy render pass" : "dynamic rendering", g_bpp == 8 ? "RGBA16Float" : "BGRA8");
 }
