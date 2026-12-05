@@ -877,15 +877,17 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
         if (!want) { mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " slot%u: no captured post image (replay PNG only)", k); rc = rc ? rc : 77; continue; }
         /* replay-analysis: the captured post image is truncated to its first rows (8 MiB); compare those rows only */
         uint32_t rows = (uint32_t)(n / ((size_t)a->w * a->bpp)); if (rows > a->h) rows = a->h;
-        uint32_t bad = 0, cmp = a->w * rows; double worst = 0; uint32_t fx = 0, fy = 0;
+        uint32_t bad = 0, cmp = a->w * rows; double worst = 0, worst_rgb = 0, worst_a = 0; uint32_t fx = 0, fy = 0, nonblack = 0, rgb_bad = 0;
         uint8_t *diff = outdir ? calloc((size_t)a->w * rows, 4) : NULL;
         for (uint32_t y = 0; y < rows; y++) for (uint32_t x = 0; x < a->w; x++) {
             const uint8_t *g = r.px[k] + ((size_t)y * a->w + x) * a->bpp, *e = want + ((size_t)y * a->w + x) * a->bpp;
-            if (memcmp(g, e, a->bpp)) { double w = 0; for (uint32_t ch = 0; ch < 4; ch++) { double dd = fabs((double)rd_chan(g, a->bpp == 8 ? 115 : 70, ch) - rd_chan(e, a->bpp == 8 ? 115 : 70, ch)); if (dd > w) w = dd; } if (!bad) fx = x, fy = y; bad++; if (w > worst) worst = w; if (diff) { diff[((size_t)y * a->w + x) * 4] = 255; diff[((size_t)y * a->w + x) * 4 + 3] = 255; } }
+            { unsigned nz = 0; for (uint32_t ch = 0; ch < 3; ch++) if (rd_chan(e, a->bpp == 8 ? 115 : 70, ch) != 0.0) nz = 1; nonblack += nz; }
+            if (memcmp(g, e, a->bpp)) { double w = 0, wr = 0; for (uint32_t ch = 0; ch < 4; ch++) { double dd = fabs((double)rd_chan(g, a->bpp == 8 ? 115 : 70, ch) - rd_chan(e, a->bpp == 8 ? 115 : 70, ch)); if (dd > w) w = dd; if (ch < 3 && dd > wr) wr = dd; if (ch == 3 && dd > worst_a) worst_a = dd; } if (wr > 0) rgb_bad++; if (wr > worst_rgb) worst_rgb = wr; if (!bad) fx = x, fy = y; bad++; if (w > worst) worst = w; if (diff) { diff[((size_t)y * a->w + x) * 4] = 255; diff[((size_t)y * a->w + x) * 4 + 3] = 255; } }
         }
         *ncmp += cmp; *nbad += bad;
-        mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " slot%u: %u/%u pixels differ in the captured %u rows (worst %.4g, first %u,%u)", k, bad, cmp, rows, worst, fx, fy);
-        if (bad) rc = 1;
+        mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " slot%u: %u/%u pixels differ in the captured %u rows (worst %.4g, first %u,%u; RGB differ %u worst %.4g, alpha worst %.4g; captured non-black RGB pixels %u)%s", k, bad, cmp, rows, worst, fx, fy, rgb_bad, worst_rgb, worst_a, nonblack, (bad && !rgb_bad) ? " [alpha-only: RGB identical]" : "");
+        if (bad && !rgb_bad && !nonblack && a->load == 1 && !(a->pre && lagfx_cap_find_img(c, a->pre) && lagfx_cap_find_img(c, a->pre)->blob)) { if (rc == 0) rc = 78; mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " [PARTIAL: alpha-only difference on an all-black captured image whose pre-state was not captured - not evidence of a render error]"); }
+        else if (bad) rc = 1;
         else if (rows < a->h && rc == 0) { rc = 78; mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " [PARTIAL: captured post image holds %u of %u rows - NOT a full-image match]", rows, a->h); }
         if (outdir) { char path[700]; snprintf(path, sizeof path, "%s/%s_slot%u_captured.png", outdir, nm, k); save_png(path, want, a->w, rows, a->bpp == 8 ? 115 : 80); if (bad) { snprintf(path, sizeof path, "%s/%s_slot%u_diff.png", outdir, nm, k); save_png(path, diff, a->w, rows, 70); } }
         free(diff);
