@@ -3196,3 +3196,14 @@ if fs.is_file(meson.current_source_dir() / 'render-backend-select-unit.c') and v
   )
   test('render backend selection (auto legacy only with the opt-in and no local read)', render_backend_select_test, timeout : 30)
 endif
+
+# Viewport / scissor defaults (unset = whole target; explicit empty is different).
+if fs.is_file(meson.current_source_dir() / 'viewport-default-unit.c') and vulkan_dep.found()
+  viewport_default_test = executable('viewport-default-unit',
+    'viewport-default-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('viewport / scissor defaults (unset = whole render target, explicit empty differs)', viewport_default_test, timeout : 30)
+endif
