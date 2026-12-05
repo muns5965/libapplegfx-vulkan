@@ -114,6 +114,7 @@ struct lagfx_a64_obj {
     uint32_t mtl_format;                                    /* Metal pixel format number of the guest descriptor (0 unknown); diagnostics / capture only */
     uint64_t tex_base, tex_stride; uint32_t tex_block_h, tex_mip_count;
     struct { uint64_t off, row; uint32_t w, h, d; } mip[LAGFX_A64_MAX_MIPS];
+    struct { uint64_t wr_n, rd_n, wr_exec, rd_exec, up_n, up_hash, dn_n, dn_hash; uint32_t recreated; bool sampled_before_written; } life;   /* LAGFX_RES_LIFE diagnostics (g7-res-life): writer / reader / upload / download history of this object */
 };
 
 VkCommandBuffer lagfx_a64_res_cmdbuf(lagfx_a64_rexec_t *x);
@@ -245,6 +246,7 @@ bool lagfx_a64_test_hung_untracked(lagfx_protocol_t *p);   /* tests only */
 uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p);   /* tests only: timed-out one-shot submits whose fence has not been seen signalled (their objects are not freed meanwhile) */
 int  lagfx_a64_test_ms_rb_allocated(lagfx_protocol_t *p, uint32_t mapping);   /* tests only: 1 if the surface owns a LAGFX_GPU_READBACK buffer */
 void lagfx_a64_test_ms_force_pending(lagfx_protocol_t *p, uint32_t mapping);  /* tests only */
+void              lagfx_a64_res_life_log(lagfx_protocol_t *p);   /* LAGFX_RES_LIFE=1: g7-res-life lines (writer / reader / upload / download history per texture object) */
 uint32_t          lagfx_a64_res_display_swap(lagfx_protocol_t *p);   /* LAGFX_ARM64_MAPPED_WRITEBACK=swap: pay the owed mapped surfaces (before a display command is forwarded) */
 bool              lagfx_a64_res_is_pending(lagfx_protocol_t *p);
 uint32_t          lagfx_a64_res_present_idle(lagfx_protocol_t *p);   /* from the shell's completion timer: pays surfaces still owed to the guest (the last frame before the guest goes quiet); never waits; LAGFX_PRESENT_IDLE=0 off */

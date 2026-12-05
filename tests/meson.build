@@ -2500,6 +2500,17 @@ format_caps_test = executable('vulkan-format-caps-unit',
 )
 test('vulkan format / usage / blend / sample-count capabilities (unit, lavapipe + injected devices)', format_caps_test, env : ['LAGFX_VK_VALIDATION=1'])
 
+# Regression (f99f0aa): a PSO the resolver could not produce still reports the REQUESTED ref (pso=N) in the per-draw diagnostics. Includes arm64-exec-run-unit.c as its harness.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'pso-ref-preserve-unit.c') and vulkan_dep.found()
+  pso_ref_test = executable('pso-ref-preserve-unit',
+    'pso-ref-preserve-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('pso ref survives failed PSO resolution (unit, lavapipe)', pso_ref_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
+
 # ARM64 render compatibility: framebuffer-fetch ordering fallback (split draws), format/usage/blend injected-limit cases, MSAA texture refusal counter. Includes arm64-exec-run-unit.c as its harness.
 if fs.is_file(meson.current_source_dir() / 'arm64-render-compat-unit.c') and vulkan_dep.found()
   rc_test = executable('arm64-render-compat-unit',

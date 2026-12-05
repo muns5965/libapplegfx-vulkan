@@ -64,6 +64,7 @@ bool lagfx_a64_test_hung_untracked(lagfx_protocol_t *p) { (void)p; return false;
 uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_test_hung_release(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_res_display_swap(lagfx_protocol_t *p) { (void)p; return 0; }
+void lagfx_a64_res_life_log(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_res_present_idle(lagfx_protocol_t *p) { (void)p; return 0; }
 bool lagfx_a64_res_owed_or_parked(lagfx_protocol_t *p) { (void)p; return false; }
 uint32_t lagfx_a64_res_display_note(lagfx_protocol_t *p, uint64_t mapping) { (void)p; (void)mapping; return 0; }
@@ -473,6 +474,7 @@ static void dead_flush(mgr2_t *m, struct lagfx_vk_state *vk) {
 static bool is_tex3d(const lagfx_a64_obj_t *o) { return o->img_type == VK_IMAGE_TYPE_3D; }
 static uint32_t lvl_dim(uint32_t v, uint32_t l) { v >>= l; return v ? v : 1u; }
 
+static uint64_t life_hash4k(const uint8_t *d) { uint64_t h = 1469598103934665603ull; for (int i = 0; d && i < 4096; i++) h = (h ^ d[i]) * 1099511628211ull; return h; }   /* LAGFX_RES_LIFE: FNV-1a of the first 4 KiB */
 /* guest pages <-> guest copy (16 KiB at a time; an unmapped page reads as zero and is not written back) */
 static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
     if (!o->has_pages) return;
@@ -483,6 +485,7 @@ static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_
     o->wgen++;
     o->rd_epoch = m->epoch, o->gpu_dirty = false;
     m->st.uploads++;
+    o->life.up_n++, o->life.up_hash = life_hash4k(o->map);
 }
 
 static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
@@ -490,6 +493,7 @@ static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entr
     for (uint64_t off = 0; off < o->length; off += 0x4000u)
         if (!lagfx_arm64_task_write(p, t, (o->vpage << 14) + off, o->map + off, 0x4000u)) m->st.unmapped_pages++;
     m->st.downloads++;
+    o->life.dn_n++, o->life.dn_hash = life_hash4k(o->map);
 }
 
 /* texture sub-resource <-> guest copy: one region per (slice, mip), as Apple's page:toGuest: */
@@ -1242,6 +1246,10 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
     if (m->n > OT(m).obj_high_water) OT(m).obj_high_water = m->n;
     for (uint32_t i = 0; i < 128u && i < m->nfail; i++) if (m->fail[i].task == t->id && m->fail[i].ref == ref) m->fail[i].task = UINT32_MAX;   /* created now: the failure memo is obsolete */
     o->gen = ++m->st.created;
+    { static struct { uint32_t task, ref, n; } seen[64]; static uint32_t nseen; uint32_t k = 0;   /* LAGFX_RES_LIFE: how often the same (task, ref) was created again */
+      for (; k < nseen; k++) if (seen[k].task == t->id && seen[k].ref == ref) break;
+      if (k == nseen && nseen < 64u) { seen[nseen].task = t->id, seen[nseen].ref = ref, seen[nseen].n = 0; nseen++; }
+      if (k < nseen) o->life.recreated = seen[k].n++; }
     return o;
 }
 
@@ -2157,6 +2165,7 @@ static VkImageView base_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
 }
 
 VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    o->life.rd_n++, o->life.rd_exec = x->gen; if (!o->life.wr_n && !o->life.up_n && !(o->ms && o->host_valid)) o->life.sampled_before_written = true;
     VkImageView v = base_sample_view(x, o);
     if (!v) return v;
     if (o->mips > 1u && !o->ms) {   /* the whole chain of layer 0; the level-0-only view is the counted fallback (lagfx_a64_res_sample_view_for reports it) */
@@ -2252,6 +2261,7 @@ bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImag
     if (!x || !o || o->kind != LAGFX_A64_TEXTURE || is_tex3d(o) || !(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return false;
     if (o->linear && !lin_pull_x(x, o)) return false;   /* Load / blend reads the buffer's bytes: counted linear_unsupported when the backing buffer is unusable */
     if (o->ms && o->ms->plane == MS_PLANE_RGB541) p541_note_write(x->p, o->ms, x->gen, "colour attachment");
+    o->life.wr_n++, o->life.wr_exec = x->gen;
     if (!o->view) {
         VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = o->format,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -2546,6 +2556,28 @@ bool lagfx_a64_res_prepare_sampled(lagfx_a64_rexec_t *x, uint32_t ref) {
     return true;
 }
 
+
+/* LAGFX_RES_LIFE=1: one 'g7-res-life' line per interesting texture object (sampled most first, at most 16). Called from the periodic diagnostics (diag.c). */
+void lagfx_a64_res_life_log(lagfx_protocol_t *p) {
+    const char *e = getenv("LAGFX_RES_LIFE"); if (!(e && e[0] == '1')) return;
+    mgr2_t *m = mgr_get(p, false); if (!m) return;
+    bool done[4096] = { 0 };
+    for (int line = 0; line < 16; line++) {
+        int best = -1; uint64_t bs = 0;
+        for (uint32_t i = 0; i < m->n && i < 4096u; i++) {
+            lagfx_a64_obj_t *o = m->objs[i]; if (!o || done[i] || o->kind != LAGFX_A64_TEXTURE) continue;
+            uint64_t sc = o->life.rd_n + o->life.wr_n + o->life.up_n + o->life.dn_n + (o->life.sampled_before_written ? 1000000u : 0u) + (o->life.recreated ? 1000u : 0u);
+            if (sc > bs) bs = sc, best = (int)i;
+        }
+        if (best < 0) break;
+        done[best] = true; const lagfx_a64_obj_t *o = m->objs[best];
+        LAGFX_LOG("g7-res-life: task=%u ref=%u gen=%llu img=%llx fmt=%d %ux%u writer(n=%llu exec=%llu) reader(n=%llu exec=%llu) upload(n=%llu hash=%016llx) download(n=%llu hash=%016llx) recreated=%u sampled_before_written=%d",
+                  o->task, o->ref, (unsigned long long)o->gen, (unsigned long long)(uintptr_t)o->img, (int)o->format, o->width, o->height,
+                  (unsigned long long)o->life.wr_n, (unsigned long long)o->life.wr_exec, (unsigned long long)o->life.rd_n, (unsigned long long)o->life.rd_exec,
+                  (unsigned long long)o->life.up_n, (unsigned long long)o->life.up_hash, (unsigned long long)o->life.dn_n, (unsigned long long)o->life.dn_hash,
+                  o->life.recreated, o->life.sampled_before_written ? 1 : 0);
+    }
+}
 #endif /* LAGFX_HAVE_VULKAN */
 
 /* The payload of an ARM64 display command: arg_count_8b barrier words (8 bytes each) first, then the arguments. Henge's decoder (pvg_lite.c) reads op 8 as 10 words
