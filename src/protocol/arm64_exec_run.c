@@ -147,6 +147,7 @@ typedef struct {
     bool rendering;                  /* the render encoder has a vkCmdBeginRendering open (pass_open without it = a pass with no usable target) */
     lagfx_a64_obj_t *rt; uint32_t rt_w, rt_h;   /* the first mirror texture being drawn into (rts[first used slot]) */
     lagfx_a64_obj_t *rts[4]; uint32_t nslots;   /* colour attachments by their ORIGINAL slot (fragment output location); a null entry = unused slot; nslots = highest used slot + 1 */
+    uint32_t pipe_req_ref;   /* the ref tag 116 asked for, kept even when the resolver failed (r->pipe == NULL) so diagnostics / capture name the real PSO instead of pso 0 */
     a64_pipe_t *pipe; bool pipe_set, pipe_failed;   /* pipe_failed: tag 116 named a pipeline the resolver could not make */
     const lagfx_task_entry_t *task;  /* the exec's task */
     bool dispatching, consumed;      /* inside lagfx_render_inner_dispatch for a tag of this module */
@@ -682,7 +683,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     r->vk = get_vk(p);
     if (!r->announced) announce_pipe_settings(p, r);
     r->x = NULL, r->cap = NULL, r->cap_pass = false;
-    r->pass_open = r->rendering = r->wrote_storage = false, r->rt = NULL, r->pipe = NULL, r->pipe_set = false, r->pipe_failed = false;
+    r->pass_open = r->rendering = r->wrote_storage = false, r->rt = NULL, r->pipe = NULL, r->pipe_req_ref = 0, r->pipe_set = false, r->pipe_failed = false;
     memset(r->rts, 0, sizeof r->rts), r->nslots = 0;
     r->async_ok = r->defer_exec = r->committed = false;
     r->conflict = r->have_key = false;
@@ -1532,7 +1533,7 @@ static void pass_end(a64_run_t *r) {
     r->dsobj = NULL, r->ds_dfmt = r->ds_sfmt = VK_FORMAT_UNDEFINED;
     r->pass_open = r->rendering = false, r->last_fetch = false;
     memset(r->rts, 0, sizeof r->rts), r->nslots = 0;
-    r->rt = NULL, r->pipe = NULL, r->pipe_set = r->pipe_failed = false, r->bound_vk = VK_NULL_HANDLE;
+    r->rt = NULL, r->pipe = NULL, r->pipe_req_ref = 0, r->pipe_set = r->pipe_failed = false, r->bound_vk = VK_NULL_HANDLE;
 }
 
 #define R32(o) lagfx_le32(rec + (o))
@@ -1733,7 +1734,7 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
 static void set_pipeline(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, uint32_t n) {
     if (n < 4u) { CNT(p).bad_rec++; tag_unsup(p, 116); return; }
     a64_pipe_t *pp = pipeline_current(r, p, R32(0));
-    r->pipe_set = r->pipe_failed = false, r->pipe = NULL;     /* Apple: Metal crashes on a missing pipeline, and on drawing without one */
+    r->pipe_set = r->pipe_failed = false, r->pipe = NULL, r->pipe_req_ref = R32(0);     /* Apple: Metal crashes on a missing pipeline, and on drawing without one */
     if (!pp) { r->pipe_failed = true; tag_partial(p, 116); return; }
     r->pipe = pp, r->pipe_set = true;        /* the VkPipeline is built and bound at the draw (it depends on the primitive type) */
     tag_done(p, 116);
@@ -2066,6 +2067,7 @@ static void dd_report(a64_run_t *r, lagfx_protocol_t *p, struct lagfx_draw_diag 
     uint64_t a[DD_C_N]; dd_counters(p, a);
     lagfx_draw_ev_t ev; memset(&ev, 0, sizeof ev);
     ev.task = r->task ? r->task->id : 0, ev.draw = r->exec_draw, ev.pass = CNT(p).passes, ev.slot = -1;
+    ev.pso = r->pipe_req_ref;   /* the requested ref, also when the resolver failed (no r->pipe): was pso 0 */
     if (r->pipe) ev.pso = r->pipe->ref, ev.vs = (uint32_t)(r->pipe->src.vs_hash >> 32), ev.fs = (uint32_t)(r->pipe->src.fs_hash >> 32);
     if (r->rts[0]) ev.rt_w = r->rts[0]->width, ev.rt_h = r->rts[0]->height, ev.rt_fmt = (uint32_t)r->rts[0]->format;
 #define CH(i) (a[i] != b[i])
@@ -2096,7 +2098,7 @@ static void draw_cmd(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint
 static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n) {
     if (!r->cap) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
     bool sel = false;
-    uint32_t dn = lagfx_a64_cap_draw_enter(r->cap, r->pipe ? r->pipe->ref : 0u, &sel);
+    uint32_t dn = lagfx_a64_cap_draw_enter(r->cap, r->pipe ? r->pipe->ref : r->pipe_req_ref, &sel);
     if (!sel) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
     uint64_t c0[13], d0 = CNT(p).draws, s0 = CNT(p).draws_skipped;
     cap_counters(p, c0);
