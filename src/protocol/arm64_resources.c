@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — ARM64 exec: guest-memory-backed object mirror + Blit executor. See arm64_resources.h for the rules.
  * SPDX-License-Identifier: MIT
  */
+#include "arm64_hold.h"
 #include <pthread.h>
 #include "vulkan/render_pass.h"
 #include "arm64_resources.h"
@@ -1860,7 +1861,9 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) {
     barrier(x->cb);
     if (host_read) host_barrier(m, x->cb);   /* every image / buffer copy of this exec the host reads after the fence (tex_record down, linear push, capture snapshots) */
     m->cur = NULL;   /* recording is over */
+    const uint64_t hx0 = lagfx_hold_now_ns();
     bool sub_ok = vkEndCommandBuffer(x->cb) == VK_SUCCESS && lagfx_a64_test_hook != 3 && submit_fence(x->vk, m, x->cb, &x->fence);
+    lagfx_hold_note(LAGFX_HOLD_X_SUBMIT, hx0, 0);
     if (lagfx_a64_test_hook == 3) lagfx_a64_test_hook = 0;
     if (!sub_ok) {   /* failed BEFORE submit: nothing in flight */
         exec_clear_down(x);
@@ -1869,10 +1872,12 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) {
         exec_free(x);
         return LAGFX_A64_FAILED;
     }
+    const uint64_t hw0 = lagfx_hold_now_ns();
     lagfx_vk_wait_result_t r = rb_wait(x->vk, x->fence, 0);   /* env LAGFX_GPU_WAIT_MS, default 2000 */
+    lagfx_hold_note(LAGFX_HOLD_X_WAIT, hw0, 0);
     if (lagfx_a64_test_hook == 5) lagfx_a64_test_hook = 0, r = LAGFX_VK_WAIT_FAILED;
     else if (lagfx_a64_test_hook == 7) lagfx_a64_test_hook = 10, r = LAGFX_VK_WAIT_TIMEOUT;   /* 10 = hold: the pending exec keeps reporting a timeout until the test resets the hook */
-    if (r == LAGFX_VK_WAIT_OK) return exec_finish(x);
+    if (r == LAGFX_VK_WAIT_OK) { const uint64_t hf0 = lagfx_hold_now_ns(); lagfx_a64_status_t fs = exec_finish(x); lagfx_hold_note(LAGFX_HOLD_X_FINISH, hf0, 0); return fs; }
     if (r == LAGFX_VK_WAIT_TIMEOUT) {   /* NOT finished, NOT failed: keep everything alive, the caller polls */
         m->st.gpu_timeout++;
         m->pending = x;

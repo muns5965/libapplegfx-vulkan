@@ -23,7 +23,7 @@ static _Atomic int64_t  g_slow_ms = -1;       /* -1 = env not read yet */
 static lagfx_hold_stats_t g_since;            /* snapshot at the last summary; only the thread that wins the g_last_emit_ns exchange touches it */
 
 const char *lagfx_hold_name(lagfx_hold_phase_t ph) {
-    static const char *const nm[LAGFX_HOLD_COUNT] = { "drain", "poll", "exec_end", "resolve", "pipe_build", "pipe_fail" };
+    static const char *const nm[LAGFX_HOLD_COUNT] = { "drain", "poll", "exec_end", "resolve", "pipe_build", "pipe_fail", "x_submit", "x_wait", "x_finish" };
     return (unsigned)ph < LAGFX_HOLD_COUNT ? nm[ph] : "?";
 }
 
@@ -83,9 +83,9 @@ static int fmt_cell(char *b, size_t cap, const char *name, const lagfx_hold_cell
 
 int lagfx_hold_format(char *buf, size_t cap, const lagfx_hold_stats_t *now, const lagfx_hold_stats_t *since, double win_s) {
     if (!buf || !cap || !now || !since) return 0;
-    int len = snprintf(buf, cap, "g7-gpu-hold: win=%.1fs (phases are nested: drain contains exec_end/resolve/pipe_*; max is cumulative since start)", win_s);
+    int len = snprintf(buf, cap, "g7-gpu-hold: win=%.1fs (phases are nested: drain contains exec_end/resolve/pipe_*; exec_end contains x_submit/x_wait/x_finish; max is cumulative since start)", win_s);
     for (int i = 0; i < LAGFX_HOLD_COUNT && len > 0 && (size_t)len < cap; i++)
-        len += fmt_cell(buf + len, cap - (size_t)len, lagfx_hold_name((lagfx_hold_phase_t)i), &now->ph[i], &since->ph[i], i == LAGFX_HOLD_EXEC_END);
+        len += fmt_cell(buf + len, cap - (size_t)len, lagfx_hold_name((lagfx_hold_phase_t)i), &now->ph[i], &since->ph[i], i == LAGFX_HOLD_EXEC_END || i == LAGFX_HOLD_X_FINISH);
     return len;
 }
 

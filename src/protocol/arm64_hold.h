@@ -29,6 +29,9 @@ typedef enum {
     LAGFX_HOLD_RESOLVE,      /* pipeline object creation: guest reads + AIR->SPIR-V for both stages + module creation */
     LAGFX_HOLD_PIPE_BUILD,   /* lagfx_pipeline_build that succeeded (driver compile) */
     LAGFX_HOLD_PIPE_FAIL,    /* lagfx_pipeline_build that failed (driver compile + failure diagnostics: bundle, matrix, reduce when enabled) */
+    LAGFX_HOLD_X_SUBMIT,     /* inside exec_end: vkEndCommandBuffer + fence create + vkQueueSubmit (a queue mutex / driver stall shows here) */
+    LAGFX_HOLD_X_WAIT,       /* inside exec_end: the bounded fence wait (GPU execution time the lock is held across) */
+    LAGFX_HOLD_X_FINISH,     /* inside exec_end: after the fence: write-backs into guest memory, capture hooks, object retirement (bytes = written back) */
     LAGFX_HOLD_COUNT
 } lagfx_hold_phase_t;
 
