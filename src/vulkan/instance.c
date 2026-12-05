@@ -1031,6 +1031,18 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     }
     s->have_dynamic_rendering      = have_dyn_rendering_feature;
     s->render_backend              = (int)lagfx_vk_render_backend_select(have_dyn_rendering_feature, s->have_local_read);
+    {   /* once per device: which backend and why (a device-less decision, see render_pass.c) */
+        const char *fl = getenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS");
+        const char *al = getenv("LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ");
+        const bool legacy = s->render_backend == LAGFX_RENDER_LEGACY;
+        const char *why = (fl && !strcmp(fl, "1")) ? "forced" : !have_dyn_rendering_feature ? "no_dynamic_rendering"
+                        : (legacy && !s->have_local_read) ? "no_local_read" : legacy ? "other" : (!s->have_local_read && al && !strcmp(al, "0")) ? "auto_legacy_opt_out" : "dynamic_ok";
+        char bl[200];
+        snprintf(bl, sizeof bl, "g7-render-backend: backend=%s reason=%s auto=%d dynamic_rendering=%d local_read=%d", legacy ? "legacy" : "dynamic", why,
+                 (int)(legacy && have_dyn_rendering_feature && !s->have_local_read && !(fl && !strcmp(fl, "1"))), (int)have_dyn_rendering_feature, (int)s->have_local_read);
+        fprintf(stderr, "%s\n", bl);
+        LAGFX_LOG("%s", bl);
+    }
     { const char *lf = getenv("LAGFX_VK_LEGACY_FETCH"); s->legacy_fetch = !(lf && !strcmp(lf, "0")); }
     if (s->render_backend == LAGFX_RENDER_LEGACY) {   /* dynamic local read is not used on the legacy backend; legacy fetch uses input attachments (render_pass.c). Framebuffer fetch needs input attachments inside a VkRenderPass: not implemented, so such draws are refused (counted as stub_fbfetch), never run with the wrong layout */
         s->have_local_read = false;

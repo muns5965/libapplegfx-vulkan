@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 bool lagfx_a64_capture_enabled(void) {
@@ -23,11 +24,16 @@ bool lagfx_a64_capture_enabled(void) {
 
 /* ---------------------------------------------------------------- always-on census + optional metadata trace ---- */
 /* Cheap counters only (no blobs): independent of every LAGFX_ARM64_DUMP_DATA limit, so a report can always state the capture rate. */
+/* capture-context bookkeeping lives with the recorder state below (stubbed without Vulkan) */
+typedef struct { uint32_t begun, done, failed, last_begin, recorded, written; char run_id[56]; } cap_stats_t;
+static void cap_stats_get(cap_stats_t *o);
 int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n) {
     if (!p || !buf || !n) return 0;
     const __typeof__(p->diag2.exec) *X = &p->diag2.exec;
     const __typeof__(X->run) *R = &X->run;
     const __typeof__(X->pipe) *P = &X->pipe;
+    cap_stats_t cs;
+    cap_stats_get(&cs);
     uint64_t dreq = R->draws + R->draws_skipped;
     double dpct = dreq ? 100.0 * (double)P->cap_draws / (double)dreq : 0.0;
     double ppct = R->passes ? 100.0 * (double)P->cap_passes / (double)R->passes : 0.0;
@@ -36,7 +42,7 @@ int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n) {
         "compute_dispatches=%llu compute_segments=%llu tile_dispatches=%llu blit_segments=%llu swaps=%llu "
         "pso_resolved=%llu pso_resolve_failed=%llu pso_built=%llu pso_build_failed=%llu shader_translated_air2spv=%llu shader_translate_failed=%llu "
         "mapped_created=%llu mapped_uploaded=%llu mapped_written_back=%llu mapped_unsupported=%llu objects_created=%llu objects_live=%llu "
-        "cap_skipped_cap=%llu cap_failed=%llu trace_dropped=%llu (pct = captured/total; the pixel dump budget does not limit these counters)",
+        "cap_skipped_cap=%llu cap_failed=%llu trace_dropped=%llu cap_run_id=%s cap_execs_total=%llu cap_execs_begun=%u cap_execs_done=%u cap_execs_failed=%u cap_last_begin_exec=%u cap_draws_recorded=%u cap_draws_written=%u cap_never_called=%s (pct = captured/total; the pixel dump budget does not limit these counters)",
         (unsigned long long)dreq, (unsigned long long)R->draws, (unsigned long long)R->draws_skipped, (unsigned long long)P->cap_draws, dpct,
         (unsigned long long)R->passes, (unsigned long long)P->cap_passes, ppct,
         (unsigned long long)X->cmp.dispatches, (unsigned long long)X->cmp.segments, (unsigned long long)X->tile.dispatches, (unsigned long long)R->seg_blit, (unsigned long long)R->swap_events,
@@ -44,7 +50,9 @@ int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n) {
         (unsigned long long)P->xlate_air2spv, (unsigned long long)P->rf_translate,
         (unsigned long long)R->mapped_created, (unsigned long long)R->mapped_uploaded, (unsigned long long)R->mapped_written_back, (unsigned long long)R->mapped_unsupported,
         (unsigned long long)P->obj_created, (unsigned long long)P->obj_live,
-        (unsigned long long)P->cap_skipped_cap, (unsigned long long)P->cap_failed, (unsigned long long)lagfx_a64_exec_trace_dropped());
+        (unsigned long long)P->cap_skipped_cap, (unsigned long long)P->cap_failed, (unsigned long long)lagfx_a64_exec_trace_dropped(),
+        cs.run_id, (unsigned long long)R->execs, cs.begun, cs.done, cs.failed, cs.last_begin, cs.recorded, cs.written,
+        lagfx_a64_capture_enabled() && R->execs > cs.begun ? "yes(execs without capture context)" : "no");
 }
 
 /* LAGFX_EXEC_TRACE=1 (file exec_trace.txt in the dump directory) or =/abs/path: one metadata line per pass / draw / compute / blit / swap, bounded at 8 MiB (drops counted). */
@@ -78,6 +86,7 @@ uint64_t lagfx_a64_exec_trace_dropped(void) { return T.dropped; }
 
 #ifndef LAGFX_HAVE_VULKAN
 void lagfx_a64_capture_reset(void) {}
+static void cap_stats_get(cap_stats_t *o) { memset(o, 0, sizeof *o); snprintf(o->run_id, sizeof o->run_id, "none"); }
 #else
 
 #include "arm64_capture_rec.h"
@@ -98,14 +107,31 @@ static struct {
     uint32_t drop_total, drop_exec, drop_obj;   /* blobs skipped: max_total / max_exec / truncated by max_obj */
     bool win;                   /* a draw was written */
     uint32_t start_n, start_pass, start_exec, end_n, end_pass, end_exec;
+    uint32_t exec_begun, exec_done, exec_failed, last_begin_exec;   /* capture contexts opened / finished ok (records written) / finished failed (records LOST but they used the draw quota) */
+    uint32_t written_draws;     /* cap_draw lines actually written to index.txt (C.recorded counts at record time, before the exec finishes) */
+    char run_id[56];
     uint32_t pass_n;            /* process-wide pass number (1-based) of every pass the executor reached while capture is on (selection LAGFX_ARM64_DUMP_DATA_PASSES) */
 } C;
 
-enum { STOP_NONE = 0, STOP_DRAW_CAP, STOP_TOTAL_CAP, STOP_EXEC_CAP, STOP_RANGE_END, STOP_SEL_END };
-static const char *const stop_names[] = { "still_running", "draw_cap", "total_cap", "exec_cap", "range_end", "selection_end" };
+enum { STOP_NONE = 0, STOP_DRAW_CAP, STOP_TOTAL_CAP, STOP_EXEC_CAP, STOP_RANGE_END, STOP_SEL_END, STOP_FILE_ERR, STOP_EXEC_LOST };
+/* total_cap / exec_cap are PER-BLOB skips (draw recording continues); draw_cap / range_end / selection_end end draw recording; file_write_error and exec_lost are failures */
+static const char *const stop_names[] = { "still_running", "draw_cap", "total_cap", "exec_cap", "range_end", "selection_end", "file_write_error", "exec_lost" };
+static const char *stop_scope(int w) { return w == STOP_TOTAL_CAP || w == STOP_EXEC_CAP ? "per_blob_skip" : w == STOP_NONE ? "none" : w == STOP_FILE_ERR || w == STOP_EXEC_LOST ? "failure" : "draw_recording_ended"; }
+static const char *run_id(void) {
+    if (!C.run_id[0]) {
+        const char *e = getenv("LAGFX_RUN_ID");
+        if (e && e[0]) { size_t i = 0; for (; e[i] && i < 48; i++) C.run_id[i] = (e[i] >= 33 && e[i] < 127 && e[i] != 32) ? e[i] : '_'; C.run_id[i] = 0; }
+        else snprintf(C.run_id, sizeof C.run_id, "%llx-%d", (unsigned long long)time(NULL), (int)getpid());
+    }
+    return C.run_id;
+}
 static void set_stop(int why) { if (!C.stop) C.stop = why; }
 
 void lagfx_a64_capture_reset(void) { memset(&C, 0, sizeof C); }
+static void cap_stats_get(cap_stats_t *o) {
+    o->begun = C.exec_begun, o->done = C.exec_done, o->failed = C.exec_failed, o->last_begin = C.last_begin_exec, o->recorded = C.recorded, o->written = C.written_draws;
+    snprintf(o->run_id, sizeof o->run_id, "%s", run_id());
+}
 
 static uint64_t env_u64(const char *name, uint64_t def) {
     const char *e = getenv(name);
@@ -261,7 +287,7 @@ static uint32_t put_blob(lagfx_protocol_t *p, const void *data, uint64_t bytes, 
     char name[64];
     snprintf(name, sizeof name, "cap_%016llx.bin", (unsigned long long)h);
     bool existed;
-    if (!write_file(name, data, bytes, &existed)) { p->diag2.exec.pipe.cap_failed++; return 0; }
+    if (!write_file(name, data, bytes, &existed)) { p->diag2.exec.pipe.cap_failed++; set_stop(STOP_FILE_ERR); return 0; }
     if (!existed) C.total += bytes, p->diag2.exec.pipe.cap_bytes += bytes;
     uint32_t id = ++C.next_blob;
     if (C.nblobs < BLOB_TAB) C.blobs[C.nblobs].hash = h, C.blobs[C.nblobs].bytes = bytes, C.blobs[C.nblobs].full = full, C.blobs[C.nblobs].id = id, C.nblobs++;
@@ -332,6 +358,7 @@ static bool write_png(lagfx_protocol_t *p, uint32_t vkfmt, uint32_t w, uint32_t 
     snprintf(name, cap, "cap_%016llx.png", (unsigned long long)hh);
     bool existed, ok = C.total + po <= max_total() && write_file(name, png, po, &existed);
     if (C.total + po > max_total()) C.drop_total++, set_stop(STOP_TOTAL_CAP);
+    else if (!ok) set_stop(STOP_FILE_ERR);
     if (ok && !existed) C.total += po, p->diag2.exec.pipe.cap_bytes += po;
     free(rawb), free(z), free(png);
     return ok;
@@ -347,6 +374,7 @@ lagfx_a64_cap_t *lagfx_a64_cap_begin(lagfx_protocol_t *p, lagfx_a64_rexec_t *x, 
     lagfx_a64_cap_t *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->p = p, c->x = x, c->task = task, c->exec = exec_seq ? exec_seq : ++C.execs;
+    C.exec_begun++, C.last_begin_exec = c->exec;
     lagfx_a64_res_set_finish_hook(x, on_finish, c);
     return c;
 }
@@ -604,6 +632,7 @@ static void write_all(lagfx_a64_cap_t *c) {
         C.header = true;
         C.next_blob = C.next_img = C.next_buf = C.next_samp = C.next_pass = 0, C.nblobs = 0;
         iline("cap_header version=%d byte_order=le", LAGFX_CAP_VERSION);
+        iline("cap_run id=%s", run_id());
         uint64_t rlo, rhi;
         bool rng = draw_range(&rlo, &rhi);
         iline("cap_window_cfg max_obj=%llu max_total=%llu max_exec=%llu max_draws=%llu draw_range=%s draw_lo=%llu draw_hi=%llu", (unsigned long long)max_obj(), (unsigned long long)max_total(),
@@ -641,6 +670,7 @@ static void write_all(lagfx_a64_cap_t *c) {
         for (uint32_t di = q->first_draw; di < c->ndraws; di++) {
             cdraw_t *d = &c->draws[di];
             if (d->pass != pi) continue;
+            C.written_draws++;
             if (d->n < C.start_n) C.start_n = d->n;
             if (d->n > C.end_n) C.end_n = d->n;
             const lagfx_a64_cap_draw_in_t *in = &d->in;
@@ -683,14 +713,18 @@ static void emit_window(lagfx_a64_cap_t *c) {
     const __typeof__(c->p->diag2.exec.pipe) *dp = &c->p->diag2.exec.pipe;
     const char *why = stop_names[C.stop];
     uint32_t dropped = C.drop_total + C.drop_exec + C.drop_obj;
-    iline("cap_window capture_start_draw=%u capture_start_pass=%u capture_end_draw=%u capture_end_pass=%u capture_start_exec=%u capture_end_exec=%u capture_bytes=%llu capture_stop_reason=%s "
+    iline("cap_window capture_start_draw=%u capture_start_pass=%u capture_end_draw=%u capture_end_pass=%u capture_start_exec=%u capture_end_exec=%u capture_bytes=%llu capture_stop_reason=%s capture_stop_scope=%s run_id=%s "
+          "execs_begun=%u execs_done=%u execs_failed=%u execs_in_flight=%u last_begin_exec=%u draws_recorded=%u draws_written=%u draws_lost=%u "
           "dropped_blobs=%u dropped_total=%u dropped_exec=%u dropped_obj=%u skipped_resources=%llu failed_resources=%llu",
-          C.start_n, C.start_pass, C.end_n, C.end_pass, C.start_exec, C.end_exec, (unsigned long long)C.total, why, dropped, C.drop_total, C.drop_exec, C.drop_obj,
+          C.start_n, C.start_pass, C.end_n, C.end_pass, C.start_exec, C.end_exec, (unsigned long long)C.total, why, stop_scope(C.stop), run_id(),
+          C.exec_begun, C.exec_done, C.exec_failed, C.exec_begun - C.exec_done - C.exec_failed, C.last_begin_exec, C.recorded, C.written_draws, C.recorded - C.written_draws,
+          dropped, C.drop_total, C.drop_exec, C.drop_obj,
           (unsigned long long)dp->cap_skipped_cap, (unsigned long long)dp->cap_failed);
     uint64_t rlo, rhi;
     bool rng = draw_range(&rlo, &rhi);
-    LAGFX_LOG("g7-capture-window: start_draw=%u start_pass=%u end_draw=%u end_pass=%u start_exec=%u end_exec=%u bytes=%llu stop_reason=%s dropped_blobs=%u (total=%u exec=%u obj=%u) skipped_resources=%llu failed_resources=%llu "
+    LAGFX_LOG("g7-capture-window: run_id=%s scope=%s execs[begun=%u done=%u failed=%u in_flight=%u last_begin=%u] draws[recorded=%u written=%u lost=%u] start_draw=%u start_pass=%u end_draw=%u end_pass=%u start_exec=%u end_exec=%u bytes=%llu stop_reason=%s dropped_blobs=%u (total=%u exec=%u obj=%u) skipped_resources=%llu failed_resources=%llu "
               "limits: max_obj=%llu max_total=%llu max_exec=%llu max_draws=%llu draw_range=%s%llu-%llu",
+              run_id(), stop_scope(C.stop), C.exec_begun, C.exec_done, C.exec_failed, C.exec_begun - C.exec_done - C.exec_failed, C.last_begin_exec, C.recorded, C.written_draws, C.recorded - C.written_draws,
               C.start_n, C.start_pass, C.end_n, C.end_pass, C.start_exec, C.end_exec, (unsigned long long)C.total, why, dropped, C.drop_total, C.drop_exec, C.drop_obj,
               (unsigned long long)dp->cap_skipped_cap, (unsigned long long)dp->cap_failed, (unsigned long long)max_obj(), (unsigned long long)max_total(), (unsigned long long)max_exec(),
               (unsigned long long)max_draws(), rng ? "" : "none:", (unsigned long long)rlo, (unsigned long long)(rhi == UINT64_MAX ? 0 : rhi));
@@ -698,8 +732,11 @@ static void emit_window(lagfx_a64_cap_t *c) {
 
 static void on_finish(void *ctx, bool done) {
     lagfx_a64_cap_t *c = ctx;
-    if (done) write_all(c), emit_window(c);
-    else c->p->diag2.exec.pipe.cap_failed++;
+    if (done) C.exec_done++, write_all(c), emit_window(c);
+    else {
+        C.exec_failed++, c->p->diag2.exec.pipe.cap_failed++, set_stop(STOP_EXEC_LOST);
+        iline("cap_exec_lost exec=%u task=%u draws_lost=%u (exec finished not-done: its recorded draws are not in this index but used the draw quota)", c->exec, c->task, c->ndraws);
+    }
     cap_free(c);
 }
 

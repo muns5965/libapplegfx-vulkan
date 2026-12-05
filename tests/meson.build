@@ -1594,7 +1594,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c')
     build_by_default : true,
   )
   test('arm64 exec render execution (unit, lavapipe)', er_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
-  test('arm64 exec render, local read forced off (unit, lavapipe)', er_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_NO_LOCAL_READ=1'])
+  test('arm64 exec render, local read forced off (unit, lavapipe)', er_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_NO_LOCAL_READ=1', 'LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ=0'])
   test('arm64 exec render, raster order forced off (unit, lavapipe)', er_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1'])
   # The same suite on the legacy VkRenderPass backend (what a device without dynamic rendering uses): colour / MRT (no gaps) / depth / stencil / blend / tile / depth-only; MSAA, framebuffer fetch
   # and empty colour slots are refused there (the test branches on lagfx_vk_render_backend).
@@ -3228,4 +3228,11 @@ if fs.is_file(meson.current_source_dir() / 'viewport-default-unit.c') and vulkan
     build_by_default : true,
   )
   test('viewport / scissor defaults (unset = whole render target, explicit empty differs)', viewport_default_test, timeout : 30)
+endif
+
+if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulkan_dep.found()
+  auto_legacy_select_test = executable('auto-legacy-select-unit', 'auto-legacy-select-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep], build_by_default : true)
+  test('auto legacy selection on a device without local read (lavapipe)', auto_legacy_select_test, timeout : 60)
 endif

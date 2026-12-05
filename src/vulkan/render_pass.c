@@ -46,10 +46,11 @@ lagfx_render_backend_t lagfx_vk_render_backend_select(bool have_dynamic_renderin
     const char *f = getenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS");
     if (f && !strcmp(f, "1")) return LAGFX_RENDER_LEGACY;
     /* A device with dynamic rendering but WITHOUT dynamic-rendering local read (Adreno 740 system driver) cannot run framebuffer-fetch pipelines on the dynamic backend (no_local_read:
-     * the draws are dropped). Opt-in LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ=1 picks the VkRenderPass backend there, whose fetch uses input attachments (GENERAL layout, overlapping primitives split). Off by
-     * default: it changes how EVERY draw is recorded on such a device and has run on lavapipe only. */
+     * the draws are dropped). There the VkRenderPass backend is chosen AUTOMATICALLY (default ON, decided from the device's actual feature support, never its name): its fetch uses input
+     * attachments (GENERAL layout, overlapping primitives split). LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ=0 opts out (dynamic backend, fetch draws dropped). Dynamic vs legacy produce identical pixels in
+     * the host tests (lavapipe); on a real Adreno 740 this path is not yet device-verified. A device WITH local read keeps the dynamic backend. */
     const char *al = getenv("LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ");
-    if (have_dynamic_rendering && !have_local_read && al && !strcmp(al, "1")) return LAGFX_RENDER_LEGACY;
+    if (have_dynamic_rendering && !have_local_read && !(al && !strcmp(al, "0"))) return LAGFX_RENDER_LEGACY;
     return have_dynamic_rendering ? LAGFX_RENDER_DYNAMIC : LAGFX_RENDER_LEGACY;
 }
 

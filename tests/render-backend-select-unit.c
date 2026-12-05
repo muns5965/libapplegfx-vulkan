@@ -6,10 +6,12 @@
 int main(void) {
     unsetenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS"); unsetenv("LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ");
     CHECK(lagfx_vk_render_backend_select(true, true) == LAGFX_RENDER_DYNAMIC);
-    CHECK(lagfx_vk_render_backend_select(true, false) == LAGFX_RENDER_DYNAMIC);   /* default: unchanged */
+    CHECK(lagfx_vk_render_backend_select(true, false) == LAGFX_RENDER_LEGACY);    /* default: no local read => legacy (auto) */
     CHECK(lagfx_vk_render_backend_select(false, false) == LAGFX_RENDER_LEGACY);
+    setenv("LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ", "0", 1);
+    CHECK(lagfx_vk_render_backend_select(true, false) == LAGFX_RENDER_DYNAMIC);   /* opt-out keeps the dynamic backend */
     setenv("LAGFX_VK_AUTO_LEGACY_NO_LOCAL_READ", "1", 1);
-    CHECK(lagfx_vk_render_backend_select(true, false) == LAGFX_RENDER_LEGACY);    /* no local read: legacy */
+    CHECK(lagfx_vk_render_backend_select(true, false) == LAGFX_RENDER_LEGACY);    /* explicit 1 still legacy */
     CHECK(lagfx_vk_render_backend_select(true, true) == LAGFX_RENDER_DYNAMIC);    /* local read present: untouched */
     setenv("LAGFX_VK_FORCE_LEGACY_RENDERPASS", "1", 1);
     CHECK(lagfx_vk_render_backend_select(true, true) == LAGFX_RENDER_LEGACY);

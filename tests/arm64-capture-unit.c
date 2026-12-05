@@ -494,6 +494,15 @@ static void test_capture_filters_and_caps(void) {
     assert(c && c->ndraws == 2);
     for (size_t i = 0; i < c->nblobs; i++) assert(c->blobs[i].bytes <= 1024);
     lagfx_cap_free(c); free(p);
+    {   /* the window summary says WHY and that it was only a per-blob skip: metadata kept flowing, nothing lost, run id present */
+        char path[300], txt[262144]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+        FILE *f = fopen(path, "r"); assert(f);
+        size_t n = fread(txt, 1, sizeof txt - 1, f); txt[n] = 0; fclose(f);
+        assert(strstr(txt, "cap_run id="));
+        const char *w = strstr(txt, "cap_window capture_start_draw=");
+        assert(w && strstr(w, "capture_stop_reason=total_cap") && strstr(w, "capture_stop_scope=per_blob_skip") && strstr(w, "run_id="));
+        assert(strstr(w, "draws_recorded=2 draws_written=2 draws_lost=0") && strstr(w, "execs_failed=0"));
+    }
     cap_env_off();
     puts("PASS: capture: draw-number / pipeline filters and the hard byte cap (counted in cap_skipped_*)");
 }
