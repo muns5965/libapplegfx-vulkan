@@ -3236,3 +3236,30 @@ if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulk
     dependencies : [libapplegfx_vulkan_dep, vulkan_dep], build_by_default : true)
   test('auto legacy selection on a device without local read (lavapipe)', auto_legacy_select_test, timeout : 60)
 endif
+
+# A compute dispatch's storage-image write to a mapped surface the wire list did not flag: lagfx_a64_res_tex_written -> owed -> display swap (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'compute-surface-visibility-unit.c') and vulkan_dep.found()
+  csv_test = executable('compute-surface-visibility-unit',
+    'compute-surface-visibility-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('compute-written mapped surface becomes owed and reaches the guest (lavapipe)', csv_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
+
+if fs.is_file(meson.current_source_dir() / 'air-compute-kernel-unit.c') and vulkan_dep.found()
+  air_compute_kernel_test = executable('air-compute-kernel-unit', 'air-compute-kernel-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'], build_by_default : true)
+  test('real S23 compute kernel translates and builds a pipeline (lavapipe)', air_compute_kernel_test, workdir : meson.current_source_dir() / '..')
+endif
+
+if fs.is_file(meson.current_source_dir() / 'legacy-fetch-accuracy-unit.c') and vulkan_dep.found()
+  legacy_fetch_accuracy_test = executable('legacy-fetch-accuracy-unit', 'legacy-fetch-accuracy-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : pipeline_bundle_deps, build_by_default : true)
+  test('legacy render pass framebuffer fetch pixel accuracy vs CPU (lavapipe + validation)', legacy_fetch_accuracy_test,
+       env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'], timeout : 120)
+endif

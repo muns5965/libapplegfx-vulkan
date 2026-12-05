@@ -333,6 +333,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
     for (uint32_t a = 0; a < nst; a++) for (uint32_t b = 0; b < nsm; b++) if (stored[a] == sampled[b]) { CNTC(p, skip_tex); return false; }   /* the same texture read and written by one dispatch */
     if (!lagfx_cx_record(pc->pipe, lagfx_a64_res_cmdbuf(k->x), res, kn->n_bind, NULL, 0, gr[0], gr[1], gr[2])) { CNTC(p, skip_desc); return false; }
     for (uint32_t i = 0; i < nw; i++) lagfx_a64_res_buf_written(k->x, wobj[i]);
+    for (uint32_t i = 0; i < nst; i++) lagfx_a64_res_tex_written(k->x, stored[i]);   /* storage-image outputs: owed for write-back even if the wire resource list omitted them */
     CNTC(p, dispatches); CMP(p).groups += (uint64_t)gr[0] * gr[1] * gr[2];
     if (p) CMP(p).tex_binds += nb_tex, CMP(p).samp_binds += nb_samp, CMP(p).simg_binds += nb_simg;
     return true;

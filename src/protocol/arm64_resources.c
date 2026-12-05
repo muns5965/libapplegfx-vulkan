@@ -86,6 +86,7 @@ bool lagfx_a64_res_prepare_sampled(lagfx_a64_rexec_t *x, uint32_t ref) { (void)x
 void lagfx_a64_res_sync_linear(lagfx_a64_rexec_t *x) { (void)x; }
 bool lagfx_a64_res_linear_fresh(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) { (void)x; (void)o; return false; }
 void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) { (void)x; (void)b; }
+void lagfx_a64_res_tex_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) { (void)x; (void)o; }
 static lagfx_a64_stats_t g_zero;
 const lagfx_a64_stats_t *lagfx_a64_res_stats(lagfx_protocol_t *p) { (void)p; return &g_zero; }
 void lagfx_a64_res_destroy(lagfx_protocol_t *p) { (void)p; }
@@ -1171,6 +1172,7 @@ bad:
 /* ---- the exec context ---- */
 
 typedef struct { lagfx_a64_obj_t *o; uint32_t flags; } xres_t;
+#define XRES_EXTRA 16u
 
 struct lagfx_a64_rexec {
     lagfx_protocol_t *p;
@@ -1178,7 +1180,7 @@ struct lagfx_a64_rexec {
     struct lagfx_vk_state *vk;
     const lagfx_task_entry_t *t;
     VkCommandBuffer cb;
-    xres_t *res; uint32_t nres;
+    xres_t *res; uint32_t nres, nres_cap;
     VkFence fence;
     uint64_t gen;   /* write-back generation of this exec (see msurf_t.down_gen) */
     VkBuffer tmp_b[MAX_TMP]; VkDeviceMemory tmp_m[MAX_TMP]; uint32_t ntmp;
@@ -1343,7 +1345,8 @@ static lagfx_a64_rexec_t *res_begin_impl(lagfx_protocol_t *p, uint32_t task, con
     x->p = p, x->m = m, x->vk = vk, x->t = t;
     if (undoable) { x->undo = undo_take(m); if (!x->undo) { free(x); return NULL; } }
     if (!cb_begin(vk, &x->cb)) { undo_free(x->undo); free(x); return NULL; }
-    x->res = calloc(nres ? nres : 1, sizeof *x->res);
+    x->res = calloc((size_t)nres + XRES_EXTRA, sizeof *x->res);   /* + room for textures a compute dispatch wrote that the wire list did not name (lagfx_a64_res_tex_written) */
+    x->nres_cap = nres + XRES_EXTRA;
     if (!x->res) { lagfx_vk_cmdbuf_free(vk, x->cb); undo_free(x->undo); free(x); return NULL; }
     m->st.execs++;
     m->epoch++;
@@ -2522,6 +2525,17 @@ bool lagfx_a64_resource_cmd(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr) 
 
 /* ---- linear texture sampling support (see arm64_resources.h) ---- */
 void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) { gpu_wrote(x, b); }
+
+/* A compute dispatch wrote texture o (storage image). The wire resource list only carries the 'GPU wrote it' bit (flag 2) when the guest's encoder named the texture with a write
+ * usage (useResource); a texture bound by setTexture alone is not in the list, so the write-back rules (flag 2 -> owed / written back, see exec_finish and res_end) never saw it. Mark
+ * it here: the entry of the list gets flag 2, or one is appended (room reserved at begin). Textures only; a buffer goes through lagfx_a64_res_buf_written. */
+void lagfx_a64_res_tex_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    if (!x || !o || o->kind != LAGFX_A64_TEXTURE) return;
+    for (uint32_t i = 0; i < x->nres; i++) if (x->res[i].o == o) { x->res[i].flags |= 2u; return; }
+    if (x->nres >= x->nres_cap) { x->m->st.cw_dropped++; return; }   /* counted: the write cannot be reported to the guest */
+    x->res[x->nres].o = o, x->res[x->nres].flags = 2u, x->nres++;
+    x->m->st.cw_added++;
+}
 
 bool lagfx_a64_res_linear_fresh(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     if (!x || !o) return false;

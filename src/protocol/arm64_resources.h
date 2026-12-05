@@ -60,7 +60,7 @@
 #define LAGFX_A64_MAX_OBJ_BYTES (256ull << 20)
 
 typedef struct {
-    uint64_t execs, res, uploads, downloads, stale_skips, unmapped_pages, bad_object;
+    uint64_t execs, res, uploads, downloads, stale_skips, cw_added, cw_dropped, unmapped_pages, bad_object;
     uint64_t sync_cmds, sync_objs, sync_skipped, inv_cmds, inv_objs, inv_missing, hint_cmds, res_cmd_bad;   /* ops 0x35/0x3e, 0x34, 0x3f */
     uint64_t gpu_timeout, gpu_fail, busy_skipped, aborted;   /* gpu_timeout: bounded wait ran out (pending, not failed); gpu_fail: a Vulkan call failed or the device was lost; busy_skipped: begin refused while the previous exec was still pending */
     uint64_t blit_seen, blit_done, blit_rejected, blit_noop, blit_unsupported;   /* per command */
@@ -143,6 +143,9 @@ bool lagfx_a64_res_prepare_sampled(lagfx_a64_rexec_t *x, uint32_t ref);
 void lagfx_a64_res_sync_linear(lagfx_a64_rexec_t *x);
 bool lagfx_a64_res_linear_fresh(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b);
+/* A compute dispatch wrote texture o as a storage image: marks it GPU-written (flag 2) even when the guest's resource list did not name it, so the mapped-surface write-back rules
+ * (owed / written back) apply. Counted in stats cw_added / cw_dropped. */
+void lagfx_a64_res_tex_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);   /* 2D textures only (a 3D one yields VK_NULL_HANDLE): 2D view of layer 0, ALL mip levels */
 /* The sampled view a shader's image dimensionality asks for (dim3: Dim3D; arr: Dim2D arrayed), and what of the texture it leaves out. *flags (may be NULL) gets:
  *   LAGFX_A64_SV_MIPS_DROPPED   the texture has mip levels the view does not cover (only when the whole-chain view could not be made: a counted fallback to level 0)
