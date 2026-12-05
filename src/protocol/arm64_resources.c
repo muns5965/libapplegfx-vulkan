@@ -848,11 +848,11 @@ static bool ms_pull_541(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msur
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const uint64_t ns = (uint64_t)((int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec));
     MRUN(p).mapped_uploaded++, MRUN(p).mapped_bytes_up += sy.bytes + sc.bytes, MRUN(p).mapped_pages_skipped += sy.pages_skipped + sc.pages_skipped;
-    const uint64_t nup = ++MRUN(p).p541_uploads; MRUN(p).p541_convert_ns += ns;
+    const uint64_t nup = ++MRUN(p).p541_uploads; MRUN(p).p541_convert_ns += ns; if (ns > MRUN(p).p541_convert_max_ns) MRUN(p).p541_convert_max_ns = ns;
     if (nup == 1u || nup == 10u || nup == 100u || nup == 1000u || nup == 10000u) {   /* the counters' only print site outside the g7-gpu-run summary (diag.c): bounded to five lines per run */
         char cs[96];
-        LAGFX_LOG("g7-422f-rgb541-stats: uploads=%llu convert_ms_total=%.2f convert_ms_avg=%.3f last_ms=%.3f (%ux%u) created=%llu rejected_layout=%llu write_use=%llu writes_not_written_back=%llu usage_write_bits=%llu pages_skipped_this_upload=%llu; %s",
-                  (unsigned long long)nup, (double)MRUN(p).p541_convert_ns / 1e6, (double)MRUN(p).p541_convert_ns / 1e6 / (double)nup, (double)ns / 1e6, ms->w, ms->h, (unsigned long long)MRUN(p).p541_created, (unsigned long long)MRUN(p).p541_rejected_layout,
+        LAGFX_LOG("g7-422f-rgb541-stats: uploads=%llu convert_ms_total=%.2f convert_ms_avg=%.3f convert_ms_max=%.3f last_ms=%.3f (%ux%u) created=%llu rejected_layout=%llu write_use=%llu writes_not_written_back=%llu usage_write_bits=%llu pages_skipped_this_upload=%llu; %s",
+                  (unsigned long long)nup, (double)MRUN(p).p541_convert_ns / 1e6, (double)MRUN(p).p541_convert_ns / 1e6 / (double)nup, (double)MRUN(p).p541_convert_max_ns / 1e6, (double)ns / 1e6, ms->w, ms->h, (unsigned long long)MRUN(p).p541_created, (unsigned long long)MRUN(p).p541_rejected_layout,
                   (unsigned long long)MRUN(p).p541_write_use, (unsigned long long)MRUN(p).p541_writes_not_written_back, (unsigned long long)MRUN(p).p541_usage_write_bits, (unsigned long long)(sy.pages_skipped + sc.pages_skipped), p541_csc_str(cs, sizeof cs));
     }
     VkBufferImageCopy rg = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { ms->w, ms->h, 1 } };
