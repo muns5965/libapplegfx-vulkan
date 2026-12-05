@@ -2628,7 +2628,7 @@ static void probe_swap_image(lagfx_protocol_t *p, uint64_t mapping_id, uint64_t 
         const uint8_t *q = img + ((size_t)y * w + x) * o->bpp;
         for (uint32_t k = 0; k < o->bpp; k++) hash = (hash ^ q[k]) * 1099511628211ull;
         bool black;
-        if (o->bpp == 8u) { uint16_t hr, hg, hb; memcpy(&hr, q, 2); memcpy(&hg, q + 2, 2); memcpy(&hb, q + 4, 2); black = !((hr & 0x7fffu) | (hg & 0x7fffu) | (hb & 0x7fffu)); if (q[7] & 0x7fu || q[6]) nalpha++; }
+        if (o->bpp == 8u) { uint16_t hr, hg, hb; memcpy(&hr, q, 2); memcpy(&hg, q + 2, 2); memcpy(&hb, q + 4, 2); black = !(((hr & 0x8000u) ? 0u : (hr & 0x7fffu)) | ((hg & 0x8000u) ? 0u : (hg & 0x7fffu)) | ((hb & 0x8000u) ? 0u : (hb & 0x7fffu)));   /* negative channels display as 0 (clamped), so a pixel whose channels are all <=0 is black, not 'non-black' */ if (q[7] & 0x7fu || q[6]) nalpha++; }
         else { black = !(q[0] | q[1] | q[2]); if (q[3]) nalpha++; }
         if (black) continue;
         nb++;
