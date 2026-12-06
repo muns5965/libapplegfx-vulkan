@@ -2435,6 +2435,22 @@ if fs.is_file(meson.current_source_dir() / 'vulkan-sampler-mapping-unit.c')
        workdir : meson.current_source_dir() / '..')
 endif
 
+# MTLSamplerDescriptor matrix (docs/sampler-matrix.md): one check per field/value row + vkCreateSampler of the legalised states on a device (the device part self-skips).
+if fs.is_file(meson.current_source_dir() / 'vulkan-sampler-matrix-unit.c')
+  sampler_matrix_deps = [libapplegfx_vulkan_dep]
+  if vulkan_dep.found()
+    sampler_matrix_deps += [vulkan_dep]
+  endif
+  sampler_matrix_test = executable('vulkan-sampler-matrix-unit',
+    'vulkan-sampler-matrix-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : sampler_matrix_deps,
+    build_by_default : true,
+  )
+  test('vulkan sampler descriptor matrix (unit + device)', sampler_matrix_test,
+       workdir : meson.current_source_dir() / '..')
+endif
+
 # Fragment [[position]]: BuiltIn FragCoord only with the pair keys (translate_module_ex), Location fallback without. Hand-written fixture.
 if fs.is_file(meson.current_source_dir() / 'air2spv-fragment-position-unit.c')
   air2spv_fpos_test = executable('air2spv-fragment-position-unit',

@@ -79,8 +79,16 @@ typedef struct {
 } lagfx_sampler_state_t;
 
 typedef struct {
+    bool  have_aniso;          /* samplerAnisotropy enabled */
+    float max_aniso;           /* limits.maxSamplerAnisotropy */
+    bool  have_mirror_clamp;   /* samplerMirrorClampToEdge (1.2 feature) or VK_KHR_sampler_mirror_clamp_to_edge enabled */
+} lagfx_sampler_caps_t;
+
+typedef struct {
     VkDevice              device;
     bool                  have_anisotropy;     /* device feature samplerAnisotropy enabled */
+    bool                  caps_set;            /* lagfx_sampler_cache_set_caps was called: every state is legalised for caps before keying / creation */
+    lagfx_sampler_caps_t  caps;
     uint32_t              count;
     lagfx_sampler_state_t state[LAGFX_SAMPLER_CACHE_MAX];
     VkSampler             sampler[LAGFX_SAMPLER_CACHE_MAX];
@@ -103,6 +111,9 @@ lagfx_sampler_state_t lagfx_sampler_state_from_constexpr(const lagfx_constexpr_s
 lagfx_sampler_state_t lagfx_sampler_state_from_constexpr_norm(const lagfx_constexpr_sampler_t *cs);
 
 void lagfx_sampler_cache_init(lagfx_sampler_cache_t *c, VkDevice device, bool have_anisotropy);
+/* Declare the device capabilities (mirror clamp, anisotropy limit). From then on lagfx_sampler_cache_get legalises each state (lagfx_sampler_legalize), counts the
+ * degraded reasons, and keys the cache on the legalised state. Without it the cache behaves as before. */
+void lagfx_sampler_cache_set_caps(lagfx_sampler_cache_t *c, const lagfx_sampler_caps_t *caps);
 void lagfx_sampler_cache_destroy(lagfx_sampler_cache_t *c);
 
 /* Return the cached sampler for `st` (creating it on first use), or
