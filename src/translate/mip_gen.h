@@ -20,7 +20,7 @@ typedef enum {
     LAGFX_MIPGEN_OK = 0,
     LAGFX_MIPGEN_NOTHING_TO_DO,       /* one level only (or zero layers): nothing recorded, not an error */
     LAGFX_MIPGEN_REFUSED_ARGS,        /* null handle / zero extent / mip count above the chain length of the extent */
-    LAGFX_MIPGEN_REFUSED_TYPE,        /* not a 2D image (3D chains are not generated here) */
+    LAGFX_MIPGEN_REFUSED_TYPE,        /* not a 2D or 3D image (1D), or a 3D image with array layers */
     LAGFX_MIPGEN_REFUSED_MULTISAMPLE,
     LAGFX_MIPGEN_REFUSED_DEPTH_STENCIL,
     LAGFX_MIPGEN_REFUSED_COMPRESSED,
@@ -29,7 +29,7 @@ typedef enum {
     LAGFX_MIPGEN_REASON_COUNT
 } lagfx_mipgen_status_t;
 
-typedef struct { VkFormat format; uint32_t width, height, mip_levels, array_layers; VkSampleCountFlagBits samples; VkImageType type; VkImageUsageFlags usage; } lagfx_mipgen_image_t;
+typedef struct { VkFormat format; uint32_t width, height, mip_levels, array_layers; VkSampleCountFlagBits samples; VkImageType type; VkImageUsageFlags usage; uint32_t depth; /* level 0 depth of a 3D image (0 read as 1; 3D needs array_layers 1) */ } lagfx_mipgen_image_t;
 
 /* Process-wide counters, one per status (BQL-serialised like the blit path). */
 void lagfx_mipgen_stats_get(uint64_t out[LAGFX_MIPGEN_REASON_COUNT]);

@@ -170,7 +170,7 @@ static void test_refusals(void) {
     i = base; i.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;            run_record(&o, &i, LAGFX_MIPGEN_REFUSED_USAGE);
     i = base; i.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;            run_record(&o, &i, LAGFX_MIPGEN_REFUSED_USAGE);
     i = base; i.format = VK_FORMAT_R8G8B8A8_UINT;                   run_record(&o, &i, LAGFX_MIPGEN_REFUSED_FEATURES);   /* integer: no linear filter feature */
-    i = base; i.type = VK_IMAGE_TYPE_3D;                            run_record(&o, &i, LAGFX_MIPGEN_REFUSED_TYPE);
+    i = base; i.type = VK_IMAGE_TYPE_1D;                            run_record(&o, &i, LAGFX_MIPGEN_REFUSED_TYPE);   /* 3D chains are generated since blit_ops work: tests/blit-ops-unit.c */
     i = base; i.mip_levels = 5;                                     run_record(&o, &i, LAGFX_MIPGEN_REFUSED_ARGS);       /* 8x8 has 4 levels */
     i = base; i.mip_levels = 1;                                     run_record(&o, &i, LAGFX_MIPGEN_NOTHING_TO_DO);
     uint64_t st[LAGFX_MIPGEN_REASON_COUNT]; lagfx_mipgen_stats_get(st);
