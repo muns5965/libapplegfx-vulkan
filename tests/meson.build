@@ -2700,6 +2700,29 @@ if fs.is_file(meson.current_source_dir() / 'blit-mipgen-unit.c') and vulkan_dep.
   test('blit mip-chain generation (standalone recorder) vs CPU box filter + refusals (unit, lavapipe + validation)', blit_mipgen_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# Generic Blit recorders (blit_ops.c: buffer<->image with aspects / compressed blocks / 3D / arrays, image copy with level+slice counts, buffer copy/fill, resolve, synchronize, host visibility)
+# and the 3D mip chain, standalone on lavapipe with the validation layer (self-skips, exit 77, without a Vulkan device). Host-verified only.
+if fs.is_file(meson.current_source_dir() / 'blit-ops-unit.c') and vulkan_dep.found()
+  blit_ops_test = executable('blit-ops-unit',
+    'blit-ops-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('blit generic ops (buffer/image/aspect/compressed/3D/resolve/mip3D) vs CPU bytes (unit, lavapipe + validation)', blit_ops_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif
+
+# Barrier ordering of the Render / Compute / Blit / Host dependency planner: asserts srcStage / dstStage / srcAccess / dstAccess of Render->Blit, Blit->Compute, Compute->Render. No device needed.
+if fs.is_file(meson.current_source_dir() / 'blit-sync-order-unit.c') and vulkan_dep.found()
+  blit_sync_order_test = executable('blit-sync-order-unit',
+    'blit-sync-order-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('blit sync matrix: barrier stage/access masks of Render->Blit, Blit->Compute, Compute->Render (unit)', blit_sync_order_test)
+endif
+
 # Tier-1 independent runner (scripts/tier1-runner.py): evaluates a recorded device log without running anything (no Vulkan needed).
 if py3_exe.found() and sh.found()
   test('tier-1 runner: evaluates a recorded log (A / B reading, absent rows never CRASH)',

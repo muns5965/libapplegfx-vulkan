@@ -40,9 +40,12 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout a, VkImageLay
 
 lagfx_mipgen_status_t lagfx_mipgen_record(VkCommandBuffer cb, VkPhysicalDevice phys, VkImage img, const lagfx_mipgen_image_t *in, VkImageLayout layout) {
     if (!cb || !phys || !img || !in || !in->width || !in->height || !in->mip_levels || !in->array_layers || layout == VK_IMAGE_LAYOUT_UNDEFINED) return note(LAGFX_MIPGEN_REFUSED_ARGS);
-    uint32_t chain = 1; for (uint32_t m = in->width > in->height ? in->width : in->height; m > 1; m >>= 1) chain++;
+    const bool is3d = in->type == VK_IMAGE_TYPE_3D;
+    uint32_t sd = is3d && in->depth ? in->depth : 1u;
+    uint32_t big = in->width > in->height ? in->width : in->height; if (is3d && sd > big) big = sd;
+    uint32_t chain = 1; for (uint32_t m = big; m > 1; m >>= 1) chain++;
     if (in->mip_levels > chain) return note(LAGFX_MIPGEN_REFUSED_ARGS);
-    if (in->type != VK_IMAGE_TYPE_2D) return note(LAGFX_MIPGEN_REFUSED_TYPE);
+    if (in->type != VK_IMAGE_TYPE_2D && !(is3d && in->array_layers == 1)) return note(LAGFX_MIPGEN_REFUSED_TYPE);
     if (in->samples != VK_SAMPLE_COUNT_1_BIT) return note(LAGFX_MIPGEN_REFUSED_MULTISAMPLE);
     if (is_depth_stencil(in->format)) return note(LAGFX_MIPGEN_REFUSED_DEPTH_STENCIL);
     if (is_compressed(in->format)) return note(LAGFX_MIPGEN_REFUSED_COMPRESSED);
@@ -60,14 +63,14 @@ lagfx_mipgen_status_t lagfx_mipgen_record(VkCommandBuffer cb, VkPhysicalDevice p
     barrier(cb, img, layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, RW, VK_ACCESS_TRANSFER_WRITE_BIT, ALL, VK_PIPELINE_STAGE_TRANSFER_BIT, 1, n - 1, L);
     uint32_t sw = in->width, sh = in->height;
     for (uint32_t i = 1; i < n; i++) {
-        uint32_t dw = half(sw), dh = half(sh);
-        VkImageBlit b = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, L }, .srcOffsets = { { 0, 0, 0 }, { (int32_t)sw, (int32_t)sh, 1 } },
-                          .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i, 0, L },     .dstOffsets = { { 0, 0, 0 }, { (int32_t)dw, (int32_t)dh, 1 } } };
+        uint32_t dw = half(sw), dh = half(sh), dd = is3d ? half(sd) : 1u;
+        VkImageBlit b = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, L }, .srcOffsets = { { 0, 0, 0 }, { (int32_t)sw, (int32_t)sh, (int32_t)sd } },
+                          .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i, 0, L },     .dstOffsets = { { 0, 0, 0 }, { (int32_t)dw, (int32_t)dh, (int32_t)dd } } };
         vkCmdBlitImage(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
         if (i + 1 < n)   /* the level just written becomes the next source: write -> read */
             barrier(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, i, 1, L);
-        sw = dw, sh = dh;
+        sw = dw, sh = dh, sd = dd;
     }
     /* levels 0..n-2 are TRANSFER_SRC, level n-1 TRANSFER_DST: back to the entry layout */
     barrier(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout, VK_ACCESS_TRANSFER_READ_BIT, RW, VK_PIPELINE_STAGE_TRANSFER_BIT, ALL, 0, n - 1, L);
