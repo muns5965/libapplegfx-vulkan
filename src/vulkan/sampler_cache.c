@@ -7,6 +7,7 @@
  */
 
 #include "vulkan/sampler_cache.h"
+#include "vulkan/sampler_map.h"
 #include "common/log.h"
 
 #include <pthread.h>
@@ -93,6 +94,8 @@ static void canon(lagfx_sampler_state_t *s) {
     if (s->lod_min < 0.0f) s->lod_min = 0.0f;
     if (s->max_anisotropy < 1.0f) s->max_anisotropy = 1.0f;
     if (!s->compare_enable) s->compare_op = VK_COMPARE_OP_NEVER;
+    if (s->addr_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && s->addr_v != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && s->addr_w != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
+        s->border = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;   /* the colour is irrelevant without a border axis: one cache entry */
 }
 
 lagfx_cxs_fid_t lagfx_cxs_map_address(uint32_t v, VkSamplerAddressMode *out) {
@@ -214,6 +217,11 @@ void lagfx_sampler_cache_init(lagfx_sampler_cache_t *c, VkDevice device, bool ha
     c->have_anisotropy = have_anisotropy;
 }
 
+void lagfx_sampler_cache_set_caps(lagfx_sampler_cache_t *c, const lagfx_sampler_caps_t *caps) {
+    if (!c || !caps) return;
+    c->caps = *caps; c->caps_set = true; c->have_anisotropy = caps->have_aniso;
+}
+
 void lagfx_sampler_cache_destroy(lagfx_sampler_cache_t *c) {
     if (!c) return;
     for (uint32_t i = 0; i < c->count; i++)
@@ -227,6 +235,7 @@ VkSampler lagfx_sampler_cache_get(lagfx_sampler_cache_t *c, const lagfx_sampler_
     if (!c || !st || c->device == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     lagfx_sampler_state_t k = *st;
     canon(&k);
+    if (c->caps_set) { uint32_t dm = lagfx_sampler_legalize(&k, &c->caps); if (dm) lagfx_smap_note(dm); canon(&k); }
     for (uint32_t i = 0; i < c->count; i++)
         if (state_eq(&c->state[i], &k)) return c->sampler[i];
     if (c->count >= LAGFX_SAMPLER_CACHE_MAX) return VK_NULL_HANDLE;

@@ -46,5 +46,6 @@ lagfx_sources += files(
   'planar422.c',
   'gpu_readback.c',
   'sampler_cache.c',
+  'sampler_map.c',
   'filter_cubic.c',
 )
