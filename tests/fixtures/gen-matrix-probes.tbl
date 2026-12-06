@@ -152,7 +152,7 @@ for t, ty in (("f32", F4), ("v4f32", V4), ("f16", H)):
             call("air_math", "%s%s.%s" % (pre, op, t), ty, [ty])
     for op in ("log10", "exp10", "rint", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "radians", "degrees", "normalize", "length"):
         call("air_math2", "air.%s.%s" % (op, t), (F4 if op == "length" and t != "f16" else ty), [ty]) if op != "length" else call("air_math2", "air.length.%s" % t, ty if False else {"f32": F4, "v4f32": F4, "f16": H}[t], [ty])
-    for op in ("fmin", "fmax", "pow", "powr", "atan2", "fmod", "step", "copysign", "fdim", "hypot", "distance", "reflect", "ldexp_nope"):
+    for op in ("fmin", "fmax", "pow", "powr", "atan2", "fmod", "step", "copysign", "fdim", "distance", "reflect", "ldexp_nope"):
         if op in ("ldexp_nope",): continue
         call("air_math2", "air.%s.%s" % (op, t), (F4 if op == "distance" and t != "f16" else ty), [ty, ty]) if op != "distance" else call("air_math2", "air.distance.%s" % t, {"f32": F4, "v4f32": F4, "f16": H}[t], [ty, ty])
     for op in ("fma", "mix", "smoothstep", "fmin3", "fmax3", "median3", "fast_clamp", "clamp", "faceforward"):
@@ -166,7 +166,6 @@ call("air_math2", "air.length_squared.v4f32", F4, [V4])
 call("air_math2", "air.ldexp.f32", F4, [F4, I32]); call("air_math2", "air.ilogb.f32", I32, [F4]); call("air_math2", "air.frexp.f32", "{ float, i32 }", [F4])
 call("air_math2", "air.modf.f32", "{ float, float }", [F4])
 call("air_math2", "air.dot.v4f32", F4, [V4, V4]); call("air_math2", "air.dot.v3f32", F4, [V3, V3]); call("air_math2", "air.cross.v3f32", V3, [V3, V3])
-call("air_math2", "air.cross.v4f32", V4, [V4, V4])
 call("air_math2", "air.normalize.v3f32", V3, [V3]); call("air_math2", "air.refract.v3f32", V3, [V3, V3, F4])
 # integer helpers beyond the ix_ family
 for t in ("i32", "v4i32", "i16"):
@@ -177,8 +176,6 @@ for t in ("i32", "v4i32", "i16"):
         call("air_int", "air.clamp.%s.%s" % (sg, t), ty, [ty, ty, ty])
         call("air_int", "air.median3.%s.%s" % (sg, t), ty, [ty, ty, ty])
         call("air_int", "air.mad_sat.%s.%s" % (sg, t), ty, [ty, ty, ty])
-        call("air_int", "air.mad24.%s.%s" % (sg, t), ty, [ty, ty, ty])
-        call("air_int", "air.mul24.%s.%s" % (sg, t), ty, [ty, ty])
         call("air_int", "air.hadd.%s.%s" % (sg, t), ty, [ty, ty])
         call("air_int", "air.rhadd.%s.%s" % (sg, t), ty, [ty, ty])
         call("air_int", "air.mul_hi.%s.%s" % (sg, t), ty, [ty, ty])
