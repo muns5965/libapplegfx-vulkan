@@ -1720,6 +1720,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-mapped-unit.c') and vulkan_dep
   test('arm64 mapped textures (type 11) over guest surfaces (lavapipe, validation)', mp_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
 
+# Dirty-row write-back (LAGFX_WB_DIRTY, docs/writeback-dirty-region.md): randomized exec sequences must give byte-identical guest pages for the switch 0 / 1 / 2, mutation + unseen-writer checks must be detected (lavapipe, validation).
+if fs.is_file(meson.current_source_dir() / 'wb-dirty-unit.c') and vulkan_dep.found()
+  wbd_test = executable('wb-dirty-unit',
+    'wb-dirty-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('wb dirty-row write-back equals the full write-back (lavapipe, validation)', wbd_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 # F-2 independent GPU readback (LAGFX_WB_VERIFY / LAGFX_GPU_READBACK): pure compare tests + lavapipe integration with validation and negative controls.
 if fs.is_file(meson.current_source_dir() / 'gpu-readback-unit.c') and vulkan_dep.found()
   rb_test = executable('gpu-readback-unit',

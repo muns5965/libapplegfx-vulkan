@@ -312,6 +312,7 @@ void lagfx_a64_msaa_pass_end(lagfx_protocol_t *p, lagfx_a64_rexec_t *x, lagfx_a6
             barrier_mem(cb, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkImageCopy cp = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { s->width, s->height, 1 } };
             vkCmdCopyImage(cb, s->img, VK_IMAGE_LAYOUT_GENERAL, r->img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+            lagfx_a64_res_mark_written(x, r, LAGFX_A64_WBW_RESOLVE);   /* dirty-row write-back: a whole-image copy into r */
             barrier_mem(cb, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         } else lagfx_a64_res_target_end(x, r);
     }

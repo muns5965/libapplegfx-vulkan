@@ -198,6 +198,18 @@ VkImageView lagfx_a64_res_make_sub_view(struct lagfx_vk_state *vk, const lagfx_a
 void lagfx_a64_res_free_sub_view(struct lagfx_vk_state *vk, VkImageView v);
 VkImageView lagfx_a64_res_storage_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 void lagfx_a64_res_target_end(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
+/* Dirty-row write-back tracking (LAGFX_WB_DIRTY, docs/writeback-dirty-region.md). A mapped surface keeps the hull of the rows recorded GPU work may have written; anything that cannot be bounded marks every row.
+ *   target_mode(x, 1)  the next target_begin is a colour attachment with load action Load: its writes are bounded by the draws (rows_note), nothing is marked yet
+ *   target_mode(x, 2)  ... Clear / DontCare: the whole render area is written (marked at target_begin)
+ *   target_mode(x, 0)  default: any other target_begin (resolve target, tile resume ...) marks every row
+ *   rows_note(x, o, y0, y1)   a draw recorded with scissor rows [y0, y1) into o
+ *   mark_written(x, o, why)   a writer the tracking cannot bound (LAGFX_A64_WBW_*) */
+enum { LAGFX_A64_WBW_BLIT = 1, LAGFX_A64_WBW_RESOLVE = 2, LAGFX_A64_WBW_VIEWPORT = 3, LAGFX_A64_WBW_OTHER = 4 };
+void lagfx_a64_res_target_mode(lagfx_a64_rexec_t *x, int mode);
+void lagfx_a64_res_rows_note(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t y1);
+void lagfx_a64_res_mark_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, int why);
+const char *lagfx_a64_wbd_why_name(unsigned why);   /* run.wbd_full_why[] index -> name */
+
 void lagfx_a64_res_note_pass_refused(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);   /* diagnostics: a pass targeting o was refused after target_begin */
 extern VkImageUsageFlags lagfx_a64_test_drop_usage;   /* test hook, see arm64_resources.c */
 VkImageLayout lagfx_a64_res_target_layout(const lagfx_a64_rexec_t *x, const lagfx_a64_obj_t *o);   /* attachment layout of one colour target (legacy: GENERAL only with INPUT_ATTACHMENT usage) */
@@ -275,6 +287,7 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x);   /* x is freed unle
 /* Polls the pending exec of this protocol (waits at most wait_ms; 0 = just check). DONE also when nothing is pending. While pending, begin() returns NULL. */
 lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t wait_ms);
 extern int lagfx_a64_test_hook;   /* tests only (see arm64_resources.c) */
+extern int lagfx_a64_test_wbd_mutation;   /* tests only: dirty-row band mutation (see arm64_resources.c) */
 int  lagfx_a64_test_ms_down_pending(lagfx_protocol_t *p, uint32_t mapping);   /* tests only */
 void lagfx_a64_test_hung_release(lagfx_protocol_t *p);   /* tests only: signal the tracked fences */
 bool lagfx_a64_test_hung_untracked(lagfx_protocol_t *p);   /* tests only */
