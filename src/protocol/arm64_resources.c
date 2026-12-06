@@ -15,6 +15,7 @@
 #include "../vulkan/devinfo.h"
 #include "../vulkan/format_caps.h"
 #include "arm64_msaa.h"
+#include "arm64_blit_glue.h"
 #include "../vulkan/render_target.h"
 #include "../vulkan/surface_writeback.h"
 #include "../vulkan/planar422.h"
@@ -1498,22 +1499,7 @@ static bool lin_push_x(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
 
 static uint64_t u64at(const uint8_t *r, uint32_t o) { return lagfx_le64(r + o); }
 
-/* bytes a buffer<->image transfer touches; false if it does not fit `len` */
-static bool xfer_fits(uint64_t off, uint64_t row, uint64_t img, uint64_t w, uint64_t h, uint64_t d, uint32_t bpp, uint64_t len) {
-    unsigned __int128 end = (unsigned __int128)off + (unsigned __int128)(d - 1) * img + (unsigned __int128)(h - 1) * row + (unsigned __int128)w * bpp;
-    return end <= len;
-}
-
 typedef struct { uint64_t x, y, z, w, h, d; uint32_t slice, level; } box_t;
-
-static bool box_ok(const lagfx_a64_obj_t *t, const box_t *b) {
-    if (t->ds_aspects || t->samples_req > 1u) return false;   /* depth / stencil and multisampled images take part in no copy (no guest pages, no transfer usage) */
-    if (o_compressed(t)) return false;   /* block-compressed images: the blit boxes / pitches are texel based; refused (counted by the callers' reject path) */
-    if (!b->w || !b->h || !b->d || b->w > 65536 || b->h > 65536 || b->d > 65536 || b->x > 65536 || b->y > 65536 || b->z > 65536) return false;
-    if (b->level >= t->mips) return false;
-    if (is_tex3d(t) ? b->slice != 0 : (b->slice >= t->layers || b->d != 1 || b->z != 0)) return false;
-    return b->x + b->w <= lvl_dim(t->width, b->level) && b->y + b->h <= lvl_dim(t->height, b->level) && b->z + b->d <= lvl_dim(t->depth, b->level);
-}
 
 static void rd_box(const uint8_t *r, uint32_t org, uint32_t sz, uint32_t sl_off, uint32_t lv_off, box_t *b) {
     b->x = u64at(r, org), b->y = u64at(r, org + 8), b->z = u64at(r, org + 16);
@@ -1534,17 +1520,29 @@ static bool bw_obj(lagfx_a64_rexec_t *x, unsigned why, uint32_t ref) {
     return false;
 }
 
+/* The recorders' refusal classes (arm64_blit_glue.h) in the dispatcher's own counters. */
+static unsigned glue_bw(lagfx_a64g_why_t w) {
+    switch (w) {
+    case LAGFX_A64G_BOX: return BW_BOX;
+    case LAGFX_A64G_PITCH: return BW_PITCH;
+    case LAGFX_A64G_FIT: return BW_FIT;
+    case LAGFX_A64G_MS: return BW_MS;
+    case LAGFX_A64G_FORMAT: return BW_FORMAT;
+    case LAGFX_A64G_OVERLAP: return BW_OVERLAP;
+    case LAGFX_A64G_RANGE: return BW_RANGE;
+    default: return BW_OTHER;
+    }
+}
+
 static bool buf_tex_copy(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b, lagfx_a64_obj_t *t, uint64_t off, uint64_t row, uint64_t img, const box_t *bx, bool to_tex) {
     if (b->kind != LAGFX_A64_BUFFER || t->kind != LAGFX_A64_TEXTURE) return bw(BW_KIND);
-    if (!box_ok(t, bx)) { if (t->samples_req > 1u) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(t->samples_req > 1u ? BW_MS : BW_BOX); }
-    if (!row || row % t->bpp || row / t->bpp < bx->w || off % t->bpp || row > (1ull << 31)) return bw(BW_PITCH);
-    if (bx->d > 1 && (img < row * bx->h || img % row)) return bw(BW_PITCH);
-    if (!xfer_fits(off, row, bx->d > 1 ? img : 0, bx->w, bx->h, bx->d, t->bpp, b->length)) return bw(BW_FIT);
-    VkBufferImageCopy r = { .bufferOffset = off, .bufferRowLength = (uint32_t)(row / t->bpp), .bufferImageHeight = bx->d > 1 ? (uint32_t)(img / row) : 0,
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, bx->level, bx->slice, 1 },
-        .imageOffset = { (int32_t)bx->x, (int32_t)bx->y, (int32_t)bx->z }, .imageExtent = { (uint32_t)bx->w, (uint32_t)bx->h, (uint32_t)bx->d } };
+    /* validation + the VkBufferImageCopy come from the generic recorder (translate/blit_ops.c via arm64_blit_glue.c): block sizes of compressed formats, depth / stencil aspects, bounds, pitches */
+    const uint64_t org[3] = { bx->x, bx->y, bx->z }, sz[3] = { bx->w, bx->h, bx->d };
+    lagfx_a64g_bufimg_t gp;
+    const lagfx_a64g_why_t gw = lagfx_a64g_bufimg_plan(b, t, off, row, img, org, sz, bx->slice, bx->level, to_tex, &gp);
+    if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!to_tex && !lin_pull_x(x, t)) return bw(BW_LIN);   /* a linear texture is read: take the buffer's current bytes first */
-    lagfx_translate_blit_cmd_buffer_image(x->cb, b->buf, t->img, &r, to_tex);
+    lagfx_a64g_bufimg_record(x->cb, b, t, &gp, to_tex);
     if (!to_tex) host_barrier(x->m, x->cb), gpu_wrote(x, b);   /* image -> buffer: the host may read the buffer (flag 4 / gathers) after the fence */
     if (to_tex) lin_push_x(x, t);                       /* ... written: back into the buffer (and so the guest pages of the buffer) */
     return true;
@@ -1575,9 +1573,8 @@ static bool blit_301(lagfx_a64_rexec_t *x, const uint8_t *r) {
     if (a->kind != LAGFX_A64_BUFFER || b->kind != LAGFX_A64_BUFFER) return bw(BW_KIND);
     if (so > a->length || n > a->length - so || dof > b->length || n > b->length - dof) return bw(BW_RANGE);
     if (!n) return true;
-    if (a == b && so < dof + n && dof < so + n) return bw(BW_OVERLAP);   /* overlapping copy within one buffer */
-    VkBufferCopy c = { so, dof, n };
-    lagfx_translate_blit_cmd_buffer_buffer(x->cb, a->buf, b->buf, &c);
+    const lagfx_a64g_why_t gw = lagfx_a64g_buffer_copy(x->cb, a, so, b, dof, n);   /* refuses an overlapping copy within one buffer, records nothing then */
+    if (gw) return bw(glue_bw(gw));
     gpu_wrote(x, b);
     return true;
 }
@@ -1587,19 +1584,16 @@ static bool blit_303(lagfx_a64_rexec_t *x, const uint8_t *r) {
     if (!a) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
     if (!b) return bw_obj(x, BW_OBJ_B, lagfx_le32(r + 4));
     if (a->kind != LAGFX_A64_TEXTURE || b->kind != LAGFX_A64_TEXTURE) return bw(BW_KIND);
-    if (a->format != b->format || a->img_type != b->img_type) return bw(BW_FORMAT);
-    if (a->samples_req > 1u || b->samples_req > 1u) { x->p->diag2.exec.msaa.blit_ms_refused++; return bw(BW_MS); }   /* a multisampled texture takes part in no blit */
     box_t s, d;
     rd_box(r, 8, 0x20, 0x50, 0x52, &s);
     d.x = u64at(r, 0x38), d.y = u64at(r, 0x40), d.z = u64at(r, 0x48), d.w = s.w, d.h = s.h, d.d = s.d;
     d.slice = lagfx_le16(r + 0x54), d.level = lagfx_le16(r + 0x56);
-    if (!box_ok(a, &s) || !box_ok(b, &d)) return bw(BW_BOX);
-    if (a == b && s.slice == d.slice && s.level == d.level && s.x < d.x + d.w && d.x < s.x + s.w && s.y < d.y + d.h && d.y < s.y + s.h && s.z < d.z + d.d && d.z < s.z + s.d) return bw(BW_OVERLAP);
-    VkImageCopy c = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.slice, 1 }, .srcOffset = { (int32_t)s.x, (int32_t)s.y, (int32_t)s.z },
-                      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, d.level, d.slice, 1 }, .dstOffset = { (int32_t)d.x, (int32_t)d.y, (int32_t)d.z },
-                      .extent = { (uint32_t)s.w, (uint32_t)s.h, (uint32_t)s.d } };
+    const uint64_t so[3] = { s.x, s.y, s.z }, dofs[3] = { d.x, d.y, d.z }, sz[3] = { s.w, s.h, s.d };
+    lagfx_a64g_imgimg_t gp;
+    const lagfx_a64g_why_t gw = lagfx_a64g_imgimg_plan(a, b, so, dofs, sz, s.slice, s.level, d.slice, d.level, &gp);   /* same type, equal or copy-compatible formats, bounds, overlap */
+    if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!lin_pull_x(x, a)) return bw(BW_LIN);
-    lagfx_translate_blit_cmd_image_image(x->cb, a->img, b->img, &c);
+    lagfx_a64g_imgimg_record(x->cb, a, b, &gp);
     lin_push_x(x, b);
     return true;
 }
@@ -1613,20 +1607,16 @@ static bool blit_306(lagfx_a64_rexec_t *x, const uint8_t *r) {
     if (b->kind != LAGFX_A64_BUFFER) return bw(BW_KIND);
     if (loc > b->length || n > b->length - loc) return bw(BW_RANGE);
     if (!n) return true;
-    uint64_t end = loc + n, a0 = (loc + 3) & ~3ull, a1 = end & ~3ull;
-    if (a0 >= a1) a0 = a1 = end;   /* no aligned middle: everything goes through the staging copy (n < 8 then) */
-    uint64_t head = a0 - loc, tail = end - a1;
+    lagfx_a64g_fillplan_t fp; lagfx_a64g_fill_plan_byte(loc, n, &fp);
     /* reserve everything first: a rejected fill records nothing (no partial middle part) */
     uint8_t *mp = NULL; VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE;
-    if (head || tail) {
+    if (fp.head_len || fp.tail_len) {
         if (x->ntmp >= MAX_TMP) return bw(BW_SCRATCH);
         if (!make_buf(x->vk, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm, &mp)) return bw(BW_SCRATCH);
         memset(mp, v, 8);
         x->tmp_b[x->ntmp] = sb, x->tmp_m[x->ntmp] = sm, x->ntmp++;
     }
-    if (a0 < a1) lagfx_translate_blit_cmd_fill_buffer(x->cb, b->buf, a0, a1 - a0, v);
-    if (head) { VkBufferCopy c = { 0, loc, head }; lagfx_translate_blit_cmd_buffer_buffer(x->cb, sb, b->buf, &c); }
-    if (tail) { VkBufferCopy c = { 0, a1, tail }; lagfx_translate_blit_cmd_buffer_buffer(x->cb, sb, b->buf, &c); }
+    if (lagfx_a64g_fill_record(x->cb, b, &fp, (uint32_t)v * 0x01010101u, sb, 8)) return bw(BW_RANGE);
     gpu_wrote(x, b);   /* only after every fallible step succeeded */
     return true;
 }
@@ -1642,17 +1632,16 @@ static bool blit_319(lagfx_a64_rexec_t *x, const uint8_t *r) {
     if (b->kind != LAGFX_A64_BUFFER) return bw(BW_KIND);
     if (loc % 4u || loc > b->length || n > b->length - loc) return bw(BW_RANGE);
     if (!n) return true;
-    uint64_t mid = n & ~3ull, tail = n & 3ull;
+    lagfx_a64g_fillplan_t fp; lagfx_a64g_fill_plan_pattern(loc, n, &fp);
     /* reserve everything first: a rejected fill records nothing */
     uint8_t *mp = NULL; VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE;
-    if (tail) {
+    if (fp.tail_len) {
         if (x->ntmp >= MAX_TMP) return bw(BW_SCRATCH);
         if (!make_buf(x->vk, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sb, &sm, &mp)) return bw(BW_SCRATCH);
         for (int i = 0; i < 4; i++) mp[i] = (uint8_t)(pat >> (8 * i));
         x->tmp_b[x->ntmp] = sb, x->tmp_m[x->ntmp] = sm, x->ntmp++;
     }
-    if (mid) vkCmdFillBuffer(x->cb, b->buf, loc, mid, pat);
-    if (tail) { VkBufferCopy c = { 0, loc + mid, tail }; lagfx_translate_blit_cmd_buffer_buffer(x->cb, sb, b->buf, &c); }
+    if (lagfx_a64g_fill_record(x->cb, b, &fp, pat, sb, 8)) return bw(BW_RANGE);
     gpu_wrote(x, b);   /* only after every fallible step succeeded */
     return true;
 }
@@ -1664,6 +1653,7 @@ int lagfx_a64_blit_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *r, size_
     lagfx_a64_rexec_t *x = m ? m->cur : NULL;
     if (!x) return 0;
     uint32_t need = 0;
+    lagfx_a64g_blit_before_op();
     switch (tag) {
     case 300: case 303: need = 0x58; break;
     case 302: need = 0x56; break;
@@ -1683,7 +1673,7 @@ int lagfx_a64_blit_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *r, size_
         case 319: ok = blit_319(x, r); break;
         }
     }
-    if (ok) { m->st.blit_done++; if (tag - 300u < 16u) m->st.blit_tag[tag - 300]++; barrier(x->cb); }
+    if (ok) { m->st.blit_done++; if (tag - 300u < 16u) m->st.blit_tag[tag - 300]++; lagfx_a64g_blit_after_op(x->cb); }
     else {
         m->st.blit_rejected++; if (tag - 300u < 32u) m->st.blit_rej_tag[tag - 300u]++;
         m->st.blit_rej_why[t_bw < BW_COUNT ? t_bw : 0]++;
@@ -1701,6 +1691,7 @@ void lagfx_a64_res_blit_segment(lagfx_a64_rexec_t *x, const uint8_t *body, uint3
     if (!x || !body) return;
     mgr2_t *m = x->m;
     uint32_t q = 0, n = 0;
+    lagfx_a64g_bsync_begin(x->cb);   /* LAGFX_SYNC_PLANNER=1 only: barriers between the commands of this segment come from the planner (arm64_blit_glue.h) */
     while (q + 8 <= len && n++ < LAGFX_EXEC_MAX_INNER) {
         uint32_t tag = lagfx_le32(body + q), sz = lagfx_le32(body + q + 4);
         if (sz < 8 || sz > len - q) break;
@@ -1722,6 +1713,7 @@ void lagfx_a64_res_blit_segment(lagfx_a64_rexec_t *x, const uint8_t *body, uint3
         }
         q += sz;
     }
+    lagfx_a64g_bsync_end(x->cb);
 }
 
 /* A host-visible storage buffer that lives as long as this exec (freed with it); false when the exec's scratch slots are used up or the allocation fails. */

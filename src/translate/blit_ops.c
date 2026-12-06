@@ -44,6 +44,9 @@ bool lagfx_blit_format_info(VkFormat vf, lagfx_blit_fmt_t *o) {
     else if (f >= 157 && f <= 184) {                             /* ASTC LDR: UNORM, SRGB pairs in the order 4x4 5x4 5x5 6x5 6x6 8x5 8x6 8x8 10x5 10x6 10x8 10x10 12x10 12x12 */
         static const uint8_t bw[14] = { 4, 5, 5, 6, 6, 8, 8, 8, 10, 10, 10, 10, 12, 12 }, bh[14] = { 4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10, 12 };
         r.block_w = bw[(f - 157) / 2]; r.block_h = bh[(f - 157) / 2]; r.bytes = 16;
+    } else if (f >= 1000066000 && f <= 1000066013) {            /* ASTC HDR (SFLOAT_BLOCK_EXT), one per block size in the same order */
+        static const uint8_t bw[14] = { 4, 5, 5, 6, 6, 8, 8, 8, 10, 10, 10, 10, 12, 12 }, bh[14] = { 4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10, 12 };
+        r.block_w = bw[f - 1000066000]; r.block_h = bh[f - 1000066000]; r.bytes = 16;
     } else return false;
 done:
     if (o) *o = r;
@@ -78,29 +81,44 @@ static lagfx_blit_status_t region_ok(const lagfx_blit_image_t *i, const lagfx_bl
 }
 
 /* ---------------------------------------------------------------- buffer <-> image ---------------------------------------------------------------- */
-lagfx_blit_status_t lagfx_blit_copy_buffer_image(VkCommandBuffer cb, VkBuffer buf, uint64_t buf_len, const lagfx_blit_image_t *img, VkImageLayout layout, bool to_image, const lagfx_blit_bufimg_t *r) {
-    if (!cb || !buf || !r || !img_ok(img) || !layout_xfer_ok(layout, to_image)) return note(LAGFX_BLIT_REFUSED_ARGS);
-    if (img->samples > VK_SAMPLE_COUNT_1_BIT) return note(LAGFX_BLIT_REFUSED_SAMPLES);
-    lagfx_blit_fmt_t f; if (!lagfx_blit_format_info(img->format, &f)) return note(LAGFX_BLIT_REFUSED_FORMAT);
+/* Validation + VkBufferImageCopy construction, no recording and no counter: shared by the recorder and by lagfx_blit_plan_buffer_image (callers that must interleave their own work
+ * between "is it acceptable" and "record it", e.g. the ARM64 dispatcher's linear-texture pull). */
+static lagfx_blit_status_t plan_bi(uint64_t buf_len, const lagfx_blit_image_t *img, VkImageLayout layout, bool to_image, const lagfx_blit_bufimg_t *r, VkBufferImageCopy *out) {
+    if (!r || !img_ok(img) || !layout_xfer_ok(layout, to_image)) return LAGFX_BLIT_REFUSED_ARGS;
+    if (img->samples > VK_SAMPLE_COUNT_1_BIT) return LAGFX_BLIT_REFUSED_SAMPLES;
+    lagfx_blit_fmt_t f; if (!lagfx_blit_format_info(img->format, &f)) return LAGFX_BLIT_REFUSED_FORMAT;
     const VkImageAspectFlagBits asp = r->aspect ? r->aspect : VK_IMAGE_ASPECT_COLOR_BIT;
     const uint32_t tb = lagfx_blit_aspect_bytes(img->format, asp);
-    if (!tb) return note(LAGFX_BLIT_REFUSED_ASPECT);
+    if (!tb) return LAGFX_BLIT_REFUSED_ASPECT;
     const bool is3d = img->type == VK_IMAGE_TYPE_3D;
     const uint32_t cnt = r->slice_count ? r->slice_count : 1u;
-    if (r->level >= nlev(img)) return note(LAGFX_BLIT_REFUSED_SUBRES);
-    if (is3d ? (r->first_slice != 0 || cnt != 1) : ((uint64_t)r->first_slice + cnt > nlay(img) || r->size[2] != 1 || r->origin[2] != 0)) return note(LAGFX_BLIT_REFUSED_SUBRES);
+    if (r->level >= nlev(img)) return LAGFX_BLIT_REFUSED_SUBRES;
+    if (is3d ? (r->first_slice != 0 || cnt != 1) : ((uint64_t)r->first_slice + cnt > nlay(img) || r->size[2] != 1 || r->origin[2] != 0)) return LAGFX_BLIT_REFUSED_SUBRES;
     lagfx_blit_status_t st = region_ok(img, &f, r->level, r->origin, r->size);
-    if (st) return note(st);
-    if (r->buffer_offset % tb || (f.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) && r->buffer_offset % 4u)) return note(LAGFX_BLIT_REFUSED_ALIGN);
+    if (st) return st;
+    if (r->buffer_offset % tb || (f.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) && r->buffer_offset % 4u)) return LAGFX_BLIT_REFUSED_ALIGN;
     const uint64_t bpr = r->bytes_per_row, bpi = r->bytes_per_image, wblocks = cdiv(r->size[0], f.block_w), hblocks = cdiv(r->size[1], f.block_h);
     const uint64_t planes = is3d ? r->size[2] : cnt;
-    if (!bpr || bpr % tb || bpr / tb < wblocks || bpr / tb * f.block_w > 0x7fffffffu) return note(LAGFX_BLIT_REFUSED_PITCH);
-    if (planes > 1 && (bpi < bpr * hblocks || bpi % bpr || bpi / bpr * f.block_h > 0x7fffffffu)) return note(LAGFX_BLIT_REFUSED_PITCH);
+    /* VUID-vkCmdCopyBufferToImage-bufferRowLength-09108 / -09109: the row pitch in BYTES and the image (slice) pitch in bytes must each be <= 2^31 - 1 (found by the old-vs-new test: a row pitch of
+     * exactly 2^31 bytes was recorded as bufferRowLength * texel size = 2^31) */
+    if (!bpr || bpr % tb || bpr / tb < wblocks || bpr > 0x7fffffffu || bpr / tb * f.block_w > 0x7fffffffu) return LAGFX_BLIT_REFUSED_PITCH;
+    if (planes > 1 && (bpi < bpr * hblocks || bpi % bpr || bpi > 0x7fffffffu || bpi / bpr * f.block_h > 0x7fffffffu)) return LAGFX_BLIT_REFUSED_PITCH;
     unsigned __int128 end = (unsigned __int128)r->buffer_offset + (unsigned __int128)(planes - 1) * (planes > 1 ? bpi : 0) + (unsigned __int128)(hblocks - 1) * bpr + (unsigned __int128)wblocks * tb;
-    if (end > buf_len) return note(LAGFX_BLIT_REFUSED_FIT);
+    if (end > buf_len) return LAGFX_BLIT_REFUSED_FIT;
     VkBufferImageCopy c = { .bufferOffset = r->buffer_offset, .bufferRowLength = (uint32_t)(bpr / tb * f.block_w), .bufferImageHeight = planes > 1 ? (uint32_t)(bpi / bpr * f.block_h) : 0,
         .imageSubresource = { asp, r->level, is3d ? 0u : r->first_slice, is3d ? 1u : cnt },
         .imageOffset = { (int32_t)r->origin[0], (int32_t)r->origin[1], (int32_t)r->origin[2] }, .imageExtent = { r->size[0], r->size[1], is3d ? r->size[2] : 1u } };
+    if (out) *out = c;
+    return LAGFX_BLIT_OK;
+}
+lagfx_blit_status_t lagfx_blit_plan_buffer_image(uint64_t buf_len, const lagfx_blit_image_t *img, VkImageLayout layout, bool to_image, const lagfx_blit_bufimg_t *r, VkBufferImageCopy *out) {
+    return note(plan_bi(buf_len, img, layout, to_image, r, out));
+}
+lagfx_blit_status_t lagfx_blit_copy_buffer_image(VkCommandBuffer cb, VkBuffer buf, uint64_t buf_len, const lagfx_blit_image_t *img, VkImageLayout layout, bool to_image, const lagfx_blit_bufimg_t *r) {
+    VkBufferImageCopy c;
+    if (!cb || !buf) return note(LAGFX_BLIT_REFUSED_ARGS);
+    lagfx_blit_status_t st = plan_bi(buf_len, img, layout, to_image, r, &c);
+    if (st) return note(st);
     if (to_image) vkCmdCopyBufferToImage(cb, buf, img->image, layout, 1, &c);
     else vkCmdCopyImageToBuffer(cb, img->image, layout, buf, 1, &c);
     return note(LAGFX_BLIT_OK);
@@ -118,40 +136,51 @@ static bool boxes_meet(const uint32_t ao[3], const uint32_t bo[3], const uint32_
     for (int k = 0; k < 3; k++) if (ao[k] >= bo[k] + s[k] || bo[k] >= ao[k] + s[k]) return false;
     return true;
 }
-lagfx_blit_status_t lagfx_blit_copy_image(VkCommandBuffer cb, const lagfx_blit_image_t *src, VkImageLayout sl, const lagfx_blit_image_t *dst, VkImageLayout dl, const lagfx_blit_imgimg_t *r) {
-    if (!cb || !r || !img_ok(src) || !img_ok(dst) || !layout_xfer_ok(sl, false) || !layout_xfer_ok(dl, true) || src->type != dst->type) return note(LAGFX_BLIT_REFUSED_ARGS);
-    if (src->samples > VK_SAMPLE_COUNT_1_BIT || dst->samples > VK_SAMPLE_COUNT_1_BIT) return note(LAGFX_BLIT_REFUSED_SAMPLES);
+static lagfx_blit_status_t plan_ii(const lagfx_blit_image_t *src, VkImageLayout sl, const lagfx_blit_image_t *dst, VkImageLayout dl, const lagfx_blit_imgimg_t *r, VkImageCopy rg[32], uint32_t *count) {
+    if (!r || !img_ok(src) || !img_ok(dst) || !layout_xfer_ok(sl, false) || !layout_xfer_ok(dl, true) || src->type != dst->type) return LAGFX_BLIT_REFUSED_ARGS;
+    if (src->samples > VK_SAMPLE_COUNT_1_BIT || dst->samples > VK_SAMPLE_COUNT_1_BIT) return LAGFX_BLIT_REFUSED_SAMPLES;
     lagfx_blit_fmt_t fs, fd;
-    if (!lagfx_blit_format_info(src->format, &fs) || !lagfx_blit_format_info(dst->format, &fd) || !fmt_compat(src->format, dst->format, &fs, &fd)) return note(LAGFX_BLIT_REFUSED_FORMAT);
+    if (!lagfx_blit_format_info(src->format, &fs) || !lagfx_blit_format_info(dst->format, &fd) || !fmt_compat(src->format, dst->format, &fs, &fd)) return LAGFX_BLIT_REFUSED_FORMAT;
     VkImageAspectFlags asp = r->aspect ? r->aspect : VK_IMAGE_ASPECT_COLOR_BIT;
-    if ((asp & ~fs.aspects) || (asp & ~fd.aspects)) return note(LAGFX_BLIT_REFUSED_ASPECT);
+    if ((asp & ~fs.aspects) || (asp & ~fd.aspects)) return LAGFX_BLIT_REFUSED_ASPECT;
     const bool is3d = src->type == VK_IMAGE_TYPE_3D;
     const uint32_t cnt = r->slice_count ? r->slice_count : 1u, nl = r->level_count ? r->level_count : 1u;
-    if (nl > 32u || (uint64_t)r->src_level + nl > nlev(src) || (uint64_t)r->dst_level + nl > nlev(dst)) return note(LAGFX_BLIT_REFUSED_SUBRES);
-    if (is3d ? (r->src_first_slice || r->dst_first_slice || cnt != 1) : ((uint64_t)r->src_first_slice + cnt > nlay(src) || (uint64_t)r->dst_first_slice + cnt > nlay(dst))) return note(LAGFX_BLIT_REFUSED_SUBRES);
-    if (!is3d && r->size[2] > 1) return note(LAGFX_BLIT_REFUSED_SUBRES);
-    VkImageCopy rg[32];
+    if (nl > 32u || (uint64_t)r->src_level + nl > nlev(src) || (uint64_t)r->dst_level + nl > nlev(dst)) return LAGFX_BLIT_REFUSED_SUBRES;
+    if (is3d ? (r->src_first_slice || r->dst_first_slice || cnt != 1) : ((uint64_t)r->src_first_slice + cnt > nlay(src) || (uint64_t)r->dst_first_slice + cnt > nlay(dst))) return LAGFX_BLIT_REFUSED_SUBRES;
+    if (!is3d && r->size[2] > 1) return LAGFX_BLIT_REFUSED_SUBRES;
     for (uint32_t i = 0; i < nl; i++) {
         uint32_t so[3] = { r->src_origin[0], r->src_origin[1], r->src_origin[2] }, dof[3] = { r->dst_origin[0], r->dst_origin[1], r->dst_origin[2] }, sz[3] = { r->size[0], r->size[1], r->size[2] };
         if (!is3d) so[2] = dof[2] = 0, sz[2] = 1;
         if (nl > 1) {   /* whole subresources: origins 0, extent = the source level */
-            if (so[0] | so[1] | so[2] | dof[0] | dof[1] | dof[2]) return note(LAGFX_BLIT_REFUSED_ARGS);
+            if (so[0] | so[1] | so[2] | dof[0] | dof[1] | dof[2]) return LAGFX_BLIT_REFUSED_ARGS;
             sz[0] = lvl(src->width, r->src_level + i), sz[1] = lvl(src->height, r->src_level + i), sz[2] = is3d ? lvl(src->depth, r->src_level + i) : 1u;
         }
         lagfx_blit_status_t st = region_ok(src, &fs, r->src_level + i, so, sz);
-        if (st) return note(st);
+        if (st) return st;
         const uint32_t ds[3] = { (uint32_t)(cdiv(sz[0], fs.block_w) * fd.block_w), (uint32_t)(cdiv(sz[1], fs.block_h) * fd.block_h), sz[2] };   /* extent in destination texels */
         if (nl > 1) {   /* a whole source level must land in the whole destination level */
-            if (lvl(dst->width, r->dst_level + i) != ds[0] || lvl(dst->height, r->dst_level + i) != ds[1] || (is3d && lvl(dst->depth, r->dst_level + i) != ds[2])) return note(LAGFX_BLIT_REFUSED_BOUNDS);
+            if (lvl(dst->width, r->dst_level + i) != ds[0] || lvl(dst->height, r->dst_level + i) != ds[1] || (is3d && lvl(dst->depth, r->dst_level + i) != ds[2])) return LAGFX_BLIT_REFUSED_BOUNDS;
         }
         st = region_ok(dst, &fd, r->dst_level + i, dof, ds);
-        if (st) return note(st);
+        if (st) return st;
         if (src->image == dst->image && r->src_level == r->dst_level && (is3d || ((uint64_t)r->src_first_slice < (uint64_t)r->dst_first_slice + cnt && (uint64_t)r->dst_first_slice < (uint64_t)r->src_first_slice + cnt))
-            && boxes_meet(so, dof, sz)) return note(LAGFX_BLIT_REFUSED_OVERLAP);
+            && boxes_meet(so, dof, sz)) return LAGFX_BLIT_REFUSED_OVERLAP;
         rg[i] = (VkImageCopy){ .srcSubresource = { asp, r->src_level + i, is3d ? 0u : r->src_first_slice, is3d ? 1u : cnt }, .srcOffset = { (int32_t)so[0], (int32_t)so[1], (int32_t)so[2] },
                                .dstSubresource = { asp, r->dst_level + i, is3d ? 0u : r->dst_first_slice, is3d ? 1u : cnt }, .dstOffset = { (int32_t)dof[0], (int32_t)dof[1], (int32_t)dof[2] },
                                .extent = { sz[0], sz[1], sz[2] } };
     }
+    *count = nl;
+    return LAGFX_BLIT_OK;
+}
+lagfx_blit_status_t lagfx_blit_plan_image(const lagfx_blit_image_t *src, VkImageLayout sl, const lagfx_blit_image_t *dst, VkImageLayout dl, const lagfx_blit_imgimg_t *r, VkImageCopy rg[32], uint32_t *count) {
+    if (!rg || !count) return note(LAGFX_BLIT_REFUSED_ARGS);
+    return note(plan_ii(src, sl, dst, dl, r, rg, count));
+}
+lagfx_blit_status_t lagfx_blit_copy_image(VkCommandBuffer cb, const lagfx_blit_image_t *src, VkImageLayout sl, const lagfx_blit_image_t *dst, VkImageLayout dl, const lagfx_blit_imgimg_t *r) {
+    VkImageCopy rg[32]; uint32_t nl = 0;
+    if (!cb) return note(LAGFX_BLIT_REFUSED_ARGS);
+    lagfx_blit_status_t st = plan_ii(src, sl, dst, dl, r, rg, &nl);
+    if (st) return note(st);
     vkCmdCopyImage(cb, src->image, sl, dst->image, dl, nl, rg);
     return note(LAGFX_BLIT_OK);
 }
