@@ -521,6 +521,7 @@ static void *make_dss(a64_run_t *r, lagfx_protocol_t *p, const lagfx_task_entry_
 }
 
 static void *make_pipeline(a64_run_t *r, lagfx_protocol_t *p, const lagfx_task_entry_t *t, uint32_t ref, const uint32_t e[3]) {
+    LAGFX_SUB_GUARD(LAGFX_SUB_DESC);
     if (!r->resolver) { CNT(p).pipeline_unresolved++; return NULL; }
     a64_pipe_t *pp = calloc(1, sizeof *pp);
     if (!pp) return NULL;
@@ -713,6 +714,7 @@ static void announce_pipe_settings(lagfx_protocol_t *p, a64_run_t *r) {
 
 bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const uint8_t *res, uint32_t nres) {
     if (!p || !lagfx_a64_exec_enabled(p)) return false;
+    LAGFX_SUB_GUARD(LAGFX_SUB_SYNC);   /* resource mirror begin (flag uploads, object creation); guest reads inside are charged to gmem, pipeline resolve to desc */
     a64_run_t *r = run_get(p, true);
     if (!r) return false;
     CNT(p).execs++;
@@ -1504,6 +1506,7 @@ static int unnorm_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, uin
 /* Everything a draw needs besides the vertex buffer: the VkPipeline of this primitive type (Metal 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip =
  * the VkPrimitiveTopology values) bound in the open pass, and the descriptor set. False = draw skipped (counted). */
 static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
+    LAGFX_SUB_GUARD(LAGFX_SUB_DESC);
     if (prim > 4u) { CNT(p).prim_unsupported++; CNT(p).draws_skipped++; return false; }
     if (prim == 0u && r->pipe->src.no_point_size) { p->diag2.exec.pipe.point_no_size++; CNT(p).draws_skipped++; return false; }   /* Metal needs [[point_size]] too */
     bool msfetch = false;   /* framebuffer fetch of multisampled attachments: the shader needs a multisampled SubpassData type and a per-sample read (spv_msfetch.c) */
@@ -1614,7 +1617,7 @@ static void reject_pass(a64_run_t *r, lagfx_protocol_t *p, lagfx_a64_obj_t *ds_b
  * (translate/render_encoder.c). */
 static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, uint32_t n) {
     pass_end(r);
-    lagfx_a64_res_sync_linear(r->x);   /* linear textures whose buffer changed since the last pull: copied now, outside any pass */
+    LAGFX_SUB_VOID(LAGFX_SUB_SYNC, lagfx_a64_res_sync_linear(r->x));   /* linear textures whose buffer changed since the last pull: copied now, outside any pass */
     CNT(p).passes++;
     r->xd.pass++;
     r->pass_open = true;                        /* even without a usable target: the following tags belong to this pass */
@@ -1672,7 +1675,7 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
         if (dcm && load == 0u) { static _Atomic uint32_t once; if (atomic_exchange(&once, 1u) == 0u) LAGFX_WARN("color-load: DontCare attachments are mapped to %s (LAGFX_COLOR_DONTCARE_LOAD=%d); first: slot %u ref %u", dcm == 1 ? "LOAD" : "CLEAR(0)", dcm, (unsigned)slot, (unsigned)d.colors[k].texture_ref); }
         VkImageView view; uint32_t w, h;
         if (!(t->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) p->diag2.exec.fmt.target_not_attachable++;   /* the device cannot render to this format (counted: not a silent no_target) */
-        if (!lagfx_a64_res_target_begin(r->x, t, &view, &w, &h)) { if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "target_begin_failed", d.colors[k].texture_ref); return; } CNT(p).no_target++, CNT(p).no_target_pass++; continue; }   /* layout GENERAL -> COLOR_ATTACHMENT_OPTIMAL */
+        if (!LAGFX_SUB_CALL(LAGFX_SUB_SYNC, lagfx_a64_res_target_begin(r->x, t, &view, &w, &h))) { if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "target_begin_failed", d.colors[k].texture_ref); return; } CNT(p).no_target++, CNT(p).no_target_pass++; continue; }   /* layout GENERAL -> COLOR_ATTACHMENT_OPTIMAL */
         if (first && (w != fw || h != fh)) { lagfx_a64_res_target_end(r->x, t); if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "extent_mismatch", d.colors[k].texture_ref); return; } CNT(p).extra_attach_ignored++; continue; }   /* one render area for all attachments */
         bool dup = false;
         for (uint32_t q = 0; q < 4u; q++) dup |= r->rts[q] == t;
@@ -1709,7 +1712,7 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
             else if (dref && sref && sref != dref) { CNT(p).ds_split_ignored++; }   /* the stencil lives in another texture: only the depth one is attached */
             else if (dref && d.depth_level) { CNT(p).ds_attach_unsupported++; o = NULL; }
         }
-        if (o && lagfx_a64_res_ds_begin(r->x, o, &dview, &dw, &dh)) {
+        if (o && LAGFX_SUB_CALL(LAGFX_SUB_SYNC, lagfx_a64_res_ds_begin(r->x, o, &dview, &dw, &dh))) {
             if (strict && ((first && (dw < fw || dh < fh)) || dup_of_color(r, o))) { reject_pass(r, p, o, dref ? "depth" : "stencil", -1, "extent_or_duplicate", dref ? dref : sref); return; }
             if (strict && first && lagfx_a64_msaa_obj_samples(o) != r->ms.samples) { reject_pass(r, p, o, dref ? "depth" : "stencil", -1, "mixed_sample_counts", dref ? dref : sref); return; }
             if ((first && (dw < fw || dh < fh)) || dup_of_color(r, o)) { CNT(p).ds_attach_unsupported++; CNT(p).extra_attach_ignored++; }   /* attachments must cover the render area */
@@ -1749,9 +1752,9 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
     VkFormat cfmt[4] = { VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };   /* the legacy backend (VkRenderPass) needs the formats the infos do not carry */
     for (uint32_t q = 0; q < 4u; q++) if (r->rts[q]) cfmt[q] = r->rts[q]->format;
     r->rs.legacy_refuse = 0;
-    if (lagfx_translate_render_begin_fmt(r->vk, &r->rs, lagfx_a64_res_cmdbuf(r->x), first ? first->img : dso->img, fw, fh, ca, nslots,
+    if (LAGFX_SUB_CALL(LAGFX_SUB_FB, lagfx_translate_render_begin_fmt(r->vk, &r->rs, lagfx_a64_res_cmdbuf(r->x), first ? first->img : dso->img, fw, fh, ca, nslots,
                                          dso && (dso->ds_aspects & 1u) ? &dai : NULL, dso && (dso->ds_aspects & 2u) ? &sai : NULL,
-                                         cfmt, dso ? dso->format : VK_FORMAT_UNDEFINED, r->ms.samples > 1u ? r->ms.samples : 1u) != LAGFX_OK) {
+                                         cfmt, dso ? dso->format : VK_FORMAT_UNDEFINED, r->ms.samples > 1u ? r->ms.samples : 1u)) != LAGFX_OK) {
         for (uint32_t q = 0; q < 4u; q++) if (r->rts[q]) lagfx_a64_res_note_pass_refused(r->x, r->rts[q]), lagfx_a64_res_target_end(r->x, r->rts[q]);
         lagfx_a64_msaa_pass_abort(r->x, &r->ms);
         if (dso) lagfx_a64_res_ds_end(r->x, dso);
@@ -2194,21 +2197,21 @@ static bool tile_resume(void *c) {
     for (uint32_t i = 0; ok && i < 4u; i++) {
         if (!ca[i].imageView || !r->rts[i]) continue;
         VkImageView v; uint32_t w, h;
-        if (!lagfx_a64_res_target_begin(r->x, r->rts[i], &v, &w, &h)) { ok = false; break; }
+        if (!LAGFX_SUB_CALL(LAGFX_SUB_SYNC, lagfx_a64_res_target_begin(r->x, r->rts[i], &v, &w, &h))) { ok = false; break; }
         ca[i].imageView = v, ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, begun |= 1u << i;
     }
     bool dbegun = false;
     if (ok && r->dsobj) {
         VkImageView v; uint32_t w, h;
-        if (lagfx_a64_res_ds_begin(r->x, r->dsobj, &v, &w, &h)) { dbegun = true, dai.imageView = sai.imageView = v, dai.loadOp = sai.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; }
+        if (LAGFX_SUB_CALL(LAGFX_SUB_SYNC, lagfx_a64_res_ds_begin(r->x, r->dsobj, &v, &w, &h))) { dbegun = true, dai.imageView = sai.imageView = v, dai.loadOp = sai.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; }
         else ok = false;
     }
     VkFormat cfmt[4] = { VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
     for (uint32_t q = 0; q < 4u; q++) if (r->rts[q]) cfmt[q] = r->rts[q]->format;
     r->rs.legacy_refuse = 0;
-    if (ok && lagfx_translate_render_begin_fmt(r->vk, &r->rs, lagfx_a64_res_cmdbuf(r->x), r->rsnap.img, r->rt_w, r->rt_h, ca, r->nslots,
+    if (ok && LAGFX_SUB_CALL(LAGFX_SUB_FB, lagfx_translate_render_begin_fmt(r->vk, &r->rs, lagfx_a64_res_cmdbuf(r->x), r->rsnap.img, r->rt_w, r->rt_h, ca, r->nslots,
                                                r->rsnap.has_d ? &dai : NULL, r->rsnap.has_s ? &sai : NULL,
-                                               cfmt, r->dsobj ? r->dsobj->format : VK_FORMAT_UNDEFINED, r->ms.samples > 1u ? r->ms.samples : 1u) == LAGFX_OK) {
+                                               cfmt, r->dsobj ? r->dsobj->format : VK_FORMAT_UNDEFINED, r->ms.samples > 1u ? r->ms.samples : 1u)) == LAGFX_OK) {
         r->rendering = true, r->bound_vk = VK_NULL_HANDLE, r->last_fetch = false, r->es.dirty = true;
         return true;
     }
@@ -2237,6 +2240,7 @@ static void tile_tag(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint
 
 /* One supported tag, already inside an open pass. Reached from the existing render_inner_ops.c handlers through lagfx_a64_exec_render_op. */
 static void render_tag(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n) {
+    LAGFX_SUB_GUARD(LAGFX_SUB_RECORD);
     switch (tag) {
     case 26: begin_pass(r, p, rec, n); break;
     case 116: set_pipeline(r, p, rec, n); break;
@@ -2409,6 +2413,7 @@ bool lagfx_a64_exec_render_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *
  * device log (117 draws had type 8 textures with no mirror object and no creation failure, i.e. creation was never attempted); this makes the mirror independent of it.
  * Only records of the segment in hand are seen: a pass that continues into a later segment binds its textures there, after the pass opened (those stay as before). */
 static void prescan_pass_textures(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *recs, uint64_t lim) {
+    LAGFX_SUB_GUARD(LAGFX_SUB_SYNC);
     uint64_t q = 0; uint32_t guard = 0;
     while (q + 8u <= lim && guard++ < LAGFX_EXEC_MAX_INNER) {
         uint32_t tag = lagfx_le32(recs + q), sz = lagfx_le32(recs + q + 4);
@@ -2452,7 +2457,7 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
                                                                  * transitioned back to GENERAL; objects are the same mirror objects the Render tags use */
         uint32_t hl = s->prot_skipped ? 24u : 8u, have_b = avail > hl ? avail - hl : 0;
         CNT(p).seg_blit++;
-        lagfx_a64_res_blit_segment(r->x, buf + hl, s->body_len < have_b ? s->body_len : have_b);
+        LAGFX_SUB_VOID(LAGFX_SUB_SYNC, lagfx_a64_res_blit_segment(r->x, buf + hl, s->body_len < have_b ? s->body_len : have_b));
         return;
     }
     if (s->type == 4u && r->defer_exec) return;                  /* this exec is thrown away: its replies are written by the re-run */
@@ -2514,7 +2519,7 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
         } else {
             /* through the existing table (render_inner_ops.c), whose handlers call lagfx_a64_exec_render_op */
             r->dispatching = true, r->consumed = false;
-            lagfx_render_inner_dispatch(p, tag, rec, n);
+            LAGFX_SUB_VOID(LAGFX_SUB_RECORD, lagfx_render_inner_dispatch(p, tag, rec, n));
             r->dispatching = false;
             if (!r->consumed) tag_unsup(p, tag);
         }
@@ -2568,6 +2573,7 @@ static void xd_dump(const a64_run_t *r, const char *why) {
 lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
     a64_run_t *r = p ? RUN(p) : NULL;
     if (!r || !r->x) return LAGFX_A64_EXEC_NONE;
+    LAGFX_SUB_GUARD(LAGFX_SUB_EXEC_END);
     pass_end(r);
     if (r->defer_exec) {   /* a pipeline this exec needs is still compiling: nothing was submitted; the command (still in the ring) runs again when the builds are done */
         lagfx_a64_rexec_t *dx = r->x;
