@@ -49,3 +49,22 @@ Checked by reading and covered by tests: format and image type equal, level / sl
 - The first 4 payloads of every unexecuted tag are logged raw (size and up to 16 words) at warn level. A real guest run that issues 307 / 321 / 320 / 304 / 318 will show their layouts, which unblocks wiring the recorders that already exist. No guest has been observed issuing them in this repository's captures.
 - The same counters are printed in the periodic / final stats as a `g7-gpu-blit:` line, which goes to the lagfx log (LAGFX_LOG_FILE) that the Android export bundles (`lagfx_log=` in the dump info); verified by a unit test that captures the diag output, not on Android.
 - This is diagnostics: it does not raise any operation's coverage.
+
+## Survey for the generic recorders (agent A7, branch agent/a7-blit)
+
+Tags surveyed: 300..323 (24 tags; 324..331 have counters but no known operation). Classes: **wired** = decoded and recorded into Vulkan by the ARM64 dispatcher, **hint/sync** = counted no-op by design (see `docs/blit-sync-matrix.md`), **blocked-needs-capture** = byte layout unknown, no layout invented, **ICB** = indirect command buffer operation, layout unknown and no Vulkan equivalent.
+
+| class | tags | count |
+|---|---|---|
+| wired to Vulkan (unchanged, ARM64 dispatcher) | 300, 301, 302, 303, 306, 319 | 6 |
+| hint / sync / fence / invalidate (documented no-ops, ordering by structure) | 308, 309, 310, 311, 314, 315, 316, 317, 322, 323 | 10 |
+| blocked-needs-capture | 304, 307, 318, 320, 321 | 5 |
+| ICB, unknown layout | 305, 312, 313 | 3 |
+
+What `src/translate/blit_ops.c` adds (Vulkan side only; NOT wired to the dispatcher, host-verified on lavapipe with the validation layer in `tests/blit-ops-unit.c`):
+- buffer <-> image (tags 300/302 shape): aspect masks (depth / stencil separately, D24 = 4 bytes), compressed block sizes (BC, ETC2/EAC, ASTC 4x4..12x12), byte pitches converted to texel row length, 2D array slices (`slice_count`), 3D depth with an image pitch, bounds / alignment / fit refusals;
+- image -> image (tags 303 / 304 / 318 shape): same-class formats and compressed <-> uncompressed size-compatible copies, one VkImageCopy per level for the slice/level-count form, overlap refusal;
+- buffer copy / aligned fill (301 / 306 / 319 shape), resolve (`vkCmdResolveImage`, colour), synchronize (barrier), optimizeContents (documented no-op);
+- generateMipmaps (307 shape): `lagfx_mipgen_record` now also generates 3D chains (depth halves with the extent; 3D with array layers is refused);
+- fill texture with colour (321 shape) already existed (`lagfx_translate_blit_fill_image_color`).
+Blocked on a captured record, deliberately not decoded: **304, 307, 318, 320, 321** (and 305 / 312 / 313). When a capture exists, 304 / 318 map onto `lagfx_blit_copy_image` (`level_count`, `slice_count`), 307 onto `lagfx_mipgen_record`, 321 onto `lagfx_translate_blit_fill_image_color`; 320 (fill with bytes) has no Vulkan recorder yet because its byte semantics (pattern width, block formats) are not known.

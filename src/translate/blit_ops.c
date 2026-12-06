@@ -258,7 +258,14 @@ void lagfx_sync_init(lagfx_sync_t *s) { memset(s, 0, sizeof *s); }
 static bool enter(lagfx_sync_t *s, VkCommandBuffer cb, lagfx_dom_t next, bool will_write, VkImage img, const VkImageSubresourceRange *rg, VkImageLayout ol, VkImageLayout nl) {
     lagfx_sync_masks_t m; bool emitted = false;
     const bool layout = img != VK_NULL_HANDLE && ol != nl;
-    if (lagfx_sync_plan(s->cur, s->wrote, next, &m)) {
+    bool have = lagfx_sync_plan(s->cur, s->wrote, next, &m);
+    if (!have && layout && next != LAGFX_DOM_NONE && (unsigned)next < LAGFX_DOM_COUNT) {   /* first use of an image: only its layout change, nothing to wait for */
+        VkPipelineStageFlags nws, nrs; VkAccessFlags nwa, nra;
+        lagfx_dom_masks(next, &nws, &nwa, &nrs, &nra);
+        m = (lagfx_sync_masks_t){ VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, nrs | nws, 0, nra | nwa };
+        have = true;
+    }
+    if (have) {
         if (s->nrec < LAGFX_SYNC_LOG_MAX) s->rec[s->nrec++] = (lagfx_sync_rec_t){ s->cur, next, m.src_access || m.dst_access, m, layout ? ol : VK_IMAGE_LAYOUT_UNDEFINED, layout ? nl : VK_IMAGE_LAYOUT_UNDEFINED, layout };
         s->nbarriers++; emitted = true;
         if (cb != VK_NULL_HANDLE) {

@@ -367,9 +367,27 @@ static void test_visibility(void) {
     buf_free(&b);
 }
 
+/* a Blit -> Blit -> Host stream recorded through the planner on a real device, including the first-use layout transition and an optimal-layout round trip */
+static void test_sync_gpu(void) {
+    img_t im; CHECK(img_make(&im, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, 4, 4, 1, 1, 1, 1), "image"); if (g_fail) return;
+    buf_t up = buf_make(64), dn = buf_make(64); for (int i = 0; i < 64; i++) up.p[i] = (uint8_t)(i * 3 + 1);
+    lagfx_sync_t s; lagfx_sync_init(&s); VkImageSubresourceRange rg = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    VkCommandBuffer cb = cb_begin();
+    lagfx_sync_enter_image(&s, cb, LAGFX_DOM_BLIT, true, im.d.image, &rg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    lagfx_blit_bufimg_t r = { .bytes_per_row = 16, .size = { 4, 4, 1 } };
+    CHECK(lagfx_blit_copy_buffer_image(cb, up.b, 64, &im.d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, &r) == LAGFX_BLIT_OK, "upload in TRANSFER_DST");
+    lagfx_sync_enter_image(&s, cb, LAGFX_DOM_BLIT, false, im.d.image, &rg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    CHECK(lagfx_blit_copy_buffer_image(cb, dn.b, 64, &im.d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false, &r) == LAGFX_BLIT_OK, "download in TRANSFER_SRC");
+    lagfx_sync_enter(&s, cb, LAGFX_DOM_HOST, false);
+    cb_end(cb);
+    CHECK(s.nbarriers == 3, "3 barriers, got %u", s.nbarriers);
+    CHECK(!memcmp(up.p, dn.p, 64), "round trip through the planner's barriers differs");
+    buf_free(&up); buf_free(&dn); img_free(&im);
+}
+
 int main(void) {
     if (!vk_init()) { printf("SKIP: no Vulkan device (blit ops host tests)\n"); return 77; }
-    test_formats(); test_buf_img_2d(); test_buf_img_3d(); test_depth_stencil(); test_compressed(); test_copy_image(); test_buffers(); test_resolve(); test_mip3d(); test_visibility();
+    test_formats(); test_buf_img_2d(); test_buf_img_3d(); test_depth_stencil(); test_compressed(); test_copy_image(); test_buffers(); test_resolve(); test_mip3d(); test_visibility(); test_sync_gpu();
     CHECK(g_valerr == 0, "%u validation errors", g_valerr);
     uint64_t st[LAGFX_BLIT_REASON_COUNT]; lagfx_blit_ops_stats_get(st);
     CHECK(st[LAGFX_BLIT_OK] > 10 && st[LAGFX_BLIT_REFUSED_PITCH] >= 3 && st[LAGFX_BLIT_REFUSED_ALIGN] >= 4 && st[LAGFX_BLIT_REFUSED_OVERLAP] >= 2, "counters");
