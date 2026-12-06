@@ -54,6 +54,8 @@ int lagfx_spv_variant_drop_unused_inputs(const uint32_t *in, size_t words, uint3
 /* PRODUCTION (used by lagfx_pipeline_build, see vtx_caps.h): the 32-bit float Input variables at the Locations of loc_mask (bit L = Location L) are declared as 32-bit unsigned scalar / vector inputs and each
  * OpLoad of one is followed by OpConvertUToF into the original result id: the value a R8G8B8A8_USCALED fetch would give, for an R8G8B8A8_UINT attribute. Returns the number of inputs rewritten, 0 for an empty
  * mask, -1 (no output; reason in info) when it does not apply (absent / non-float / Component / any use other than OpLoad) - the caller must then refuse the pipeline. */
+/* Signed generalisation: Locations of u_mask are fetched as 32-bit UNSIGNED (OpConvertUToF), Locations of s_mask as 32-bit SIGNED integers (OpConvertSToF); same applicability rules and return value. */
+int lagfx_spv_variant_float_inputs_as_int(const uint32_t *in, size_t words, uint32_t u_mask, uint32_t s_mask, uint32_t **out, size_t *out_words, char *info, size_t cap);
 int lagfx_spv_variant_float_inputs_as_uint(const uint32_t *in, size_t words, uint32_t loc_mask, uint32_t **out, size_t *out_words, char *info, size_t cap);
 
 /* Minimal valid stage stubs ("main"; vertex writes gl_Position = (0,0,0,1) and has no inputs / outputs; fragment writes nothing). */

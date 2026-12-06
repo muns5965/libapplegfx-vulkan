@@ -95,7 +95,8 @@ typedef struct {
      * descriptors, tests): every format the builder can produce is accepted. With it set, a format whose bit is clear is refused (LAGFX_VIN_FMT_UNSUPPORTED) - except R8G8B8A8_USCALED, for which the
      * attribute stays R8G8B8A8_UINT and the VERTEX SPIR-V is rewritten (float input -> uint input + OpConvertUToF, needs vertex_spv; without it the pipeline is refused). Part of the descriptor
      * identity (k_fields): the desc alone decides which vertex module is built. */
-    uint32_t         vtx_fmt_mask;
+    uint32_t         vtx_fmt_mask;      /* low 32 bits of the per-device vertex format mask (lagfx_pdesc_vtxmask joins them) */
+    uint32_t         vtx_fmt_mask_hi;   /* high bits */
     uint8_t          vtx_fmt_valid;
     uint32_t         air_vs_hash32, air_fs_hash32;   /* OPTIONAL diagnostics: high 32 bits of the guest shader bitcode hashes = the vs= / fs= of the g7-draw lines (0 = unknown); printed in the failure line only */
     /* Colour attachment 0 blend state. blend_set == 0 keeps the fixed premultiplied source-over below (every existing caller); blend_set == 1 uses these
@@ -253,5 +254,8 @@ bool lagfx_pipeline_vertex_input(const lagfx_pipeline_desc_t *desc, VkVertexInpu
 #ifdef __cplusplus
 }
 #endif
+
+static inline uint64_t lagfx_pdesc_vtxmask(const lagfx_pipeline_desc_t *d) { return (uint64_t)d->vtx_fmt_mask | ((uint64_t)d->vtx_fmt_mask_hi << 32); }
+static inline void lagfx_pdesc_set_vtxmask(lagfx_pipeline_desc_t *d, uint64_t m) { d->vtx_fmt_mask = (uint32_t)m; d->vtx_fmt_mask_hi = (uint32_t)(m >> 32); }
 
 #endif /* LIBAPPLEGFX_VULKAN_PIPELINE_BUILD_H */

@@ -646,7 +646,7 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
     out->desc.vertex_spv = (const uint32_t *)vspv, out->desc.vertex_spv_bytes = vsz;   /* ownership moves into r (freed by pres_release) */
     out->desc.fragment_spv = (const uint32_t *)fspv, out->desc.fragment_spv_bytes = fsz;
     out->desc.caps_enabled = vk->caps_enabled;
-    out->desc.vtx_fmt_mask = vk->vtx_fmt_mask, out->desc.vtx_fmt_valid = vk->vtx_fmt_valid;   /* per-device vertex format support (vtx_caps.h) */
+    lagfx_pdesc_set_vtxmask(&out->desc, vk->vtx_fmt_mask), out->desc.vtx_fmt_valid = vk->vtx_fmt_valid;   /* per-device vertex format support (vtx_caps.h) */
     {   /* blend state of colour attachment 0 (see lagfx_a64_blend_t: only what the descriptor actually carries) */
         static const uint8_t fac[15] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
             VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,

@@ -39,7 +39,7 @@ struct lagfx_vk_state {
     /* LAGFX_VK_CAP_* masks (caps.h): what the device was created with / what the generated SPIR-V may use but the physical device does not report. */
     uint32_t caps_enabled, caps_missing;
     /* Vertex-attribute formats THIS device can fetch (vtx_caps.h): bit i = lagfx_vtxcap_format(i) has VERTEX_BUFFER_BIT; vtx_fmt_valid = probed. Copied into lagfx_pipeline_desc_t by the pipeline builders. */
-    uint32_t vtx_fmt_mask; bool vtx_fmt_valid;
+    uint64_t vtx_fmt_mask; bool vtx_fmt_valid;
     /* Subgroup properties (device creation): size and the VK_EXT_subgroup_size_control range; sg_control = the feature is ENABLED and COMPUTE may carry a required size */
     uint32_t sg_size, sg_min, sg_max, sg_required_stages;
     bool sg_control, sg_full /* computeFullSubgroups SUPPORTED by the device; never requested at vkCreateDevice */, sg_ext_queried;   /* sg_ext_queried: min/max/stages came from VK_EXT_subgroup_size_control on a device below 1.3 */

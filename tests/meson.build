@@ -3351,3 +3351,14 @@ if fs.is_file(meson.current_source_dir() / 'vtx-uscaled-fallback-lavapipe.c') an
   )
   test('vertex UChar4 -> float without USCALED: shader-side conversion vs native vs CPU (lavapipe)', vtx_uscaled_fb_test, timeout : 120)
 endif
+
+# Full Metal MTLVertexFormat -> Vulkan table, integer-by-float class adaptation, explicit refusals (pure, no device).
+if fs.is_file(meson.current_source_dir() / 'vertex-format-table-unit.c') and vulkan_dep.found()
+  vtx_table_test = executable('vertex-format-table-unit',
+    'vertex-format-table-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('vertex: every Metal vertex format -> Vulkan, integer-by-float adaptation and refusals', vtx_table_test)
+endif

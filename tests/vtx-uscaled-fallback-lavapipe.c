@@ -187,11 +187,11 @@ static VkShaderModule mkmod(const uint32_t *w, size_t n) {
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n * 4u, .pCode = w };
     VkShaderModule m = VK_NULL_HANDLE; assert(vkCreateShaderModule(g_vk->device, &ci, NULL, &m) == VK_SUCCESS); return m;
 }
-static lagfx_pipeline_desc_t mkdesc(const uint32_t *vs, size_t vsn, VkShaderModule vm, VkShaderModule fm, uint32_t mask, bool with_spv) {
+static lagfx_pipeline_desc_t mkdesc(const uint32_t *vs, size_t vsn, VkShaderModule vm, VkShaderModule fm, uint64_t mask, bool with_spv) {
     lagfx_pipeline_desc_t d; memset(&d, 0, sizeof d);
     d.vertex_shader = vm, d.fragment_shader = fm, d.layout = g_vk->empty_layout, d.color_format = VK_FORMAT_R32G32B32A32_SFLOAT, d.caps_enabled = g_vk->caps_enabled;
     if (with_spv) d.vertex_spv = vs, d.vertex_spv_bytes = vsn * 4u;
-    d.vtx_fmt_mask = mask, d.vtx_fmt_valid = 1;
+    lagfx_pdesc_set_vtxmask(&d, mask), d.vtx_fmt_valid = 1;
     d.n_vtx_inputs = 2, d.vtx_in_loc[0] = 0, d.vtx_in_loc[1] = 1, d.vtx_in_comp[0] = 4, d.vtx_in_comp[1] = 2, d.vtx_in_class[0] = d.vtx_in_class[1] = 1;   /* both declared float */
     d.n_pso_attrs = 2, d.pso_attr_fmt[0] = d.pso_attr_fmt[1] = 3 /* MTLVertexFormatUChar4 */, d.pso_attr_off[0] = 0, d.pso_attr_off[1] = 4, d.pso_attrs_serialized = 1, d.vtx_stride = 8;
     d.vertex_entry_point = d.fragment_entry_point = "main";
@@ -257,10 +257,10 @@ int main(void) {
     char *err = NULL; lagfx_device_t *dv = lagfx_device_new(&dd, &err);
     if (!dv || !dv->vk || !dv->vk->initialized) { printf("SKIP: no Vulkan device\n"); return 77; }
     g_vk = dv->vk;
-    printf("INFO: device '%s', vertex format mask 0x%x valid=%d, validation messenger %s\n", g_vk->phys_props.deviceName, g_vk->vtx_fmt_mask, (int)g_vk->vtx_fmt_valid, g_vk->debug_messenger ? "ACTIVE" : "inactive");
+    printf("INFO: device '%s', vertex format mask 0x%llx valid=%d, validation messenger %s\n", g_vk->phys_props.deviceName, (unsigned long long)g_vk->vtx_fmt_mask, (int)g_vk->vtx_fmt_valid, g_vk->debug_messenger ? "ACTIVE" : "inactive");
     CHECK(g_vk->vtx_fmt_valid, "the device probe result is stored in lagfx_vk_state");
-    const uint32_t all = (1u << LAGFX_VTXCAP_NFMT) - 1u; uint32_t no_us = all, dev_mask = g_vk->vtx_fmt_mask; bool dev_has_us = false;
-    for (unsigned i = 0; i < LAGFX_VTXCAP_NFMT; i++) if (lagfx_vtxcap_format(i) == VK_FORMAT_R8G8B8A8_USCALED) { no_us &= ~(1u << i); dev_has_us = (dev_mask >> i) & 1u; }
+    const uint64_t all = (1ull << LAGFX_VTXCAP_NFMT) - 1ull; uint64_t no_us = all, dev_mask = g_vk->vtx_fmt_mask; bool dev_has_us = false;
+    for (unsigned i = 0; i < LAGFX_VTXCAP_NFMT; i++) if (lagfx_vtxcap_format(i) == VK_FORMAT_R8G8B8A8_USCALED) { no_us &= ~(1ull << i); dev_has_us = (dev_mask >> i) & 1u; }
     printf("INFO: this lavapipe %s R8G8B8A8_USCALED vertex fetch\n", dev_has_us ? "SUPPORTS" : "does NOT support");
     CHECK(lagfx_vtxcap_ok(dev_mask, true, VK_FORMAT_R8G8B8A8_UINT), "UINT is fetchable (mandatory in Vulkan)");
 
@@ -286,6 +286,17 @@ int main(void) {
             printf("INFO: spirv-val %s\n", ran ? "ran" : "NOT installed (skipped)");
             free(o);
         }
+        /* signed / unsigned mix: location 0 unsigned (vec4), location 1 signed (vec2) -> OpConvertUToF + OpConvertSToF, one OpTypeInt 32 0 and one OpTypeInt 32 1 */
+        o = NULL; r = lagfx_spv_variant_float_inputs_as_int(k_vs_a, sizeof k_vs_a / 4, 0x1u, 0x2u, &o, &on, info, sizeof info);
+        CHECK(r == 2 && o, "vs_a mixed unsigned/signed: %d %s", r, info);
+        if (o) {
+            CHECK(count_op(o, on, 112, 0, 0, 0, 0) == 1 && count_op(o, on, 111, 0, 0, 0, 0) == count_op(k_vs_a, sizeof k_vs_a / 4, 111, 0, 0, 0, 0) + 1, "one new OpConvertUToF + one new OpConvertSToF");
+            CHECK(count_op(o, on, 21, 32, 0, 0, 2) == 1 && count_op(o, on, 21, 32, 1, 0, 2) >= 1, "OpTypeInt 32 0 and 32 1 each declared once (signed already existed in the module: reused)");
+            CHECK(spirv_val_ok(o, on, &ran), "mixed signed/unsigned rewrite passes spirv-val");
+            free(o);
+        }
+        o = (uint32_t *)1; r = lagfx_spv_variant_float_inputs_as_int(k_vs_a, sizeof k_vs_a / 4, 0x1u, 0x1u, &o, &on, info, sizeof info);
+        CHECK(r == -1 && o == NULL, "a Location requested as both unsigned and signed is refused");
         o = NULL; r = lagfx_spv_variant_float_inputs_as_uint(k_vs_reuse, sizeof k_vs_reuse / 4, 0x1u, &o, &on, info, sizeof info);
         CHECK(r == 1 && o, "vs_reuse: %d %s", r, info);
         if (o) {
@@ -360,7 +371,7 @@ int main(void) {
         CHECK(st == LAGFX_ERR_PROTOCOL && p == VK_NULL_HANDLE, "access-chain vertex shader on a USCALED-less device: pipeline refused (status %d)", (int)st);
         CHECK(atomic_load(&lagfx_vtxcap_uscaled_bailouts) == bo0 + 1u && atomic_load(&lagfx_vtxcap_uscaled_rewrites) == rw0, "bail-out counted, no rewrite counted");
         if (p) vkDestroyPipeline(g_vk->device, p, NULL);
-        if (dev_has_us) { d.vtx_fmt_mask = all; p = VK_NULL_HANDLE; CHECK(lagfx_pipeline_build(g_vk->device, &d, &p) == LAGFX_OK && p, "the same shader builds natively where USCALED exists"); if (p) vkDestroyPipeline(g_vk->device, p, NULL); }
+        if (dev_has_us) { lagfx_pdesc_set_vtxmask(&d, all); p = VK_NULL_HANDLE; CHECK(lagfx_pipeline_build(g_vk->device, &d, &p) == LAGFX_OK && p, "the same shader builds natively where USCALED exists"); if (p) vkDestroyPipeline(g_vk->device, p, NULL); }
 
         d = mkdesc(k_vs_a, sizeof k_vs_a / 4, vm_a, fm, no_us, false);   /* the descriptor carries no vertex SPIR-V (the x86 draw path): cannot rewrite */
         p = VK_NULL_HANDLE; lagfx_pipeline_build_quiet(1); st = lagfx_pipeline_build(g_vk->device, &d, &p); lagfx_pipeline_build_quiet(0);

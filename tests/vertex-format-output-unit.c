@@ -152,9 +152,8 @@ static bool near4(const uint8_t *a, const uint8_t *b) { for (int i = 0; i < 4; i
 
 int main(void) {
     /* refusals first: nothing outside the table is mapped (no guessing); runs without a device */
-    static const uint32_t mapped[] = { 3, 9, 27, 28, 29, 30, 31, 37, 52 };
     for (uint32_t f = 0; f < 80; f++) {
-        bool m = false; for (unsigned i = 0; i < sizeof mapped / sizeof *mapped; i++) if (mapped[i] == f) m = true;
+        bool m = (f >= 1u && f <= 42u) || (f >= 45u && f <= 53u);   /* the full Metal table: 0, 43, 44 and 54+ are refused */
         VkFormat vf = lagfx_pso_vertex_format_to_vk(f);
         CHECK((vf != VK_FORMAT_UNDEFINED) == m, "format %u: mapped=%d but table says %d", f, (int)m, (int)(vf != VK_FORMAT_UNDEFINED));
     }
@@ -172,6 +171,7 @@ int main(void) {
     cs[n] = (vcase_t){ .mtl = 30, .nbytes = 12, .name = "Float3 (30)", .want = { 64, 128, 191, 255 } }; f32(cs[n].data, 0.25f); f32(cs[n].data + 4, 0.5f); f32(cs[n].data + 8, 0.75f); n++;
     cs[n] = (vcase_t){ .mtl = 31, .nbytes = 16, .name = "Float4 (31)", .want = { 64, 128, 191, 77 } }; f32(cs[n].data, 0.25f); f32(cs[n].data + 4, 0.5f); f32(cs[n].data + 8, 0.75f); f32(cs[n].data + 12, 0.3f); n++;
     cs[n] = (vcase_t){ .mtl = 37, .is_uint = 1, .nbytes = 8, .name = "UInt2 (37) -> R32G32_UINT, zw default (0,1)", .want = { 10, 200, 0, 1 } }; u32(cs[n].data, 10); u32(cs[n].data + 4, 200); n++;
+    cs[n] = (vcase_t){ .mtl = 19, .nbytes = 4, .name = "UShort2Normalized (19) 32768/65535, 65535 -> xy, zw default (0,1)", .want = { 128, 255, 0, 255 } }; h16(cs[n].data, 32768); h16(cs[n].data + 2, 65535); n++;
     cs[n] = (vcase_t){ .mtl = 52, .nbytes = 2, .name = "ShortNormalized (52) 16384/32767 -> x only", .want = { 128, 0, 0, 255 } }; h16(cs[n].data, 16384); n++;
     for (int i = 0; i < n; i++) {
         uint8_t px[4] = { 0xee, 0xee, 0xee, 0xee };

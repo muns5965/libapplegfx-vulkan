@@ -241,14 +241,7 @@ VkFormat lagfx_pso_vertex_format_to_vk(uint32_t f) {
         const char *e = getenv("LAGFX_VERTEX_FMT9");
         return (e && e[0] == 'r' && e[1] == 'g' && e[2] == 'b' && e[3] == 'a' && e[4] == 0) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
     }
-    case 27: return VK_FORMAT_R16G16B16A16_SFLOAT;    /* Half4: dump pso 93 family, colour @32 of a 48 byte vertex */
-    case 28: return VK_FORMAT_R32_SFLOAT;             /* Float */
-    case 29: return VK_FORMAT_R32G32_SFLOAT;          /* Float2 */
-    case 30: return VK_FORMAT_R32G32B32_SFLOAT;       /* Float3 */
-    case 31: return VK_FORMAT_R32G32B32A32_SFLOAT;    /* Float4 */
-    case 37: return VK_FORMAT_R32G32_UINT;            /* UInt2 */
-    case 52: return VK_FORMAT_R16_SNORM;              /* ShortNormalized */
-    default: return VK_FORMAT_UNDEFINED;
+    default: { lagfx_mtl_vfmt_t vi; return lagfx_mtl_vfmt_info(f, &vi) ? vi.vk : VK_FORMAT_UNDEFINED; }   /* every other public MTLVertexFormat: vtx_caps.c */
     }
 }
 
@@ -262,13 +255,8 @@ VkFormat lagfx_pso_vertex_format_to_vk(uint32_t f) {
  *    the only dumped undercounts came from the pre-ea60375 decoder that dropped attribute 0).
  *  - otherwise (x86 draw path, hand-built descriptors): n_pso_attrs >= count uses the decoded attributes; fewer (incl. 0) = reflected float tight-pack for all. */
 static uint32_t vk_format_components(VkFormat f) {
-    switch (f) {
-    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R16_SNORM: return 1u;
-    case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: return 2u;
-    case VK_FORMAT_R32G32B32_SFLOAT: return 3u;
-    case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_B8G8R8A8_UNORM: return 4u;
-    default: return 0u;
-    }
+    for (uint32_t m = 1u; m <= 53u; m++) { lagfx_mtl_vfmt_t vi; if (lagfx_mtl_vfmt_info(m, &vi) && vi.vk == f) return vi.ncomp; }
+    return 0u;
 }
 
 bool lagfx_pipeline_vertex_input(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
@@ -303,14 +291,14 @@ static uint32_t vin_pair_by_elimination(const lagfx_pipeline_desc_t *desc, uint3
 
 /* Metal converts a fetched attribute to the type the vertex function DECLARES (UChar4 -> float4 gives 1.0,2.0,..: values, not normalized); Vulkan wants the vertex format class to match the shader input.
  * Only the case the table can get wrong is handled: an UNSIGNED INTEGER format read by a FLOAT input becomes the matching SCALED format (same values, converted by the fetch). Unknown class (0) changes nothing. */
-VkFormat lagfx_vin_adapt_class(VkFormat f, uint8_t cls) { if (cls == 1u && f == VK_FORMAT_R8G8B8A8_UINT) return VK_FORMAT_R8G8B8A8_USCALED; return f; }
+VkFormat lagfx_vin_adapt_class(VkFormat f, uint8_t cls) { if (cls == 1u && lagfx_vtxcap_int_kind(f)) { VkFormat sc = lagfx_vtxcap_scaled(f); if (sc != VK_FORMAT_UNDEFINED) return sc; } return f; }
 #define vin_adapt_class lagfx_vin_adapt_class
 /* rw_locs != NULL: the caller (lagfx_pipeline_build) can convert a float input fetched as R8G8B8A8_UINT in the vertex shader. Then an attribute whose USCALED format the device lacks keeps
  * R8G8B8A8_UINT (if the device fetches that) and its Location is set in *rw_locs; with NULL (lagfx_pipeline_vertex_input_ex) it is refused as before. */
 static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
-                      VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why, uint32_t *rw_locs) {
+                      VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why, uint32_t rw_locs[2]) {
     if (why) *why = LAGFX_VIN_OK;
-    if (rw_locs) *rw_locs = 0u;
+    if (rw_locs) rw_locs[0] = rw_locs[1] = 0u;   /* [0] = Locations fetched as UNSIGNED ints, [1] = as SIGNED ints, converted to float in the vertex shader */
     uint32_t nvi = desc->n_vtx_inputs > 8u ? 8u : desc->n_vtx_inputs;
     uint32_t off = 0u;
     bool ok = true;
@@ -384,12 +372,14 @@ paired:
             const VkFormat raw = fmt;
             fmt = vin_adapt_class(fmt, desc->vtx_in_class[a]);
             const bool vf = desc->vtx_fmt_valid != 0u;
-            if (fmt != raw && fmt == VK_FORMAT_R8G8B8A8_USCALED && !lagfx_vtxcap_ok(desc->vtx_fmt_mask, vf, fmt) && rw_locs && desc->vtx_in_loc[a] < 32u
-                && lagfx_vtxcap_ok(desc->vtx_fmt_mask, vf, raw)) {
-                fmt = raw; *rw_locs |= 1u << desc->vtx_in_loc[a];   /* UINT attribute + shader-side OpConvertUToF (same values as USCALED) */
+            const int ik = (desc->vtx_in_class[a] == 1u) ? lagfx_vtxcap_int_kind(raw) : 0;   /* an integer attribute read by a FLOAT input: Metal converts to float VALUES */
+            if (ik && !(fmt != raw && lagfx_vtxcap_ok(lagfx_pdesc_vtxmask(desc), vf, fmt))) {   /* no usable SCALED format on this device (or none exists: 32-bit / 3-component) */
+                if (rw_locs && desc->vtx_in_loc[a] < 32u && lagfx_vtxcap_ok(lagfx_pdesc_vtxmask(desc), vf, raw)) {
+                    fmt = raw; rw_locs[ik == 2 ? 1 : 0] |= 1u << desc->vtx_in_loc[a];   /* integer attribute + shader-side OpConvertU/SToF (same values as the SCALED fetch) */
+                } else if (fmt == raw && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = LAGFX_VIN_FMT_UNSUPPORTED; }   /* no conversion possible (x86 path / no shader): refuse, do not hand the driver the wrong class */
             }
         }
-        if (fmt != VK_FORMAT_UNDEFINED && !lagfx_vtxcap_ok(desc->vtx_fmt_mask, desc->vtx_fmt_valid != 0u, fmt) && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = LAGFX_VIN_FMT_UNSUPPORTED; }   /* refuse explicitly instead of handing the driver an unusable format */
+        if (fmt != VK_FORMAT_UNDEFINED && !lagfx_vtxcap_ok(lagfx_pdesc_vtxmask(desc), desc->vtx_fmt_valid != 0u, fmt) && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = LAGFX_VIN_FMT_UNSUPPORTED; }   /* refuse explicitly instead of handing the driver an unusable format */
         vattr[a] = (VkVertexInputAttributeDescription){
             .location = desc->vtx_in_loc[a], .binding = 0u, .format = fmt, .offset = aoff,
         };
@@ -494,7 +484,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
      * (= 0 = degenerate = black). Gated by the caller setting n_vtx_inputs. */
     VkVertexInputBindingDescription   vbind = {0};
     VkVertexInputAttributeDescription vattr[8];
-    uint32_t nvi_out = 0u, rw_locs = 0u;
+    uint32_t nvi_out = 0u, rw_locs[2] = { 0u, 0u };
     VkPipelineVertexInputStateCreateInfo vin = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
     };
@@ -502,7 +492,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
         uint32_t bad_attr = 0u;
         int why = 0;
         const bool can_rw = desc->vertex_spv && desc->vertex_spv_bytes >= 20u && !(desc->vertex_spv_bytes & 3u);   /* the fallback rewrites the SPIR-V: the descriptor must carry it */
-        if (!vin_build(desc, &vbind, vattr, &nvi_out, &bad_attr, &why, can_rw ? &rw_locs : NULL)) {
+        if (!vin_build(desc, &vbind, vattr, &nvi_out, &bad_attr, &why, can_rw ? rw_locs : NULL)) {
             /* Hardening (P06): an attribute whose MTLVertexFormat is not in the table, or (serialized descriptor) a reflected input with no decoded attribute, is an
              * explicit error for THIS pipeline. Neither is re-interpreted (no guess at the Apple GPU's reading of the format or at a layout) and the other
              * attributes are not re-packed as float either. Callers already treat a non-OK status as "this PSO is unusable": the arm64 path caches the failure and
@@ -667,9 +657,9 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
      * SPVs use "triangle_vertex" / "triangle_fragment" because they're
      * produced by the AIR-to-SPIRV translator, not glslang. */
     VkShaderModule rw_vm = VK_NULL_HANDLE;   /* the rewritten vertex module of the USCALED fallback (destroyed right after the pipeline is created) */
-    if (rw_locs) {
+    if (rw_locs[0] | rw_locs[1]) {
         uint32_t *rw = NULL; size_t rwn = 0; char ri[160];
-        int rr = lagfx_spv_variant_float_inputs_as_uint(desc->vertex_spv, desc->vertex_spv_bytes / 4u, rw_locs, &rw, &rwn, ri, sizeof ri);
+        int rr = lagfx_spv_variant_float_inputs_as_int(desc->vertex_spv, desc->vertex_spv_bytes / 4u, rw_locs[0], rw_locs[1], &rw, &rwn, ri, sizeof ri);
         VkResult mr = VK_ERROR_UNKNOWN;
         if (rr > 0 && rw) {
             VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = rwn * 4u, .pCode = rw };
@@ -678,12 +668,12 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
         free(rw);
         if (mr != VK_SUCCESS) {
             atomic_fetch_add_explicit(&lagfx_vtxcap_uscaled_bailouts, 1u, memory_order_relaxed);
-            if (!g_quiet) LAGFX_WARN("pipeline-build: this device cannot fetch R8G8B8A8_USCALED and the UChar4 -> float vertex input cannot be converted in the shader (%s, vkCreateShaderModule=%d); pipeline not built, NOT converted", ri, (int)mr);
+            if (!g_quiet) LAGFX_WARN("pipeline-build: this device cannot fetch the SCALED vertex format an integer attribute read by a float input needs, and the input cannot be converted in the shader (%s, vkCreateShaderModule=%d); pipeline not built, NOT converted", ri, (int)mr);
             return LAGFX_ERR_PROTOCOL;
         }
         atomic_fetch_add_explicit(&lagfx_vtxcap_uscaled_rewrites, 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&lagfx_vtxcap_uscaled_inputs, (uint64_t)rr, memory_order_relaxed);
-        static _Atomic uint32_t logged; if (atomic_fetch_add(&logged, 1u) < 8u) LAGFX_LOG("vtxfmt: no R8G8B8A8_USCALED on this device: UChar4 -> float input kept as R8G8B8A8_UINT, vertex shader rewritten (locations 0x%x: %s)", rw_locs, ri);
+        static _Atomic uint32_t logged; if (atomic_fetch_add(&logged, 1u) < 8u) LAGFX_LOG("vtxfmt: no SCALED fetch for an integer attribute read by a float input on this device: attribute kept as integer, vertex shader rewritten (unsigned locations 0x%x, signed 0x%x: %s)", rw_locs[0], rw_locs[1], ri);
     }
     const char *v_entry = desc->vertex_entry_point   ? desc->vertex_entry_point   : "main";
     const char *f_entry = desc->fragment_entry_point ? desc->fragment_entry_point : "main";
@@ -959,7 +949,7 @@ static uint64_t pr_key(const lagfx_pipeline_desc_t *d) {
     uint64_t h = lagfx_pipeline_spv_hash(d->vertex_spv, d->vertex_spv_bytes), f = lagfx_pipeline_spv_hash(d->fragment_spv, d->fragment_spv_bytes);
     uint64_t st[12] = { d->color_format, d->n_color, d->color_formats[0], d->color_formats[1], d->color_formats[2], d->color_formats[3], d->ds_depth_format, d->ds_stencil_format,
                         d->raster_order_access, d->topology_plus1, (uint64_t)d->no_color | ((uint64_t)d->dyn_state << 8) | ((uint64_t)d->independent_blend << 16),
-                        (uint64_t)d->vtx_fmt_mask | ((uint64_t)(d->vtx_fmt_valid != 0u) << 32) };   /* the per-device vertex format mask selects the vertex module variant (USCALED fallback) */
+                        lagfx_pdesc_vtxmask(d) ^ ((uint64_t)(d->vtx_fmt_valid != 0u) << 63) };   /* the per-device vertex format mask selects the vertex module variant (USCALED fallback) */
     uint64_t k = h * 1099511628211ull ^ f;
     return lagfx_pipeline_spv_hash(st, sizeof st) ^ (k * 0x9e3779b97f4a7c15ull);
 }

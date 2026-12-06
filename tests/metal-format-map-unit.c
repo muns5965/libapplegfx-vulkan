@@ -50,7 +50,8 @@ int main(void) {
     EQ(lagfx_pso_vertex_format_to_vk(37), VK_FORMAT_R32G32_UINT, "vertex 37 (UInt2)");
     EQ(lagfx_pso_vertex_format_to_vk(52), VK_FORMAT_R16_SNORM, "vertex 52 (ShortNormalized)");
     EQ(lagfx_pso_vertex_format_to_vk(0), VK_FORMAT_UNDEFINED, "vertex 0 is not handled");
-    EQ(lagfx_pso_vertex_format_to_vk(36), VK_FORMAT_UNDEFINED, "vertex 36 (UInt) is not handled here (never seen)");
+    EQ(lagfx_pso_vertex_format_to_vk(36), VK_FORMAT_R32_UINT, "vertex 36 (UInt): mapped by the full table (vertex-format-table-unit)");
+    EQ(lagfx_pso_vertex_format_to_vk(54), VK_FORMAT_UNDEFINED, "vertex 54 (FloatRG11B10) is refused, not guessed");
     EQ(lagfx_pso_vertex_format_to_vk(999), VK_FORMAT_UNDEFINED, "an unknown vertex format is not handled");
     printf("%s metal-format-map-unit\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

@@ -87,17 +87,17 @@ int main(void) {
         d.n_vtx_inputs = 1, d.vtx_in_comp[0] = 4, d.vtx_stride = 4, d.n_pso_attrs = 1, d.pso_attr_fmt[0] = 3, d.pso_attr_off[0] = 0, d.pso_attrs_serialized = 1, d.vtx_in_class[0] = 1;
         VkVertexInputBindingDescription vb; VkVertexInputAttributeDescription va[8]; uint32_t n = 0, badi = 9; int why = -1;
         CHECK(lagfx_pipeline_vertex_input_ex(&d, &vb, va, &n, &badi, &why) && va[0].format == VK_FORMAT_R8G8B8A8_USCALED, "no probe (vtx_fmt_valid 0): USCALED accepted (old behaviour)");
-        uint32_t all = (1u << LAGFX_VTXCAP_NFMT) - 1u, no_us = all; for (unsigned i = 0; i < LAGFX_VTXCAP_NFMT; i++) if (lagfx_vtxcap_format(i) == VK_FORMAT_R8G8B8A8_USCALED) no_us &= ~(1u << i);
-        d.vtx_fmt_valid = 1, d.vtx_fmt_mask = all;
+        uint64_t all = (1ull << LAGFX_VTXCAP_NFMT) - 1ull, no_us = all; for (unsigned i = 0; i < LAGFX_VTXCAP_NFMT; i++) if (lagfx_vtxcap_format(i) == VK_FORMAT_R8G8B8A8_USCALED) no_us &= ~(1ull << i);
+        d.vtx_fmt_valid = 1, lagfx_pdesc_set_vtxmask(&d, all);
         CHECK(lagfx_pipeline_vertex_input_ex(&d, &vb, va, &n, &badi, &why) && va[0].format == VK_FORMAT_R8G8B8A8_USCALED, "device supports USCALED: accepted");
-        lagfx_pipeline_desc_t d2 = d; d2.vtx_fmt_mask = no_us; why = -1;   /* another device's descriptor: the first one is untouched (no process-global state) */
+        lagfx_pipeline_desc_t d2 = d; lagfx_pdesc_set_vtxmask(&d2, no_us); why = -1;   /* another device's descriptor: the first one is untouched (no process-global state) */
         CHECK(!lagfx_pipeline_vertex_input_ex(&d2, &vb, va, &n, &badi, &why) && why == LAGFX_VIN_FMT_UNSUPPORTED && badi == 0u, "device without USCALED: refused with LAGFX_VIN_FMT_UNSUPPORTED on attribute 0");
         CHECK(lagfx_pipeline_vertex_input_ex(&d, &vb, va, &n, &badi, &why) && va[0].format == VK_FORMAT_R8G8B8A8_USCALED, "two devices: the one that supports USCALED is not affected by the other");
         d2.vtx_in_class[0] = 2; why = -1;   /* class uint: the UINT format is kept, which that device does support */
         CHECK(lagfx_pipeline_vertex_input_ex(&d2, &vb, va, &n, &badi, &why) && va[0].format == VK_FORMAT_R8G8B8A8_UINT, "same device, uint input: UINT kept and accepted");
         char dl[200]; unsigned nb = lagfx_vtxcap_describe(no_us, true, "TestGPU", dl, sizeof dl);
         CHECK(nb == 1 && strstr(dl, "R8G8B8A8_USCALED") && strstr(dl, "[TestGPU]"), "the device-log line names the device and the unsupported format");
-        CHECK(lagfx_vtxcap_ok(0, false, VK_FORMAT_R8G8B8A8_USCALED) && !lagfx_vtxcap_ok(0, false, VK_FORMAT_R8_UNORM) && !lagfx_vtxcap_ok(all, true, VK_FORMAT_R8_UNORM), "an unlisted format is never accepted, probed or not");
+        CHECK(lagfx_vtxcap_ok(0, false, VK_FORMAT_R8G8B8A8_USCALED) && !lagfx_vtxcap_ok(0, false, VK_FORMAT_R8G8B8_SRGB) && !lagfx_vtxcap_ok(all, true, VK_FORMAT_R8G8B8_SRGB), "an unlisted format is never accepted, probed or not");
     }
 
     /* the reflection reports the declared scalar class: float4 / uint4 / int2 / scalar uint inputs */
