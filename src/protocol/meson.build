@@ -15,6 +15,7 @@ lagfx_sources += files(
   'arm64_completion.c',  # ARM64 deferred stamp completion queue (LAGFX_ARM64_EXEC=1)
   'arm64_hold.c',         # time spent inside the library per call site (hold ledger; measurement only)
   'arm64_resources.c',    # ARM64 exec: guest-memory-backed buffer/texture mirror + blit executor
+  'arm64_blit_glue.c',    # ARM64 blit commands 300-303/306/319 -> generic recorders (translate/blit_ops.c) + LAGFX_SYNC_PLANNER switch
   'arm64_exec_decode.c',  # ARM64 0x43/0x45 decode (+ optional execution)
   'arm64_objects.c',      # ARM64 per-task (task, ref) object table
   'arm64_pipeline.c',     # ARM64 pipeline-state resolver (serialized pipeline -> SPIR-V, layouts)

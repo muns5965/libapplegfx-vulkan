@@ -5,8 +5,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Self-contained recorders written from the Vulkan specification: they take a described image / buffer (no mirror object, no protocol payload), VALIDATE everything, and only
- * if the request is acceptable record into the caller's command buffer (a refusal records nothing and has its own status + counter). They are NOT connected to the
- * ARM64 dispatcher: the dispatcher's own tag 300..303/306/319 path (src/protocol/arm64_resources.c) is unchanged. The payload layouts of 304 / 307 / 318 / 320 / 321 are
+ * if the request is acceptable record into the caller's command buffer (a refusal records nothing and has its own status + counter). The ARM64 dispatcher's tags 300..303/306/319 (src/protocol/arm64_resources.c) record through them via src/protocol/arm64_blit_glue.c (docs/blit-sync-matrix.md section 4). The payload layouts of 304 / 307 / 318 / 320 / 321 are
  * unknown (docs/blit-coverage.md), so nothing here decodes them. Synchronisation rules: docs/blit-sync-matrix.md.
  */
 #ifndef LIBAPPLEGFX_TRANSLATE_BLIT_OPS_H
@@ -64,6 +63,10 @@ typedef struct {
 lagfx_blit_status_t lagfx_blit_copy_buffer_image(VkCommandBuffer cb, VkBuffer buf, uint64_t buf_len, const lagfx_blit_image_t *img, VkImageLayout layout,
                                                  bool buffer_to_image, const lagfx_blit_bufimg_t *r);
 
+/* Validation only (same checks, same status counter, nothing recorded): fills the VkBufferImageCopy the recorder would use. For callers that must run their own work between
+ * "acceptable" and "record" (the ARM64 dispatcher pulls a linear texture from its backing buffer in between). */
+lagfx_blit_status_t lagfx_blit_plan_buffer_image(uint64_t buf_len, const lagfx_blit_image_t *img, VkImageLayout layout, bool buffer_to_image, const lagfx_blit_bufimg_t *r, VkBufferImageCopy *out);
+
 /* ---- image -> image (copyFromTexture:toTexture, incl. the slice/level-count form: one VkImageCopy per level). Formats equal, or size-compatible
  * (same block bytes, compressed <-> uncompressed colour). `size` is in SOURCE texels; the destination extent is derived in blocks. ---- */
 typedef struct {
@@ -73,6 +76,10 @@ typedef struct {
 } lagfx_blit_imgimg_t;
 lagfx_blit_status_t lagfx_blit_copy_image(VkCommandBuffer cb, const lagfx_blit_image_t *src, VkImageLayout src_layout, const lagfx_blit_image_t *dst, VkImageLayout dst_layout,
                                           const lagfx_blit_imgimg_t *r);
+
+/* Validation only, as above; `rg` receives `*count` (= level_count) VkImageCopy regions for one vkCmdCopyImage. */
+lagfx_blit_status_t lagfx_blit_plan_image(const lagfx_blit_image_t *src, VkImageLayout src_layout, const lagfx_blit_image_t *dst, VkImageLayout dst_layout, const lagfx_blit_imgimg_t *r,
+                                          VkImageCopy rg[32], uint32_t *count);
 
 /* ---- buffer -> buffer and fill (vkCmdCopyBuffer / vkCmdFillBuffer). Fill needs offset and size multiples of 4 (a Vulkan rule; the ARM64 dispatcher's staging
  * path for unaligned edges stays where it is). `pattern` is a 32-bit little-endian pattern repeated from `offset` (a byte fill passes v * 0x01010101). ---- */

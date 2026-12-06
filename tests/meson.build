@@ -3439,3 +3439,15 @@ if fs.is_file(meson.current_source_dir() / 'vertex-format-table-unit.c') and vul
   )
   test('vertex: every Metal vertex format -> Vulkan, integer-by-float adaptation and refusals', vtx_table_test)
 endif
+
+# ARM64 blit commands 300 / 301 / 302 / 303 / 306 / 319: the dispatcher's OLD logic (copied verbatim into the test) vs the generic recorders reached through src/protocol/arm64_blit_glue.c, recorded
+# on independent state, executed on lavapipe, accept / refuse and every destination byte compared; explicit supersets (depth/stencil, copy-compatible formats, compressed blocks). Host-verified only.
+if fs.is_file(meson.current_source_dir() / 'arm64-blit-glue-equiv-unit.c') and vulkan_dep.found()
+  blit_glue_equiv_test = executable('arm64-blit-glue-equiv-unit',
+    'arm64-blit-glue-equiv-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 blit glue: old vs new recorders for tags 300/301/302/303/306/319 (unit, lavapipe + validation)', blit_glue_equiv_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
