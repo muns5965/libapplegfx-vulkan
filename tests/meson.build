@@ -3102,6 +3102,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-pipe-stall-unit.c') and vulkan
   test('arm64 exec pipeline compile: stall table, destroy during compile, DEVICE_LOST (unit, lavapipe)', pst_test, timeout : 240)
 endif
 
+# Public lagfx_device_perf_snapshot(): sizing / version / valid flags, write-back mode flags, and that it returns while another thread is inside a held drain.
+if fs.is_file(meson.current_source_dir() / 'perf-snapshot-unit.c') and vulkan_dep.found()
+  perf_snap_test = executable('perf-snapshot-unit',
+    'perf-snapshot-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('perf snapshot: sizing, flags, lock-free while a drain is held (unit, lavapipe)', perf_snap_test, timeout : 120)
+endif
+
 # Public lagfx_device_gpu_lost(): NULL / fresh device 0, latched 1 (sticky), polled from a second thread.
 if vulkan_dep.found()
   gpu_lost_test = executable('gpu-lost-unit',

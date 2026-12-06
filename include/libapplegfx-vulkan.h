@@ -370,6 +370,82 @@ LAGFX_EXPORT void lagfx_device_diag_final(lagfx_device_t *device);
  * device is alive. Present in libraries that export the symbol (added after LAGFX_API_VERSION 1; detect with dlsym or a weak reference). */
 LAGFX_EXPORT int lagfx_device_gpu_lost(lagfx_device_t *device);
 
+/* ---- Performance snapshot (read-only, versioned, sized) -------------------------------------------------------------------------------------------------------------
+ * lagfx_device_perf_snapshot() copies the library's own hold ledger (the "g7-gpu-hold" counters: drain, exec_end, submit, fence wait, write-back, pipeline builds, drain sub-phases),
+ * the dirty-row write-back counters (LAGFX_WB_DIRTY) and the framebuffer cache counters into a caller struct. It ADDS NO MEASUREMENT: every field is a counter or a
+ * clock total the library already keeps for its log lines; nothing here reads a clock or changes what a drain does.
+ *
+ * Concurrency / consistency: takes NO lock (not lagfx_mu, not the exec lock, not the render-cache mutex) and never waits, so it returns at once even while another thread
+ * is inside a drain that is waiting for a 2 s fence. Every field is ONE relaxed load; two fields may come from slightly different instants (e.g. drain_ns may already include
+ * a drain that the matching phase_n does not count yet), each field on its own is monotonic non-decreasing (cumulative since library init / the device's creation, never reset
+ * by this call; the stop row of a host is simply a last snapshot). Callable from any thread while `device` is alive (do not race it with lagfx_device_free). `device` may be
+ * NULL: only the process-wide hold ledger is then filled (no write-back / framebuffer fields; their valid bits stay 0).
+ *
+ * Sizing / versioning: the caller sets struct_size = sizeof(lagfx_perf_snapshot_t) of the header it compiled against (the other input fields are ignored). The library zeroes
+ * those bytes, fills the fields that lie entirely inside struct_size (a smaller, older struct stays valid; a larger one has its tail left 0), and on return struct_size = the
+ * bytes written and version = LAGFX_PERF_SNAPSHOT_VERSION of the library. New fields are only ever APPENDED. Returns 0, or -1 for a NULL snapshot / struct_size below
+ * LAGFX_PERF_SNAPSHOT_MIN_SIZE (nothing written then). Present in libraries that export the symbol (detect with a weak reference).
+ *
+ * Unknown is flagged, never 0-guessed: a value is meaningful only when its bit in `valid` is set. A field whose bit is 0 reads 0 and means "not available".
+ *   write-back: wb_bytes_full_equiv = what whole-surface copies would have moved; wb_bytes_actual = what the staging -> guest copies really moved (always real, also in mode 2,
+ *   where the copies stay full); wb_bytes_predicted = what LAGFX_WB_DIRTY=1 WOULD have moved, set only in mode 2 and ONLY a model output. saving_actual = 1 - actual/full_equiv,
+ *   saving_predicted = 1 - predicted/full_equiv; the caller computes them, and must never present the predicted one as an actual saving. wb_rows_*: rows of the surfaces whose
+ *   write-back was planned (full_equiv) vs the rows the dirty tracking selected (target: really copied in mode 1, a projection only in mode 2; mode 0 does not count rows).
+ *   wb_count / wb_bytes_actual count surface copies into guest memory that completed; wb_ns is the time of the write-back loop (phase F_WB: surface + linear/texture
+ *   downloads, i.e. includes some work wb_count does not count).
+ *   fb_*: framebuffer cache of the render-pass path; fb_reuse_hits is the cache-hit count (a reuse and a hit are the same event); fb_full = creations refused (cache full). */
+#define LAGFX_PERF_SNAPSHOT_VERSION 1u
+#define LAGFX_PERF_SNAPSHOT_MIN_SIZE 16u   /* struct_size, version, valid */
+
+/* hold phases: index of phase_n / phase_ns / phase_bytes. The phases are NESTED (drain contains exec_end, resolve, pipe_*; exec_end contains x_*; x_finish contains f_*): do not add them up. */
+enum {
+    LAGFX_PERF_PH_DRAIN = 0,   /* outermost doorbell drain */
+    LAGFX_PERF_PH_POLL,        /* completion poll */
+    LAGFX_PERF_PH_EXEC_END,    /* submit + bounded fence wait + write-back + retirement */
+    LAGFX_PERF_PH_RESOLVE,     /* pipeline object resolution (guest reads, AIR -> SPIR-V) */
+    LAGFX_PERF_PH_PIPE_BUILD,  /* pipeline build that succeeded (driver compile) */
+    LAGFX_PERF_PH_PIPE_FAIL,   /* pipeline build that failed */
+    LAGFX_PERF_PH_X_SUBMIT,    /* inside exec_end: end command buffer + fence + queue submit  (GPU submit count / ns) */
+    LAGFX_PERF_PH_X_WAIT,      /* inside exec_end: the bounded fence wait (fence wait ns) */
+    LAGFX_PERF_PH_X_FINISH,    /* inside exec_end: after the fence: write-backs, hooks, retirement */
+    LAGFX_PERF_PH_F_WB,        /* inside x_finish: the write-back loop (count, ns, bytes written back) */
+    LAGFX_PERF_PH_F_HOOK,      /* inside x_finish: capture hook */
+    LAGFX_PERF_PH_F_FREE,      /* inside x_finish: exec_free + dead_flush */
+    LAGFX_PERF_PH_COUNT
+};
+/* drain sub-phases: EXCLUSIVE self time inside the outermost drain (they do not overlap; their sum + "other" = drain_ns, other = phase_ns[DRAIN] - sum). */
+enum {
+    LAGFX_PERF_SUB_DECODE = 0, LAGFX_PERF_SUB_SYNC, LAGFX_PERF_SUB_RECORD, LAGFX_PERF_SUB_DESC,
+    LAGFX_PERF_SUB_FB, LAGFX_PERF_SUB_GMEM, LAGFX_PERF_SUB_LOG, LAGFX_PERF_SUB_EXEC_END,
+    LAGFX_PERF_SUB_COUNT
+};
+/* bits of lagfx_perf_snapshot_t.valid */
+#define LAGFX_PERF_V_HOLD          (1ull << 0)   /* phase_n / phase_ns / phase_bytes, pipe_create_n / pipe_fail_n */
+#define LAGFX_PERF_V_SUB           (1ull << 1)   /* sub_n / sub_ns */
+#define LAGFX_PERF_V_WB            (1ull << 2)   /* wb_count, wb_bytes_actual, wb_bytes_full_equiv, wb_ns (ARM64 protocol device) */
+#define LAGFX_PERF_V_WB_MODE       (1ull << 3)   /* wb_dirty_mode (0 off, 1 on, 2 verify-only) */
+#define LAGFX_PERF_V_WB_ROWS       (1ull << 4)   /* wb_rows_full_equiv, wb_rows_target (LAGFX_WB_DIRTY 1 or 2 only) */
+#define LAGFX_PERF_V_WB_PREDICTED  (1ull << 5)   /* wb_bytes_predicted: LAGFX_WB_DIRTY=2 only; a MODEL output, not an observation. In mode 2 wb_rows_target is predicted too. */
+#define LAGFX_PERF_V_FB            (1ull << 6)   /* fb_created, fb_reuse_hits, fb_full (render-pass framebuffer cache exists on this device) */
+
+typedef struct lagfx_perf_snapshot {
+    uint32_t struct_size;      /* in: caller's sizeof; out: bytes written */
+    uint32_t version;          /* out: LAGFX_PERF_SNAPSHOT_VERSION of the library */
+    uint64_t valid;            /* out: LAGFX_PERF_V_* */
+    uint64_t phase_n[LAGFX_PERF_PH_COUNT];       /* calls (drain count, GPU submit count = phase_n[X_SUBMIT], ...) */
+    uint64_t phase_ns[LAGFX_PERF_PH_COUNT];      /* cumulative ns (drain_ns, submit ns, fence wait ns = phase_ns[X_WAIT], ...) */
+    uint64_t phase_bytes[LAGFX_PERF_PH_COUNT];   /* payload bytes the phase moved (exec_end / x_finish / f_wb: written back) */
+    uint64_t sub_n[LAGFX_PERF_SUB_COUNT];        /* entries of each drain sub-phase */
+    uint64_t sub_ns[LAGFX_PERF_SUB_COUNT];       /* exclusive ns of each drain sub-phase */
+    uint64_t pipe_create_n, pipe_fail_n;         /* pipeline builds that succeeded / failed */
+    uint64_t wb_count, wb_bytes_actual, wb_bytes_full_equiv, wb_ns;
+    uint64_t wb_dirty_mode;                      /* 0, 1 or 2 */
+    uint64_t wb_rows_full_equiv, wb_rows_target;
+    uint64_t wb_bytes_predicted;                 /* PREDICTED (mode 2 only) */
+    uint64_t fb_created, fb_reuse_hits, fb_full;
+} lagfx_perf_snapshot_t;
+LAGFX_EXPORT int lagfx_device_perf_snapshot(lagfx_device_t *device, lagfx_perf_snapshot_t *out);
+
 /* Display gamma for a shell that scans the guest surface out itself (the ARM64 vmapple path: the library only writes the finished surface back into guest pages and
  * counts the swap; it never presents). Applies the op 0x08 gamma table the library has ACCEPTED (checksum-validated, see docs/g7-gamma-select.md) to `npixels` 4-byte
  * B,G,R,A pixels, alpha untouched, in place. Does nothing unless the environment variable LAGFX_GAMMA_APPLY is exactly "1" in the process that loaded the library.

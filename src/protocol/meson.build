@@ -13,6 +13,7 @@ lagfx_sources += files(
   # ops_display.c removed: uses old protocol state layout (lagfx_display_entry_t renamed to lagfx_display_mode_t)
   # Legacy handlers moved to src/handlers/display/display.c for vchan opcodes (0x01-0x07)
   'arm64_completion.c',  # ARM64 deferred stamp completion queue (LAGFX_ARM64_EXEC=1)
+  'perf_snapshot.c',      # lagfx_device_perf_snapshot: lock-free read of the hold ledger / write-back / framebuffer counters
   'arm64_hold.c',         # time spent inside the library per call site (hold ledger; measurement only)
   'arm64_resources.c',    # ARM64 exec: guest-memory-backed buffer/texture mirror + blit executor
   'arm64_blit_glue.c',    # ARM64 blit commands 300-303/306/319 -> generic recorders (translate/blit_ops.c) + LAGFX_SYNC_PLANNER switch

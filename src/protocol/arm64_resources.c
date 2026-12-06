@@ -180,6 +180,7 @@ static int wbd_mode(void) {
     const char *e = getenv("LAGFX_WB_DIRTY");
     return e && (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;
 }
+int lagfx_a64_wbd_mode(void) { return wbd_mode(); }   /* perf snapshot (src/protocol/perf_snapshot.c) */
 static bool wbd_skip_clean(void) { const char *e = getenv("LAGFX_WB_DIRTY_SKIP_CLEAN"); return e && e[0] == '1' && !e[1]; }
 /* the surface's image may differ from its staging copy on every row (or nothing is known): the next copy is a full one */
 static void ms_mark_all(msurf_t *ms, unsigned why) {

@@ -533,6 +533,16 @@ uint32_t lagfx_legacy_fetch_mask(const lagfx_render_desc_t *d) {
     return m;
 }
 
+/* Lock-free counters for the perf snapshot: relaxed loads of fields the render path updates under rc->mu. false = no cache (never used / other backend). */
+bool lagfx_vk_render_cache_counts_nolock(struct lagfx_vk_state *vk, uint64_t *created, uint64_t *hits, uint64_t *full) {
+    if (!vk) return false;
+    struct lagfx_render_cache *c = __atomic_load_n(&vk->render_cache, __ATOMIC_ACQUIRE);
+    if (!c) return false;
+    *created = __atomic_load_n(&c->st.fb_created, __ATOMIC_RELAXED);
+    *hits = __atomic_load_n(&c->st.fb_hits, __ATOMIC_RELAXED);
+    *full = __atomic_load_n(&c->st.fb_full, __ATOMIC_RELAXED);
+    return true;
+}
 void lagfx_vk_render_cache_stats(struct lagfx_vk_state *vk, lagfx_render_cache_stats_t *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
