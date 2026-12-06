@@ -1411,6 +1411,17 @@ if fs.is_file(meson.current_source_dir() / 'metal-format-map-unit.c') and vulkan
   test('Metal pixel / vertex format tables (unit)', metal_fmt_test)
 endif
 
+# Full Metal MTLPixelFormat -> Vulkan table, per-device probe + fallback, unsupported refusals, helpers; device section on lavapipe (self-skips without an ICD).
+if fs.is_file(meson.current_source_dir() / 'pixel-format-table-unit.c') and vulkan_dep.found()
+  pixfmt_table_test = executable('pixel-format-table-unit',
+    'pixel-format-table-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('Metal pixel formats: every row, device probe, fallbacks, refusals, lavapipe round trips (unit)', pixfmt_table_test, timeout : 120)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'vertex-input-unknown-fmt-unit.c') and vulkan_dep.found()
   vtx_unk_fmt_test = executable('vertex-input-unknown-fmt-unit',
     'vertex-input-unknown-fmt-unit.c',

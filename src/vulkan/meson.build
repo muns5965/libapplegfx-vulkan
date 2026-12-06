@@ -12,6 +12,7 @@ lagfx_sources += files(
   'qcom_tile.c',
   'format_caps.c',
   'vtx_caps.c',
+  'pixfmt.c',
   'msaa.c',
   'msaa_host.c',
   'command.c',
