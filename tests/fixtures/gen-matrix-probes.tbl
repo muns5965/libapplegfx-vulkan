@@ -202,6 +202,7 @@ call("air_convert", "air.pack.snorm4x8.v4f32", I32, [V4]); call("air_convert", "
 call("air_convert", "air.pack.unorm2x16.v2f32", I32, [V2]); call("air_convert", "air.pack.snorm2x16.v2f32", I32, [V2]); call("air_convert", "air.unpack.unorm2x16.v2f32", V2, [I32]); call("air_convert", "air.unpack.snorm2x16.v2f32", V2, [I32])
 call("air_convert", "air.pack.half2x16.v2f32", I32, [V2]); call("air_convert", "air.unpack.half2x16.v2f32", V2, [I32])
 call("air_convert", "air.pack.unorm10a2.v4f32", I32, [V4]); call("air_convert", "air.pack.unorm4x8_srgb.v4f32", I32, [V4])
+call("air_convert", "air.unpack.unorm10a2.v4f32", V4, [I32]); call("air_convert", "air.unpack.unorm4x8_srgb.v4f32", V4, [I32])
 # simd / quad
 for t, ty in (("f32", F4), ("i32", I32), ("f16", H), ("i16", "i16"), ("v4f32", V4)):
     for op in ("shuffle", "shuffle_up", "shuffle_down", "shuffle_xor"):
@@ -213,6 +214,7 @@ for t, ty in (("f32", F4), ("i32", I32), ("f16", H), ("i16", "i16"), ("v4f32", V
     call("air_simd", "air.simd_prefix_inclusive_sum.%s" % t, ty, [ty]); call("air_simd", "air.simd_prefix_exclusive_sum.%s" % t, ty, [ty])
     call("air_simd", "air.simd_prefix_inclusive_product.%s" % t, ty, [ty]); call("air_simd", "air.simd_prefix_exclusive_product.%s" % t, ty, [ty])
     call("air_simd", "air.quad_sum.%s" % t, ty, [ty]); call("air_simd", "air.quad_prefix_inclusive_sum.%s" % t, ty, [ty])
+    call("air_simd", "air.quad_prefix_exclusive_sum.%s" % t, ty, [ty]); call("air_simd", "air.quad_prefix_exclusive_product.%s" % t, ty, [ty])   # added in round 2
 for t, ty in (("f32", F4), ("i32", I32)):
     call("air_simd", "air.simd_min.%s" % t, ty, [ty]); call("air_simd", "air.simd_max.%s" % t, ty, [ty])
 call("air_simd", "air.simd_min.s.i32", I32, [I32]); call("air_simd", "air.simd_max.u.i32", I32, [I32])

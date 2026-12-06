@@ -3,9 +3,9 @@
  * unlowered or refused probe fails the whole module.
  *   1. every fixture listed as covered must translate (LAGFX_OK) and add NOTHING to the unlowered-call ledger (no silent typed OpUndef);
  *   2. its SPIR-V must pass spirv-val --target-env vulkan1.2 (skipped, exit 77, when spirv-val is not installed - after the translations were checked);
- *   3. the fixtures that still contain a refused / missing probe (matrix_llvm_atomic: nand / uinc_wrap / udec_wrap / fmin / fmax on buffers, matrix_air_simd:
- *      ballot & friends, matrix_air_convert: air.pack.unorm10a2, matrix_llvm_float / matrix_llvm_misc: llvm.is.fpclass, smul.fix.sat) must FAIL by name rather than produce SPIR-V - pins the "missing" rows of the
- *      matrix so closing one forces the table and this list to be updated. */
+ *   3. the fixtures that still contain a refused / blocked probe (matrix_llvm_atomic_float: float fmin / fmax / load / store atomics need device features caps.c does not track,
+ *      matrix_air_simd: ballot / vote / broadcast_first, blocked on never-captured AIR) must FAIL by name rather than produce SPIR-V - pins the "blocked" rows of the
+ *      matrix so closing one forces the table and this list to be updated. (Round 2 closed matrix_llvm_atomic, _misc, _float, air_math2, air_convert, air_int.) */
 #include "air2spv/translate.h"
 #include "air2spv/translate_function.h"
 #include "air/bitcode_reader.h"
@@ -35,8 +35,9 @@ int main(void) {
         "matrix_inst_gep_half", "matrix_inst_gep_i16", "matrix_inst_gep_i64", "matrix_inst_gep_i8", "matrix_inst_int", "matrix_inst_misc", "matrix_inst_select", "matrix_inst_vector",
         "matrix_inst_cf_loop_counted", "matrix_inst_cf_phi_const_incoming", "matrix_inst_cf_phi_i1_diamond", "matrix_inst_cf_phi_i64_diamond", "matrix_inst_cf_phi_vec_diamond",
         "matrix_inst_cf_switch_i32", "matrix_inst_cf_switch_i64", "matrix_inst_cf_switch_i8", "matrix_inst_cf_switch_shared_target", "matrix_inst_cf_unreachable_branch",
-        "matrix_llvm_atomic_fn", "matrix_llvm_atomic_i64", "matrix_llvm_overflow", "matrix_llvm_sat" };
-    static const char *const refused[] = { "matrix_llvm_atomic", "matrix_llvm_atomic_float", "matrix_air_simd", "matrix_llvm_misc", "matrix_llvm_float", "matrix_air_math2", "matrix_air_convert" };
+        "matrix_llvm_atomic_fn", "matrix_llvm_atomic_i64", "matrix_llvm_overflow", "matrix_llvm_sat",
+        /* closed in round 2 */ "matrix_llvm_atomic", "matrix_llvm_misc", "matrix_llvm_float", "matrix_air_math2", "matrix_air_convert", "matrix_air_int" };
+    static const char *const refused[] = { "matrix_llvm_atomic_float", "matrix_air_simd" };
     int rc = 0, have_val = system("spirv-val --version >/dev/null 2>&1") == 0;
     unsigned ok = 0, val = 0;
     for (size_t i = 0; i < sizeof covered / sizeof covered[0]; i++) {

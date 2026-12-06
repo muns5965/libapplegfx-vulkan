@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Generator of the ORACLE kernels behind tests/air2spv-oracle-lavapipe.c (hand-written AIR-shaped LLVM IR, NOT Apple output).
+
+The matrix probes of gen-matrix-probes.py build their operands from `tid` and fold the result to ONE word, which only proves validity + a smoke run for the air.* intrinsics that
+have no host libm binding. The oracle kernels instead read their operands from an input buffer that the test fills with BOUNDARY values (0, -0, inf, NaN, denormals, INT_MIN / MAX,
+shift amounts == width, count == width, ...) and store the COMPLETE result of every probe (up to 4 words) so the test can compare it with a CPU reference computed in C.
+
+  kernel K(ptr addrspace(1) o, ptr addrspace(1) c, i32 tid)      o = results (read_write), c = operands (the test only writes it)
+  operand j (0..2) of lane tid, word w of a vector / i64:  c[j * 1024 + ((tid + w) & 1023)]
+  result of probe p, lane tid, word k:                     o[((p * 1024) + tid) * 4 + k]
+
+Usage:  gen-oracle-probes.py OUTDIR      writes OUTDIR/oracle_<n>.ll + .air.bc (<= 48 probes per module) and OUTDIR/oracle_manifest.txt
+        (one line per probe:  <module> <index> <call name> <ret type> | <arg types...>   with spaces inside a type replaced by '_')
+"""
+import importlib.util, os, subprocess, sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("gm", os.path.join(here, "gen-matrix-probes.py"))
+gm = importlib.util.module_from_spec(spec); spec.loader.exec_module(gm)
+
+FAMILIES = ("air_math", "air_math2", "air_int", "air_convert", "llvm_float", "llvm_misc", "llvm_sat", "llvm_overflow")
+PER_MODULE = 48
+N = 1024
+
+
+def vec(ty):
+    if ty.startswith("<"):
+        n, e = ty[1:-1].split(" x ")
+        return int(n), e
+    return 1, ty
+
+
+def supported(p):
+    if p.kind != "call" or p.family not in FAMILIES:
+        return False
+    if p.ret == "void":
+        return False
+    return True
+
+
+def word_to_scalar(c, e, w):
+    """i32 word -> scalar of type e"""
+    t = c.t()
+    if e == "i32": return w
+    if e == "float": c.emit("%s = bitcast i32 %s to float" % (t, w)); return t
+    if e == "half":
+        f = c.t(); c.emit("%s = bitcast i32 %s to float" % (f, w)); c.emit("%s = fptrunc float %s to half" % (t, f)); return t
+    if e in ("i16", "i8"): c.emit("%s = trunc i32 %s to %s" % (t, w, e)); return t
+    if e == "i1":
+        a = c.t(); c.emit("%s = and i32 %s, 1" % (a, w)); c.emit("%s = icmp ne i32 %s, 0" % (t, a)); return t
+    raise ValueError(e)
+
+
+def load_word(c, j, off):
+    idx = c.t(); c.emit("%s = add i32 %%tid, %d" % (idx, off))
+    m = c.t(); c.emit("%s = and i32 %s, %d" % (m, idx, N - 1))
+    m2 = c.t(); c.emit("%s = add i32 %s, %d" % (m2, m, j * N))
+    z = c.t(); c.emit("%s = zext i32 %s to i64" % (z, m2))
+    p = c.t("p"); c.emit("%s = getelementptr i32, ptr addrspace(1) %%c, i64 %s" % (p, z))
+    w = c.t(); c.emit("%s = load i32, ptr addrspace(1) %s, align 4" % (w, p))
+    return w
+
+
+def load_arg(c, ty, j):
+    n, e = vec(ty)
+    if e == "i64":
+        lo = load_word(c, j, 0); hi = load_word(c, j, 1)
+        a = c.t(); b = c.t(); d = c.t(); r = c.t()
+        c.emit("%s = zext i32 %s to i64" % (a, lo)); c.emit("%s = zext i32 %s to i64" % (b, hi)); c.emit("%s = shl i64 %s, 32" % (d, b)); c.emit("%s = or i64 %s, %s" % (r, a, d))
+        return r
+    if n == 1: return word_to_scalar(c, e, load_word(c, j, 0))
+    cur = "poison"
+    for l in range(n):
+        s = word_to_scalar(c, e, load_word(c, j, l)); t = c.t()
+        c.emit("%s = insertelement %s %s, %s %s, i32 %d" % (t, ty, cur, e, s, l)); cur = t
+    return cur
+
+
+def scalar_to_word(c, e, v):
+    """scalar of type e -> i32 word(s): list of words"""
+    if e == "i32": return [v]
+    if e in ("i16", "i8", "i1"):
+        t = c.t(); c.emit("%s = zext %s %s to i32" % (t, e, v)); return [t]
+    if e == "float":
+        t = c.t(); c.emit("%s = bitcast float %s to i32" % (t, v)); return [t]
+    if e == "half":
+        a = c.t(); b = c.t(); c.emit("%s = bitcast half %s to i16" % (a, v)); c.emit("%s = zext i16 %s to i32" % (b, a)); return [b]
+    if e == "i64":
+        a = c.t(); b = c.t(); d = c.t(); c.emit("%s = trunc i64 %s to i32" % (a, v)); c.emit("%s = lshr i64 %s, 32" % (b, v)); c.emit("%s = trunc i64 %s to i32" % (d, b)); return [a, d]
+    raise ValueError(e)
+
+
+def result_words(c, ty, v):
+    if ty.startswith("{"):
+        parts = [p.strip() for p in ty[1:-1].split(",")]; out = []
+        for i, p in enumerate(parts):
+            x = c.t(); c.emit("%s = extractvalue %s %s, %d" % (x, ty, v, i)); out += result_words(c, p, x)
+        return out
+    n, e = vec(ty)
+    if n == 1: return scalar_to_word(c, e, v)
+    out = []
+    for l in range(n):
+        x = c.t(); c.emit("%s = extractelement %s %s, i32 %d" % (x, ty, v, l)); out += scalar_to_word(c, e, x)
+    return out
+
+
+def module(probes, kname, base):
+    decls = ["declare float @air.convert.f.f32.u.i32(i32)"]
+    for p in probes:
+        if p.decl and p.decl not in decls: decls.append(p.decl)
+    c = gm.Ctx()
+    c.emit("%t64 = zext i32 %tid to i64")
+    for k, p in enumerate(probes):
+        args = [load_arg(c, a, j) for j, a in enumerate(p.args)]
+        ops = ", ".join("%s %s" % (a, v) for a, v in zip(p.args, args)) + (p.extra or "")
+        r = c.t("r"); c.emit("%s = call %s @%s(%s)" % (r, p.ret, p.x, ops))
+        words = result_words(c, p.ret, r)
+        assert len(words) <= 4, (p.x, words)
+        for kk, w in enumerate(words):
+            idx = c.t(); c.emit("%s = add i32 %%tid, %d" % (idx, (base + k) * N))
+            m = c.t(); c.emit("%s = shl i32 %s, 2" % (m, idx))
+            m2 = c.t(); c.emit("%s = add i32 %s, %d" % (m2, m, kk))
+            z = c.t(); c.emit("%s = zext i32 %s to i64" % (z, m2))
+            ptr = c.t("p"); c.emit("%s = getelementptr i32, ptr addrspace(1) %%o, i64 %s" % (ptr, z))
+            c.emit("store i32 %s, ptr addrspace(1) %s, align 4" % (w, ptr))
+    c.emit("ret void")
+    s = gm.HDR + "\n".join(decls) + "\ndefine void @%s(ptr addrspace(1) %%o, ptr addrspace(1) %%c, i32 %%tid) {\nentry:\n" % kname
+    s += "\n".join(c.lines) + "\n}\n" + gm.FTR.replace("KERNEL", kname)
+    return s
+
+
+def main():
+    out = sys.argv[1]; os.makedirs(out, exist_ok=True)
+    probes = [p for p in gm.PROBES if supported(p)]
+    man = []
+    for m in range(0, len(probes), PER_MODULE):
+        grp = probes[m:m + PER_MODULE]; n = m // PER_MODULE; name = "oracle_%02d" % n
+        with open(os.path.join(out, name + ".ll"), "w") as f: f.write(module(grp, name, 0))
+        if subprocess.call(["llvm-as", os.path.join(out, name + ".ll"), "-o", os.path.join(out, name + ".air.bc")]) != 0:
+            print("llvm-as FAILED", name, file=sys.stderr); sys.exit(1)
+        for k, p in enumerate(grp):
+            man.append("%s %d %s %s | %s" % (name, k, p.x, p.ret.replace(" ", "_"), " ".join(a.replace(" ", "_") for a in p.args)))
+    with open(os.path.join(out, "oracle_manifest.txt"), "w") as f: f.write("\n".join(man) + "\n")
+    print(len(probes), "probes in", (len(probes) + PER_MODULE - 1) // PER_MODULE, "modules")
+
+
+if __name__ == "__main__": main()
