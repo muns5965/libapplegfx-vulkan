@@ -10448,7 +10448,7 @@ static void prescan_buffer_arg_access_types(xlate_ctx_t *c) {
         uint32_t declared = ts[aty].op[0];
         if (access_ty[a] == declared) continue;
         /* An OPAQUE pointer (no pointee) buffer arg takes the access type: the buffer is `device T*` for the type T the body indexes / atomically accesses it with. */
-        if (declared >= n_types && lagfx_air_arg_is_buffer(c->m, a) && buffer_arg_nonstruct_pointee(c, access_ty[a])) {
+        if (declared >= n_types && lagfx_air_arg_is_buffer(c->m, a) && (buffer_arg_nonstruct_pointee(c, access_ty[a]) || (access_ty[a] < n_types && (ts[access_ty[a]].kind == LAGFX_AIR_TYPE_STRUCT_ANON || ts[access_ty[a]].kind == LAGFX_AIR_TYPE_STRUCT_NAMED) && block_struct_handleable(c, access_ty[a])))) {
             c->arg_pointee_override[a] = access_ty[a];
             continue;
         }

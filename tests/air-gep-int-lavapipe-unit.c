@@ -211,8 +211,8 @@ static int t_dyn(void) {
 }
 
 /* ---- (a) struct of structs, array stride 56 ---- */
-static int t_nest(void) {
-    uint8_t *spv; size_t sn; if (translate("air_gep_int_nest.air.bc", &spv, &sn)) return 1;
+static int t_nest_fx(const char *fx) {
+    uint8_t *spv; size_t sn; if (translate(fx, &spv, &sn)) return 1;
     buf_t in, out; if (mkbuf(&in, 8 * 2 * S_W, 0) || mkbuf(&out, 8 * 4, 0)) return 1;
     for (uint32_t k = 0; k < 16; k++) fill_S(in.p + k * S_W, k);   /* T[t] = { S[2t], S[2t+1] } */
     if (run(spv, sn, (buf_t[]){ in, out }, 2, NULL, 8, 1)) return 1;
@@ -225,6 +225,10 @@ static int t_nest(void) {
     printf("PASS: array of struct-of-structs (stride 56), dynamic first index, .s1.arr[1] / .s1.n.x / .s0.arr[tid%%3] / .s1.a match the CPU reference\n");
     freebuf(&in); freebuf(&out); free(spv); return 0;
 }
+
+static int t_nest(void) { return t_nest_fx("air_gep_int_nest.air.bc"); }
+/* the same module left with OPAQUE pointers (llvm-as output, no pointee on the buffer argument): must give the same result or be refused, never a silently wrong store/load */
+static int t_nest_opaque(void) { return t_nest_fx("air_gep_int_nest_opaque.air.bc"); }
 
 /* ---- (b) integer shufflevector -> scalar buffer stores ---- */
 static int t_shuf_buf(void) {
@@ -288,7 +292,7 @@ int main(void) {
     VK(vkCreateDevice(g_pd, &dci, NULL, &g_dev)); vkGetDeviceQueue(g_dev, g_qf, 0, &g_q);
     int rc = 0;
     /* run every case (do not stop at the first failure: the negative control wants the per-case picture) */
-    int (*cases[])(void) = { t_const, t_dyn, t_nest, t_shuf_buf };
+    int (*cases[])(void) = { t_const, t_dyn, t_nest, t_nest_opaque, t_shuf_buf };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) rc |= cases[i]();
     rc |= t_shuf_tex(0);
     rc |= t_shuf_tex(1);
