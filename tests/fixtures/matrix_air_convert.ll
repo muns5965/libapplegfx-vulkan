@@ -35,6 +35,8 @@ declare i32 @air.pack.half2x16.v2f32(<2 x float>)
 declare <2 x float> @air.unpack.half2x16.v2f32(i32)
 declare i32 @air.pack.unorm10a2.v4f32(<4 x float>)
 declare i32 @air.pack.unorm4x8_srgb.v4f32(<4 x float>)
+declare <4 x float> @air.unpack.unorm10a2.v4f32(i32)
+declare <4 x float> @air.unpack.unorm4x8_srgb.v4f32(i32)
 define void @matrix_air_convert(ptr addrspace(1) %o, ptr addrspace(1) %c, i32 %tid) {
 entry:
   %o_t = zext i32 %tid to i64
@@ -497,7 +499,35 @@ entry:
   %v498 = insertelement <4 x float> %v492, float %v497, i32 3
   %r499 = call i32 @air.pack.unorm4x8_srgb.v4f32(<4 x float> %v498)
   %v500 = xor i32 %v474, %r499
-  store i32 %v500, ptr addrspace(1) %o_p
+  %v501 = add i32 %tid, 1
+  %r502 = call <4 x float> @air.unpack.unorm10a2.v4f32(i32 %v501)
+  %v503 = extractelement <4 x float> %r502, i32 0
+  %v504 = bitcast float %v503 to i32
+  %v505 = extractelement <4 x float> %r502, i32 1
+  %v506 = bitcast float %v505 to i32
+  %v507 = xor i32 %v504, %v506
+  %v508 = extractelement <4 x float> %r502, i32 2
+  %v509 = bitcast float %v508 to i32
+  %v510 = xor i32 %v507, %v509
+  %v511 = extractelement <4 x float> %r502, i32 3
+  %v512 = bitcast float %v511 to i32
+  %v513 = xor i32 %v510, %v512
+  %v514 = xor i32 %v500, %v513
+  %v515 = add i32 %tid, 1
+  %r516 = call <4 x float> @air.unpack.unorm4x8_srgb.v4f32(i32 %v515)
+  %v517 = extractelement <4 x float> %r516, i32 0
+  %v518 = bitcast float %v517 to i32
+  %v519 = extractelement <4 x float> %r516, i32 1
+  %v520 = bitcast float %v519 to i32
+  %v521 = xor i32 %v518, %v520
+  %v522 = extractelement <4 x float> %r516, i32 2
+  %v523 = bitcast float %v522 to i32
+  %v524 = xor i32 %v521, %v523
+  %v525 = extractelement <4 x float> %r516, i32 3
+  %v526 = bitcast float %v525 to i32
+  %v527 = xor i32 %v524, %v526
+  %v528 = xor i32 %v514, %v527
+  store i32 %v528, ptr addrspace(1) %o_p
   ret void
 }
 !llvm.module.flags = !{!0}

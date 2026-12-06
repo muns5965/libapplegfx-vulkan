@@ -686,8 +686,8 @@ static void test_translate_bgra(const uint8_t *bc, size_t bn) {
     assert(lagfx_air_module_open(bc, bn, &m) == LAGFX_OK && m);
     uint8_t *nat = NULL, *bg = NULL, *nat2 = NULL; size_t nn = 0, bgn = 0, nn2 = 0;
     assert(lagfx_air2spv_translate_module(m, &nat, &nn) == LAGFX_OK);
-    /* the Rgba16f translation is byte-for-byte what the base commit 30ccf5e produced (FNV-1a of tile_simd_blur_15, measured there) */
-    assert(nn == 4100u && fnv64(nat, nn) == 0x964e8c4e55e4c739ull);
+    /* the Rgba16f translation of tile_simd_blur_15 (FNV-1a), DCE off. Base 30ccf5e produced 4100 bytes / 0x964e8c4e55e4c739; the module-constant cache growing 64 -> 2048 entries removed 10 duplicate OpConstant %uint (10 x 16 bytes, checked by disassembly: function bodies identical, id-normalised instruction multisets equal, spirv-val vulkan1.2 clean) */
+    assert(nn == 3940u && fnv64(nat, nn) == 0xf784231574395e2cull);
     lagfx_air2spv_set_imageblock_unformatted(1u);
     assert(lagfx_air2spv_translate_module(m, &bg, &bgn) == LAGFX_OK);
     lagfx_air2spv_set_imageblock_unformatted(0u);

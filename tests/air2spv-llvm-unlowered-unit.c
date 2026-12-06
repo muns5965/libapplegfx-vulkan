@@ -1,6 +1,6 @@
 /* Unlowered-call ledger and the named refusal of unlowered non-void llvm.* calls (integ7b).
  *  - rt_llvm_umaxctl: llvm.umax.i32 steers a select: lowered, no OpUndef reaches control flow (the video-encode-kernel symptom), module valid.
- *  - rt_llvm_fpclass (llvm.is.fpclass.f32, NOT lowered; this was llvm.sin.f32 until the A2 batch lowered it: sin is now covered by air2spv-matrix-*): default = refused by name (no reference-stub fallback); LAGFX_ALLOW_UNLOWERED_LLVM=1 = typed undef that DOES reach the select (negative control).
+ *  - rt_llvm_umulfixsat (llvm.umul.fix.sat.i32, NOT lowered; it was llvm.is.fpclass.f32 until round 2 lowered it, and llvm.sin.f32 before that: both are covered by air2spv-matrix-* / air2spv-oracle-*; only smul.fix.sat is implemented of the fixed-point family): default = refused by name (no reference-stub fallback); LAGFX_ALLOW_UNLOWERED_LLVM=1 = typed undef that DOES reach the select (negative control).
  *  - undefctl (air.no_such_intrinsic.f32, non-void air.*): default unchanged (typed undef, translation proceeds); LAGFX_STRICT_INTRINSICS=1 refuses it by name.
  * SPDX-License-Identifier: MIT */
 #include "air2spv/translate.h"
@@ -39,20 +39,26 @@ int main(void) {
     CHECK(ur.reach_branch + ur.reach_switch + ur.reach_select_cond == 0, "umaxctl: an undef reaches control flow");
     CHECK(sites_of("llvm.umax.i32") == 0 && lagfx_air2spv_last_unlowered(NULL, 0) == 0, "llvm.umax.i32 must not be in the unlowered ledger");
     free(spv);
-    /* 2. an unlowered llvm.* call (llvm.is.fpclass.f32): refused by name, no stub */
-    CHECK(tr("rt_llvm_fpclass_fragment.air.bc", &spv, &sz) != LAGFX_OK && !spv, "fpclassctl must be refused by default");
-    CHECK(lagfx_air2spv_last_unlowered_refused() && lagfx_air2spv_last_unlowered(nm, sizeof nm) == 1 && !strcmp(nm, "llvm.is.fpclass.f32"), "refusal must name llvm.is.fpclass.f32 (got '%s')", nm);
-    CHECK(sites_of("llvm.is.fpclass.f32") == 1 && lagfx_air2spv_unlowered_refused() >= 1, "ledger row / refused counter");
+    /* 2. an unlowered llvm.* call (llvm.umul.fix.sat.i32): refused by name, no stub */
+    CHECK(tr("rt_llvm_umulfixsat_fragment.air.bc", &spv, &sz) != LAGFX_OK && !spv, "umulfixsatctl must be refused by default");
+    CHECK(lagfx_air2spv_last_unlowered_refused() && lagfx_air2spv_last_unlowered(nm, sizeof nm) == 1 && !strcmp(nm, "llvm.umul.fix.sat.i32"), "refusal must name llvm.umul.fix.sat.i32 (got '%s')", nm);
+    CHECK(sites_of("llvm.umul.fix.sat.i32") == 1 && lagfx_air2spv_unlowered_refused() >= 1, "ledger row / refused counter");
     /* 2b. llvm.sin.f32 is lowered now: it must translate by default and leave nothing in the ledger */
     lagfx_air2spv_unlowered_reset();
     CHECK(tr("rt_llvm_sinctl_fragment.air.bc", &spv, &sz) == LAGFX_OK && spv, "llvm.sin.f32 must translate by default");
     CHECK(sites_of("llvm.sin.f32") == 0, "llvm.sin.f32 must not be in the unlowered ledger");
     free(spv);
     lagfx_air2spv_unlowered_reset();
-    CHECK(tr("rt_llvm_fpclass_fragment.air.bc", &spv, &sz) != LAGFX_OK && !spv, "fpclass must still be refused");
+    CHECK(tr("rt_llvm_umulfixsat_fragment.air.bc", &spv, &sz) != LAGFX_OK && !spv, "umul.fix.sat must still be refused");
+    /* 2c. llvm.is.fpclass.f32 is lowered since round 2: it must translate by default and leave nothing in the ledger */
+    lagfx_air2spv_unlowered_reset();
+    CHECK(tr("rt_llvm_fpclass_fragment.air.bc", &spv, &sz) == LAGFX_OK && spv, "llvm.is.fpclass.f32 must translate by default");
+    CHECK(sites_of("llvm.is.fpclass.f32") == 0, "llvm.is.fpclass.f32 must not be in the unlowered ledger");
+    free(spv);
+    lagfx_air2spv_unlowered_reset();
     /* 3. opt-out restores the typed undef; it reaches the select (negative control of the analysis) */
     setenv("LAGFX_ALLOW_UNLOWERED_LLVM", "1", 1); setenv("LAGFX_ALLOW_UNDEF_CONTROL", "1", 1);
-    CHECK(tr("rt_llvm_fpclass_fragment.air.bc", &spv, &sz) == LAGFX_OK && spv, "fpclassctl with the opt-out must translate");
+    CHECK(tr("rt_llvm_umulfixsat_fragment.air.bc", &spv, &sz) == LAGFX_OK && spv, "umulfixsatctl with the opt-out must translate");
     lagfx_spv_undef_analyze(spv, sz, &ur);
     CHECK(ur.reach_select_cond > 0, "negative control: the typed undef must reach the select condition");
     free(spv); unsetenv("LAGFX_ALLOW_UNLOWERED_LLVM"); unsetenv("LAGFX_ALLOW_UNDEF_CONTROL");
