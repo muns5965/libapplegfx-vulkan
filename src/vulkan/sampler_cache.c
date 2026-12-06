@@ -217,6 +217,12 @@ void lagfx_sampler_cache_init(lagfx_sampler_cache_t *c, VkDevice device, bool ha
     c->have_anisotropy = have_anisotropy;
 }
 
+void lagfx_sampler_cache_init_caps(lagfx_sampler_cache_t *c, VkDevice device, bool have_anisotropy, float max_aniso, bool have_mirror_clamp) {
+    lagfx_sampler_cache_init(c, device, have_anisotropy);
+    lagfx_sampler_caps_t caps = { .have_aniso = have_anisotropy && max_aniso >= 1.f, .max_aniso = max_aniso, .have_mirror_clamp = have_mirror_clamp };
+    lagfx_sampler_cache_set_caps(c, &caps);
+}
+
 void lagfx_sampler_cache_set_caps(lagfx_sampler_cache_t *c, const lagfx_sampler_caps_t *caps) {
     if (!c || !caps) return;
     c->caps = *caps; c->caps_set = true; c->have_anisotropy = caps->have_aniso;

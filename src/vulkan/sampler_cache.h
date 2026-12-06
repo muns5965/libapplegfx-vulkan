@@ -114,6 +114,9 @@ void lagfx_sampler_cache_init(lagfx_sampler_cache_t *c, VkDevice device, bool ha
 /* Declare the device capabilities (mirror clamp, anisotropy limit). From then on lagfx_sampler_cache_get legalises each state (lagfx_sampler_legalize), counts the
  * degraded reasons, and keys the cache on the legalised state. Without it the cache behaves as before. */
 void lagfx_sampler_cache_set_caps(lagfx_sampler_cache_t *c, const lagfx_sampler_caps_t *caps);
+/* lagfx_sampler_cache_init + set_caps from the device facts (feature samplerAnisotropy, limits.maxSamplerAnisotropy, samplerMirrorClampToEdge): every cached state is then
+ * legalised for the device. Call sites that still use plain _init (pipeline.c, arm64_exec_run.c cxs_sampler, arm64_compute.c) do not get the legalisation. */
+void lagfx_sampler_cache_init_caps(lagfx_sampler_cache_t *c, VkDevice device, bool have_anisotropy, float max_aniso, bool have_mirror_clamp);
 void lagfx_sampler_cache_destroy(lagfx_sampler_cache_t *c);
 
 /* Return the cached sampler for `st` (creating it on first use), or
