@@ -205,6 +205,16 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                      (unsigned long long)q.ok, (unsigned long long)q.failed_pre, (unsigned long long)q.fault_completed, (unsigned long long)q.fault_rejected,
                      (unsigned long long)q.slow, (unsigned long long)q.hard_timeouts, (unsigned long long)q.barrier_holds, (unsigned long long)q.barrier_drains, (unsigned long long)q.barrier_timeouts, (unsigned long long)q.barrier_pipe_holds, (int)q.fault, (unsigned long long)lagfx_arm64_cq_pending(p),
                      (unsigned long long)wt, (unsigned long long)wf, (unsigned long long)sf, (unsigned long long)X->run.mapped_written_back, (unsigned long long)X->run.mapped_bytes_down);
+            {   /* dirty-row write-back (LAGFX_WB_DIRTY): appended to the same line; actual == equiv with the switch off (mode 2: actual is the projection, the copies stay full) */
+                size_t n = strlen(line);
+                const char *wbe = getenv("LAGFX_WB_DIRTY");
+                n += (size_t)snprintf(line + n, sizeof line - n, " wb_dirty=%s bytes_down_full_equiv=%llu bytes_down_actual=%llu bytes_img_full_equiv=%llu bytes_img_actual=%llu wbd_rows_full_equiv=%llu wbd_rows_actual=%llu wbd_bands=%llu wbd_full=%llu wbd_full_cover=%llu wbd_skip_clean=%llu wbd_violations=%llu wbd_full_why=",
+                                      wbe && wbe[0] ? wbe : "0", (unsigned long long)X->run.wbd_down_equiv, (unsigned long long)X->run.wbd_down_actual, (unsigned long long)X->run.wbd_img_equiv, (unsigned long long)X->run.wbd_img_actual,
+                                      (unsigned long long)X->run.wbd_rows_equiv, (unsigned long long)X->run.wbd_rows_actual, (unsigned long long)X->run.wbd_bands, (unsigned long long)X->run.wbd_full, (unsigned long long)X->run.wbd_full_cover,
+                                      (unsigned long long)X->run.wbd_skip_clean, (unsigned long long)X->run.wbd_violations);
+                for (unsigned k = 1; k < 16u && n + 40u < sizeof line; k++) if (X->run.wbd_full_why[k]) n += (size_t)snprintf(line + n, sizeof line - n, "%s%s:%llu", k > 1u && line[n - 1] != '=' ? "," : "", lagfx_a64_wbd_why_name(k), (unsigned long long)X->run.wbd_full_why[k]);
+                if (line[n - 1] == '=') snprintf(line + n, sizeof line - n, "-");
+            }
             fprintf(stderr, "%s\n", line);
             LAGFX_LOG("%s", line);
         }

@@ -71,6 +71,11 @@ typedef struct { uint64_t bytes, pages_skipped, chunks_skipped; } lagfx_guest_su
 lagfx_status_t lagfx_guest_surface_xfer(const lagfx_shell_callbacks_t *shell, const lagfx_guest_surface_t *s, uint8_t *buf, uint32_t w, uint32_t h, size_t stride,
                                         bool to_guest, lagfx_guest_surface_xfer_stats_t *st);
 
+/* The same transfer restricted to the full-width rows [y0, y1) (clamped to the surface; an empty range moves nothing and succeeds). `buf` is still the whole tight surface (row y at buf + y * stride):
+ * only those rows are read / written. lagfx_guest_surface_xfer is this with [0, h). Used by the dirty-row write-back (LAGFX_WB_DIRTY, docs/writeback-dirty-region.md). */
+lagfx_status_t lagfx_guest_surface_xfer_rows(const lagfx_shell_callbacks_t *shell, const lagfx_guest_surface_t *s, uint8_t *buf, uint32_t w, uint32_t h, size_t stride,
+                                             uint32_t y0, uint32_t y1, bool to_guest, lagfx_guest_surface_xfer_stats_t *st);
+
 /* READ-ONLY writeback verification (diagnostic, opt-in by LAGFX_WB_VERIFY=1; see lagfx_wbv_*). Reads the guest pages back (xfer, to_guest=false, into a temporary tight
  * buffer) and compares the valid pixels (w * bpp bytes a row, row padding excluded) with `buf` (stride bytes a row). BGRA (bpp 4) and RGhA (bpp 8: the 16-bit
  * channels are compared as raw bit patterns, r/g/b = first 6 bytes, alpha = last 2; the hashes step over whole LE u64 pixels). This is a write/read round-trip check of the

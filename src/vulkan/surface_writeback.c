@@ -74,18 +74,25 @@ out:
 
 lagfx_status_t lagfx_guest_surface_xfer(const lagfx_shell_callbacks_t *shell, const lagfx_guest_surface_t *s, uint8_t *buf, uint32_t w, uint32_t h, size_t stride,
                                         bool to_guest, lagfx_guest_surface_xfer_stats_t *st) {
+    return lagfx_guest_surface_xfer_rows(shell, s, buf, w, h, stride, 0, h, to_guest, st);
+}
+
+lagfx_status_t lagfx_guest_surface_xfer_rows(const lagfx_shell_callbacks_t *shell, const lagfx_guest_surface_t *s, uint8_t *buf, uint32_t w, uint32_t h, size_t stride,
+                                             uint32_t y0, uint32_t y1, bool to_guest, lagfx_guest_surface_xfer_stats_t *st) {
     lagfx_guest_surface_xfer_stats_t zero = { 0, 0, 0 };
     if (!st) st = &zero;
     if (!shell || !shell->read_memory || (to_guest && !shell->write_memory) || !s || !buf || !w || !h || !s->npages || s->npages > 4096u || (s->bpp != 1u && s->bpp != 2u && s->bpp != 4u && s->bpp != 8u) || stride < (size_t)w * s->bpp) return LAGFX_ERR_INVALID_ARG;
     if (w > s->width) w = s->width;
     if (h > s->height) h = s->height;
+    if (y1 > h) y1 = h;
+    if (y0 >= y1) return LAGFX_OK;   /* no row: nothing moves (not even the page list is read) */
     uint32_t *pages = malloc((size_t)s->npages * 4u);
     uint8_t *bad = calloc(s->npages, 1);   /* pages already counted as skipped */
     if (!pages || !bad) { free(pages); free(bad); return LAGFX_ERR_OUT_OF_MEMORY; }
     lagfx_status_t res = LAGFX_ERR_BACKEND;
     if (!shell->read_memory(shell->opaque, s->page_list_gpa, (uint64_t)s->npages * 4u, pages)) goto out;
     const uint64_t total = (uint64_t)s->npages << LAGFX_SURF_PAGE_SHIFT;
-    for (uint32_t y = 0; y < h; y++) {
+    for (uint32_t y = y0; y < y1; y++) {
         uint64_t off = (uint64_t)s->first_offset + (uint64_t)y * s->row_bytes, n = (uint64_t)w * s->bpp;
         uint8_t *p = buf + (size_t)y * stride;
         while (n) {

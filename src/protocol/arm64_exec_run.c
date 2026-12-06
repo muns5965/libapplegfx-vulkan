@@ -1672,7 +1672,10 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
         if (dcm && load == 0u) { static _Atomic uint32_t once; if (atomic_exchange(&once, 1u) == 0u) LAGFX_WARN("color-load: DontCare attachments are mapped to %s (LAGFX_COLOR_DONTCARE_LOAD=%d); first: slot %u ref %u", dcm == 1 ? "LOAD" : "CLEAR(0)", dcm, (unsigned)slot, (unsigned)d.colors[k].texture_ref); }
         VkImageView view; uint32_t w, h;
         if (!(t->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) p->diag2.exec.fmt.target_not_attachable++;   /* the device cannot render to this format (counted: not a silent no_target) */
-        if (!lagfx_a64_res_target_begin(r->x, t, &view, &w, &h)) { if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "target_begin_failed", d.colors[k].texture_ref); return; } CNT(p).no_target++, CNT(p).no_target_pass++; continue; }   /* layout GENERAL -> COLOR_ATTACHMENT_OPTIMAL */
+        lagfx_a64_res_target_mode(r->x, lop == VK_ATTACHMENT_LOAD_OP_LOAD ? 1 : 2);   /* dirty-row write-back: a Load attachment is written only where the draws' scissors reach; Clear / DontCare write the whole render area */
+        const bool tb_ok = lagfx_a64_res_target_begin(r->x, t, &view, &w, &h);
+        lagfx_a64_res_target_mode(r->x, 0);
+        if (!tb_ok) { if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "target_begin_failed", d.colors[k].texture_ref); return; } CNT(p).no_target++, CNT(p).no_target_pass++; continue; }   /* layout GENERAL -> COLOR_ATTACHMENT_OPTIMAL */
         if (first && (w != fw || h != fh)) { lagfx_a64_res_target_end(r->x, t); if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "extent_mismatch", d.colors[k].texture_ref); return; } CNT(p).extra_attach_ignored++; continue; }   /* one render area for all attachments */
         bool dup = false;
         for (uint32_t q = 0; q < 4u; q++) dup |= r->rts[q] == t;
@@ -1904,6 +1907,15 @@ static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
         r->region.lim_lo = r->vk->phys_props.limits.viewportBoundsRange[0], r->region.lim_hi = r->vk->phys_props.limits.viewportBoundsRange[1];
     {   /* Metal viewport / scissor as recorded (fractional, partly outside the target allowed); a viewport that draws nothing in Metal either (viewport_empty_metal) or one Vulkan cannot express (viewport_inexpressible) draws nothing here (S05) */
         const lagfx_vp_status_t vps = lagfx_vk_cmd_set_region(lagfx_a64_res_cmdbuf(r->x), &ext, &r->region);
+        {   /* dirty-row write-back: the scissor bounds every fragment of this draw (the rows below are the ones lagfx_vk_cmd_set_region just recorded); anything but a drawable viewport marks every row */
+            VkViewport tvp; VkRect2D tsc;
+            const lagfx_vp_status_t tst = lagfx_vk_region_to_vk(&r->region, r->rt_w, r->rt_h, true, &tvp, &tsc);
+            for (uint32_t q = 0; q < 4u; q++) {
+                if (!r->rts[q]) continue;
+                if (tst != LAGFX_VP_OK) lagfx_a64_res_mark_written(r->x, r->rts[q], LAGFX_A64_WBW_VIEWPORT);
+                else if (tsc.extent.width && tsc.extent.height) lagfx_a64_res_rows_note(r->x, r->rts[q], (uint32_t)tsc.offset.y, (uint32_t)tsc.offset.y + tsc.extent.height);
+            }
+        }
         if (vps != LAGFX_VP_OK) {
             CNT(p).viewport_degenerate++;
             const uint64_t n = vps == LAGFX_VP_EMPTY_METAL ? ++CNT(p).viewport_empty_metal : ++CNT(p).viewport_inexpressible;

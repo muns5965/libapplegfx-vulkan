@@ -89,6 +89,10 @@ void lagfx_a64_res_sync_linear(lagfx_a64_rexec_t *x) { (void)x; }
 bool lagfx_a64_res_linear_fresh(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) { (void)x; (void)o; return false; }
 void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) { (void)x; (void)b; }
 void lagfx_a64_res_tex_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) { (void)x; (void)o; }
+void lagfx_a64_res_target_mode(lagfx_a64_rexec_t *x, int mode) { (void)x; (void)mode; }
+void lagfx_a64_res_rows_note(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t y1) { (void)x; (void)o; (void)y0; (void)y1; }
+void lagfx_a64_res_mark_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, int why) { (void)x; (void)o; (void)why; }
+const char *lagfx_a64_wbd_why_name(unsigned why) { (void)why; return "?"; }
 static lagfx_a64_stats_t g_zero;
 const lagfx_a64_stats_t *lagfx_a64_res_stats(lagfx_protocol_t *p) { (void)p; return &g_zero; }
 void lagfx_a64_res_destroy(lagfx_protocol_t *p) { (void)p; }
@@ -115,6 +119,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     uint64_t txf[LAGFX_A64_TXF_COUNT];   /* texture format decisions by reason (LAGFX_A64_TXF_*), lagfx_a64_res_texfmt_count */
     struct { uint32_t task, ref, entry[3]; uint32_t why; } fail[128]; uint32_t nfail;   /* memo of the newest failed creations (ring), keyed by (task, ref, entry): lagfx_a64_res_diagnose */
 } mgr2_t;
+int lagfx_a64_test_wbd_mutation;   /* tests only (never from env / protocol input): 0 off, 1 the dirty-row band loses its last row, 2 its first row (mutation check of tests/wb-dirty-unit.c) */
 int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = the next swap fence check reports a timeout without looking, 3 = the next exec submit fails, 4 = the next mapped write-back finish finds the descriptor unreadable, 5 = the next exec fence wait (res_end) fails (device lost), 6 = the next res_poll fence check fails, 7 = the next exec fence wait (res_end) times out and stays timed out (hook becomes 10) until the test sets it back to 0 or to 6, 8 = the next sync_to_guest submit fails, 9 = the next sync_to_guest wait is not DONE. Plain global, default 0, set by tests only (never from env or protocol input) */
 #define MRUN(p) ((p)->diag2.exec.run)
 /* mapped_unsupported with its site (g7-gpu-run mapped_unsup_site[k]: 0 descriptor does not decode, 1 re-made size/format (find), 2 same (bind), 3 payload unreadable, 4 id > 32 bit, 5 too large, 6 table full, 7 alloc, 8 create_image, 9 usage, 10 alloc ms, 11 ms init) */
@@ -141,8 +146,55 @@ typedef struct lagfx_a64_msurf {
     uint8_t *p541_y, *p541_c;   /* plane == MS_PLANE_RGB541 only: tight copies of the guest's Y (w * h) and CbCr (2 * ceil(w / 2) * h) planes, the input of the conversion into stage_map */
     uint64_t p541_wgen, p541_skip_gen;   /* exec generation last counted in p541_write_use / p541_writes_not_written_back (once per surface and exec) */
     uint64_t id_pl, id_alloc, id_row, id_hash; uint32_t id_first, id_np;   /* which guest pages the mirror was last taken from (the descriptor has no generation): a different page list = the guest re-mapped it */
+    /* dirty-row write-back (LAGFX_WB_DIRTY; docs/writeback-dirty-region.md). INVARIANT while dall is false: staging == image on every row outside [dy0, dy1) (and the guest pages hold those rows from the last
+     * pull / write-back unless the guest CPU changed them). dall (no such knowledge: new surface, remap, failed write-back, undo, a writer that cannot be bounded) forces the next copy to cover every row. */
+    bool dall; uint8_t dall_why;   /* dall_why: first WBD_* reason since the last full baseline */
+    uint32_t dy0, dy1;             /* hull of the rows recorded GPU work may have written since the last successful write-back / pull ([dy0, dy1), empty when dy0 >= dy1) */
+    uint32_t down_y0, down_y1; bool down_all;   /* the rows the pending image -> staging copy covers (down_all: every row) */
+    uint8_t *shadow; bool vchk, vfull; uint32_t vy0, vy1;   /* LAGFX_WB_DIRTY=2 only: copy of the staging bytes before this copy and the band it is checked against */
 } msurf_t;
 #define MS_PLANE_RGB541 3u   /* msurf_t.plane / lagfx_guest_surface_t.plane: BOTH planes of a '422f' surface as one RGB image (Metal pixel format 541, opt-in; see the block above ms_desc_541) */
+
+/* ---- dirty-row write-back (LAGFX_WB_DIRTY=1: band copies; =2: verify only, copies stay full; default off). See docs/writeback-dirty-region.md. ---- */
+enum {   /* reasons a copy covers the whole surface (msurf_t.dall_why / run.wbd_full_why[]) and the sites that mark the whole surface written */
+    WBD_NONE = 0, WBD_BASELINE,      /* no full download / pull since the surface was made */
+    WBD_REMAP,                       /* the guest re-mapped the surface (identity changed at a write-back) */
+    WBD_FAILED,                      /* a write-back failed (descriptor unreadable, transfer failed, swap copy not submitted): owed again */
+    WBD_UNDO,                        /* the exec was undone (a64_undo): its pull / copies are gone */
+    WBD_STALE_NO_WRITE,              /* the exec's list said the GPU changes the surface (flag 2) but no tracked writer ran */
+    WBD_W_TARGET,                    /* target_begin outside the bounded colour-attachment path (resolve target, tile resume ...) */
+    WBD_W_LOADOP,                    /* colour attachment whose load action is Clear / DontCare: the whole render area is written */
+    WBD_W_STORAGE,                   /* a storage-image view was asked for (compute, fragment storage write, tile kernel) */
+    WBD_W_BLIT,                      /* blit / copy into the texture */
+    WBD_W_RESOLVE,                   /* multisample resolve copy into the texture */
+    WBD_W_LISTED,                    /* lagfx_a64_res_tex_written (compute list) */
+    WBD_W_VIEWPORT,                  /* a draw whose viewport / scissor could not be bounded */
+    WBD_CLEAN_SYNC,                  /* nothing tracked, nothing owed (an explicit sync / flag 4 of an unchanged surface): copied in full unless LAGFX_WB_DIRTY_SKIP_CLEAN=1 */
+    WBD_COUNT
+};
+const char *lagfx_a64_wbd_why_name(unsigned w) {
+    static const char *const nm[WBD_COUNT] = { "none", "baseline", "remap", "failed_writeback", "undo", "stale_no_tracked_write", "target_unbounded", "load_not_load", "storage_view", "blit", "resolve_copy", "tex_written", "viewport_unbounded", "clean_sync" };
+    return w < WBD_COUNT ? nm[w] : "?";
+}
+static int wbd_mode(void) {
+    const char *e = getenv("LAGFX_WB_DIRTY");
+    return e && (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;
+}
+static bool wbd_skip_clean(void) { const char *e = getenv("LAGFX_WB_DIRTY_SKIP_CLEAN"); return e && e[0] == '1' && !e[1]; }
+/* the surface's image may differ from its staging copy on every row (or nothing is known): the next copy is a full one */
+static void ms_mark_all(msurf_t *ms, unsigned why) {
+    if (!ms || ms->plane == MS_PLANE_RGB541) return;
+    if (!ms->dall) ms->dall = true, ms->dall_why = (uint8_t)why;
+}
+static void ms_mark_rows(msurf_t *ms, uint32_t y0, uint32_t y1) {
+    if (!ms || ms->plane == MS_PLANE_RGB541 || ms->dall) return;
+    if (y1 > ms->h) y1 = ms->h;
+    if (y0 >= y1) return;
+    if (ms->dy0 >= ms->dy1) ms->dy0 = y0, ms->dy1 = y1;
+    else { if (y0 < ms->dy0) ms->dy0 = y0; if (y1 > ms->dy1) ms->dy1 = y1; }
+}
+/* staging == image == guest on every row now (a pull) or staging == image and the guest got the rows (a full / covering write-back) */
+static void ms_baseline(msurf_t *ms) { ms->dall = false, ms->dall_why = 0, ms->dy0 = ms->dy1 = 0; }
 
 static mgr2_t *mgr_get(lagfx_protocol_t *p, bool create) {
     if (!p->a64_res && create) { p->a64_res = calloc(1, sizeof(mgr2_t)); if (p->a64_res) ((mgr2_t *)p->a64_res)->p = p; }
@@ -373,7 +425,7 @@ static void msurf_unref(struct lagfx_vk_state *vk, msurf_t *ms) {
     if (ms->img_mem) vkFreeMemory(vk->device, ms->img_mem, NULL);
     free_buf(vk, ms->stage, ms->stage_mem);
     lagfx_rb_slot_free(vk, &ms->rb);
-    free(ms->p541_y); free(ms->p541_c);
+    free(ms->p541_y); free(ms->p541_c); free(ms->shadow);
     free(ms);
 }
 
@@ -928,6 +980,7 @@ static bool ms_pull(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t 
     ms->up_epoch = m->epoch;
     ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_set = true;
     ms->owed = false;   /* the guest's newer pixels replace whatever the GPU owed */
+    ms_baseline(ms);    /* staging, image and guest agree on every row now */
     return true;
 }
 
@@ -942,20 +995,61 @@ static uint64_t ms_ident(const msurf_t *ms) {
  * in EVERY mode and the next display command pays it (lagfx_a64_res_display_swap). Bounded so a surface the guest never maps again cannot cost a copy per display command forever. */
 static void ms_owe(lagfx_protocol_t *p, msurf_t *ms) {
     if (!ms->host_valid) return;
+    ms_mark_all(ms, WBD_FAILED);   /* whatever failed, nothing about staging vs image is trusted any more: the next copy is a full one */
     if (ms->wb_retries >= WB_RETRY_MAX) { ms->owed = false; MRUN(p).wb_retry_exhausted++; return; }
     ms->wb_retries++, ms->owed = true; 
     MRUN(p).wb_retry_owed++;
 }
 
-/* image -> staging buffer (recorded); only a surface that holds meaningful pixels (host_valid). Once per epoch. */
+/* image -> staging buffer (recorded); only a surface that holds meaningful pixels (host_valid). Once per epoch.
+ * LAGFX_WB_DIRTY=1: only the rows recorded GPU work may have written since the last successful write-back (msurf_t.dy0..dy1) are copied, a full copy when nothing is known (dall) or the list
+ * says the GPU wrote the surface but no tracked writer ran. LAGFX_WB_DIRTY=2 computes the same band, copies everything and checks that the rows outside the band did not change. */
 static bool ms_record_down(mgr2_t *m, VkCommandBuffer cb, msurf_t *ms, uint64_t gen) {
     if (ms->plane == MS_PLANE_RGB541) { p541_skip_wb(m->p, ms, gen); return false; }   /* an RGB image has no way back into the guest's YCbCr planes: never copied down, never written (counted) */
     if (!ms->host_valid) return false;
     if (ms->refused_gen == gen && ms->down_gen != gen) MRUN(m->p).wb_after_refused_pass++;   /* once per surface and exec */
     if (ms->down_gen == gen && ms->down_pending) return true;
+    const int wm = wbd_mode();
+    const uint64_t row_b = (uint64_t)ms->w * ms->bpp, full_b = row_b * ms->h;
+    uint32_t y0 = 0, y1 = ms->h; bool all = true; unsigned why = WBD_NONE;   /* the band the tracking asks for; all: it covers every row */
+    if (wm) {
+        if (ms->dall) why = ms->dall_why ? ms->dall_why : WBD_BASELINE;
+        else if (ms->dy0 >= ms->dy1) {   /* no tracked row */
+            if (ms->guest_stale) why = WBD_STALE_NO_WRITE;
+            else if (wbd_skip_clean()) y0 = y1 = 0, all = false;   /* nothing written, nothing owed: no row (opt-in: the guest keeps whatever its CPU wrote meanwhile) */
+            else why = WBD_CLEAN_SYNC;
+        }
+        else {
+            y0 = ms->dy0, y1 = ms->dy1 < ms->h ? ms->dy1 : ms->h;
+            all = y0 == 0 && y1 >= ms->h;
+            if (all) MRUN(m->p).wbd_full_cover++;
+        }
+        if (why != WBD_NONE) y0 = 0, y1 = ms->h, all = true;
+        MRUN(m->p).wbd_rows_equiv += ms->h, MRUN(m->p).wbd_rows_actual += y1 - y0;
+        if (!all) { if (y1 > y0) MRUN(m->p).wbd_bands++; else MRUN(m->p).wbd_skip_clean++; }
+        else { MRUN(m->p).wbd_full++; if (why != WBD_NONE) MRUN(m->p).wbd_full_why[why < 16u ? why : 15u]++; }
+    }
+    if (!all && y1 > y0 && lagfx_a64_test_wbd_mutation) { if (lagfx_a64_test_wbd_mutation == 1) y1--; else y0++; }   /* tests only: a deliberately wrong band (one row short at the bottom / the top); the tests must notice */
+    const bool real_band = wm == 1 && !all;   /* mode 2 projects the band but copies everything */
+    const uint64_t band_b = (uint64_t)(y1 - y0) * row_b;
     barrier(cb);
-    VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { ms->w, ms->h, 1 } };
-    lagfx_translate_blit_cmd_buffer_image(cb, ms->stage, ms->img, &r, false);
+    if (wm == 2) {   /* verify: keep the staging bytes of before this copy; finish compares the rows outside the band with the full copy's result */
+        if (!ms->shadow) ms->shadow = malloc((size_t)full_b);
+        if (ms->shadow) memcpy(ms->shadow, ms->stage_map, (size_t)full_b);
+        ms->vchk = ms->shadow && !all, ms->vy0 = y0, ms->vy1 = y1;
+    } else ms->vchk = false;
+    if (!real_band) {
+        VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { ms->w, ms->h, 1 } };
+        lagfx_translate_blit_cmd_buffer_image(cb, ms->stage, ms->img, &r, false);
+        ms->down_y0 = 0, ms->down_y1 = ms->h, ms->down_all = true;
+    } else {
+        if (y1 > y0) {
+            VkBufferImageCopy r = { .bufferOffset = (VkDeviceSize)y0 * row_b, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageOffset = { 0, (int32_t)y0, 0 }, .imageExtent = { ms->w, y1 - y0, 1 } };
+            lagfx_translate_blit_cmd_buffer_image(cb, ms->stage, ms->img, &r, false);
+        }
+        ms->down_y0 = y0, ms->down_y1 = y1, ms->down_all = false;
+    }
+    MRUN(m->p).wbd_img_equiv += full_b, MRUN(m->p).wbd_img_actual += wm == 2 ? band_b : real_band ? band_b : full_b;
     host_barrier(m, cb);
     barrier(cb);
     ms->down_pending = true, ms->down_epoch = m->epoch, ms->down_gen = gen;
@@ -993,13 +1087,32 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     ms->down_pending = false;
     lagfx_guest_surface_t gs;
     if (lagfx_a64_test_hook == 4 ? (lagfx_a64_test_hook = 0, true) : !ms_desc(p, ms->mapping, ms->plane, &gs)) { ms_owe(p, ms); MRUN(p).wb_finish_desc_unreadable_owed++; return 0; }   /* descriptor unreadable: counted and owed again in every mode (ms_owe); the next display command retries, up to WB_RETRY_MAX consecutive failures */
-    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 2); return -1; }
+    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 2); ms_mark_all(ms, WBD_REMAP); return -1; }
     if (ms->id_set && (gs.page_list_gpa != ms->id_pl || gs.alloc != ms->id_alloc || gs.first_offset != ms->id_first || gs.npages != ms->id_np || gs.row_bytes != ms->id_row ||
-                      (ms->id_hash && ms_list_hash(p, &gs) != ms->id_hash))) { MRUN(p).mapped_remapped++; return -1; }
+                      (ms->id_hash && ms_list_hash(p, &gs) != ms->id_hash))) { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); return -1; }
+    if (ms->vchk && ms->shadow) {   /* LAGFX_WB_DIRTY=2: the rows outside the projected band must still hold the bytes they held before this copy (the image did not change there) */
+        const size_t rb = (size_t)ms->w * ms->bpp;
+        for (uint32_t y = 0; y < ms->h; y++) {
+            if (y >= ms->vy0 && y < ms->vy1) continue;
+            if (memcmp(ms->shadow + y * rb, ms->stage_map + y * rb, rb)) {
+                static unsigned nlog;
+                MRUN(p).wbd_violations++;
+                if (nlog++ < 8u) LAGFX_WARN("g7-wbdirty: VIOLATION mapping %u row %u changed outside the tracked band [%u,%u) of %u rows (a writer the tracking missed)", ms->mapping, y, ms->vy0, ms->vy1, ms->h);
+                break;
+            }
+        }
+        ms->vchk = false;
+    }
     lagfx_guest_surface_xfer_stats_t st;
     memset(&st, 0, sizeof st);
-    if (lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st) != LAGFX_OK) { MRUN(p).mapped_no_desc++; ms_owe(p, ms); return 0; }
+    const lagfx_status_t xs = ms->down_all ? lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st)
+                                           : lagfx_guest_surface_xfer_rows(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, ms->down_y0, ms->down_y1, true, &st);
+    if (xs != LAGFX_OK) { MRUN(p).mapped_no_desc++; ms_owe(p, ms); return 0; }
     MRUN(p).mapped_written_back++, MRUN(p).mapped_bytes_down += st.bytes, MRUN(p).mapped_pages_skipped += st.pages_skipped;
+    MRUN(p).wbd_down_equiv += (uint64_t)ms->w * ms->bpp * ms->h, MRUN(p).wbd_down_actual += wbd_mode() == 2 ? (uint64_t)(ms->vy1 - ms->vy0) * ms->w * ms->bpp : st.bytes;
+    /* the guest has every row the recorded copy covered: those rows no longer differ */
+    if (ms->down_all) ms_baseline(ms);
+    else if (!ms->dall && ms->dy0 >= ms->down_y0 && ms->dy1 <= ms->down_y1) ms->dy0 = ms->dy1 = 0;
     if (lagfx_wbv_enabled()) ms_wb_verify(p, ms, &gs);
     if (ms->rb && lagfx_rb_enabled()) lagfx_rb_finish(vk_of(p), &ms->rb, ms_shell(p), &gs, ms->stage_map, ms->img, ms->mapping, ms_ident(ms), gen, (uint64_t)p->diag2.disp.op_swap);
     ms->guest_stale = false;
@@ -1064,6 +1177,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         }
         ms->m = m, ms->mapping = (uint32_t)mapping, ms->w = gs.width, ms->h = gs.height, ms->fourcc = gs.fourcc, ms->plane = gs.plane, ms->bpp = gs.bpp, ms->format = o->format, ms->usage = o->usage, ms->mtl_fmt = fmt;
         ms->img = o->img, ms->img_mem = o->img_mem;   /* ownership moves to the surface */
+        ms->dall = true, ms->dall_why = WBD_BASELINE;   /* no full download / pull yet: the first copy covers every row */
         o->img_mem = VK_NULL_HANDLE;
         m->ms[m->nms++] = ms;
         MRUN(p).mapped_created++;
@@ -1243,6 +1357,7 @@ struct lagfx_a64_rexec {
     xres_t *res; uint32_t nres, nres_cap;
     VkFence fence;
     uint64_t gen;   /* write-back generation of this exec (see msurf_t.down_gen) */
+    int tb_mode;    /* lagfx_a64_res_target_mode: how the next target_begin's writes are bounded (0 not at all, 1 by the draws' scissors, 2 not at all: load action Clear / DontCare) */
     VkBuffer tmp_b[MAX_TMP]; VkDeviceMemory tmp_m[MAX_TMP]; uint32_t ntmp;
     struct { VkBuffer b; VkDeviceMemory m; } *snap; uint32_t nsnap, capsnap;   /* capture snapshots (TRANSFER_DST), freed with the exec */
     void (*hook)(void *, bool); void *hook_ctx;
@@ -1256,6 +1371,14 @@ static void gpu_wrote(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) {
     if (x && x->m) b->gw_epoch = x->m->epoch;
 }
 
+
+/* ---- dirty-row tracking hooks (LAGFX_WB_DIRTY; the state is always kept, only the copies depend on the switch) ---- */
+void lagfx_a64_res_target_mode(lagfx_a64_rexec_t *x, int mode) { if (x) x->tb_mode = mode; }
+void lagfx_a64_res_rows_note(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t y1) { (void)x; if (o && o->ms) ms_mark_rows(o->ms, y0, y1); }
+void lagfx_a64_res_mark_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, int why) {
+    (void)x;
+    if (o && o->ms) ms_mark_all(o->ms, why == LAGFX_A64_WBW_BLIT ? WBD_W_BLIT : why == LAGFX_A64_WBW_RESOLVE ? WBD_W_RESOLVE : why == LAGFX_A64_WBW_VIEWPORT ? WBD_W_VIEWPORT : WBD_W_TARGET);
+}
 
 static bool lin_pull_x(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 static bool lin_push_x(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
@@ -1377,12 +1500,13 @@ static void undo_apply(mgr2_t *m, struct a64_undo *u) {
     for (uint32_t i = 0; i < u->nms; i++) {
         msurf_t *q = u->ms[i].ms;
         q->host_valid = u->ms[i].host_valid, q->guest_stale = u->ms[i].guest_stale, q->down_pending = u->ms[i].down_pending, q->owed = u->ms[i].owed;
+        ms_mark_all(q, WBD_UNDO);   /* the undone exec's pull / copies are gone: no row of staging vs image is trusted */
         q->wb_retries = u->ms[i].wb_retries, q->refused_gen = u->ms[i].refused_gen, q->up_epoch = u->ms[i].up_epoch, q->down_epoch = u->ms[i].down_epoch, q->down_gen = u->ms[i].down_gen;
     }
     for (uint32_t i = 0; i < m->nms; i++) {   /* surfaces created meanwhile */
         bool known = false;
         for (uint32_t k = 0; k < u->nms; k++) if (u->ms[k].ms == m->ms[i]) { known = true; break; }
-        if (!known) m->ms[i]->host_valid = false, m->ms[i]->guest_stale = false, m->ms[i]->down_pending = false, m->ms[i]->owed = false;
+        if (!known) m->ms[i]->host_valid = false, m->ms[i]->guest_stale = false, m->ms[i]->down_pending = false, m->ms[i]->owed = false, ms_mark_all(m->ms[i], WBD_UNDO);
     }
 }
 
@@ -1543,6 +1667,7 @@ static bool buf_tex_copy(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b, lagfx_a64_obj
     if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!to_tex && !lin_pull_x(x, t)) return bw(BW_LIN);   /* a linear texture is read: take the buffer's current bytes first */
     lagfx_a64g_bufimg_record(x->cb, b, t, &gp, to_tex);
+    if (to_tex && t->ms) ms_mark_all(t->ms, WBD_W_BLIT);
     if (!to_tex) host_barrier(x->m, x->cb), gpu_wrote(x, b);   /* image -> buffer: the host may read the buffer (flag 4 / gathers) after the fence */
     if (to_tex) lin_push_x(x, t);                       /* ... written: back into the buffer (and so the guest pages of the buffer) */
     return true;
@@ -1594,6 +1719,7 @@ static bool blit_303(lagfx_a64_rexec_t *x, const uint8_t *r) {
     if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!lin_pull_x(x, a)) return bw(BW_LIN);
     lagfx_a64g_imgimg_record(x->cb, a, b, &gp);
+    if (b->ms) ms_mark_all(b->ms, WBD_W_BLIT);
     lin_push_x(x, b);
     return true;
 }
@@ -1834,7 +1960,7 @@ static void exec_hook(lagfx_a64_rexec_t *x, bool done) {
 static void exec_clear_down(lagfx_a64_rexec_t *x) {
     for (uint32_t i = 0; i < x->nres; i++) {
         msurf_t *ms = x->res[i].o ? x->res[i].o->ms : NULL;
-        if (ms && ms->down_pending && ms->down_gen == x->gen) { ms->down_pending = false; MRUN(x->p).wb_down_pending_cleared_on_fail++; }
+        if (ms && ms->down_pending && ms->down_gen == x->gen) { ms->down_pending = false; MRUN(x->p).wb_down_pending_cleared_on_fail++; ms_mark_all(ms, WBD_FAILED); }
     }
 }
 
@@ -2302,6 +2428,7 @@ void lagfx_a64_res_free_sub_view(struct lagfx_vk_state *vk, VkImageView v) { if 
 
 /* The same whole-image view, for a storage-image (shader write) descriptor: needs the image created with STORAGE usage (formats without storage support get none). */
 VkImageView lagfx_a64_res_storage_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    if (x && o && o->ms) ms_mark_all(o->ms, WBD_W_STORAGE);   /* a shader may write anywhere: asked for = written (also when only read; conservative) */
     if (!x || !o || !o->st_surr) return tex_view(x, o, VK_IMAGE_USAGE_STORAGE_BIT);
     /* BGRA8 image, RGBA8 STORAGE-only view of the same bytes: shaders that use it are rewritten with lagfx_spv_swizzle_storage_rb so the stored bytes are BGRA-ordered */
     if (o->kind != LAGFX_A64_TEXTURE || is_tex3d(o) || !(o->usage & VK_IMAGE_USAGE_STORAGE_BIT)) return VK_NULL_HANDLE;
@@ -2347,6 +2474,7 @@ bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImag
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = o->img,
         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
     vkCmdPipelineBarrier(x->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | (fetch ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u), 0, 0, NULL, 0, NULL, 1, &ib);
+    if (o->ms && x->tb_mode != 1) ms_mark_all(o->ms, x->tb_mode == 2 ? WBD_W_LOADOP : WBD_W_TARGET);   /* a bounded colour attachment (load action Load) is marked row by row by its draws (lagfx_a64_res_rows_note) */
     *view = o->view, *w = o->width, *h = o->height;
     return true;
 }
@@ -2600,6 +2728,7 @@ void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) { gpu_w
  * it here: the entry of the list gets flag 2, or one is appended (room reserved at begin). Textures only; a buffer goes through lagfx_a64_res_buf_written. */
 void lagfx_a64_res_tex_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     if (!x || !o || o->kind != LAGFX_A64_TEXTURE) return;
+    if (o->ms) ms_mark_all(o->ms, WBD_W_LISTED);
     for (uint32_t i = 0; i < x->nres; i++) if (x->res[i].o == o) { x->res[i].flags |= 2u; return; }
     if (x->nres >= x->nres_cap) { x->m->st.cw_dropped++; return; }   /* counted: the write cannot be reported to the guest */
     x->res[x->nres].o = o, x->res[x->nres].flags = 2u, x->nres++;
