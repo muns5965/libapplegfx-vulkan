@@ -3451,3 +3451,15 @@ if fs.is_file(meson.current_source_dir() / 'arm64-blit-glue-equiv-unit.c') and v
   )
   test('arm64 blit glue: old vs new recorders for tags 300/301/302/303/306/319 (unit, lavapipe + validation)', blit_glue_equiv_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
+
+# LAGFX_SYNC_PLANNER: the same render -> compute -> blit -> host stream in the old (ALL_COMMANDS after every blit command) and the planner mode, identical bytes, zero validation errors with the
+# Khronos layer's synchronization validation, a negative control, random hazard sequences vs a CPU model. Host-verified only; the default stays off until a device run.
+if fs.is_file(meson.current_source_dir() / 'blit-sync-planner-unit.c') and vulkan_dep.found()
+  blit_sync_planner_test = executable('blit-sync-planner-unit',
+    'blit-sync-planner-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('blit sync planner: conservative vs planner barriers, identical bytes, zero validation errors (unit, lavapipe + validation + sync validation)', blit_sync_planner_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif

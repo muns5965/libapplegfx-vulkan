@@ -5,10 +5,10 @@ Levels: **executed** = recorded into the Vulkan command buffer and checked again
 
 | wire tag (opcode) | Metal operation | ARM64 state | class |
 |---|---|---|---|
-| 300 (0x12c) | copy buffer -> texture | `buf_tex_copy`, validated (bounds, row/image pitch, level/slice, depth/stencil and MS refused) | executed, host-verified |
+| 300 (0x12c) | copy buffer -> texture | `buf_tex_copy` -> `lagfx_blit_plan_buffer_image` via `arm64_blit_glue.c` (bounds, row/image pitch, level/slice, compressed block sizes, single-aspect depth/stencil; combined formats and MS refused) | executed, host-verified (old-vs-new equivalence test) |
 | 301 (0x12d) | copy buffer -> buffer | `blit_301` (overlap within one buffer refused) | executed, host-verified |
-| 302 (0x12e) | copy texture -> buffer | `buf_tex_copy` (host barrier, linear texture pull) | executed, host-verified |
-| 303 (0x12f) | copy texture -> texture | `blit_303` (same format and type required; overlap within one image refused) | executed, host-verified |
+| 302 (0x12e) | copy texture -> buffer | `buf_tex_copy` via the glue (host barrier, linear texture pull; depth/stencil refused: no TRANSFER_SRC usage) | executed, host-verified |
+| 303 (0x12f) | copy texture -> texture | `blit_303` via `lagfx_blit_plan_image` (same type, equal or copy-compatible formats; overlap within one image refused) | executed, host-verified |
 | 306 (0x132) | fill buffer (byte) | `blit_306` (unaligned edges through staging copy; rejected fill records nothing) | executed, host-verified |
 | 319 (0x13f) | fill buffer (32-bit pattern) | `blit_319` | executed, host-verified |
 | 308-311 (0x134-0x137) | optimize for CPU/GPU access | counted no-op (hint) | no-op by design |

@@ -3,6 +3,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int g_mode_override = -1;   /* tests */
+static int g_env_mode = -1;        /* cached LAGFX_SYNC_PLANNER */
+static lagfx_a64g_sync_stats_t g_st;
+#define STAT(f) __atomic_add_fetch(&g_st.f, 1, __ATOMIC_RELAXED)
+
+bool lagfx_a64g_sync_planner_enabled(void) {
+    int o = __atomic_load_n(&g_mode_override, __ATOMIC_RELAXED);
+    if (o >= 0) return o != 0;
+    int e = __atomic_load_n(&g_env_mode, __ATOMIC_RELAXED);
+    if (e < 0) { const char *v = getenv("LAGFX_SYNC_PLANNER"); e = v && !strcmp(v, "1"); __atomic_store_n(&g_env_mode, e, __ATOMIC_RELAXED); }
+    return e != 0;
+}
+void lagfx_a64g_sync_set_planner(int mode) { __atomic_store_n(&g_mode_override, mode < 0 ? -1 : mode ? 1 : 0, __ATOMIC_RELAXED); if (mode < 0) __atomic_store_n(&g_env_mode, -1, __ATOMIC_RELAXED); }
+void lagfx_a64g_sync_stats_get(lagfx_a64g_sync_stats_t *o) { if (o) { lagfx_a64g_sync_stats_t s; memcpy(&s, &g_st, sizeof s); *o = s; } }
+void lagfx_a64g_sync_stats_reset(void) { memset(&g_st, 0, sizeof g_st); }
+
+
 #ifdef LAGFX_HAVE_VULKAN
 
 /* ---------------------------------------------------------------- described images ---------------------------------------------------------------- */
@@ -122,22 +139,6 @@ lagfx_a64g_why_t lagfx_a64g_fill_record(VkCommandBuffer cb, const lagfx_a64_obj_
 #define BS_MAX 32u
 typedef struct { VkCommandBuffer cb; bool active, dirty, pre_called; uint32_t nw, nr; uint64_t w[BS_MAX], r[BS_MAX]; } bs_t;
 static _Thread_local bs_t g_bs;
-static int g_mode_override = -1;   /* tests */
-static int g_env_mode = -1;        /* cached LAGFX_SYNC_PLANNER */
-static lagfx_a64g_sync_stats_t g_st;
-#define STAT(f) __atomic_add_fetch(&g_st.f, 1, __ATOMIC_RELAXED)
-
-bool lagfx_a64g_sync_planner_enabled(void) {
-    int o = __atomic_load_n(&g_mode_override, __ATOMIC_RELAXED);
-    if (o >= 0) return o != 0;
-    int e = __atomic_load_n(&g_env_mode, __ATOMIC_RELAXED);
-    if (e < 0) { const char *v = getenv("LAGFX_SYNC_PLANNER"); e = v && !strcmp(v, "1"); __atomic_store_n(&g_env_mode, e, __ATOMIC_RELAXED); }
-    return e != 0;
-}
-void lagfx_a64g_sync_set_planner(int mode) { __atomic_store_n(&g_mode_override, mode < 0 ? -1 : mode ? 1 : 0, __ATOMIC_RELAXED); if (mode < 0) __atomic_store_n(&g_env_mode, -1, __ATOMIC_RELAXED); }
-void lagfx_a64g_sync_stats_get(lagfx_a64g_sync_stats_t *o) { if (o) { lagfx_a64g_sync_stats_t s; memcpy(&s, &g_st, sizeof s); *o = s; } }
-void lagfx_a64g_sync_stats_reset(void) { memset(&g_st, 0, sizeof g_st); }
-
 static void all_barrier(VkCommandBuffer cb) {   /* identical to arm64_resources.c barrier(): the behaviour of every blit command before the planner existed */
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);

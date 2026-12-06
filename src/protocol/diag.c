@@ -9,6 +9,7 @@
 #include "arm64_completion.h"
 #include "arm64_compute.h"
 #include "arm64_resources.h"
+#include "arm64_blit_glue.h"
 #include "arm64_capture.h"
 #include "../device.h"
 #include "../vulkan/instance.h"
@@ -385,6 +386,16 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                   if (n < sizeof bl) n += (size_t)snprintf(bl + n, sizeof bl - n, "]"); }
                 fprintf(stderr, "%s\n", bl);
                 LAGFX_LOG("%s", bl);
+            }
+        }
+        {   /* barriers after executed blit commands (src/protocol/arm64_blit_glue.c): the debug counters of the LAGFX_SYNC_PLANNER switch (off = the old ALL_COMMANDS barrier after every command) */
+            lagfx_a64g_sync_stats_t S; lagfx_a64g_sync_stats_get(&S);
+            if (S.commands) {
+                char sl[256];
+                snprintf(sl, sizeof sl, "g7-blit-sync: planner=%d commands=%llu barrier_all=%llu barrier_planned=%llu barrier_exit=%llu elided=%llu segments=%llu (DEVICE-UNVERIFIED when planner=1)", lagfx_a64g_sync_planner_enabled() ? 1 : 0,
+                         (unsigned long long)S.commands, (unsigned long long)S.barrier_all, (unsigned long long)S.barrier_planned, (unsigned long long)S.barrier_exit, (unsigned long long)S.elided, (unsigned long long)S.segments);
+                fprintf(stderr, "%s\n", sl);
+                LAGFX_LOG("%s", sl);
             }
         }
     }

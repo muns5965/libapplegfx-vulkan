@@ -15,6 +15,24 @@
 #include <stdint.h>
 #include "arm64_resources.h"
 
+/* ---- LAGFX_SYNC_PLANNER: barriers between executed blit commands ----
+ * Default (switch off): every executed blit command is followed by the ALL_COMMANDS / MEMORY_WRITE -> ALL_COMMANDS / MEMORY_READ|WRITE barrier, exactly as before.
+ * LAGFX_SYNC_PLANNER=1: inside one Blit segment the per-command barrier is replaced by (a) a planned TRANSFER -> TRANSFER barrier (lagfx_sync_plan) only where the command's
+ * source / destination handles hit a RAW / WAW / WAR hazard against an earlier command of the segment, and (b) one TRANSFER write -> ALL_COMMANDS read|write barrier when the
+ * segment ends (the consumers after it are not known here). A command that did not announce its accesses, a command outside a segment, a segment-tracker overflow: all fall back
+ * to the old barrier. Barriers of other code (Render / Compute / uploads / linear pull-push) are untouched and stay conservative. Device-unverified. */
+typedef struct {
+    uint64_t barrier_all;       /* ALL_COMMANDS barriers emitted after a blit command (the old behaviour; also every fallback) */
+    uint64_t barrier_planned;   /* planned TRANSFER -> TRANSFER hazard barriers between commands of a segment */
+    uint64_t barrier_exit;      /* TRANSFER -> ALL_COMMANDS barriers at the end of a segment */
+    uint64_t elided;            /* per-command barriers the old path would have emitted that the planner mode did not (no hazard / folded into the exit barrier) */
+    uint64_t segments, commands;
+} lagfx_a64g_sync_stats_t;
+bool lagfx_a64g_sync_planner_enabled(void);
+void lagfx_a64g_sync_set_planner(int mode);              /* tests: 0 off, 1 on, -1 back to the environment */
+void lagfx_a64g_sync_stats_get(lagfx_a64g_sync_stats_t *out);
+void lagfx_a64g_sync_stats_reset(void);
+
 #ifdef LAGFX_HAVE_VULKAN
 #include <vulkan/vulkan.h>
 #include "translate/blit_ops.h"
@@ -45,23 +63,6 @@ void lagfx_a64g_fill_plan_byte(uint64_t loc, uint64_t n, lagfx_a64g_fillplan_t *
 void lagfx_a64g_fill_plan_pattern(uint64_t loc, uint64_t n, lagfx_a64g_fillplan_t *p);   /* 319: loc multiple of 4 (n > 0) */
 lagfx_a64g_why_t lagfx_a64g_fill_record(VkCommandBuffer cb, const lagfx_a64_obj_t *b, const lagfx_a64g_fillplan_t *p, uint32_t pattern, VkBuffer stage, uint64_t stage_len);
 
-/* ---- LAGFX_SYNC_PLANNER: barriers between executed blit commands ----
- * Default (switch off): every executed blit command is followed by the ALL_COMMANDS / MEMORY_WRITE -> ALL_COMMANDS / MEMORY_READ|WRITE barrier, exactly as before.
- * LAGFX_SYNC_PLANNER=1: inside one Blit segment the per-command barrier is replaced by (a) a planned TRANSFER -> TRANSFER barrier (lagfx_sync_plan) only where the command's
- * source / destination handles hit a RAW / WAW / WAR hazard against an earlier command of the segment, and (b) one TRANSFER write -> ALL_COMMANDS read|write barrier when the
- * segment ends (the consumers after it are not known here). A command that did not announce its accesses, a command outside a segment, a segment-tracker overflow: all fall back
- * to the old barrier. Barriers of other code (Render / Compute / uploads / linear pull-push) are untouched and stay conservative. Device-unverified. */
-typedef struct {
-    uint64_t barrier_all;       /* ALL_COMMANDS barriers emitted after a blit command (the old behaviour; also every fallback) */
-    uint64_t barrier_planned;   /* planned TRANSFER -> TRANSFER hazard barriers between commands of a segment */
-    uint64_t barrier_exit;      /* TRANSFER -> ALL_COMMANDS barriers at the end of a segment */
-    uint64_t elided;            /* per-command barriers the old path would have emitted that the planner mode did not (no hazard / folded into the exit barrier) */
-    uint64_t segments, commands;
-} lagfx_a64g_sync_stats_t;
-bool lagfx_a64g_sync_planner_enabled(void);
-void lagfx_a64g_sync_set_planner(int mode);              /* tests: 0 off, 1 on, -1 back to the environment */
-void lagfx_a64g_sync_stats_get(lagfx_a64g_sync_stats_t *out);
-void lagfx_a64g_sync_stats_reset(void);
 void lagfx_a64g_bsync_begin(VkCommandBuffer cb);         /* segment start (no-op unless the planner is enabled) */
 void lagfx_a64g_bsync_end(VkCommandBuffer cb);           /* segment end: the exit barrier */
 /* A blit command is about to record: its handle sets. Emits the hazard barrier if one is needed. Returns true if the command is tracked (its trailing barrier may be folded). */

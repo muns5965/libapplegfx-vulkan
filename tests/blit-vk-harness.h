@@ -9,10 +9,10 @@
 #include <string.h>
 
 static VkInstance g_inst; static VkPhysicalDevice g_phys; static VkDevice g_dev; static VkQueue g_q; static uint32_t g_qf; static VkCommandPool g_pool;
-static unsigned g_valerr; static bool g_val_on, g_syncval_on;
+static unsigned g_valerr; static bool g_val_on, g_syncval_on, g_quiet;
 static VKAPI_ATTR VkBool32 VKAPI_CALL h_dbg(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT t, const VkDebugUtilsMessengerCallbackDataEXT *d, void *u) {
     (void)t; (void)u;
-    if (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) { g_valerr++; if (getenv("BLIT_TEST_VERBOSE") || g_valerr <= 3) fprintf(stderr, "VALIDATION: %.600s\n", d->pMessage); }
+    if (sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) { g_valerr++; if (!g_quiet && (getenv("BLIT_TEST_VERBOSE") || g_valerr <= 3)) fprintf(stderr, "VALIDATION: %.600s\n", d->pMessage); }
     return VK_FALSE;
 }
 static bool h_vk_init(bool want_sync_validation) {
@@ -88,7 +88,7 @@ static h_buf_t h_buf_make(uint64_t n, VkBufferUsageFlags extra) {
     return r;
 }
 static void h_buf_free(h_buf_t *b) { vkUnmapMemory(g_dev, b->m); vkDestroyBuffer(g_dev, b->b, NULL); vkFreeMemory(g_dev, b->m, NULL); }
-static void h_to_general(VkCommandBuffer cb, VkImage im, VkImageAspectFlags asp) {
+__attribute__((unused)) static void h_to_general(VkCommandBuffer cb, VkImage im, VkImageAspectFlags asp) {
     VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = im, .subresourceRange = { asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
