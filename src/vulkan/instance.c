@@ -50,6 +50,7 @@
 
 #include "instance.h"
 #include "devinfo.h"
+#include "vtx_caps.h"
 #include "pipeline_matrix.h"
 #include "command.h"
 #include "pipeline.h"
@@ -973,6 +974,10 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
 
     s->caps_enabled = caps_en, s->caps_missing = LAGFX_VK_CAP_ALL & ~caps_en;
     lagfx_pipeline_matrix_set_device(s->have_local_read, s->have_raster_order, s->phys_props.limits.maxColorAttachments, s->phys_props.limits.maxPerStageDescriptorInputAttachments);   /* only read by the opt-in LAGFX_PIPELINE_MATRIX diagnostics */
+    {   /* which vertex-attribute formats the device can fetch (an unsupported one fails that pipeline explicitly, see vtx_caps.h) */
+        char vl[256]; lagfx_vtxcap_probe(s->phys_device); unsigned nb = lagfx_vtxcap_describe(vl, sizeof vl);
+        if (nb) LAGFX_WARN("%s", vl); else LAGFX_LOG("%s", vl);
+    }
     {   /* record what the device was created with (read back by the pipeline failure bundle) */
         size_t eo = 0;
         s->dev_exts[0] = 0;

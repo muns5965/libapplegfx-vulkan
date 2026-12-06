@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "pipeline_build.h"
+#include "vtx_caps.h"
 #include "caps.h"
 #include "spv_variants.h"
 #include "spv_cause.h"
@@ -377,6 +378,7 @@ paired:
             if (fmt == VK_FORMAT_UNDEFINED && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = a < npa ? LAGFX_VIN_UNKNOWN_FMT : LAGFX_VIN_NO_ATTR; }
         }
         fmt = vin_adapt_class(fmt, desc->vtx_in_class[a]);
+        if (fmt != VK_FORMAT_UNDEFINED && !lagfx_vtxcap_ok(fmt) && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = LAGFX_VIN_FMT_UNSUPPORTED; }   /* refuse explicitly instead of handing the driver an unusable format */
         vattr[a] = (VkVertexInputAttributeDescription){
             .location = desc->vtx_in_loc[a], .binding = 0u, .format = fmt, .offset = aoff,
         };
@@ -506,6 +508,9 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
                                why == LAGFX_VIN_NO_ATTR_AT_OFFSET ? "no decoded attribute at that offset" : why == LAGFX_VIN_AMBIGUOUS_OFFSET ? "more than one decoded attribute at that offset"
                                : why == LAGFX_VIN_INCOMPATIBLE ? "the decoded attribute has fewer components than the shader loads" : "source offset unknown while other inputs have one",
                                (unsigned)desc->n_pso_attrs);
+                else if (why == LAGFX_VIN_FMT_UNSUPPORTED)
+                    LAGFX_WARN("pipeline-build: vertex attribute %u (Metal vertex format %u, class %u) maps to a VkFormat this device cannot fetch (no VERTEX_BUFFER_BIT, see the g7 vtxfmt line); pipeline not built, NOT converted",
+                               bad_attr, (unsigned)desc->pso_attr_fmt[bad_attr], (unsigned)desc->vtx_in_class[bad_attr]);
                 else if (bad_attr >= desc->n_pso_attrs)
                     LAGFX_WARN("pipeline-build: vertex input location %u (reflected input %u of %u) has no decoded attribute (the serialized descriptor decoded %u); pipeline not built",
                                (unsigned)desc->vtx_in_loc[bad_attr], bad_attr, (unsigned)desc->n_vtx_inputs, (unsigned)desc->n_pso_attrs);

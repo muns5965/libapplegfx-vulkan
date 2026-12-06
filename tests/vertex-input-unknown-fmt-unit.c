@@ -3,6 +3,7 @@
 #include "libapplegfx-vulkan.h"
 #include "vulkan/pipeline_build.h"
 #include "air2spv/spv_reflect.h"
+#include "vulkan/vtx_caps.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -79,6 +80,26 @@ int main(void) {
     d.vtx_in_class[0] = 2; CHECK(lagfx_pipeline_vertex_input(&d, &vb, va, &n, &badi) && va[0].format == VK_FORMAT_R8G8B8A8_UINT, "UChar4 + uint input -> R8G8B8A8_UINT");
     d.vtx_in_class[0] = 0; CHECK(lagfx_pipeline_vertex_input(&d, &vb, va, &n, &badi) && va[0].format == VK_FORMAT_R8G8B8A8_UINT, "UChar4 + unknown class -> unchanged");
     d.pso_attr_fmt[0] = 9; d.vtx_in_class[0] = 1; CHECK(lagfx_pipeline_vertex_input(&d, &vb, va, &n, &badi) && va[0].format == VK_FORMAT_B8G8R8A8_UNORM, "UChar4Normalized + float input stays as the table says");
+
+    /* the device cannot fetch R8G8B8A8_USCALED (optional in Vulkan): the attribute is refused explicitly, nothing is converted; an uninitialised / supporting device is unchanged */
+    {
+        lagfx_pipeline_desc_t d; memset(&d, 0, sizeof d);
+        d.n_vtx_inputs = 1, d.vtx_in_comp[0] = 4, d.vtx_stride = 4, d.n_pso_attrs = 1, d.pso_attr_fmt[0] = 3, d.pso_attr_off[0] = 0, d.pso_attrs_serialized = 1, d.vtx_in_class[0] = 1;
+        VkVertexInputBindingDescription vb; VkVertexInputAttributeDescription va[8]; uint32_t n = 0, badi = 9; int why = -1;
+        lagfx_vtxcap_reset();
+        CHECK(lagfx_pipeline_vertex_input_ex(&d, &vb, va, &n, &badi, &why) && va[0].format == VK_FORMAT_R8G8B8A8_USCALED, "no probe: USCALED accepted (old behaviour)");
+        uint32_t all = (1u << LAGFX_VTXCAP_NFMT) - 1u, no_us = all; for (unsigned i = 0; i < LAGFX_VTXCAP_NFMT; i++) if (lagfx_vtxcap_format(i) == VK_FORMAT_R8G8B8A8_USCALED) no_us &= ~(1u << i);
+        lagfx_vtxcap_set(all);
+        CHECK(lagfx_pipeline_vertex_input_ex(&d, &vb, va, &n, &badi, &why) && va[0].format == VK_FORMAT_R8G8B8A8_USCALED, "device supports USCALED: accepted");
+        lagfx_vtxcap_set(no_us); why = -1;
+        CHECK(!lagfx_pipeline_vertex_input_ex(&d, &vb, va, &n, &badi, &why) && why == LAGFX_VIN_FMT_UNSUPPORTED && badi == 0u, "device without USCALED: refused with LAGFX_VIN_FMT_UNSUPPORTED on attribute 0");
+        d.vtx_in_class[0] = 2; why = -1;   /* class uint: the UINT format is kept, which that device does support */
+        CHECK(lagfx_pipeline_vertex_input_ex(&d, &vb, va, &n, &badi, &why) && va[0].format == VK_FORMAT_R8G8B8A8_UINT, "same device, uint input: UINT kept and accepted");
+        char dl[200]; unsigned nb = lagfx_vtxcap_describe(dl, sizeof dl);
+        CHECK(nb == 1 && strstr(dl, "R8G8B8A8_USCALED"), "the device-log line names the unsupported format");
+        lagfx_vtxcap_reset();
+        CHECK(lagfx_vtxcap_ok(VK_FORMAT_R8G8B8A8_USCALED) && lagfx_vtxcap_ok(VK_FORMAT_R8_UNORM), "reset: everything accepted; an unlisted format is never refused");
+    }
 
     /* the reflection reports the declared scalar class: float4 / uint4 / int2 / scalar uint inputs */
     {
