@@ -6,6 +6,7 @@
 #include "../common/log.h"
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 
 typedef struct { _Atomic uint64_t n, total_ns, max_ns, slow_n, bytes; } acell_t;
 static acell_t g_cell[LAGFX_HOLD_COUNT];
+static _Atomic uint64_t g_sub_n[LAGFX_SUB_COUNT], g_sub_ns[LAGFX_SUB_COUNT];
 static _Atomic uint64_t g_slow_lines, g_slow_suppressed, g_summaries;
 static _Atomic uint64_t g_last_emit_ns;       /* 0 = no window open yet */
 static _Atomic int64_t  g_slow_ms = -1;       /* -1 = env not read yet */
@@ -26,6 +28,40 @@ const char *lagfx_hold_name(lagfx_hold_phase_t ph) {
     static const char *const nm[LAGFX_HOLD_COUNT] = { "drain", "poll", "exec_end", "resolve", "pipe_build", "pipe_fail", "x_submit", "x_wait", "x_finish", "f_wb", "f_hook", "f_free" };
     return (unsigned)ph < LAGFX_HOLD_COUNT ? nm[ph] : "?";
 }
+
+const char *lagfx_sub_name(lagfx_sub_phase_t s) {
+    static const char *const nm[LAGFX_SUB_COUNT] = { "decode", "sync", "record", "desc", "fb", "gmem", "log", "exec_end" };
+    return (unsigned)s < LAGFX_SUB_COUNT ? nm[s] : "?";
+}
+
+/* Per-thread stack of the running sub-phases. Only the top of the stack accrues time; entering pushes (the previous top is charged up to now), leaving pops. */
+#define SUB_DEPTH 16
+static _Thread_local struct { bool active; unsigned top; unsigned over; uint8_t st[SUB_DEPTH]; uint64_t last; } t_sub;
+
+static void sub_charge(uint64_t now_ns) {
+    if (t_sub.top && now_ns >= t_sub.last) atomic_fetch_add_explicit(&g_sub_ns[t_sub.st[t_sub.top - 1]], now_ns - t_sub.last, memory_order_relaxed);
+    t_sub.last = now_ns;
+}
+void lagfx_sub_drain_begin_at(uint64_t now_ns) { t_sub.active = true; t_sub.top = 0; t_sub.over = 0; t_sub.last = now_ns; }
+void lagfx_sub_drain_end_at(uint64_t now_ns) { if (!t_sub.active) return; sub_charge(now_ns); t_sub.active = false; t_sub.top = 0; t_sub.over = 0; }
+void lagfx_sub_enter_at(lagfx_sub_phase_t s, uint64_t now_ns) {
+    if (!t_sub.active || (unsigned)s >= LAGFX_SUB_COUNT) return;
+    if (t_sub.top == SUB_DEPTH) { t_sub.over++; return; }   /* too deep (never in practice): the time stays with the phase below */
+    sub_charge(now_ns);
+    t_sub.st[t_sub.top++] = (uint8_t)s;
+    atomic_fetch_add_explicit(&g_sub_n[s], 1, memory_order_relaxed);
+}
+void lagfx_sub_leave_at(uint64_t now_ns) {
+    if (!t_sub.active) return;
+    if (t_sub.over) { t_sub.over--; return; }
+    if (!t_sub.top) return;
+    sub_charge(now_ns);
+    t_sub.top--;
+}
+void lagfx_sub_drain_begin(void) { lagfx_sub_drain_begin_at(lagfx_hold_now_ns()); }
+void lagfx_sub_drain_end(void) { if (t_sub.active) lagfx_sub_drain_end_at(lagfx_hold_now_ns()); }
+void lagfx_sub_enter(lagfx_sub_phase_t s) { if (t_sub.active) lagfx_sub_enter_at(s, lagfx_hold_now_ns()); }
+void lagfx_sub_leave(void) { if (t_sub.active) lagfx_sub_leave_at(lagfx_hold_now_ns()); }
 
 uint64_t lagfx_hold_now_ns(void) {
     struct timespec ts;
@@ -56,6 +92,10 @@ void lagfx_hold_get(lagfx_hold_stats_t *out) {
         out->ph[i].slow_n = atomic_load_explicit(&g_cell[i].slow_n, memory_order_relaxed);
         out->ph[i].bytes = atomic_load_explicit(&g_cell[i].bytes, memory_order_relaxed);
     }
+    for (int i = 0; i < LAGFX_SUB_COUNT; i++) {
+        out->sub_n[i] = atomic_load_explicit(&g_sub_n[i], memory_order_relaxed);
+        out->sub_ns[i] = atomic_load_explicit(&g_sub_ns[i], memory_order_relaxed);
+    }
     out->slow_lines = atomic_load_explicit(&g_slow_lines, memory_order_relaxed);
     out->slow_suppressed = atomic_load_explicit(&g_slow_suppressed, memory_order_relaxed);
     out->summaries = atomic_load_explicit(&g_summaries, memory_order_relaxed);
@@ -66,6 +106,7 @@ void lagfx_hold_reset(void) {
         atomic_store(&g_cell[i].n, 0); atomic_store(&g_cell[i].total_ns, 0); atomic_store(&g_cell[i].max_ns, 0);
         atomic_store(&g_cell[i].slow_n, 0); atomic_store(&g_cell[i].bytes, 0);
     }
+    for (int i = 0; i < LAGFX_SUB_COUNT; i++) { atomic_store(&g_sub_n[i], 0); atomic_store(&g_sub_ns[i], 0); }
     atomic_store(&g_slow_lines, 0); atomic_store(&g_slow_suppressed, 0); atomic_store(&g_summaries, 0);
     atomic_store(&g_last_emit_ns, 0);
     atomic_store(&g_slow_ms, -1);
@@ -86,6 +127,17 @@ int lagfx_hold_format(char *buf, size_t cap, const lagfx_hold_stats_t *now, cons
     int len = snprintf(buf, cap, "g7-gpu-hold: win=%.1fs (phases are nested: drain contains exec_end/resolve/pipe_*; exec_end contains x_submit/x_wait/x_finish; x_finish contains f_wb/f_hook/f_free (also run from the pending poll path); max is cumulative since start)", win_s);
     for (int i = 0; i < LAGFX_HOLD_COUNT && len > 0 && (size_t)len < cap; i++)
         len += fmt_cell(buf + len, cap - (size_t)len, lagfx_hold_name((lagfx_hold_phase_t)i), &now->ph[i], &since->ph[i], i == LAGFX_HOLD_EXEC_END || i == LAGFX_HOLD_X_FINISH || i == LAGFX_HOLD_F_WB);
+    if (len > 0 && (size_t)len < cap) {   /* drain sub-phases (exclusive, non-overlapping); other = drain - sum (never negative) */
+        const uint64_t dr = now->ph[LAGFX_HOLD_DRAIN].total_ns - since->ph[LAGFX_HOLD_DRAIN].total_ns;
+        uint64_t sum = 0;
+        len += snprintf(buf + len, cap - (size_t)len, " drain_sub(exclusive, sum+other=drain)[");
+        for (int i = 0; i < LAGFX_SUB_COUNT && len > 0 && (size_t)len < cap; i++) {
+            uint64_t ns = now->sub_ns[i] - since->sub_ns[i];
+            sum += ns;
+            len += snprintf(buf + len, cap - (size_t)len, "%s%s=%.1f(n=%llu)", i ? " " : "", lagfx_sub_name((lagfx_sub_phase_t)i), (double)ns / 1e6, (unsigned long long)(now->sub_n[i] - since->sub_n[i]));
+        }
+        if (len > 0 && (size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, " other=%.1f]", (double)(dr > sum ? dr - sum : 0) / 1e6);
+    }
     return len;
 }
 
@@ -103,7 +155,7 @@ static void maybe_summary(uint64_t now_ns) {
     int any = 0;
     for (int i = 0; i < LAGFX_HOLD_COUNT; i++) any |= cur.ph[i].n != g_since.ph[i].n;
     if (any) {
-        char line[768];
+        char line[1536];
         lagfx_hold_format(line, sizeof line, &cur, &g_since, (double)(now_ns - last) / 1e9);
         atomic_fetch_add_explicit(&g_summaries, 1, memory_order_relaxed);
         LAGFX_LOG("%s", line);

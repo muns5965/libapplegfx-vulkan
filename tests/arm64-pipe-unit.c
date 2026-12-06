@@ -965,8 +965,10 @@ static void test_object_table_stress_and_full(void) {
     assert(lagfx_a64_res_diagnose(p, 3, 4097, &dg) && dg.why == TEXWHY_TABLE_FULL && dg.type == 2);
     char *st = capture_stats(p);
     assert(strstr(st, "obj_table[created=4096 destroyed=0 reused=0 live=4096 peak_live=4096 high_water=4096 full=1 lookup_miss=1 "));
+    assert(strstr(st, " obj_rel[replaced=0 forget_0x25=0 drop_task=0] obj_made[tex=0 other=4096]"));   /* release reasons + kind made, appended after the table counters */
     free(st);
     lagfx_a64_res_forget(p, 3, 7);                                          /* room again: the texture is created in the freed slot */
+    assert(PIPE(p).obj_rel_forget == 1 && PIPE(p).obj_rel_replaced == 0 && PIPE(p).obj_rel_drop_task == 0);
     uint32_t again[1] = { 4097 };
     res_cycle(p, 3, again, 1);
     assert(lagfx_a64_res_lookup(p, 3, 4097) != NULL && PIPE(p).obj_full == 1 && PIPE(p).obj_reused == 1 && PIPE(p).obj_live == 4096);

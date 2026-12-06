@@ -1566,6 +1566,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-hold-unit.c')
   test('arm64 hold ledger (unit)', hold_test)
 endif
 
+# Drain sub-phases of the hold ledger: exclusive time, nesting not double counted, sum <= drain, other = drain - sum.
+if fs.is_file(meson.current_source_dir() / 'arm64-hold-sub-unit.c')
+  hold_sub_test = executable('arm64-hold-sub-unit',
+    'arm64-hold-sub-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 hold ledger drain sub-phases (unit)', hold_sub_test)
+endif
+
 # (F+D) fence-tracked completion + guest-surface writeback on lavapipe (16 KiB page surface, row stride).
 if fs.is_file(meson.current_source_dir() / 'arm64-surface-writeback-unit.c')
   sw_deps = [libapplegfx_vulkan_dep]

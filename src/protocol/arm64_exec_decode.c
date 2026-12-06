@@ -12,11 +12,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "arm64_hold.h"
 
 /* ---- task address space (mirrors Apple pvg_lite.c task_ptr / task_read) ---- */
 
 static bool rd_mem(lagfx_protocol_t *p, uint64_t gpa, uint32_t n, void *dst) {
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
+    LAGFX_SUB_GUARD(LAGFX_SUB_GMEM);   /* drain hold ledger: guest memory read (page-table walk entries and data) */
     return dev && dev->desc.shell.read_memory && dev->desc.shell.read_memory(dev->desc.shell.opaque, gpa, n, dst);
 }
 

@@ -504,13 +504,17 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
     uint32_t write_ptr = 0;
     uint32_t read_ptr = 0;
     uint64_t page0_gpa = 0;
-    if (!lagfx_ring_fifo_descriptor_read(p, chan_id, &desc_gpa, &write_ptr,
-                                          &read_ptr, &page0_gpa)) {
+    lagfx_sub_enter(LAGFX_SUB_GMEM);
+    const bool desc_ok = lagfx_ring_fifo_descriptor_read(p, chan_id, &desc_gpa, &write_ptr, &read_ptr, &page0_gpa);
+    lagfx_sub_leave();
+    if (!desc_ok) {
         pipe_wait_clear_stale(p, chan_id);
         return 0;
     }
 
+    lagfx_sub_enter(LAGFX_SUB_GMEM);
     uint32_t ring_size = lagfx_ring_size_from_table(p, page0_gpa, LAGFX_COMPUTE_RING_SIZE);
+    lagfx_sub_leave();
 
     if (write_ptr == read_ptr) {
         pipe_wait_clear_stale(p, chan_id);   /* nothing left in the ring (guest reset it / the command was dropped): no deferred command, so nothing to wait behind */
@@ -554,8 +558,10 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
          * from the wrong physical page → length=0 → "bad length … stop" →
          * every later command in the batch silently dropped. */
         uint8_t hdr_buf[LAGFX_CMD_HEADER_BYTES];
-        if (!lagfx_ring_read_bytes(p, page0_gpa, ring_size, rp,
-                                    LAGFX_CMD_HEADER_BYTES, hdr_buf)) {
+        lagfx_sub_enter(LAGFX_SUB_GMEM);
+        const bool hdr_ok = lagfx_ring_read_bytes(p, page0_gpa, ring_size, rp, LAGFX_CMD_HEADER_BYTES, hdr_buf);
+        lagfx_sub_leave();
+        if (!hdr_ok) {
             LAGFX_WARN("compute drain: ch=%u header read failed at rp=0x%x",
                        chan_id, rp);
             break;
@@ -579,7 +585,10 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
             uint32_t nb = arg_count_8b < LAGFX_A64CQ_MAX_BARRIERS ? arg_count_8b : LAGFX_A64CQ_MAX_BARRIERS;
             if (nb * 8u > length - LAGFX_CMD_HEADER_BYTES) nb = (length - LAGFX_CMD_HEADER_BYTES) / 8u;
             uint8_t bar[LAGFX_A64CQ_MAX_BARRIERS * 8u];
-            if (nb && lagfx_ring_read_bytes(p, page0_gpa, ring_size, rp + LAGFX_CMD_HEADER_BYTES, nb * 8u, bar)) {
+            lagfx_sub_enter(LAGFX_SUB_GMEM);
+            const bool bar_ok = nb && lagfx_ring_read_bytes(p, page0_gpa, ring_size, rp + LAGFX_CMD_HEADER_BYTES, nb * 8u, bar);
+            lagfx_sub_leave();
+            if (bar_ok) {
                 uint32_t dep = lagfx_arm64_barrier_blocker(p, chan_id, bar, nb);
                 if (dep >= 1 && dep <= 4 && lagfx_arm64_chan_enter(p, dep)) {   /* hand the dependency's work over first (Henge do_channel) */
                     uint8_t save = p->current_chan_id; p->current_chan_id = (uint8_t)dep;
@@ -646,6 +655,7 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
          * Body lands in the protocol's compute scratch (state.h's
          * "Per-dispatcher scratch buffers"). BQL-serialised. */
         uint8_t *cmd_buf = p->scratch_compute;
+        lagfx_sub_enter(LAGFX_SUB_GMEM);
         bool body_ok = true;
         uint32_t bytes_read = 0;
         while (bytes_read < length) {
@@ -670,6 +680,7 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
             }
             bytes_read += chunk_len;
         }
+        lagfx_sub_leave();
         if (!body_ok) break;
 
         lagfx_cmd_header_t hdr;
@@ -691,7 +702,9 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
         p->a64_exec_deferred = false;
         const bool force_sync = a64 && (p->a64_pipe_force_sync_mask & cbit);
         if (force_sync) lagfx_a64_exec_force_sync(p, true);   /* the wait ran out: this one run builds synchronously, it cannot defer */
+        lagfx_sub_enter(LAGFX_SUB_DECODE);
         dispatch_command(p, &hdr);
+        lagfx_sub_leave();
         if (force_sync) lagfx_a64_exec_force_sync(p, false), p->a64_pipe_force_sync_mask &= ~cbit;
         if (a64 && p->a64_exec_deferred) {   /* a draw needs a pipeline that is still compiling: the exec was thrown away, the command stays in the ring (rp not advanced, no stamp, not counted) */
             p->a64_exec_deferred = false;
@@ -739,6 +752,7 @@ size_t channel_compute_dispatcher_drain(lagfx_protocol_t *p, uint32_t chan_id) {
     p->current_chan_id = (uint8_t)chan_id;
     const bool outer = p->a64_drain_depth == 0;   /* hold ledger: only the outermost drain (barrier retries recurse) */
     const uint64_t hold_t0 = outer ? lagfx_hold_now_ns() : 0;
+    if (outer) lagfx_sub_drain_begin_at(hold_t0);
     p->a64_drain_depth++;
     bool own = lagfx_arm64_cq_ensure(p) && lagfx_arm64_chan_enter(p, chan_id);   /* queue off: no guard, nothing changes */
     size_t n = drain_impl(p, chan_id);
@@ -747,7 +761,7 @@ size_t channel_compute_dispatcher_drain(lagfx_protocol_t *p, uint32_t chan_id) {
         if (lagfx_arm64_held_channels(p)) n += channel_compute_retry_held(p);
     }
     p->a64_drain_depth--;
-    if (outer) lagfx_hold_note(LAGFX_HOLD_DRAIN, hold_t0, 0);
+    if (outer) { lagfx_sub_drain_end(); lagfx_hold_note(LAGFX_HOLD_DRAIN, hold_t0, 0); }
     if (lk) lagfx_a64_exec_unlock(p);
     return n;
 }

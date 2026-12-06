@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — write rendered pixels into a guest display surface. See surface_writeback.h.
  * SPDX-License-Identifier: MIT
  */
+#include "../protocol/arm64_hold.h"
 #include "surface_writeback.h"
 #include "planar422.h"
 #include "../common/le.h"
@@ -83,7 +84,7 @@ lagfx_status_t lagfx_guest_surface_xfer(const lagfx_shell_callbacks_t *shell, co
     uint8_t *bad = calloc(s->npages, 1);   /* pages already counted as skipped */
     if (!pages || !bad) { free(pages); free(bad); return LAGFX_ERR_OUT_OF_MEMORY; }
     lagfx_status_t res = LAGFX_ERR_BACKEND;
-    if (!shell->read_memory(shell->opaque, s->page_list_gpa, (uint64_t)s->npages * 4u, pages)) goto out;
+    if (!LAGFX_SUB_CALL(LAGFX_SUB_GMEM, shell->read_memory(shell->opaque, s->page_list_gpa, (uint64_t)s->npages * 4u, pages))) goto out;
     const uint64_t total = (uint64_t)s->npages << LAGFX_SURF_PAGE_SHIFT;
     for (uint32_t y = 0; y < h; y++) {
         uint64_t off = (uint64_t)s->first_offset + (uint64_t)y * s->row_bytes, n = (uint64_t)w * s->bpp;
@@ -96,7 +97,7 @@ lagfx_status_t lagfx_guest_surface_xfer(const lagfx_shell_callbacks_t *shell, co
             ok = ok && (ent & 1u);
             if (ok) {
                 uint64_t gpa = ((uint64_t)(ent & ~1u) << 12) + o;
-                ok = to_guest ? shell->write_memory(shell->opaque, gpa, c, p) : shell->read_memory(shell->opaque, gpa, c, p);
+                ok = to_guest ? shell->write_memory(shell->opaque, gpa, c, p) : LAGFX_SUB_CALL(LAGFX_SUB_GMEM, shell->read_memory(shell->opaque, gpa, c, p));
             }
             if (ok) st->bytes += c;
             else {

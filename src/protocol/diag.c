@@ -462,6 +462,9 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
             if (po + 200 < sizeof pl)
                 snprintf(pl + po, sizeof pl - po, " obj_table[created=%llu destroyed=%llu reused=%llu live=%llu peak_live=%llu high_water=%llu full=%llu lookup_miss=%llu deferred=%llu]",
                          U(obj_created), U(obj_destroyed), U(obj_reused), U(obj_live), U(obj_peak_live), U(obj_high_water), U(obj_full), U(obj_lookup_miss), U(obj_deferred));
+            if ((po = strlen(pl)) + 200 < sizeof pl)   /* why objects left the table (replaced entry / 0x25 / task drop) and what was made: tells whether render targets are re-made by the guest every exec */
+                snprintf(pl + po, sizeof pl - po, " obj_rel[replaced=%llu forget_0x25=%llu drop_task=%llu] obj_made[tex=%llu other=%llu]",
+                         U(obj_rel_replaced), U(obj_rel_forget), U(obj_rel_drop_task), U(obj_made_tex), U(obj_made_other));
             {   /* objects kept whole because their framebuffers could not be proven idle (WaitIdle failed): parked -> reclaimed on a later flush, leaked only at shutdown / when the list cannot grow */
                 const lagfx_a64_stats_t *L = lagfx_a64_res_stats(p); size_t lo = strlen(pl);
                 if (lo + 100 < sizeof pl) snprintf(pl + lo, sizeof pl - lo, " limbo[parked=%llu reclaimed=%llu leaked=%llu live=%u]", (unsigned long long)L->limbo_parked, (unsigned long long)L->limbo_reclaimed, (unsigned long long)L->limbo_leaked, L->limbo_live);

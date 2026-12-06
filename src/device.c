@@ -21,6 +21,7 @@
 #include "protocol/state.h"  /* lagfx_protocol_t typedef */
 #include "protocol/diag.h"
 #include "protocol/arm64_completion.h"
+#include "protocol/arm64_hold.h"
 #include "protocol/arm64_resources.h"
 #include "dispatchers/channel_compute_dispatcher.h"
 #include "vulkan/instance.h"
@@ -179,7 +180,7 @@ static uint64_t lagfx_log_bytes = 0, lagfx_log_errs = 0;
 uint64_t lagfx_log_bytes_written(void) { return lagfx_log_bytes; }
 uint64_t lagfx_log_write_errors(void) { return lagfx_log_errs; }
 
-static void lagfx_log_internal(const char *prefix, const char *fmt, va_list args) {
+static void lagfx_log_internal_(const char *prefix, const char *fmt, va_list args) {
     /* Initialize opcode trace array from env var on first log call */
     lagfx_init_opcode_trace();
     
@@ -233,6 +234,13 @@ static void lagfx_log_internal(const char *prefix, const char *fmt, va_list args
     if (w1 < 0 || w2 < 0 || w3 < 0) lagfx_log_errs++; else lagfx_log_bytes += (uint64_t)(w1 + w2 + w3);
     fflush(lagfx_log_file);  /* Ensure immediate flush for real-time visibility */
     va_end(args_copy);
+}
+
+/* The drain hold ledger charges the time a log line takes (format + write + the fflush per line) to its own sub-phase, so a trace-level run shows what the logging costs. */
+static void lagfx_log_internal(const char *prefix, const char *fmt, va_list args) {
+    lagfx_sub_enter(LAGFX_SUB_LOG);
+    lagfx_log_internal_(prefix, fmt, args);
+    lagfx_sub_leave();
 }
 
 void lagfx_log_impl(const char *fmt, ...) {
