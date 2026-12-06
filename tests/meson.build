@@ -1919,6 +1919,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-res-unit.c') and vulkan_d
   test('arm64 exec storage images + vertex textures + unnormalized samplers (unit, lavapipe)', ex_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# ARM64 guest textures through pixfmt: regression oracle of the old k_fmt / k_dfmt tables, block geometry, real lavapipe textures (BC, packed 16, depth / stencil), write-back refusals, injected device refusals.
+if fs.is_file(meson.current_source_dir() / 'arm64-texfmt-unit.c') and vulkan_dep.found()
+  texfmt_test = executable('arm64-texfmt-unit',
+    'arm64-texfmt-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 guest textures via pixfmt: oracle, block geometry, BC / packed / depth-stencil on lavapipe (unit)', texfmt_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 180)
+endif
+
 # ARM64 render exec: sampled views over the descriptor's mip chain and array layers (lavapipe + validation, numeric comparison with a CPU model, negative controls).
 if fs.is_file(meson.current_source_dir() / 'arm64-exec-texview-unit.c') and vulkan_dep.found()
   tv_test = executable('arm64-exec-texview-unit',

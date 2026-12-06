@@ -19,7 +19,7 @@
  *                  row pitch and first-byte offset) into a staging buffer on the flag rules below; image -> guest: flag 0x04 / sync ops write the pixels back (shell
  *                  write_memory), missing pages are skipped and counted. Counters: diag2.exec.run.mapped_*.
  * Not supported (resolve returns NULL, blit using them is counted as 'bad_object'): heaps (13/14),
- * cube/1D/MSAA/compressed textures, type 6/7 objects; depth / stencil textures (type 2, formats 250 252 253 255 260) are device-only render attachments (lagfx_a64_res_ds_begin), mapped surfaces that are not BGRA.
+ * cube/1D/MSAA textures, type 6/7 objects; block-compressed textures are created, uploaded and sampled but never written back, blitted or read back (counted, lagfx_a64_res_texfmt_count); depth / stencil textures (type 2, formats 250 252 253 255 260) are device-only render attachments (lagfx_a64_res_ds_begin), mapped surfaces that are not BGRA.
  * Each supported object owns a host-visible "guest copy" VkBuffer holding the bytes in the GUEST layout (for a buffer it IS the object),
  * and a texture additionally a device VkImage kept in VK_IMAGE_LAYOUT_GENERAL between uses.
  *
@@ -54,6 +54,7 @@
 #include "state.h"
 #include "opcodes.h"
 #include "../vulkan/instance.h"
+#include "../vulkan/pixfmt.h"
 
 #define LAGFX_A64_MAX_MIPS    16u
 #define LAGFX_A64_MAX_LAYERS  2048u
@@ -127,8 +128,39 @@ bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImag
 /* Depth / stencil render targets (Metal 250 / 252 / 253 / 255 / 260 textures): a device image only (no guest pages, no blit, no sampling, no readback). ds_begin
  * returns the view over all aspects of the format and the level-0 extent and orders earlier writes before attachment access; the image stays in GENERAL. */
 bool lagfx_a64_res_ds_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImageView *view, uint32_t *w, uint32_t *h);
-/* The VkFormats the mirror can create, with their Metal pixel-format numbers (colour table, then depth / stencil). Returns the total count, copies at most `cap`. */
+/* The VkFormats the mirror can create on an unprobed device (every creatable row of src/vulkan/pixfmt.c, ascending Metal number), with their Metal pixel-format numbers.
+ * Returns the total count, copies at most `cap`. */
 size_t lagfx_a64_res_format_list(VkFormat *vk, uint32_t *mtl, size_t cap);
+/* The Metal pixel format -> Vulkan decision the texture creation path (obj_make, type 2 and linear type 8 / 9) takes, from src/vulkan/pixfmt.c and the device's probe `caps`
+ * (NULL / unprobed: native formats accepted). Pure, so tests drive the very function the executed path calls. */
+enum {   /* lagfx_a64_texfmt_t::refusal and lagfx_a64_res_texfmt_count() index */
+    LAGFX_A64_TXF_OK_LEGACY = 0,     /* created: a format the mirror had before pixfmt (the 45 colour + 5 depth / stencil values) */
+    LAGFX_A64_TXF_OK_NEW,            /* created: a format only pixfmt knows (packed 16, BC, ETC2 / EAC, ASTC, RGB10A2Uint, BGR10A2, ...) */
+    LAGFX_A64_TXF_REF_UNKNOWN,       /* refused: not a MTLPixelFormat value of the table */
+    LAGFX_A64_TXF_REF_NO_VULKAN,     /* refused: a real Metal format with no Vulkan equivalent (PVRTC, XR) */
+    LAGFX_A64_TXF_REF_YUV,           /* refused: 422 packed formats need a sampler Y'CbCr conversion (not implemented) */
+    LAGFX_A64_TXF_REF_STENCIL_VIEW,  /* refused: X32_Stencil8 / X24_Stencil8 are views of a combined texture, not textures of their own */
+    LAGFX_A64_TXF_REF_DEVICE_LACKS,  /* refused: the device offers neither the native nor the fallback format with the features the usage needs (never replaced by BGRA8) */
+    LAGFX_A64_TXF_REF_BLOCK_LAYOUT,  /* refused: the guest layout's block height does not fit the format (uncompressed format with block height > 1, or taller than the format's block) */
+    LAGFX_A64_TXF_REF_LINEAR_CLASS,  /* refused: a linear (buffer backed) texture can only be uncompressed colour */
+    LAGFX_A64_TXF_WB_COMPRESSED,     /* refused: write-back of a block-compressed image to the guest (flag 4 / synchronize / exec end): the guest bytes are left as they are */
+    LAGFX_A64_TXF_READBACK_COMPRESSED, /* refused: a tight host readback / snapshot of a block-compressed image */
+    LAGFX_A64_TXF_COUNT          /* (a blit naming a block-compressed texture is refused by box_ok and counted in the blit reject reasons, BW_BOX) */
+};
+typedef struct {
+    int refusal;                 /* -1 = usable; else LAGFX_A64_TXF_REF_* */
+    int status;                  /* LAGFX_PIXRES_* of lagfx_pixfmt_resolve (-1 when not asked) */
+    VkFormat vk;                 /* the format to create the image with (a fallback possibly) */
+    uint32_t bpp;                /* bytes of one texel (uncompressed), bytes of one block (compressed), 4 for depth / stencil (division safety only) */
+    uint8_t ds_aspects;          /* the Metal aspects: bit 0 depth, bit 1 stencil; 0 for colour */
+    bool compressed;             /* BC / ETC2 / ASTC */
+    bool legacy;                 /* one of the 50 formats of the old tables */
+    uint32_t block_w, block_h;   /* texel block of the Metal format (1x1 uncompressed) */
+} lagfx_a64_texfmt_t;
+bool lagfx_a64_res_texfmt(const lagfx_pixcap_t *caps, uint32_t mtl, bool linear, lagfx_a64_texfmt_t *out);
+uint64_t lagfx_a64_res_texfmt_count(lagfx_protocol_t *p, int which);   /* per protocol instance, LAGFX_A64_TXF_*; 0 without a manager */
+const char *lagfx_a64_res_texfmt_name(int which);
+bool lagfx_a64_test_tex_region(const lagfx_a64_obj_t *o, uint32_t slice, uint32_t level, VkBufferImageCopy *r);   /* tests only */
 void lagfx_a64_res_ds_end(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 /* The 2D layer-0 level-0 view of a sampled texture (GENERAL layout, usable as SAMPLED_IMAGE in the shaders); VK_NULL_HANDLE if the format cannot be sampled / 3D. */
 /* Linear (buffer backed) textures, sampled: Metal reflects later buffer changes in the texture, the mirror image is a copy. lagfx_a64_res_sync_linear re-pulls every linear

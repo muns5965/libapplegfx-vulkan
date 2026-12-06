@@ -111,6 +111,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     uint64_t down_gen_seq;       /* last write-back generation handed out: one per exec / sync / swap copy (a mapped surface's down_gen names the recording its staging bytes belong to) */
     uint64_t epoch;              /* bumped by every exec begin / sync: a mapped surface is uploaded / read back at most once per epoch */
     lagfx_a64_texwhy_t mk_why;   /* why the last obj_make returned NULL (TEXWHY_*; 0 = not a texture failure) */
+    uint64_t txf[LAGFX_A64_TXF_COUNT];   /* texture format decisions by reason (LAGFX_A64_TXF_*), lagfx_a64_res_texfmt_count */
     struct { uint32_t task, ref, entry[3]; uint32_t why; } fail[128]; uint32_t nfail;   /* memo of the newest failed creations (ring), keyed by (task, ref, entry): lagfx_a64_res_diagnose */
 } mgr2_t;
 int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = the next swap fence check reports a timeout without looking, 3 = the next exec submit fails, 4 = the next mapped write-back finish finds the descriptor unreadable, 5 = the next exec fence wait (res_end) fails (device lost), 6 = the next res_poll fence check fails, 7 = the next exec fence wait (res_end) times out and stays timed out (hook becomes 10) until the test sets it back to 0 or to 6, 8 = the next sync_to_guest submit fails, 9 = the next sync_to_guest wait is not DONE. Plain global, default 0, set by tests only (never from env or protocol input) */
@@ -302,37 +303,62 @@ static void host_barrier(mgr2_t *m, VkCommandBuffer cb) {
     if (m && m->p) MRUN(m->p).wb_host_barriers_recorded++;
 }
 
-/* ---- Metal pixel formats we mirror (uncompressed colour; src/vulkan/iosurface.c's mapper only knows 70/80 and falls back to BGRA8, so it cannot be used) ---- */
+/* ---- Metal pixel formats we mirror: ONE table (src/vulkan/pixfmt.c), the device's probe (lagfx_vk_state::pixcap) decides what is created ----
+ * (src/vulkan/iosurface.c's mapper only knows 70/80 and falls back to BGRA8, so it cannot be used for guest textures.) The two private tables of earlier rounds (k_fmt: 45 colour values,
+ * k_dfmt: 5 depth / stencil values) are gone; tests/arm64-texfmt-unit.c keeps a verbatim copy of them as the oracle that every one of those 50 values still resolves to the same VkFormat / bpp.
+ * Depth / stencil: Metal 250 252 253 255 260 textures are device images only (render attachments): no guest copy, upload, write-back, blit or sampling (all refused, counted as bad_object by
+ * the callers). 255 is macOS-only in Metal and optional in Vulkan: the row's fallback is D32_SFLOAT_S8_UINT (a superset of the 24-bit unorm range), also when the device probe says D24S8 cannot be
+ * an attachment; Stencil8 (253) falls back to a combined format the same way (stencil bits identical). Not textures: 261 / 262 (stencil views of a combined texture), 240 / 241 (422, needs a
+ * sampler conversion), PVRTC and XR (no Vulkan equivalent): refused, counted per reason (lagfx_a64_res_texfmt_count). Nothing is ever replaced by BGRA8. */
 
-static const struct { uint32_t mtl; VkFormat vk; uint32_t bpp; } k_fmt[] = {
-    {1, VK_FORMAT_R8_UNORM, 1}, {10, VK_FORMAT_R8_UNORM, 1}, {11, VK_FORMAT_R8_SRGB, 1}, {12, VK_FORMAT_R8_SNORM, 1}, {13, VK_FORMAT_R8_UINT, 1}, {14, VK_FORMAT_R8_SINT, 1},
-    {20, VK_FORMAT_R16_UNORM, 2}, {22, VK_FORMAT_R16_SNORM, 2}, {23, VK_FORMAT_R16_UINT, 2}, {24, VK_FORMAT_R16_SINT, 2}, {25, VK_FORMAT_R16_SFLOAT, 2},
-    {30, VK_FORMAT_R8G8_UNORM, 2}, {31, VK_FORMAT_R8G8_SRGB, 2}, {32, VK_FORMAT_R8G8_SNORM, 2}, {33, VK_FORMAT_R8G8_UINT, 2}, {34, VK_FORMAT_R8G8_SINT, 2},
-    {53, VK_FORMAT_R32_UINT, 4}, {54, VK_FORMAT_R32_SINT, 4}, {55, VK_FORMAT_R32_SFLOAT, 4},
-    {60, VK_FORMAT_R16G16_UNORM, 4}, {62, VK_FORMAT_R16G16_SNORM, 4}, {63, VK_FORMAT_R16G16_UINT, 4}, {64, VK_FORMAT_R16G16_SINT, 4}, {65, VK_FORMAT_R16G16_SFLOAT, 4},
-    {70, VK_FORMAT_R8G8B8A8_UNORM, 4}, {71, VK_FORMAT_R8G8B8A8_SRGB, 4}, {72, VK_FORMAT_R8G8B8A8_SNORM, 4}, {73, VK_FORMAT_R8G8B8A8_UINT, 4}, {74, VK_FORMAT_R8G8B8A8_SINT, 4},
-    {80, VK_FORMAT_B8G8R8A8_UNORM, 4}, {81, VK_FORMAT_B8G8R8A8_SRGB, 4},
-    {90, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4}, {92, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4}, {93, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, 4},
-    {103, VK_FORMAT_R32G32_UINT, 8}, {104, VK_FORMAT_R32G32_SINT, 8}, {105, VK_FORMAT_R32G32_SFLOAT, 8},
-    {110, VK_FORMAT_R16G16B16A16_UNORM, 8}, {112, VK_FORMAT_R16G16B16A16_SNORM, 8}, {113, VK_FORMAT_R16G16B16A16_UINT, 8}, {114, VK_FORMAT_R16G16B16A16_SINT, 8}, {115, VK_FORMAT_R16G16B16A16_SFLOAT, 8},
-    {123, VK_FORMAT_R32G32B32A32_UINT, 16}, {124, VK_FORMAT_R32G32B32A32_SINT, 16}, {125, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
-};
+static const uint16_t k_legacy_mtl[] = { 1, 10, 11, 12, 13, 14, 20, 22, 23, 24, 25, 30, 31, 32, 33, 34, 53, 54, 55, 60, 62, 63, 64, 65, 70, 71, 72, 73, 74, 80, 81, 90, 92, 93,
+    103, 104, 105, 110, 112, 113, 114, 115, 123, 124, 125, 250, 252, 253, 255, 260 };   /* the Metal numbers of the old k_fmt + k_dfmt (no Vulkan formats here: those come from pixfmt) */
 
-/* Depth / stencil pixel formats (MTLPixelFormat: Depth16Unorm 250, Depth32Float 252, Stencil8 253, Depth24Unorm_Stencil8 255, Depth32Float_Stencil8 260). Such a
- * texture is a device image only, used as a render attachment: no guest copy, no upload or write-back, no blit and no sampling (all refused, counted as bad_object
- * by the callers). aspects: bit 0 depth, bit 1 stencil. 255 is macOS-only in Metal and optional in Vulkan: create_image falls back to D32_SFLOAT_S8_UINT
- * (a superset of the 24-bit unorm range) where D24_UNORM_S8_UINT cannot be an attachment. Not mapped: 261 / 262 (stencil views of a combined texture), 20x / 26x others. */
-static const struct { uint32_t mtl; VkFormat vk; uint8_t aspects; } k_dfmt[] = {
-    {250, VK_FORMAT_D16_UNORM, 1}, {252, VK_FORMAT_D32_SFLOAT, 1}, {253, VK_FORMAT_S8_UINT, 2},
-    {255, VK_FORMAT_D24_UNORM_S8_UINT, 3}, {260, VK_FORMAT_D32_SFLOAT_S8_UINT, 3},
-};
+static bool cls_compressed(int cls) { return cls == LAGFX_PIXCLS_BC || cls == LAGFX_PIXCLS_ETC2 || cls == LAGFX_PIXCLS_ASTC; }
+static bool cls_ds(int cls) { return cls == LAGFX_PIXCLS_DEPTH || cls == LAGFX_PIXCLS_STENCIL || cls == LAGFX_PIXCLS_DEPTHSTENCIL; }
 
-/* The VkFormats the mirror can create (colour table, then depth / stencil), with their Metal numbers: the list the capability report (g7-fmtcap) and the format tests walk.
+bool lagfx_a64_res_texfmt(const lagfx_pixcap_t *caps, uint32_t mtl, bool linear, lagfx_a64_texfmt_t *out) {
+    memset(out, 0, sizeof *out);
+    out->refusal = -1, out->status = -1, out->vk = VK_FORMAT_UNDEFINED;
+    const lagfx_pixfmt_info_t *i = lagfx_pixfmt_find(mtl);
+    if (!i) { out->refusal = LAGFX_A64_TXF_REF_UNKNOWN; return false; }
+    for (size_t k = 0; k < sizeof k_legacy_mtl / sizeof *k_legacy_mtl; k++) if (k_legacy_mtl[k] == mtl) out->legacy = true;
+    VkFormatFeatureFlags need = 0;
+    switch (i->cls) {
+    case LAGFX_PIXCLS_UNSUPPORTED: out->refusal = LAGFX_A64_TXF_REF_NO_VULKAN; return false;
+    case LAGFX_PIXCLS_YUV: out->refusal = LAGFX_A64_TXF_REF_YUV; return false;
+    case LAGFX_PIXCLS_STENCIL_VIEW: out->refusal = LAGFX_A64_TXF_REF_STENCIL_VIEW; return false;
+    case LAGFX_PIXCLS_COLOR: need = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT; break;   /* what create_image requires of every colour image (the mirror copies guest bytes) */
+    case LAGFX_PIXCLS_PACKED16: case LAGFX_PIXCLS_BC: case LAGFX_PIXCLS_ETC2: case LAGFX_PIXCLS_ASTC:   /* not in the old tables: these exist to be sampled, so a device that cannot sample them refuses them */
+        need = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT; break;
+    default: need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT; break;
+    }
+    if (linear && i->cls != LAGFX_PIXCLS_COLOR && i->cls != LAGFX_PIXCLS_PACKED16) { out->refusal = LAGFX_A64_TXF_REF_LINEAR_CLASS; return false; }
+    lagfx_pixfmt_res_t r;
+    const bool ok = lagfx_pixfmt_resolve(caps, mtl, need, &r);
+    out->status = r.status;
+    if (!ok) { out->refusal = r.status == LAGFX_PIXRES_DEVICE_LACKS ? LAGFX_A64_TXF_REF_DEVICE_LACKS : r.status == LAGFX_PIXRES_UNSUPPORTED ? LAGFX_A64_TXF_REF_NO_VULKAN : LAGFX_A64_TXF_REF_UNKNOWN; return false; }
+    out->vk = r.vk, out->compressed = cls_compressed(i->cls), out->block_w = i->block_w, out->block_h = i->block_h;
+    if (cls_ds(i->cls)) out->ds_aspects = (uint8_t)(((i->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? 1u : 0u) | ((i->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? 2u : 0u)), out->bpp = 4;   /* bpp only keeps divisions safe: no guest copy is ever made */
+    else out->bpp = i->block_bytes;
+    return true;
+}
+
+static const char *const k_txf_name[LAGFX_A64_TXF_COUNT] = { "created_legacy", "created_new", "refused_unknown_format", "refused_no_vulkan_equivalent", "refused_yuv422", "refused_stencil_view",
+    "refused_device_lacks", "refused_block_layout", "refused_linear_class", "writeback_refused_compressed", "readback_refused_compressed" };
+const char *lagfx_a64_res_texfmt_name(int which) { return which >= 0 && which < LAGFX_A64_TXF_COUNT ? k_txf_name[which] : "?"; }
+
+/* The VkFormats the mirror can create (every row that resolves on an unprobed device), with their Metal numbers: the list the capability report (g7-fmtcap) and the format tests walk.
  * Returns the total count; copies at most `cap` entries. */
 size_t lagfx_a64_res_format_list(VkFormat *vk, uint32_t *mtl, size_t cap) {
     size_t n = 0;
-    for (size_t i = 0; i < sizeof k_fmt / sizeof *k_fmt; i++, n++) if (n < cap) { if (vk) vk[n] = k_fmt[i].vk; if (mtl) mtl[n] = k_fmt[i].mtl; }
-    for (size_t i = 0; i < sizeof k_dfmt / sizeof *k_dfmt; i++, n++) if (n < cap) { if (vk) vk[n] = k_dfmt[i].vk; if (mtl) mtl[n] = k_dfmt[i].mtl; }
+    for (size_t i = 0; i < lagfx_pixfmt_count(); i++) {
+        const lagfx_pixfmt_info_t *r = lagfx_pixfmt_at(i);
+        lagfx_a64_texfmt_t f;
+        if (!lagfx_a64_res_texfmt(NULL, r->mtl, false, &f)) continue;
+        if (n < cap) { if (vk) vk[n] = f.vk; if (mtl) mtl[n] = r->mtl; }
+        n++;
+    }
     return n;
 }
 
@@ -500,25 +526,45 @@ static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entr
     o->life.dn_n++, o->life.dn_hash = life_hash4k(o->map);
 }
 
-/* texture sub-resource <-> guest copy: one region per (slice, mip), as Apple's page:toGuest: */
+/* Texel block of a mirrored texture: 1 x 1 x bpp for an uncompressed one, the format's block for BC / ETC2 / ASTC (taken from the Metal format; only type 2 textures can be compressed). */
+static void obj_blk(const lagfx_a64_obj_t *o, uint32_t *bw, uint32_t *bh, uint32_t *bb) {
+    const lagfx_pixfmt_info_t *i = o->kind == LAGFX_A64_TEXTURE && !o->ms && !o->linear ? lagfx_pixfmt_find(o->mtl_format) : NULL;
+    if (i && cls_compressed(i->cls)) { *bw = i->block_w, *bh = i->block_h, *bb = i->block_bytes; return; }
+    *bw = 1, *bh = 1, *bb = o->bpp;
+}
+static bool o_compressed(const lagfx_a64_obj_t *o) { uint32_t bw, bh, bb; obj_blk(o, &bw, &bh, &bb); return bw > 1u || bh > 1u; }
+static void txf_note(mgr2_t *m, int which) { if (m) m->txf[which]++; }
+/* write-back of a block-compressed image is refused (nothing in the mirror writes compressed texels, and a guest-page copy of the upload bytes could overwrite newer guest data): counted */
+static bool wb_refused(mgr2_t *m, const lagfx_a64_obj_t *o) { if (!o_compressed(o)) return false; txf_note(m, LAGFX_A64_TXF_WB_COMPRESSED); return true; }
+uint64_t lagfx_a64_res_texfmt_count(lagfx_protocol_t *p, int which) { mgr2_t *m = p ? p->a64_res : NULL; return m && which >= 0 && which < LAGFX_A64_TXF_COUNT ? m->txf[which] : 0; }
+
+/* texture sub-resource <-> guest copy: one region per (slice, mip), as Apple's page:toGuest: ; compressed formats: `row` is the bytes of one row of BLOCKS, level w / h are texels,
+ * one level is row * ceil(h / block_h) * d bytes, bufferRowLength / bufferImageHeight are in texels (a multiple of the block). The blocks are copied as they are. */
 static bool tex_region(const lagfx_a64_obj_t *o, uint32_t s, uint32_t l, VkBufferImageCopy *r) {
     if (l >= o->tex_mip_count || l >= o->mips) return false;
     uint32_t w = o->mip[l].w, h = o->mip[l].h, d = o->mip[l].d;
     uint64_t row = o->mip[l].row;
+    uint32_t bw, bh, bb;
+    obj_blk(o, &bw, &bh, &bb);
     if (!w || !h || !d || w > lvl_dim(o->width, l) || h > lvl_dim(o->height, l) || d > lvl_dim(o->depth, l)) return false;
-    if (!row || row % o->bpp || row / o->bpp < w || row > (1ull << 31)) return false;
-    unsigned __int128 from128 = (unsigned __int128)o->tex_base + (unsigned __int128)o->tex_stride * s + o->mip[l].off, image = (unsigned __int128)row * h;
+    if ((w % bw && w != lvl_dim(o->width, l)) || (h % bh && h != lvl_dim(o->height, l))) return false;   /* a compressed copy covers whole blocks or reaches the level's edge */
+    const uint64_t brow = ((uint64_t)w + bw - 1u) / bw, brows = ((uint64_t)h + bh - 1u) / bh;
+    if (!row || row % bb || row / bb < brow || row > (1ull << 31)) return false;
+    unsigned __int128 from128 = (unsigned __int128)o->tex_base + (unsigned __int128)o->tex_stride * s + o->mip[l].off, image = (unsigned __int128)row * brows;
     if (from128 + image * d > o->length) return false;   /* Apple skips a region that does not fit */
     uint64_t from = (uint64_t)from128;
-    if (from % o->bpp) return false;
+    if (from % bb) return false;
     memset(r, 0, sizeof *r);
     r->bufferOffset = from;
-    r->bufferRowLength = (uint32_t)(row / o->bpp);
-    r->bufferImageHeight = d > 1 ? h : 0;
+    r->bufferRowLength = (uint32_t)(row / bb * bw);
+    r->bufferImageHeight = d > 1 ? (uint32_t)(brows * bh) : 0;
     r->imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, l, is_tex3d(o) ? 0 : s, 1 };
     r->imageExtent = (VkExtent3D){ w, h, d };
     return true;
 }
+
+/* tests only: the guest <-> image region of one (slice, level) of an object (a synthetic one is enough: kind, mtl_format, bpp, extents, mip table, length) */
+bool lagfx_a64_test_tex_region(const lagfx_a64_obj_t *o, uint32_t slice, uint32_t level, VkBufferImageCopy *r) { return tex_region(o, slice, level, r); }
 
 static void tex_record(VkCommandBuffer cb, lagfx_a64_obj_t *o, bool down) {
     uint32_t layers = is_tex3d(o) ? 1u : o->layers;
@@ -530,8 +576,12 @@ static void tex_record(VkCommandBuffer cb, lagfx_a64_obj_t *o, bool down) {
         }
 }
 
+/* Aspects of the IMAGE (barriers, clears, views need every aspect of the format): equal to the Metal aspects except when Stencil8 fell back to a combined depth-stencil format. */
 static VkImageAspectFlags ds_aspect_mask(const lagfx_a64_obj_t *o) {
-    return ((o->ds_aspects & 1u) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | ((o->ds_aspects & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    switch (o->format) {
+    case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    default: return ((o->ds_aspects & 1u) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | ((o->ds_aspects & 2u) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    }
 }
 
 /* ---- object creation from the guest's table entry ---- */
@@ -638,7 +688,7 @@ static bool create_image(struct lagfx_vk_state *vk, mgr2_t *m, lagfx_a64_obj_t *
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
     if (ds) {
         if (u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) { VkClearDepthStencilValue zz = { 0.0f, 0u }; vkCmdClearDepthStencilImage(cb, o->img, VK_IMAGE_LAYOUT_GENERAL, &zz, 1, &rg); }
-    } else if (ns == VK_SAMPLE_COUNT_1_BIT && (u & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {   /* a multisampled image has no transfer usage: its content is undefined until the first pass writes it (as in Metal) */
+    } else if (ns == VK_SAMPLE_COUNT_1_BIT && (u & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && !o_compressed(o)) {   /* (a block-compressed image cannot be colour-cleared: its content is the guest's blocks only) */   /* a multisampled image has no transfer usage: its content is undefined until the first pass writes it (as in Metal) */
         VkClearColorValue z; memset(&z, 0, sizeof z);
         vkCmdClearColorImage(cb, o->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
     }
@@ -1062,7 +1112,7 @@ static lagfx_a64_obj_t *obj_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk
         uint32_t mips = lagfx_le16(lay) & 0x3fffu;
         o->vpage = lagfx_le32(d + 8), o->has_pages = o->vpage != 0;
         o->tex_base = lagfx_le64(lay + 4), o->tex_stride = lagfx_le64(lay + 12), o->tex_block_h = lay[0x15];
-        bool ok = len && len <= LAGFX_A64_MAX_OBJ_BYTES && mips >= 1 && mips <= LAGFX_A64_MAX_MIPS && 12ull + 0x18 + 36ull * mips + 12 + 28 <= size && o->tex_block_h <= 1;
+        bool ok = len && len <= LAGFX_A64_MAX_OBJ_BYTES && mips >= 1 && mips <= LAGFX_A64_MAX_MIPS && 12ull + 0x18 + 36ull * mips + 12 + 28 <= size;   /* (the guest layout's block height is judged against the format below) */
         const uint8_t *desc = NULL;
         uint32_t tag = 0;
         if (ok) {
@@ -1090,14 +1140,15 @@ static lagfx_a64_obj_t *obj_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk
         free(d);
         o->mtl_format = fmt;
         o->format = VK_FORMAT_UNDEFINED;
-        for (size_t i = 0; ok && i < sizeof k_fmt / sizeof *k_fmt; i++) if (k_fmt[i].mtl == fmt) o->format = k_fmt[i].vk, o->bpp = k_fmt[i].bpp;
-        for (size_t i = 0; ok && o->format == VK_FORMAT_UNDEFINED && i < sizeof k_dfmt / sizeof *k_dfmt; i++)
-            if (k_dfmt[i].mtl == fmt) o->format = k_dfmt[i].vk, o->ds_aspects = k_dfmt[i].aspects, o->bpp = 4;   /* bpp only keeps divisions safe: no guest copy is ever made */
+        lagfx_a64_texfmt_t tf = { .refusal = -1, .status = -1 };
+        if (ok && !lagfx_a64_res_texfmt(&vk->pixcap, fmt, false, &tf)) txf_note(m, tf.refusal);
+        else if (ok) o->format = tf.vk, o->bpp = tf.bpp, o->ds_aspects = tf.ds_aspects;
         /* MTLTextureType 1 = 1D array, 2 = 2D, 3 = 2D array, 7 = 3D. A 1D array is mirrored as a width x 1 2D image with `array` layers (INFER: the descriptor's height is 1 or absent), which is what the
          * translator's texture1d_array lowering samples (a 2D ARRAY view). Plain 1D (type 0) stays refused (no texture1d sampler lowering). */
         o->img_type = mtype == 7 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         if (!ok) { MKFAIL(o->tex_block_h > 1 ? TEXWHY_C_FORMAT : TEXWHY_C_PAYLOAD); goto bad; }   /* block height > 1: a block-compressed layout */
-        if (o->format == VK_FORMAT_UNDEFINED) { MKFAIL(TEXWHY_C_FORMAT); goto bad; }
+        if (o->format == VK_FORMAT_UNDEFINED) { MKFAIL(tf.refusal == LAGFX_A64_TXF_REF_DEVICE_LACKS ? TEXWHY_C_VULKAN : TEXWHY_C_FORMAT); goto bad; }   /* device lacks: the device refused the format (as create_image does), the others have no mapping */
+        if (tf.compressed ? o->tex_block_h > tf.block_h : o->tex_block_h > 1u) { txf_note(m, LAGFX_A64_TXF_REF_BLOCK_LAYOUT); MKFAIL(TEXWHY_C_FORMAT); goto bad; }   /* ASSUMED: the guest layout's block height (layout byte 0x15) is the format's block height in rows; anything taller is not understood */
         uint32_t ms_req = 1;   /* multisample gate (arm64_msaa.c): type 4 with samples > 1 is a 2D multisample texture; every other sample count is a shape the mirror refuses (counted) */
         const int msg = lagfx_a64_msaa_tex_gate(p, mtype, samples, dmips, array, &ms_req);
         if (msg == LAGFX_A64_MSAA_REFUSE) { MKFAIL(TEXWHY_C_MSAA); goto bad; }
@@ -1117,16 +1168,19 @@ static lagfx_a64_obj_t *obj_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk
             o->has_pages = false, o->length = 0, o->tex_mip_count = 0;
             const uint64_t dsr0 = p->diag2.exec.msaa.ms_tex_refused;
             if (!create_image(vk, m, o)) { MKFAIL(p->diag2.exec.msaa.ms_tex_refused != dsr0 ? TEXWHY_C_MSAA : TEXWHY_C_VULKAN); goto bad; }
+            txf_note(m, tf.legacy ? LAGFX_A64_TXF_OK_LEGACY : LAGFX_A64_TXF_OK_NEW);
             return o;
         }
         if (ms_req > 1u) {   /* multisampled colour texture: a device image only (no guest pages, no blit, no write-back, no sampling by the shaders yet), see arm64_msaa.h */
             o->has_pages = false, o->length = 0, o->tex_mip_count = 0;
             const uint64_t msr0 = p->diag2.exec.msaa.ms_tex_refused;
             if (!create_image(vk, m, o)) { MKFAIL(p->diag2.exec.msaa.ms_tex_refused != msr0 ? TEXWHY_C_MSAA : TEXWHY_C_VULKAN); goto bad; }   /* c_msaa: the multisample plan refused it (exact count not offered) */
+            txf_note(m, tf.legacy ? LAGFX_A64_TXF_OK_LEGACY : LAGFX_A64_TXF_OK_NEW);
             return o;
         }
         if (!make_buf(vk, o->length, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &o->buf, &o->buf_mem, &o->map)) { MKFAIL(TEXWHY_C_VULKAN); goto bad; }
         if (!create_image(vk, m, o)) { MKFAIL(TEXWHY_C_VULKAN); goto bad; }
+        txf_note(m, tf.legacy ? LAGFX_A64_TXF_OK_LEGACY : LAGFX_A64_TXF_OK_NEW);
     } else if (type == 8 || type == 9) {
         /* linear texture without guest pages ({tag, size, ref, description}): a device image only (no guest copy, no write-back), enough for render targets
          * and blits of the uncompressed formats of the table; 2D, one mip, one sample. A linear texture that cannot be mirrored is counted in
@@ -1149,16 +1203,18 @@ static lagfx_a64_obj_t *obj_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk
         } else { MKFAIL(TEXWHY_C_TYPE); goto bad_linear; }
         o->mtl_format = fmt;
         o->format = VK_FORMAT_UNDEFINED;
-        for (size_t i = 0; i < sizeof k_fmt / sizeof *k_fmt; i++) if (k_fmt[i].mtl == fmt) o->format = k_fmt[i].vk, o->bpp = k_fmt[i].bpp;
+        lagfx_a64_texfmt_t lf;
+        if (lagfx_a64_res_texfmt(&vk->pixcap, fmt, true, &lf)) o->format = lf.vk, o->bpp = lf.bpp;
         if (mtype != 2) { MKFAIL(TEXWHY_C_TYPE); goto bad_linear; }
         if (samples > 1) { MKFAIL(TEXWHY_C_MSAA); p->diag2.exec.fmt.msaa_refused++; goto bad_linear; }
-        if (o->format == VK_FORMAT_UNDEFINED) { MKFAIL(TEXWHY_C_FORMAT); goto bad_linear; }
+        if (o->format == VK_FORMAT_UNDEFINED) { txf_note(m, lf.refusal); MKFAIL(lf.refusal == LAGFX_A64_TXF_REF_DEVICE_LACKS ? TEXWHY_C_VULKAN : TEXWHY_C_FORMAT); goto bad_linear; }
         if (!o->width || !o->height || o->width > 16384 || o->height > 16384) { MKFAIL(TEXWHY_C_DIMS); goto bad_linear; }
         o->img_type = VK_IMAGE_TYPE_2D, o->depth = 1, o->mips = 1, o->layers = 1, o->tex_mip_count = 1;
         o->mip[0].w = o->width, o->mip[0].h = o->height, o->mip[0].d = 1, o->mip[0].row = o->linear ? o->lin_row : (uint64_t)o->width * o->bpp;
         o->kind = LAGFX_A64_TEXTURE, o->has_pages = false, o->length = 0;
         if (o->linear && (!o->lin_buf || !o->lin_row || o->lin_row % o->bpp || o->lin_row / o->bpp < o->width || o->lin_off % o->bpp || o->lin_row > (1ull << 31))) { MKFAIL(TEXWHY_C_LINEAR); goto bad_linear; }
         if (!create_image(vk, m, o)) { MKFAIL(TEXWHY_C_VULKAN); goto bad_linear; }
+        txf_note(m, lf.legacy ? LAGFX_A64_TXF_OK_LEGACY : LAGFX_A64_TXF_OK_NEW);
         m->st.linear_made++;
     } else if (type == 11) {   /* mapped texture over a guest display surface */
         if (!mapped_make(p, m, vk, t, o, at, size)) { if (!m->mk_why) MKFAIL(TEXWHY_C_MAPPED_BAD); goto bad; }
@@ -1452,6 +1508,7 @@ typedef struct { uint64_t x, y, z, w, h, d; uint32_t slice, level; } box_t;
 
 static bool box_ok(const lagfx_a64_obj_t *t, const box_t *b) {
     if (t->ds_aspects || t->samples_req > 1u) return false;   /* depth / stencil and multisampled images take part in no copy (no guest pages, no transfer usage) */
+    if (o_compressed(t)) return false;   /* block-compressed images: the blit boxes / pitches are texel based; refused (counted by the callers' reject path) */
     if (!b->w || !b->h || !b->d || b->w > 65536 || b->h > 65536 || b->d > 65536 || b->x > 65536 || b->y > 65536 || b->z > 65536) return false;
     if (b->level >= t->mips) return false;
     if (is_tex3d(t) ? b->slice != 0 : (b->slice >= t->layers || b->d != 1 || b->z != 0)) return false;
@@ -1733,6 +1790,7 @@ bool lagfx_a64_res_snap_buffer(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint64_
 bool lagfx_a64_res_snap_texture(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool tight, uint64_t max_bytes, lagfx_a64_snap_t *s) {
     if (o && o->samples_req > 1u && x) { x->p->diag2.exec.msaa.capture_ms_skipped++; return false; }   /* a multisampled image cannot be copied to a buffer */
     if (!x || !o || !s || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || !o->img || !max_bytes) return false;
+    if (tight && o_compressed(o)) { txf_note(x->m, LAGFX_A64_TXF_READBACK_COMPRESSED); return false; }   /* a tight width x height x bpp image copy is not the layout of a block-compressed image (the mirror-layout snapshot below is) */
     if (!tight && (!o->has_pages || !o->length)) return false;
     uint64_t full = tight ? (uint64_t)o->width * o->height * (is_tex3d(o) ? o->depth : 1u) * o->bpp : o->length;
     uint64_t sz = full < max_bytes ? full : max_bytes;
@@ -1758,7 +1816,8 @@ bool lagfx_a64_res_snap_texture(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool t
             for (uint32_t l = 0; l < o->mips; l++) {
                 VkBufferImageCopy r;
                 if (!tex_region(o, sl, l, &r)) continue;
-                uint64_t end = r.bufferOffset + (uint64_t)o->mip[l].row * o->mip[l].h * o->mip[l].d;
+                uint32_t cbw, cbh, cbb; obj_blk(o, &cbw, &cbh, &cbb);
+                uint64_t end = r.bufferOffset + (uint64_t)o->mip[l].row * ((o->mip[l].h + cbh - 1u) / cbh) * o->mip[l].d;
                 if (end > sz) continue;   /* beyond the cap: the prefix keeps only regions that fit completely */
                 lagfx_translate_blit_cmd_buffer_image(x->cb, b, o->img, &r, false);
             }
@@ -1812,7 +1871,7 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
         if (o->ms) { ms_finish_down(x->p, o->ms, x->gen); continue; }   /* a surface's pixels go through the shell, not through the task */
         if (t && t->root_page_pfn && t == x->t) {
             if (o->linear) { lagfx_a64_obj_t *b = obj_find(x->m, o->task, o->lin_buf); if (b) guest_download(x->p, x->m, t, b), b->guest_stale = false; }   /* a linear texture's bytes are its buffer's pages */
-            else guest_download(x->p, x->m, t, o);
+            else if (!wb_refused(x->m, o)) guest_download(x->p, x->m, t, o);
         }
         o->guest_stale = false;
     }
@@ -1865,7 +1924,7 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) {
     bool host_read = x->nsnap > 0;
     for (uint32_t i = 0; i < x->nres; i++) {   /* flag 4: bring the GPU's result back after this exec */
         lagfx_a64_obj_t *o = x->res[i].o;
-        if ((x->res[i].flags & 4u) && o->kind == LAGFX_A64_TEXTURE && o->has_pages) tex_record(x->cb, o, true), host_read = true;
+        if ((x->res[i].flags & 4u) && o->kind == LAGFX_A64_TEXTURE && o->has_pages && !wb_refused(m, o)) tex_record(x->cb, o, true), host_read = true;
         if ((x->res[i].flags & 4u) && o->linear) lin_push_x(x, o), host_read = true;
         if ((x->res[i].flags & 4u) && o->ms) ms_record_down(m, x->cb, o->ms, x->gen);
         else if ((x->res[i].flags & 2u) && o->ms && mapped_wb_on_render()) ms_record_down(m, x->cb, o->ms, x->gen);
@@ -1964,7 +2023,7 @@ uint32_t lagfx_a64_res_sync_to_guest(lagfx_protocol_t *p, uint32_t task, const u
                 if (b && b->has_pages && lin_xfer(cb, b, o, m, false)) sel[ns++] = b;
                 break;
             }
-            if (o && o->task == task && o->ref == refs[i] && o->host_valid && o->has_pages) { sel[ns++] = o; if (o->kind == LAGFX_A64_TEXTURE) tex_record(cb, o, true); break; }
+            if (o && o->task == task && o->ref == refs[i] && o->host_valid && o->has_pages && !wb_refused(m, o)) { sel[ns++] = o; if (o->kind == LAGFX_A64_TEXTURE) tex_record(cb, o, true); break; }
         }
     barrier(cb);
     if (ns) host_barrier(m, cb);   /* tex_record down / linear push copies (ms surfaces carry their own) */
@@ -2351,6 +2410,7 @@ bool lagfx_a64_res_readback(lagfx_protocol_t *p, uint32_t task, uint32_t ref, vo
 static bool readback_obj(lagfx_protocol_t *p, mgr2_t *m, lagfx_a64_obj_t *o, void *dst, size_t dst_size, uint32_t *w, uint32_t *h) {
     struct lagfx_vk_state *vk = vk_of(p);
     if (!vk || !o || o->kind != LAGFX_A64_TEXTURE || is_tex3d(o) || o->ds_aspects || o->samples_req > 1u || BUSY(m)) return false;
+    if (o_compressed(o)) { txf_note(m, LAGFX_A64_TXF_READBACK_COMPRESSED); return false; }
     size_t need = (size_t)o->width * o->height * o->bpp;
     if (!dst || dst_size < need) return false;
     VkBuffer b; VkDeviceMemory bm; uint8_t *mp;

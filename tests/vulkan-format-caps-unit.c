@@ -55,17 +55,18 @@ static int part_a(void) {
     static const uint32_t ints[] = { 13, 14, 23, 24, 33, 34, 53, 54, 63, 64, 73, 74, 103, 104, 113, 114, 123, 124 };   /* MTLPixelFormat R8Uint .. RGBA32Sint */
     VkFormat vk[128]; uint32_t mtl[128];
     size_t n = lagfx_a64_res_format_list(vk, mtl, 128);
-    CHECK(n > 40 && n < 128, "format list size %zu", n);
+    CHECK(n > 40 && n < 128, "format list size %zu", n);   /* every creatable row of the pixfmt table (122 today) */
     unsigned nu = 0, ns = 0, nf = 0;
     for (size_t i = 0; i < n; i++) {
         int want = LAGFX_FMTCAP_CLASS_FLOAT;
         for (size_t k = 0; k < sizeof ints / sizeof *ints; k++) if (mtl[i] == ints[k]) want = (ints[k] % 10 == 3) ? LAGFX_FMTCAP_CLASS_UINT : LAGFX_FMTCAP_CLASS_SINT;   /* ...Uint end in 3, ...Sint in 4 */
         if (mtl[i] == 253) want = LAGFX_FMTCAP_CLASS_UINT;   /* Stencil8 (S8_UINT): the stencil aspect reads as unsigned */
+        if (mtl[i] == 91) want = LAGFX_FMTCAP_CLASS_UINT;    /* RGB10A2Uint (A2B10G10R10_UINT_PACK32): not in the old tables, in the list since the pixfmt table feeds it */
         int got = lagfx_fmtcap_class(vk[i]);
         CHECK(got == want, "mtl %u vk %d: class %s, expected %s", mtl[i], (int)vk[i], lagfx_fmtcap_class_name(got), lagfx_fmtcap_class_name(want));
         nu += got == LAGFX_FMTCAP_CLASS_UINT, ns += got == LAGFX_FMTCAP_CLASS_SINT, nf += got == LAGFX_FMTCAP_CLASS_FLOAT;
     }
-    CHECK(nu == 10 && ns == 9 && nf == n - 19, "class counts uint=%u sint=%u float=%u of %zu", nu, ns, nf, n);   /* 9 Uint + Stencil8, 9 Sint */
+    CHECK(nu == 11 && ns == 9 && nf == n - 20, "class counts uint=%u sint=%u float=%u of %zu", nu, ns, nf, n);   /* 9 Uint + Stencil8 + RGB10A2Uint, 9 Sint */
     CHECK(lagfx_fmtcap_class(VK_FORMAT_B8G8R8A8_UNORM) == LAGFX_FMTCAP_CLASS_FLOAT && lagfx_fmtcap_class(VK_FORMAT_R32_UINT) == LAGFX_FMTCAP_CLASS_UINT &&
           lagfx_fmtcap_class(VK_FORMAT_R32_SINT) == LAGFX_FMTCAP_CLASS_SINT, "spot checks");
     CHECK(lagfx_fmtcap_max_samples(0) == 0 && lagfx_fmtcap_max_samples(1) == 1 && lagfx_fmtcap_max_samples(1 | 2) == 2 && lagfx_fmtcap_max_samples(1 | 2 | 4 | 8) == 4 && lagfx_fmtcap_max_samples(8 | 1) == 1, "max_samples");
