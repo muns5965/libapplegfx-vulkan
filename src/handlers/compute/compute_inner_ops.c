@@ -1524,6 +1524,7 @@ static int op_set_render_pipeline_state(lagfx_protocol_t *p,
                         for (size_t v = 0; v < nvi; v++) {
                             task->pending_pipeline.vtx_in_loc[v]  = (uint8_t)vin[v].location;
                             task->pending_pipeline.vtx_in_comp[v] = (uint8_t)vin[v].components;
+                            task->pending_pipeline.vtx_in_class[v] = vin[v].scalar_class;
                         }
                         task->pending_pipeline.n_vtx_inputs = (uint8_t)nvi;
                         if (nvi)

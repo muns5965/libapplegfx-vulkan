@@ -381,7 +381,8 @@ size_t lagfx_spv_reflect_vertex_inputs(const uint8_t *spv, size_t spv_len,
     uint32_t *var_sc  = calloc(MAXID, sizeof(uint32_t));
     uint32_t *ptr_pointee = calloc(MAXID, sizeof(uint32_t));
     uint8_t  *vec_comp = calloc(MAXID, 1);   /* OpTypeVector: component count */
-    if (!has_loc || !dec_loc || !is_var || !var_ptr || !var_sc || !ptr_pointee || !vec_comp) {
+    uint8_t  *vin_cls = calloc(MAXID, 1);    /* scalar / vector type id -> scalar class (1 float, 2 uint, 3 sint) */
+    if (!has_loc || !dec_loc || !is_var || !var_ptr || !var_sc || !ptr_pointee || !vec_comp || !vin_cls) {
         goto done;
     }
 
@@ -404,12 +405,16 @@ size_t lagfx_spv_reflect_vertex_inputs(const uint8_t *spv, size_t spv_len,
                 /* W(1)=result id, W(3)=component count (W(2)=component type). */
                 if (wc >= 4u && W(1) < MAXID) {
                     uint32_t c = W(3); vec_comp[W(1)] = (uint8_t)(c > 4u ? 4u : c);
+                    if (W(2) < MAXID) vin_cls[W(1)] = vin_cls[W(2)];
                 }
                 break;
             case OP_TYPE_FLOAT:
                 /* A scalar float type as a vertex input → 1 component. Mark it
                  * via vec_comp=1 so a non-vector float attribute still resolves. */
-                if (wc >= 2u && W(1) < MAXID) vec_comp[W(1)] = 1u;
+                if (wc >= 2u && W(1) < MAXID) { vec_comp[W(1)] = 1u; vin_cls[W(1)] = 1u; }
+                break;
+            case 21u /* OpTypeInt: Width, Signedness */:
+                if (wc >= 4u && W(1) < MAXID) { vec_comp[W(1)] = 1u; vin_cls[W(1)] = W(3) ? 3u : 2u; }
                 break;
             case 5u: /* OpName: "lagfx.vin.o<off>[.s<bytes>][.b<slot>]" */
                 if (wc >= 3u && W(1) < MAXID) {
@@ -454,6 +459,7 @@ size_t lagfx_spv_reflect_vertex_inputs(const uint8_t *spv, size_t spv_len,
         if (total < cap) {
             out[total].location = dec_loc[id];
             out[total].components = comp;
+            out[total].scalar_class = (pointee < MAXID) ? vin_cls[pointee] : 0u;
             out[total].has_src_offset = out[total].has_src_bytes = out[total].has_src_buffer = 0;
             out[total].src_offset = out[total].src_bytes = out[total].src_buffer = 0;
             out[total].src_unfed = 0;
@@ -478,7 +484,7 @@ size_t lagfx_spv_reflect_vertex_inputs(const uint8_t *spv, size_t spv_len,
 
 done:
     free(has_loc); free(dec_loc); free(is_var); free(var_ptr); free(var_sc);
-    free(ptr_pointee); free(vec_comp);
+    free(ptr_pointee); free(vec_comp); free(vin_cls);
     return total;
 }
 

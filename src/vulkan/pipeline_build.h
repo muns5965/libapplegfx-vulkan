@@ -56,6 +56,7 @@ typedef struct {
      * unbound attribute (= 0 = degenerate positions = black). */
     uint8_t          vtx_in_loc[8];
     uint8_t          vtx_in_comp[8];            /* 1..4 components per attribute */
+    uint8_t          vtx_in_class[8];           /* the shader input's declared scalar type: 0 unknown (no change), 1 float, 2 uint, 3 sint; a decoded integer format read by a float input is converted (UChar4 -> R8G8B8A8_USCALED) */
     uint8_t          n_vtx_inputs;
     /* Source of each reflected input in the vertex buffer, when the translator knew it (a driver-generated vertex fetch wrapper loads it from a constant offset; see
      * lagfx_spv_vertex_input_t). *_known[a] = 0 means unknown (offset 0 is valid, hence the flag; zero-initialised descriptors have no known source). */
@@ -236,6 +237,7 @@ VkFormat lagfx_pso_vertex_format_to_vk(uint32_t mtl_vertex_format);   /* VK_FORM
  * are filled normally. lagfx_pipeline_build() fails the pipeline with LAGFX_ERR_PROTOCOL in that case. */
 /* Why lagfx_pipeline_vertex_input failed (reported through lagfx_pipeline_vertex_input_ex). */
 enum { LAGFX_VIN_OK = 0, LAGFX_VIN_UNKNOWN_FMT, LAGFX_VIN_NO_ATTR, LAGFX_VIN_NO_ATTR_AT_OFFSET, LAGFX_VIN_AMBIGUOUS_OFFSET, LAGFX_VIN_INCOMPATIBLE, LAGFX_VIN_UNKNOWN_SRC };
+VkFormat lagfx_vin_adapt_class(VkFormat f, uint8_t cls);   /* Metal converts a fetched attribute to the shader-declared type: an unsigned integer format read by a float input becomes the SCALED format */
 bool lagfx_pipeline_vertex_input_ex(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
                                     VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why);
 bool lagfx_pipeline_vertex_input(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,

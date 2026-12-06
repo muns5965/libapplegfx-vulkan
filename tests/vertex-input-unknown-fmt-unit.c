@@ -2,6 +2,7 @@
  * float. Hardening only (no unknown format occurs in the device dumps). SPDX-License-Identifier: MIT */
 #include "libapplegfx-vulkan.h"
 #include "vulkan/pipeline_build.h"
+#include "air2spv/spv_reflect.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -70,6 +71,43 @@ int main(void) {
     d.vertex_shader = (VkShaderModule)(uintptr_t)1; d.fragment_shader = (VkShaderModule)(uintptr_t)1; d.layout = (VkPipelineLayout)(uintptr_t)1;
     VkPipeline p = (VkPipeline)(uintptr_t)7;
     CHECK(lagfx_pipeline_build((VkDevice)(uintptr_t)1, &d, &p) == LAGFX_ERR_PROTOCOL, "pipeline build fails with LAGFX_ERR_PROTOCOL");
+
+    /* Metal converts a fetched attribute to the type the shader DECLARES. UChar4 (3) read by a float4 input must give 1.0,2.0.. (scaled), not an integer-class format (Vulkan: undefined for a float input);
+     * a uint input keeps the integer format; an unknown class changes nothing; the normalized format (9) is never touched. */
+    d = base(); d.n_vtx_inputs = 1; d.n_pso_attrs = 1; d.pso_attr_fmt[0] = 3; d.pso_attr_off[0] = 0; d.vtx_stride = 4; d.vtx_in_comp[0] = 4;
+    d.vtx_in_class[0] = 1; CHECK(lagfx_pipeline_vertex_input(&d, &vb, va, &n, &badi) && va[0].format == VK_FORMAT_R8G8B8A8_USCALED, "UChar4 + float input -> R8G8B8A8_USCALED");
+    d.vtx_in_class[0] = 2; CHECK(lagfx_pipeline_vertex_input(&d, &vb, va, &n, &badi) && va[0].format == VK_FORMAT_R8G8B8A8_UINT, "UChar4 + uint input -> R8G8B8A8_UINT");
+    d.vtx_in_class[0] = 0; CHECK(lagfx_pipeline_vertex_input(&d, &vb, va, &n, &badi) && va[0].format == VK_FORMAT_R8G8B8A8_UINT, "UChar4 + unknown class -> unchanged");
+    d.pso_attr_fmt[0] = 9; d.vtx_in_class[0] = 1; CHECK(lagfx_pipeline_vertex_input(&d, &vb, va, &n, &badi) && va[0].format == VK_FORMAT_B8G8R8A8_UNORM, "UChar4Normalized + float input stays as the table says");
+
+    /* the reflection reports the declared scalar class: float4 / uint4 / int2 / scalar uint inputs */
+    {
+        uint32_t m[64]; size_t k = 0;
+        #define O(wc, op) (((uint32_t)(wc) << 16) | (uint32_t)(op))
+        m[k++] = 0x07230203u; m[k++] = 0x10000u; m[k++] = 0u; m[k++] = 40u; m[k++] = 0u;
+        m[k++] = O(3, 22); m[k++] = 1; m[k++] = 32;                    /* %1 float */
+        m[k++] = O(4, 21); m[k++] = 2; m[k++] = 32; m[k++] = 0;        /* %2 uint */
+        m[k++] = O(4, 21); m[k++] = 3; m[k++] = 32; m[k++] = 1;        /* %3 int */
+        m[k++] = O(4, 23); m[k++] = 4; m[k++] = 1; m[k++] = 4;         /* %4 vec4 */
+        m[k++] = O(4, 23); m[k++] = 5; m[k++] = 2; m[k++] = 4;         /* %5 uvec4 */
+        m[k++] = O(4, 23); m[k++] = 6; m[k++] = 3; m[k++] = 2;         /* %6 ivec2 */
+        const uint32_t ty[4] = { 4, 5, 6, 2 };                          /* pointee types of inputs 0..3 */
+        for (uint32_t i = 0; i < 4; i++) {
+            m[k++] = O(4, 32); m[k++] = 10 + i; m[k++] = 1; m[k++] = ty[i];             /* ptr Input */
+            m[k++] = O(4, 59); m[k++] = 10 + i; m[k++] = 20 + i; m[k++] = 1;           /* var Input */
+            m[k++] = O(4, 71); m[k++] = 20 + i; m[k++] = 30; m[k++] = i;                /* Location i */
+        }
+        #undef O
+        lagfx_spv_vertex_input_t vin[8]; memset(vin, 0, sizeof vin);
+        size_t nv = lagfx_spv_reflect_vertex_inputs((const uint8_t *)m, k * 4u, vin, 8);
+        CHECK(nv == 4, "reflection finds the four inputs");
+        if (nv == 4) {
+            CHECK(vin[0].components == 4 && vin[0].scalar_class == 1, "float4 input: 4 components, class float");
+            CHECK(vin[1].components == 4 && vin[1].scalar_class == 2, "uint4 input: class uint");
+            CHECK(vin[2].components == 2 && vin[2].scalar_class == 3, "int2 input: 2 components, class sint");
+            CHECK(vin[3].components == 1 && vin[3].scalar_class == 2, "scalar uint input: 1 component, class uint (was defaulted to 4 components)");
+        }
+    }
 
     printf("%s vertex-input-unknown-fmt-unit\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

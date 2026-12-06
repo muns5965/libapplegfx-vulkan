@@ -245,6 +245,7 @@ typedef struct {
      * vtx_in_comp[i] = component count (1..4) for Location i; n_vtx_inputs = count. */
     uint8_t    vtx_in_loc[8];
     uint8_t    vtx_in_comp[8];
+    uint8_t    vtx_in_class[8];   /* 0 unknown, 1 float, 2 uint, 3 sint: the shader input's declared scalar type */
     uint8_t    n_vtx_inputs;
     /* Per-pipeline vertex-buffer-layout stride, decoded from the serialized
      * MTLVertexDescriptor in the PSO blob (the `04 <stride:u32> 02` layout token).

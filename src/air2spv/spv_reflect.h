@@ -90,6 +90,7 @@ size_t lagfx_spv_reflect_constexpr_samplers(const uint8_t *spv, size_t spv_len, 
 typedef struct {
     uint32_t location;
     uint32_t components;  /* 1..4 */
+    uint8_t  scalar_class;   /* the input's scalar type: 0 unknown, 1 float, 2 uint, 3 sint (Metal converts a fetched attribute to the TYPE THE SHADER DECLARES; Vulkan needs the vertex format class to match it) */
     /* Source in the vertex buffer, when the translator knew it (a vertex fetch wrapper's constant-offset load; OpName "lagfx.vin.o<off>[.s<bytes>][.b<slot>]").
      * has_src_offset = 0 means UNKNOWN (offset 0 is a valid offset, so the flag is separate). Other inputs/modules: all three flags 0. */
     uint8_t  has_src_offset, has_src_bytes, has_src_buffer;

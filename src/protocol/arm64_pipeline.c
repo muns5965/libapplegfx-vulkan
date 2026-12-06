@@ -584,7 +584,7 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
     lagfx_spv_vertex_input_t vin[8];
     size_t nvi = lagfx_spv_reflect_vertex_inputs(vspv, vsz, vin, 8);
     if (nvi > 8u) nvi = 8u;
-    for (size_t v = 0; v < nvi; v++) out->desc.vtx_in_loc[v] = (uint8_t)vin[v].location, out->desc.vtx_in_comp[v] = (uint8_t)vin[v].components,
+    for (size_t v = 0; v < nvi; v++) out->desc.vtx_in_loc[v] = (uint8_t)vin[v].location, out->desc.vtx_in_comp[v] = (uint8_t)vin[v].components, out->desc.vtx_in_class[v] = vin[v].scalar_class,
         out->desc.vtx_in_src_known[v] = vin[v].has_src_offset, out->desc.vtx_in_src_unfed[v] = vin[v].src_unfed, out->desc.vtx_in_src_off[v] = vin[v].src_offset,
         out->desc.vtx_in_buf_known[v] = vin[v].has_src_buffer, out->desc.vtx_in_buf[v] = vin[v].src_buffer;
     out->desc.n_vtx_inputs = (uint8_t)nvi;

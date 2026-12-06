@@ -300,6 +300,10 @@ static uint32_t vin_pair_by_elimination(const lagfx_pipeline_desc_t *desc, uint3
     return left == 1u ? pick : npa;
 }
 
+/* Metal converts a fetched attribute to the type the vertex function DECLARES (UChar4 -> float4 gives 1.0,2.0,..: values, not normalized); Vulkan wants the vertex format class to match the shader input.
+ * Only the case the table can get wrong is handled: an UNSIGNED INTEGER format read by a FLOAT input becomes the matching SCALED format (same values, converted by the fetch). Unknown class (0) changes nothing. */
+VkFormat lagfx_vin_adapt_class(VkFormat f, uint8_t cls) { if (cls == 1u && f == VK_FORMAT_R8G8B8A8_UINT) return VK_FORMAT_R8G8B8A8_USCALED; return f; }
+#define vin_adapt_class lagfx_vin_adapt_class
 bool lagfx_pipeline_vertex_input_ex(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
                                     VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why) {
     if (why) *why = LAGFX_VIN_OK;
@@ -372,6 +376,7 @@ paired:
             }
             if (fmt == VK_FORMAT_UNDEFINED && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = a < npa ? LAGFX_VIN_UNKNOWN_FMT : LAGFX_VIN_NO_ATTR; }
         }
+        fmt = vin_adapt_class(fmt, desc->vtx_in_class[a]);
         vattr[a] = (VkVertexInputAttributeDescription){
             .location = desc->vtx_in_loc[a], .binding = 0u, .format = fmt, .offset = aoff,
         };
