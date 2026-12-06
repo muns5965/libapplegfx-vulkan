@@ -24,3 +24,15 @@ if vulkan_dep.found()
   )
   test('gpu-compat (lavapipe or any ICD)', gpucompat, timeout : 120)
 endif
+
+# Host-memory import / AHardwareBuffer feasibility probe (tools/extmem-probe/extmem_probe.c; docs/zero-copy-feasibility.md): prints per-device support, alignment, memory types, import, coherence, alias
+# and image answers as SEPARATE lines. No lagfx code. The test only checks that it runs and prints its summary: a lavapipe result is NOT evidence for Adreno / Turnip.
+if vulkan_dep.found()
+  extmem_probe = executable('extmem_probe',
+    'extmem-probe/extmem_probe.c',
+    c_args : ['-w'],
+    dependencies : [vulkan_dep],
+    build_by_default : true,
+  )
+  test('extmem probe runs and prints its summary (lavapipe: NOT device evidence)', extmem_probe, timeout : 60)
+endif

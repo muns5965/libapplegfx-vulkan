@@ -400,7 +400,7 @@ LAGFX_EXPORT int lagfx_device_gpu_lost(lagfx_device_t *device);
  *   wb_count / wb_bytes_actual count surface copies into guest memory that completed; wb_ns is the time of the write-back loop (phase F_WB: surface + linear/texture
  *   downloads, i.e. includes some work wb_count does not count).
  *   fb_*: framebuffer cache of the render-pass path; fb_reuse_hits is the cache-hit count (a reuse and a hit are the same event); fb_full = creations refused (cache full). */
-#define LAGFX_PERF_SNAPSHOT_VERSION 1u
+#define LAGFX_PERF_SNAPSHOT_VERSION 2u   /* 2: appended the write-back audit block (per cause / per resource, LAGFX_WB_AUDIT); every version-1 field is unchanged */
 #define LAGFX_PERF_SNAPSHOT_MIN_SIZE 16u   /* struct_size, version, valid */
 
 /* hold phases: index of phase_n / phase_ns / phase_bytes. The phases are NESTED (drain contains exec_end, resolve, pipe_*; exec_end contains x_*; x_finish contains f_*): do not add them up. */
@@ -433,6 +433,37 @@ enum {
 #define LAGFX_PERF_V_WB_ROWS       (1ull << 4)   /* wb_rows_full_equiv, wb_rows_target (LAGFX_WB_DIRTY 1 or 2 only) */
 #define LAGFX_PERF_V_WB_PREDICTED  (1ull << 5)   /* wb_bytes_predicted: LAGFX_WB_DIRTY=2 only; a MODEL output, not an observation. In mode 2 wb_rows_target is predicted too. */
 #define LAGFX_PERF_V_FB            (1ull << 6)   /* fb_created, fb_reuse_hits, fb_full (render-pass framebuffer cache exists on this device) */
+#define LAGFX_PERF_V_WB_SPLIT      (1ull << 7)   /* version 2: wb_exec_*, wb_copies_*, wb_cause_*, wb_no_swap_between, wb_tab_* (always-on counters of an ARM64 protocol device) */
+#define LAGFX_PERF_V_WB_TOP        (1ull << 8)   /* version 2: wb_top[0 .. wb_top_n) = the resources with the most write-back bytes (bounded table) */
+#define LAGFX_PERF_V_WB_AUDIT      (1ull << 9)   /* version 2: wb_audit_* and the identical_* / rows_* fields of wb_top: ONLY when LAGFX_WB_AUDIT=1 (content hashing; diagnosis, costs CPU). 0 = not measured, NOT zero identical copies */
+
+/* write-back causes (primary cause of a copy: what the GPU did to the surface since its previous copy; priority resolve > compute > blit > fb_clear > fb_draw > other target > upload round trip > no writer) */
+enum {
+    LAGFX_PERF_WBC_FB_DRAW = 0,     /* colour attachment, load action Load, rows bounded by the draws' scissors */
+    LAGFX_PERF_WBC_FB_CLEAR,        /* colour attachment, load action Clear / DontCare (whole render area) */
+    LAGFX_PERF_WBC_BLIT_DST,        /* buffer -> texture / texture -> texture copy into the surface */
+    LAGFX_PERF_WBC_COMPUTE,         /* storage-image view / texture listed as written by a compute dispatch */
+    LAGFX_PERF_WBC_RESOLVE,         /* multisample resolve into the surface */
+    LAGFX_PERF_WBC_OTHER_TARGET,    /* attachment path that cannot be bounded (resolve target, tile resume, unbounded viewport) */
+    LAGFX_PERF_WBC_UPLOAD_RT,       /* the guest uploaded the surface (flag 1 pull) and it went back with no GPU writer in between: a round trip of the uploaded bytes */
+    LAGFX_PERF_WBC_NO_WRITER,       /* flagged / synchronized with no tracked GPU writer at all */
+    LAGFX_PERF_WBC_BUFFER,          /* not a mapped display surface: a buffer / linear / task texture downloaded into guest pages (compute buffer, texture round trip) */
+    LAGFX_PERF_WB_CAUSES
+};
+#define LAGFX_PERF_WB_TOP 8u
+typedef struct lagfx_perf_wb_res {
+    uint64_t id;                 /* mapping id (kind 0) / object ref (kinds 1, 2) */
+    uint64_t gen;                /* creation generation of the resource (a re-created / re-mapped resource with the same id has another gen: reuse is distinguishable) */
+    uint32_t kind, task, w, h, bpp, primary_cause;   /* kind 0 = mapped display surface (an image used as colour attachment), 1 = buffer / linear download (w = bytes), 2 = task texture download (w = bytes); primary_cause = the cause with the most bytes */
+    uint64_t copies, bytes, full_bytes, no_swap_between;
+    uint64_t dirty_rows;         /* sum over copies of the rows the dirty tracking knew to be written (full surface height when it could not tell); the tracking is maintained in every mode, it only SELECTS the copy with LAGFX_WB_DIRTY=1 */
+    uint64_t full_fallbacks;     /* copies where the tracking could not bound the written rows (baseline / remap / failed write-back / undo / unbounded writer / nothing tracked): a whole-surface copy was the only safe choice */
+    uint32_t last_y0, last_y1;   /* dirty row range of the last copy */
+    uint64_t hash_ns, hashed_bytes;   /* audit only: time spent hashing this resource / bytes hashed */
+    uint32_t list_pages, list_runs, list_max_run, list_valid;   /* audit only, mapped surfaces: the guest page list as last read: 16 KiB pages, runs of consecutive guest-physical pages, longest run (pages). list_valid 0 = not read. Answers whether a surface is contiguous in guest-physical space (zero-copy feasibility); says nothing about host VA */
+    uint64_t cause_copies[LAGFX_PERF_WB_CAUSES], cause_bytes[LAGFX_PERF_WB_CAUSES];
+    uint64_t hashed_copies, identical_copies, identical_bytes, rows_total, rows_changed;   /* audit only (LAGFX_PERF_V_WB_AUDIT): identical = copies whose whole content equals the previous copy of this resource */
+} lagfx_perf_wb_res_t;
 
 typedef struct lagfx_perf_snapshot {
     uint32_t struct_size;      /* in: caller's sizeof; out: bytes written */
@@ -449,8 +480,26 @@ typedef struct lagfx_perf_snapshot {
     uint64_t wb_rows_full_equiv, wb_rows_target;
     uint64_t wb_bytes_predicted;                 /* PREDICTED (mode 2 only) */
     uint64_t fb_created, fb_reuse_hits, fb_full;
+    /* ---- version 2 (appended) ---- */
+    uint64_t wb_exec_n;                          /* execs begun (cumulative); execs per second = the caller's delta over its own clock */
+    uint64_t wb_exec_copy_n;                     /* execs that made at least one copy */
+    uint64_t wb_copies_in_exec, wb_copies_outside_exec;   /* copies made by an exec's own finish / by a synchronize or display-swap pay-out */
+    uint64_t wb_copy_max_per_exec;
+    uint64_t wb_copies_per_exec_hist[8];         /* execs with 0, 1, ... 6, 7 or more copies (the exec in progress is not counted yet) */
+    uint64_t wb_cause_copies[LAGFX_PERF_WB_CAUSES], wb_cause_bytes[LAGFX_PERF_WB_CAUSES];   /* by primary cause (LAGFX_PERF_WBC_*) */
+    uint64_t wb_no_swap_between;                 /* copies with no display swap since the previous copy of the same resource (the guest's read of the pages is NOT observable; this is the proxy) */
+    uint64_t wb_tab_evictions, wb_tab_used;      /* the bounded table (32 entries) */
+    uint64_t wb_audit_hashed, wb_audit_identical, wb_audit_identical_bytes, wb_audit_rows_total, wb_audit_rows_changed;   /* LAGFX_PERF_V_WB_AUDIT only */
+    uint64_t wb_full_fallbacks;                  /* copies whose written rows the tracking could not bound (always counted) */
+    uint64_t wb_audit_hash_ns, wb_audit_hashed_bytes;   /* LAGFX_PERF_V_WB_AUDIT only: CPU time and bytes of the content hashing (throughput = bytes / ns) */
+    uint64_t wb_audit_book_ns;                   /* LAGFX_PERF_V_WB_AUDIT only: the audit's own table bookkeeping time (everything in the audit call except hashing), so the audit cost can be separated from wb_ns (the real copy loop; wb_ns includes the audit's total when LAGFX_WB_AUDIT=1) */
+    uint64_t wb_top_n;
+    lagfx_perf_wb_res_t wb_top[LAGFX_PERF_WB_TOP];
 } lagfx_perf_snapshot_t;
 LAGFX_EXPORT int lagfx_device_perf_snapshot(lagfx_device_t *device, lagfx_perf_snapshot_t *out);
+/* Write-back audit summary as one JSON object (bounded: top 8 resources), for a runner that wants a file next to its perf files (write tmp + rename). Same data and rules as the
+ * snapshot's version-2 block, kept OUT of the fixed perf CSV on purpose. Returns the bytes written (excluding the NUL), 0 when the device has no ARM64 protocol / cap too small. Lock-free like the snapshot. */
+LAGFX_EXPORT size_t lagfx_device_wb_audit_json(lagfx_device_t *device, char *buf, size_t cap);
 
 /* Display gamma for a shell that scans the guest surface out itself (the ARM64 vmapple path: the library only writes the finished surface back into guest pages and
  * counts the swap; it never presents). Applies the op 0x08 gamma table the library has ACCEPTED (checksum-validated, see docs/g7-gamma-select.md) to `npixels` 4-byte

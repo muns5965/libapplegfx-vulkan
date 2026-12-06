@@ -165,3 +165,23 @@ kernel is known to write only its own tile; a Clear pass with a scissor is NOT b
 * Absent guest pages: rows are not rewritten later when a page appears without a page-list change (the full copy would have rewritten them every exec). A page-list change is a remap (dropped + `remap` reason).
 * The draw hook relies on `lagfx_vk_region_to_vk` giving the scissor `vkCmdSetScissor` got; a future path that draws without `bind_for_draw` would be missed (mode 2 would show it).
 * Tile-based GPUs: a LOAD / STORE pass is assumed to leave pixels outside the scissor unchanged, as Vulkan specifies. A DontCare load is treated as writing everything.
+
+## 9. Audit and the invariant checks per writer kind (added with LAGFX_WB_AUDIT)
+
+`docs/writeback-audit.md` documents the per-resource / per-cause audit (evidence only: it never elides a copy). `tests/wb-audit-unit.c` checks the invariant of this document for every writer kind
+on the lavapipe harness (64x80 BGRA surface, flag-4 write-back, random guest bytes pulled first). For each case the guest pages after the exec are compared between `LAGFX_WB_DIRTY=0` and `=1` and `=2`
+(mode 2 must also report 0 violations), EXCLUDING bytes whose content the Vulkan specification leaves undefined, stated per case:
+
+| case | before this change | compared bytes | expected path |
+|---|---|---|---|
+| Clear | covered by the random sequences (op load 2) | every byte of both surfaces, padding included | full copy, reason `load_not_load` |
+| DontCare | random sequences (load 0) compared whole pages, which is not spec-clean | surface A: only the triangle interior (rows 36-44, byte columns 96-159); padding, rows outside the pixel area and surface B ARE compared | full copy, `load_not_load` |
+| Load | random sequences | every byte | band (rows 10..13) |
+| Blit | random sequences (tag 300) | every byte | full copy, `blit` |
+| Compute | random sequences (raw copy + `tex_written`) | every byte | full copy, `tex_written` |
+| Resolve | NOT tested before | every byte | full copy (`target_unbounded` on this path; `resolve_copy` for the copy-resolve path) |
+| alias (two views of one image) | NOT tested before | every byte (draw through view 1 with view 2 listed: band; compute write through view 2: fallback) | band / full copy `tex_written` |
+| multiple attachments | NOT tested before | surface A every byte; surface B every byte except rows 10..13 (colour output 1 is not written by the fragment shader inside the draw's scissor: undefined) | band on both |
+
+Fallback accounting is also asserted: `wbd_full_why[reason]` rises by exactly one (modes 1 and 2) and the audit's `full_fallbacks` rises by exactly one in EVERY mode (including mode 0), while the
+band cases add none.

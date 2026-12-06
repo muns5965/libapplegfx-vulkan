@@ -552,6 +552,7 @@ int lagfx_device_perf_snapshot(lagfx_device_t *device, lagfx_perf_snapshot_t *ou
             s.wb_bytes_full_equiv = RL(R->wbd_down_equiv);
             s.wb_ns = h.ph[LAGFX_HOLD_F_WB].total_ns;
             s.valid |= LAGFX_PERF_V_WB;
+            lagfx_wba_fill_perf(&p->diag2.exec.wba, &s);   /* version 2: per-cause / per-resource write-back audit (src/protocol/wb_audit.c) */
             int mode = lagfx_a64_wbd_mode();
             s.wb_dirty_mode = (uint64_t)mode;
             s.valid |= LAGFX_PERF_V_WB_MODE;
@@ -574,6 +575,13 @@ int lagfx_device_perf_snapshot(lagfx_device_t *device, lagfx_perf_snapshot_t *ou
     memset(out, 0, cap);   /* the caller's whole struct: bytes beyond ours read 0, with their valid bits clear */
     memcpy(out, &s, s.struct_size);
     return 0;
+}
+
+size_t lagfx_device_wb_audit_json(lagfx_device_t *device, char *buf, size_t cap) {
+    if (!buf || !cap || !lagfx_device_is_valid(device)) return 0;
+    lagfx_protocol_t *p = (lagfx_protocol_t *)device->protocol_state;
+    if (!p || !lagfx_proto_arm64(p)) return 0;
+    return lagfx_wba_json(&p->diag2.exec.wba, buf, cap);
 }
 
 void lagfx_device_signal_display(lagfx_device_t *device, uint32_t bits) {

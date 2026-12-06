@@ -145,6 +145,7 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                   (unsigned long long)lagfx_log_bytes_written(), (unsigned long long)lagfx_log_write_errors());
     }
     char line[2400], tags[400];
+    if (final && lagfx_wba_audit((lagfx_wba_t *)&p->diag2.exec.wba)) { char wl[1800]; lagfx_wba_format_line((lagfx_wba_t *)&p->diag2.exec.wba, wl, sizeof wl, 0, true); LAGFX_LOG("%s", wl); }   /* LAGFX_WB_AUDIT=1: totals once at the end */
     const __typeof__(p->diag2.exec) *X = &p->diag2.exec;
     {   /* up to 24 busiest inner tags as type:tag=count (cumulative) */
         static const char tn[4] = {'0', '1', '2', '4'};

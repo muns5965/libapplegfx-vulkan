@@ -111,6 +111,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     VkFence *hung; uint32_t nhung, caphung; bool hung_untracked;   /* fences of one-shot submits (object creation, sync_to_guest, readback) whose bounded wait TIMED OUT: the work may still run on the objects it touched, so nothing is freed until they signalled (hung_busy probes) */
     VkFence failf[8]; uint32_t nfailf;   /* fences of execs whose wait FAILED (res_end / res_poll): never destroyed while the work may still run; destroyed by lagfx_a64_res_destroy only once the queue was proven idle (or the driver reported the device lost). More than 8 stay leaked */
     uint64_t sw_gen;   /* write-back generation of the parked swap copy */
+    uint64_t ms_gen_seq;   /* creation generations of mapped surfaces (write-back audit) */
     uint64_t idle_last_ns;   /* CLOCK_MONOTONIC ns of the last idle flush attempt (lagfx_a64_res_present_idle rate limit) */
     VkCommandBuffer sw_cb; VkFence sw_fence; struct lagfx_a64_msurf *sw_sel[256]; uint32_t sw_n;   /* a display-swap write-back whose GPU copy has not been seen finished: its images / staging buffers are in use */
     uint64_t down_gen_seq;       /* last write-back generation handed out: one per exec / sync / swap copy (a mapped surface's down_gen names the recording its staging bytes belong to) */
@@ -151,6 +152,9 @@ typedef struct lagfx_a64_msurf {
     bool dall; uint8_t dall_why;   /* dall_why: first WBD_* reason since the last full baseline */
     uint32_t dy0, dy1;             /* hull of the rows recorded GPU work may have written since the last successful write-back / pull ([dy0, dy1), empty when dy0 >= dy1) */
     uint32_t down_y0, down_y1; bool down_all;   /* the rows the pending image -> staging copy covers (down_all: every row) */
+    uint64_t wa_list_hash;   /* page-list hash the audit last measured the layout of */
+    uint64_t wgen;     /* creation generation (write-back audit key: an id re-used after the surface was freed is another generation) */
+    uint32_t wcause;   /* write-back audit (wb_audit.h): LAGFX_PERF_WBC_* bits of what touched the surface since its last successful write-back; always maintained, behaviour-neutral */
     uint8_t *shadow; bool vchk, vfull; uint32_t vy0, vy1;   /* LAGFX_WB_DIRTY=2 only: copy of the staging bytes before this copy and the band it is checked against */
 } msurf_t;
 #define MS_PLANE_RGB541 3u   /* msurf_t.plane / lagfx_guest_surface_t.plane: BOTH planes of a '422f' surface as one RGB image (Metal pixel format 541, opt-in; see the block above ms_desc_541) */
@@ -183,12 +187,25 @@ static int wbd_mode(void) {
 int lagfx_a64_wbd_mode(void) { return wbd_mode(); }   /* perf snapshot (src/protocol/perf_snapshot.c) */
 static bool wbd_skip_clean(void) { const char *e = getenv("LAGFX_WB_DIRTY_SKIP_CLEAN"); return e && e[0] == '1' && !e[1]; }
 /* the surface's image may differ from its staging copy on every row (or nothing is known): the next copy is a full one */
+static unsigned wbd_why_cause(unsigned why) {   /* the write-back audit cause of a writer reason (failure / baseline reasons are not writers: -1) */
+    switch (why) {
+    case WBD_W_TARGET: case WBD_W_VIEWPORT: return LAGFX_PERF_WBC_OTHER_TARGET;
+    case WBD_W_LOADOP: return LAGFX_PERF_WBC_FB_CLEAR;
+    case WBD_W_STORAGE: case WBD_W_LISTED: return LAGFX_PERF_WBC_COMPUTE;
+    case WBD_W_BLIT: return LAGFX_PERF_WBC_BLIT_DST;
+    case WBD_W_RESOLVE: return LAGFX_PERF_WBC_RESOLVE;
+    default: return ~0u;
+    }
+}
 static void ms_mark_all(msurf_t *ms, unsigned why) {
     if (!ms || ms->plane == MS_PLANE_RGB541) return;
+    { const unsigned wc = wbd_why_cause(why); if (wc != ~0u) ms->wcause |= 1u << wc; }
     if (!ms->dall) ms->dall = true, ms->dall_why = (uint8_t)why;
 }
 static void ms_mark_rows(msurf_t *ms, uint32_t y0, uint32_t y1) {
-    if (!ms || ms->plane == MS_PLANE_RGB541 || ms->dall) return;
+    if (!ms || ms->plane == MS_PLANE_RGB541) return;
+    ms->wcause |= 1u << LAGFX_PERF_WBC_FB_DRAW;
+    if (ms->dall) return;
     if (y1 > ms->h) y1 = ms->h;
     if (y0 >= y1) return;
     if (ms->dy0 >= ms->dy1) ms->dy0 = y0, ms->dy1 = y1;
@@ -577,6 +594,13 @@ static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entr
         if (!lagfx_arm64_task_write(p, t, (o->vpage << 14) + off, o->map + off, 0x4000u)) m->st.unmapped_pages++;
     m->st.downloads++;
     atomic_fetch_add_explicit(&g_dl_bytes, o->length, memory_order_relaxed);
+    {   /* write-back audit: a buffer / linear / task texture download (compute buffer, texture round trip); rows = 16 KiB pages of the mirror */
+        lagfx_wba_t *wa = &((p)->diag2.exec.wba);
+        lagfx_wba_copy_t wc = { .kind = o->kind == LAGFX_A64_TEXTURE && !o->linear ? 2u : 1u, .task = o->task, .id = o->ref, .gen = o->gen, .dirty_y0 = 0, .dirty_y1 = 1, .fallback = true, .w = (uint32_t)o->length, .h = 1, .bpp = 0, .bytes = o->length, .full_bytes = o->length,
+                                .cause = LAGFX_PERF_WBC_BUFFER, .cause_mask = 1u << LAGFX_PERF_WBC_BUFFER, .swap_seq = (uint64_t)p->diag2.disp.op_swap };
+        if (lagfx_wba_audit(wa) && o->length) wc.content = o->map, wc.nrows = (uint32_t)((o->length + 0x3fffu) >> 14), wc.row_bytes = 0x4000u;
+        lagfx_wba_copy(wa, &wc);
+    }
     o->life.dn_n++, o->life.dn_hash = life_hash4k(o->map);
 }
 
@@ -922,6 +946,26 @@ static uint64_t ms_list_hash(lagfx_protocol_t *p, const lagfx_guest_surface_t *g
     }
     return h ? h : 1;
 }
+/* write-back audit (LAGFX_WB_AUDIT=1 only): the layout of the guest page list: pages, runs of consecutive guest-physical 16 KiB pages, the longest run. Reads the list through the shell like ms_list_hash. */
+static bool ms_list_layout(lagfx_protocol_t *p, const lagfx_guest_surface_t *gs, uint32_t *pages, uint32_t *runs, uint32_t *maxrun) {
+    const lagfx_shell_callbacks_t *sh = ms_shell(p);
+    if (!sh || !sh->read_memory || !gs->npages || gs->npages > 65536u) return false;
+    uint32_t buf[1024], np = 0, nr = 0, run = 0, best = 0; uint64_t prev = 0;
+    for (uint32_t i = 0; i < gs->npages; ) {
+        uint32_t n = gs->npages - i < 1024u ? gs->npages - i : 1024u;
+        if (!sh->read_memory(sh->opaque, gs->page_list_gpa + 4ull * i, 4u * n, buf)) return false;
+        for (uint32_t k = 0; k < n; k++) {
+            if (!(buf[k] & 1u)) { run = 0; continue; }
+            const uint64_t gpa = (uint64_t)(buf[k] & ~1u) << 12;
+            np++;
+            if (run && gpa == prev + 0x4000u) run++; else { run = 1; nr++; }
+            prev = gpa; if (run > best) best = run;
+        }
+        i += n;
+    }
+    *pages = np, *runs = nr, *maxrun = best;
+    return true;
+}
 static void p541_note_write(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen, const char *how) {
     if (!ms || ms->plane != MS_PLANE_RGB541 || ms->p541_wgen == gen) return;
     ms->p541_wgen = gen;
@@ -982,6 +1026,7 @@ static bool ms_pull(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t 
     ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_set = true;
     ms->owed = false;   /* the guest's newer pixels replace whatever the GPU owed */
     ms_baseline(ms);    /* staging, image and guest agree on every row now */
+    ms->wcause = 1u << LAGFX_PERF_WBC_UPLOAD_RT;   /* write-back audit: whatever the GPU did before is superseded by the guest's bytes; a later writer of this exec adds its own bit */
     return true;
 }
 
@@ -1104,6 +1149,8 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
         }
         ms->vchk = false;
     }
+    const bool wa_fb = ms->dall || ms->dy0 >= ms->dy1;   /* write-back audit: the rows the tracking knew to be written before this copy resets the hull */
+    const uint32_t wa_y0 = wa_fb ? 0 : ms->dy0, wa_y1 = wa_fb ? ms->h : (ms->dy1 < ms->h ? ms->dy1 : ms->h);
     lagfx_guest_surface_xfer_stats_t st;
     memset(&st, 0, sizeof st);
     const lagfx_status_t xs = ms->down_all ? lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st)
@@ -1114,6 +1161,18 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     /* the guest has every row the recorded copy covered: those rows no longer differ */
     if (ms->down_all) ms_baseline(ms);
     else if (!ms->dall && ms->dy0 >= ms->down_y0 && ms->dy1 <= ms->down_y1) ms->dy0 = ms->dy1 = 0;
+    {   /* write-back audit (wb_audit.h): counters only; with LAGFX_WB_AUDIT=1 the staging bytes are hashed (staging holds the whole surface in every mode) */
+        lagfx_wba_t *wa = &((p)->diag2.exec.wba);
+        /* the rows the tracking knew to be written: the hull, or the whole surface when it could not tell (baseline / remap / failed / undo / unbounded writer / list-only flag) */
+        lagfx_wba_copy_t wc = { .kind = 0, .task = 0, .id = ms->mapping, .gen = ms->wgen, .dirty_y0 = wa_y0, .dirty_y1 = wa_y1, .fallback = wa_fb, .w = ms->w, .h = ms->h, .bpp = ms->bpp, .bytes = st.bytes, .full_bytes = (uint64_t)ms->w * ms->bpp * ms->h,
+                                .cause = lagfx_wba_primary(ms->wcause), .cause_mask = ms->wcause, .swap_seq = (uint64_t)p->diag2.disp.op_swap };
+        if (lagfx_wba_audit(wa)) {
+            wc.content = ms->stage_map, wc.nrows = ms->h, wc.row_bytes = (size_t)ms->w * ms->bpp;
+            if (ms->wa_list_hash != ms->id_hash || !ms->wa_list_hash) { ms->wa_list_hash = ms->id_hash; wc.list_valid = ms_list_layout(p, &gs, &wc.list_pages, &wc.list_runs, &wc.list_max_run); }   /* once per page list */
+        }
+        lagfx_wba_copy(wa, &wc);
+        ms->wcause = 0;
+    }
     if (lagfx_wbv_enabled()) ms_wb_verify(p, ms, &gs);
     if (ms->rb && lagfx_rb_enabled()) lagfx_rb_finish(vk_of(p), &ms->rb, ms_shell(p), &gs, ms->stage_map, ms->img, ms->mapping, ms_ident(ms), gen, (uint64_t)p->diag2.disp.op_swap);
     ms->guest_stale = false;
@@ -1168,6 +1227,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         if (!(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(o->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { MAPUNS(p, 9); return false; }   /* o frees its own image */
         ms = calloc(1, sizeof *ms);
         if (!ms) { MAPUNS(p, 10); return false; }
+        ms->wgen = ++m->ms_gen_seq;
         if (!make_buf(vk, (VkDeviceSize)gs.width * gs.height * gs.bpp, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ms->stage, &ms->stage_mem, &ms->stage_map)) {
             free(ms); MAPUNS(p, 11); return false;
         }
@@ -1537,6 +1597,8 @@ static lagfx_a64_rexec_t *res_begin_impl(lagfx_protocol_t *p, uint32_t task, con
     if (!x->res) { lagfx_vk_cmdbuf_free(vk, x->cb); undo_free(x->undo); free(x); return NULL; }
     m->st.execs++;
     m->epoch++;
+    lagfx_wba_exec_begin(&((p)->diag2.exec.wba));   /* write-back audit: exec count + the copies-per-exec histogram */
+    if (lagfx_wba_audit(&((p)->diag2.exec.wba))) lagfx_wba_tick(&((p)->diag2.exec.wba), lagfx_hold_now_ns(), 10ull * 1000000000ull);   /* LAGFX_WB_AUDIT=1: the g7-wb-audit line every 10 s */
     x->gen = ++m->down_gen_seq;
     m->cur = x;
     m->quiet_kinds = true;
@@ -1982,6 +2044,7 @@ static void exec_free(lagfx_a64_rexec_t *x) {
 /* The GPU is done with x: bring flag-4 resources back to the guest and release x. */
 static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
     const uint64_t hf_t0 = lagfx_hold_now_ns(), hf_b0 = MRUN(x->p).mapped_bytes_down + atomic_load_explicit(&g_dl_bytes, memory_order_relaxed);
+    ((x->p)->diag2.exec.wba).in_exec_finish = 1;   /* write-back audit: copies made until the loop ends belong to this exec */
     const lagfx_task_entry_t *t = lagfx_protocol_find_task(x->p, x->t->id);   /* the task may have been torn down while the GPU worked: then there is nowhere to write */
     for (uint32_t i = 0; i < x->nres; i++) {
         lagfx_a64_obj_t *o = x->res[i].o;
@@ -1996,6 +2059,7 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
         }
         o->guest_stale = false;
     }
+    ((x->p)->diag2.exec.wba).in_exec_finish = 0;
     const uint64_t hf_wb = MRUN(x->p).mapped_bytes_down + atomic_load_explicit(&g_dl_bytes, memory_order_relaxed) - hf_b0;
     lagfx_hold_note(LAGFX_HOLD_F_WB, hf_t0, hf_wb);
     mgr2_t *m = x->m;
