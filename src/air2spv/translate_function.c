@@ -6892,7 +6892,7 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
             uint32_t rty = emit_air_type(c, result_ty_air);
             uint32_t x = resolve_or_undef(c, resolve_relative((uint32_t)inst->ops[callee_slot_idx + 1u], next_val_id), rty);
             uint32_t half_c;
-            if (is_half) { half_c = lagfx_spv_builder_alloc_id(c->b); uint32_t o[] = { emit_type_half(c), half_c, 0x3800u /* 0.5h */ }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT, o, 3); }
+            if (is_half) half_c = emit_const_bits_cached(c, emit_type_half(c), 0x3800u /* 0.5h */);
             else half_c = emit_const_float32(c, 0.5f);
             if (lanes > 1u) {
                 uint32_t v[6] = { rty, lagfx_spv_builder_alloc_id(c->b) };
@@ -6949,12 +6949,8 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
             uint32_t c0, c1;
             if (is_half) {
                 uint32_t half_t = emit_type_half(c);
-                c0 = lagfx_spv_builder_alloc_id(c->b);
-                { uint32_t o[] = { half_t, c0, 0x0000u };
-                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT, o, 3); }
-                c1 = lagfx_spv_builder_alloc_id(c->b);
-                { uint32_t o[] = { half_t, c1, 0x3C00u /* 1.0h */ };
-                  lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT, o, 3); }
+                c0 = emit_const_bits_cached(c, half_t, 0x0000u);
+                c1 = emit_const_bits_cached(c, half_t, 0x3C00u /* 1.0h */);
             } else {
                 c0 = emit_const_float32(c, 0.0f);
                 c1 = emit_const_float32(c, 1.0f);
