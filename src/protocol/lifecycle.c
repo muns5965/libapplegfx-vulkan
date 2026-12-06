@@ -42,6 +42,7 @@ void lagfx_protocol_free(lagfx_protocol_t *p) {
               (unsigned long long)p->total_cmds_completed);
 
     lagfx_arm64_cq_shutdown(p, 0);   /* normally already done by lagfx_device_free while Vulkan is alive */
+    lagfx_wba_free(&p->diag2.exec.wba);
     lagfx_a64_exec_free(p);   /* ARM64 exec objects + resource mirror, before the Vulkan device goes (device.c frees the protocol first) */
     free(p->scratch_exec_heap);
     lagfx_draw_diag_free(p);

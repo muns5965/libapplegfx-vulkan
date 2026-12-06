@@ -1731,6 +1731,17 @@ if fs.is_file(meson.current_source_dir() / 'wb-dirty-unit.c') and vulkan_dep.fou
   test('wb dirty-row write-back equals the full write-back (lavapipe, validation)', wbd_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
 
+# Write-back audit (LAGFX_WB_AUDIT) table + the LAGFX_WB_DIRTY invariants per writer kind (Clear / DontCare / Load / Blit / Compute / Resolve / alias / multiple attachments) + mode-2 predictions (lavapipe, validation).
+if fs.is_file(meson.current_source_dir() / 'wb-audit-unit.c') and vulkan_dep.found()
+  wba_test = executable('wb-audit-unit',
+    'wb-audit-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('wb audit table + dirty-row invariants per writer kind (lavapipe, validation)', wba_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 # F-2 independent GPU readback (LAGFX_WB_VERIFY / LAGFX_GPU_READBACK): pure compare tests + lavapipe integration with validation and negative controls.
 if fs.is_file(meson.current_source_dir() / 'gpu-readback-unit.c') and vulkan_dep.found()
   rb_test = executable('gpu-readback-unit',
