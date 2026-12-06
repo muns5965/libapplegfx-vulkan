@@ -338,7 +338,8 @@ int main(void) {
     /* ---- 3. an operation without an implementation must make a compute translation fail (never store an OpUndef), be named, and be counted ---- */
     {
         const char *unsup[] = { "simd_unsup_sum.air.bc", "simd_unsup_ballot.air.bc" }, *want[] = { "air.simd_sum.f32", "air.simd_ballot" }; unsigned bad_unsup = 0;
-        for (unsigned i = 0; i < 2; i++) {
+        /* air.simd_sum.f32 is implemented now (matrix probes, native + shuffle-emulated reductions): only ballot stays unimplemented. */
+        for (unsigned i = 1; i < 2; i++) {
             lagfx_simd_unsupported_totals_t t0, t1; lagfx_air2spv_simd_unsupported_totals(&t0);
             uint8_t *spv; size_t sn; lagfx_status_t st = translate(unsup[i], 0, &spv, &sn);
             char nm[80]; uint32_t cnt = lagfx_air2spv_last_unsupported_simd(nm, sizeof nm); lagfx_air2spv_simd_unsupported_totals(&t1);

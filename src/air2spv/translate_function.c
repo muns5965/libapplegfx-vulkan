@@ -1361,6 +1361,13 @@ static void nr_need(xlate_ctx_t *c, uint32_t id, bool is_signed, const char *wha
     if (is_signed ? !nr_i32(r) : !nr_u32(r)) narrow_unsafe(what);
 }
 
+static uint32_t ix_e(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, const uint32_t *args, uint32_t n);
+static uint32_t ix_1(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, uint32_t a);
+static uint32_t ix_2(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, uint32_t a, uint32_t b);
+static uint32_t ix_3(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, uint32_t a, uint32_t b, uint32_t d);
+static bool emit_bool_int_cast(xlate_ctx_t *c, int cast_op, uint32_t opval_id, uint32_t dest_ty, uint32_t result_spv, uint32_t opval_spv);
+static bool emit_inst_atomic_family(xlate_ctx_t *c, const lagfx_air_inst_t *inst, uint32_t result_value_id, uint32_t next_val_id);
+static uint32_t ix_glsl2(xlate_ctx_t *c, uint32_t ty, uint32_t into, uint32_t inst, uint32_t a, uint32_t b);
 static uint32_t value_air_type_idx(xlate_ctx_t *c, uint32_t value_id);
 /* Narrowing: a trunc / zext / sext whose two sides have the same SPIR-V width once i64 became 32 bits is an identity (OpUConvert / OpSConvert need differing widths). */
 static bool cast_same_width_narrowed(xlate_ctx_t *c, uint32_t src_value_id, uint32_t dest_air_ty, uint32_t dest_spv) {
@@ -3663,7 +3670,11 @@ static bool inst_produces_value(const xlate_ctx_t *c,
         case LAGFX_AIR_INST_BR:
         case LAGFX_AIR_INST_SWITCH:
         case LAGFX_AIR_INST_UNREACHABLE:
+        case LAGFX_AIR_INST_FENCE:
+        case LAGFX_AIR_INST_INDIRECTBR:
             return false;
+        case LAGFX_AIR_INST_UNKNOWN:
+            return !(i->raw_code == 45u || i->raw_code == 42u);   /* STOREATOMIC / its old form return nothing; freeze, load atomic, atomicrmw produce a value */
         case LAGFX_AIR_INST_CALL: {
             /* Non-void CALLs (e.g. a texture sample → vec4) ARE value
              * producers in LLVM's relative value numbering, so they MUST
@@ -3741,7 +3752,7 @@ static bool emit_float_to_bool_cmp(xlate_ctx_t *c, uint32_t opval_spv,
  * conversion. Handles scalar float32 and 2..4-lane float32 vectors. */
 static bool emit_bool_to_float_select(xlate_ctx_t *c, uint32_t opval_id,
                                       uint32_t opval_spv, uint32_t dest_ty,
-                                      uint32_t result_value_id) {
+                                      uint32_t result_value_id, bool is_signed) {
     uint32_t src_ty = value_air_type_idx(c, opval_id);
     uint32_t n_types = 0;
     const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n_types);
@@ -3767,7 +3778,7 @@ static bool emit_bool_to_float_select(xlate_ctx_t *c, uint32_t opval_id,
         return false;   /* half / exotic — keep the plain conversion */
 
     uint32_t dest_spv = emit_air_type(c, dest_ty);
-    uint32_t one  = emit_const_float32(c, 1.0f);
+    uint32_t one  = emit_const_float32(c, is_signed ? -1.0f : 1.0f);   /* LangRef: sitofp i1 true is -1.0 (the i1 is a sign bit), uitofp i1 true is 1.0 */
     uint32_t zero = emit_const_float32(c, 0.0f);
     if (lanes > 1u) {
         uint32_t one_v[6], zero_v[6];
@@ -3811,6 +3822,7 @@ static bool emit_bool_to_float_select(xlate_ctx_t *c, uint32_t opval_id,
 }
 
 static void emit_int_cast_op(xlate_ctx_t *c, int cast_op, uint32_t opval_id, uint32_t dest_ty, uint32_t dest_ty_spv, uint32_t result_spv, uint32_t opval_spv, uint32_t conv_op) {
+    if (emit_bool_int_cast(c, cast_op, opval_id, dest_ty, result_spv, opval_spv)) return;
     uint32_t mask = 0u, op = cast_same_spv_type_op(c, opval_id, dest_ty_spv, cast_op, &mask);
     if (op == LAGFX_SPV_OP_BITWISE_AND) { uint32_t ops[] = { dest_ty_spv, result_spv, opval_spv, emit_const_uint32(c, mask) }; lagfx_spv_builder_emit_op(c->b, op, ops, 4); return; }
     uint32_t ops[] = { dest_ty_spv, result_spv, opval_spv };
@@ -3921,7 +3933,7 @@ static void emit_inst_cast(xlate_ctx_t *c, uint32_t inst_idx,
 
         case 5:  /* CAST_UITOFP → OpConvertUToF (unsigned int→float) */
             if (emit_bool_to_float_select(c, opval_id, opval_spv, dest_ty,
-                                          result_value_id))
+                                          result_value_id, false))
                 return;
             if (!result_spv) result_spv = lagfx_spv_builder_alloc_id(c->b);
             { uint32_t dest_ty_spv = emit_air_type(c, dest_ty);
@@ -3930,10 +3942,9 @@ static void emit_inst_cast(xlate_ctx_t *c, uint32_t inst_idx,
             break;
 
         case 6:  /* CAST_SITOFP → OpConvertSToF (signed int→float) */
-            /* sitofp i1 true is -1.0 in LLVM; Metal emits uitofp for bool
-             * -> 0/1, so the 1.0/0.0 select is the shape that occurs. */
+            /* sitofp i1 true is -1.0 in LLVM (Metal emits uitofp for bool -> 0/1, which is the shape that occurs in the corpus). */
             if (emit_bool_to_float_select(c, opval_id, opval_spv, dest_ty,
-                                          result_value_id))
+                                          result_value_id, true))
                 return;
             if (!result_spv) result_spv = lagfx_spv_builder_alloc_id(c->b);
             { uint32_t dest_ty_spv = emit_air_type(c, dest_ty);
@@ -4529,6 +4540,18 @@ static const struct {
     {"air.fast_ldexp.", LAGFX_SPV_GLSL_LDEXP, 2},
     {"air.precise_ldexp.", LAGFX_SPV_GLSL_LDEXP, 2},
     {"air.ldexp.", LAGFX_SPV_GLSL_LDEXP, 2 | IXF_FLOATSFX},
+    /* Plain spellings of ops that only had the fast_ / precise_ or dotted rows, and the precise_ spellings that were missing (a probe per spelling: docs/air-translation-matrix.md; all [N]). */
+    {"air.pow.", LAGFX_SPV_GLSL_POW, 2 | IXF_FLOATSFX},
+    {"air.atan2.", LAGFX_SPV_GLSL_ATAN2, 2 | IXF_FLOATSFX},
+    {"air.length.", LAGFX_SPV_GLSL_LENGTH, 1 | IXF_FLOATSFX},
+    {"air.normalize.", LAGFX_SPV_GLSL_NORMALIZE, 1 | IXF_FLOATSFX},
+    {"air.precise_exp", LAGFX_SPV_GLSL_EXP, 1}, {"air.precise_exp2", LAGFX_SPV_GLSL_EXP2, 1}, {"air.precise_log", LAGFX_SPV_GLSL_LOG, 1}, {"air.precise_log2", LAGFX_SPV_GLSL_LOG2, 1},
+    {"air.precise_fabs", LAGFX_SPV_GLSL_FABS, 1}, {"air.precise_floor", LAGFX_SPV_GLSL_FLOOR, 1}, {"air.precise_ceil", LAGFX_SPV_GLSL_CEIL, 1}, {"air.precise_fract", LAGFX_SPV_GLSL_FRACT, 1},
+    {"air.precise_sign", LAGFX_SPV_GLSL_FSIGN, 1}, {"air.precise_fmin", LAGFX_SPV_GLSL_FMIN, 2}, {"air.precise_fmax", LAGFX_SPV_GLSL_FMAX, 2}, {"air.precise_normalize", LAGFX_SPV_GLSL_NORMALIZE, 1},
+    {"air.precise_length", LAGFX_SPV_GLSL_LENGTH, 1}, {"air.precise_fma", LAGFX_SPV_GLSL_FMA, 3},
+    /* pack / unpack with a GLSL.std.450 row (the spelling air.{pack,unpack}.unorm4x8 is the only verified one, handled above; these extend it [N]). The suffix is the vector type. */
+    {"air.pack.snorm4x8.", 54, 1}, {"air.pack.snorm2x16.", 56, 1}, {"air.pack.unorm2x16.", 57, 1}, {"air.pack.half2x16.", 58, 1},
+    {"air.unpack.snorm2x16.", 60, 1}, {"air.unpack.unorm2x16.", 61, 1}, {"air.unpack.half2x16.", 62, 1}, {"air.unpack.snorm4x8.", 63, 1},
 };
 
 /* Look up an AIR callee name in the table above. Returns true on a hit and fills the GLSL.std.450 number, the operand count and the
@@ -4622,6 +4645,34 @@ static uint32_t cs_shuffle(xlate_ctx_t *c, uint32_t air_ty, uint32_t val, uint32
     if (k->split64) r = cs_conv(c, LAGFX_SPV_OP_BITCAST, emit_air_type(c, air_ty), r);
     if (k->widen) r = cs_conv(c, k->is_float ? LAGFX_SPV_OP_F_CONVERT : LAGFX_SPV_OP_UCONVERT, emit_air_type(c, air_ty), r);
     return r;
+}
+
+
+/* Scalar bool -> bool vector of `lanes` (OpCompositeConstruct), the condition of an OpSelect on vectors. */
+static uint32_t cs_splat_bool(xlate_ctx_t *c, uint32_t b, uint32_t lanes) {
+    if (lanes <= 1u) return b;
+    uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+    uint32_t o[6] = { emit_type_vec(c, emit_type_bool(c), lanes), id, b, b, b, b };
+    lagfx_spv_builder_emit_op(c->b, 80u /* OpCompositeConstruct */, o, 2u + lanes);
+    return id;
+}
+
+/* Binary reduction op for the shuffle-based simd/quad reductions. kind: 0 sum, 1 product, 2 min, 3 max, 4 and, 5 or, 6 xor. */
+static uint32_t cs_red_op(xlate_ctx_t *c, int kind, bool fl, bool sg, uint32_t ty, uint32_t a, uint32_t b) {
+    switch (kind) {
+    case 0: return cs_op2(c, fl ? LAGFX_SPV_OP_FADD : LAGFX_SPV_OP_IADD, ty, a, b);
+    case 1: return cs_op2(c, fl ? LAGFX_SPV_OP_FMUL : LAGFX_SPV_OP_IMUL, ty, a, b);
+    case 2: case 3: {
+        uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+        uint32_t op = kind == 2 ? (fl ? 37u : sg ? 39u : 38u) : (fl ? 40u : sg ? 42u : 41u);   /* FMin SMin UMin / FMax SMax UMax */
+        uint32_t o[] = { ty, id, c->id_glsl, op, a, b };
+        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_EXT_INST, o, 6);
+        return id;
+    }
+    case 4: return cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, ty, a, b);
+    case 5: return cs_op2(c, LAGFX_SPV_OP_BITWISE_OR, ty, a, b);
+    default: return cs_op2(c, LAGFX_SPV_OP_BITWISE_XOR, ty, a, b);
+    }
 }
 
 /* ===================================================================
@@ -4861,8 +4912,41 @@ static bool ix_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_air_ins
     /* Metal: extract_bits(x, offset, bits) = bits [offset, offset+bits-1] in the low bits, zero- (unsigned) or sign-extended (signed), 0 when bits == 0;
      * insert_bits(base, insert, offset, bits): bits [offset, offset+bits-1] from insert's low bits, the rest from base, base when bits == 0. Both undefined when
      * offset + bits > width. OpBitField{U,S}Extract / OpBitFieldInsert define exactly this (and are undefined in the same case). */
-    case K_EXTRACT_BITS: ix_3(c, sign == 's' ? LAGFX_SPV_OP_BIT_FIELD_S_EXTRACT : LAGFX_SPV_OP_BIT_FIELD_U_EXTRACT, x.ty, res, arg[0], arg[1], arg[2]); break;
-    case K_INSERT_BITS: { uint32_t g4[] = { arg[0], arg[1], arg[2], arg[3] }; ix_e(c, LAGFX_SPV_OP_BIT_FIELD_INSERT, x.ty, res, g4, 4u); break; }
+    /* Vulkan's OpBitField* take a 32-bit Base (spirv-val VUID-StandaloneSpirv-Base-04781): 8 / 16-bit operands are widened to 32 around the op, 64-bit ones use shifts and a mask. */
+    case K_EXTRACT_BITS:
+        if (x.w == 32u) ix_3(c, sign == 's' ? LAGFX_SPV_OP_BIT_FIELD_S_EXTRACT : LAGFX_SPV_OP_BIT_FIELD_U_EXTRACT, x.ty, res, arg[0], arg[1], arg[2]);
+        else if (x.w < 32u) {
+            ix_t x32 = x; x32.w = 32u; x32.ty = ix_uty(&x, 32u);
+            uint32_t cv = sign == 's' ? LAGFX_SPV_OP_SCONVERT : LAGFX_SPV_OP_UCONVERT;
+            uint32_t r32 = ix_3(c, sign == 's' ? LAGFX_SPV_OP_BIT_FIELD_S_EXTRACT : LAGFX_SPV_OP_BIT_FIELD_U_EXTRACT, x32.ty, 0u, ix_1(c, cv, x32.ty, 0u, arg[0]), arg[1], arg[2]);
+            ix_1(c, LAGFX_SPV_OP_UCONVERT, x.ty, res, r32);
+        } else {   /* 64: (x << (64 - off - bits)) >> (64 - bits), 0 when bits == 0 */
+            if (x.lanes != 1u) return false;
+            uint32_t u32 = emit_type_int_w(c, 32u, 0u);
+            uint32_t off64 = ix_1(c, LAGFX_SPV_OP_UCONVERT, ix_uty(&x, 64u), 0u, arg[1]), bits64 = ix_1(c, LAGFX_SPV_OP_UCONVERT, ix_uty(&x, 64u), 0u, arg[2]);
+            (void)u32;
+            uint32_t w64 = ix_const(&x, 64u, 64u);
+            uint32_t up = ix_2(c, LAGFX_SPV_OP_ISUB, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_ISUB, x.ty, 0u, w64, off64), bits64);
+            uint32_t down = ix_2(c, LAGFX_SPV_OP_ISUB, x.ty, 0u, w64, bits64);
+            uint32_t sh = ix_2(c, sign == 's' ? LAGFX_SPV_OP_SHIFT_RIGHT_ARITHMETIC : LAGFX_SPV_OP_SHIFT_RIGHT_LOGICAL, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, arg[0], up), down);
+            ix_3(c, LAGFX_SPV_OP_SELECT, x.ty, res, ix_2(c, LAGFX_SPV_OP_IEQUAL, ix_bty(&x), 0u, bits64, ix_const(&x, 64u, 0u)), ix_const(&x, 64u, 0u), sh);
+        }
+        break;
+    case K_INSERT_BITS:
+        if (x.w == 32u) { uint32_t g4[] = { arg[0], arg[1], arg[2], arg[3] }; ix_e(c, LAGFX_SPV_OP_BIT_FIELD_INSERT, x.ty, res, g4, 4u); }
+        else if (x.w < 32u) {
+            ix_t x32 = x; x32.w = 32u; x32.ty = ix_uty(&x, 32u);
+            uint32_t g4[] = { ix_1(c, LAGFX_SPV_OP_UCONVERT, x32.ty, 0u, arg[0]), ix_1(c, LAGFX_SPV_OP_UCONVERT, x32.ty, 0u, arg[1]), arg[2], arg[3] };
+            ix_1(c, LAGFX_SPV_OP_UCONVERT, x.ty, res, ix_e(c, LAGFX_SPV_OP_BIT_FIELD_INSERT, x32.ty, 0u, g4, 4u));
+        } else {   /* 64: mask = ((1 << bits) - 1) << off; (base & ~mask) | ((ins << off) & mask) */
+            if (x.lanes != 1u) return false;
+            uint32_t off64 = ix_1(c, LAGFX_SPV_OP_UCONVERT, ix_uty(&x, 64u), 0u, arg[2]), bits64 = ix_1(c, LAGFX_SPV_OP_UCONVERT, ix_uty(&x, 64u), 0u, arg[3]);
+            uint32_t low = ix_2(c, LAGFX_SPV_OP_ISUB, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, ix_const(&x, 64u, 1u), bits64), ix_const(&x, 64u, 1u));
+            uint32_t mask = ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, low, off64);
+            uint32_t keep = ix_2(c, LAGFX_SPV_OP_BITWISE_AND, x.ty, 0u, arg[0], ix_1(c, 200u /* OpNot */, x.ty, 0u, mask));
+            ix_2(c, LAGFX_SPV_OP_BITWISE_OR, x.ty, res, keep, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, arg[1], off64), mask));
+        }
+        break;
     default: return false;
     }
     bind_value_spv(c, result_value_id, res);
@@ -4885,6 +4969,34 @@ static bool ix_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_air_ins
  *                                         (the double shift keeps every count below the width: m = 0 gives a / b exactly, no select needed)
  * i1 / odd widths and any shape the code does not understand return false BEFORE anything is emitted and take the (now named) unlowered-call path.
  * =================================================================== */
+/* i1 (bool) <-> integer casts. SPIR-V bool is not an integer: OpUConvert / OpSConvert reject it ("Expected input to be int scalar or vector"), so
+ *   zext iN <- i1  : OpSelect(c, 1, 0)             sext iN <- i1 : OpSelect(c, -1, 0)
+ *   trunc i1 <- iN : (x & 1) != 0                  (LangRef: trunc keeps the low bits; bit 0 is the i1)
+ * both scalar and vector. Returns false (nothing emitted) for every other cast. */
+static bool air_bool_like(xlate_ctx_t *c, uint32_t ty) {
+    if (ty == LAGFX_AIR_TYPE_BOOL) return true;
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    if (ty == LAGFX_AIR_TYPE_NONE || ty >= n) return false;
+    if (ts[ty].kind == LAGFX_AIR_TYPE_VECTOR && ts[ty].num_op >= 2u) ty = ts[ty].op[1];
+    return ty < n && ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == 1u;
+}
+
+static bool emit_bool_int_cast(xlate_ctx_t *c, int cast_op, uint32_t opval_id, uint32_t dest_ty, uint32_t result_spv, uint32_t opval_spv) {
+    uint32_t sty = value_air_type_idx(c, opval_id);
+    ix_t x;
+    if ((cast_op == 1 || cast_op == 2) && air_bool_like(c, sty) && ix_shape(c, dest_ty, &x)) {
+        uint32_t on = ix_const(&x, x.w, cast_op == 1 ? 1u : ~(uint64_t)0), off = ix_const(&x, x.w, 0u);
+        ix_3(c, LAGFX_SPV_OP_SELECT, x.ty, result_spv, opval_spv, on, off);
+        return true;
+    }
+    if (cast_op == 0 && air_bool_like(c, dest_ty) && ix_shape(c, sty, &x)) {
+        uint32_t bit = ix_2(c, LAGFX_SPV_OP_BITWISE_AND, x.ty, 0u, opval_spv, ix_const(&x, x.w, 1u));
+        ix_2(c, LAGFX_SPV_OP_INOT_EQUAL, ix_bty(&x), result_spv, bit, ix_const(&x, x.w, 0u));
+        return true;
+    }
+    return false;
+}
+
 static uint32_t ix_glsl2(xlate_ctx_t *c, uint32_t ty, uint32_t into, uint32_t inst, uint32_t a, uint32_t b) { uint32_t g[] = { c->id_glsl, inst, a, b }; return ix_e(c, LAGFX_SPV_OP_EXT_INST, ty, into, g, 4u); }
 
 static uint32_t ix_bswap(ix_t *x, uint32_t v, uint32_t res) {
@@ -4976,6 +5088,336 @@ static bool llvm_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_air_i
     set_result_air_type(c, result_value_id, result_ty_air);
     LAGFX_TRACE("call: llvm intrinsic '%s' lowered (value-id %u)", fn_name, result_value_id);
     return true;
+}
+
+/* ===================================================================
+ * Float / saturating / overflow / reduction intrinsics beyond the tables above (matrix families llvm_float, llvm_sat, llvm_overflow, llvm_misc, air_math2, air_int)
+ *
+ * LLVM names (LangRef, exact): llvm.{fabs sqrt floor ceil trunc rint nearbyint roundeven round exp exp2 exp10 log log2 log10 sin cos tan canonicalize}.<fty>, llvm.{pow copysign minnum
+ * maxnum minimum maximum}.<fty>, llvm.powi.<fty>.i32, llvm.{u,s}{add,sub}.sat.<ity>, llvm.{u,s}{add,sub,mul}.with.overflow.<ity> (result { iN, i1 }), llvm.expect.<ity>,
+ * llvm.assume, llvm.vector.reduce.{add mul and or xor smax smin umax umin fadd fmul fmax fmin}.<vty>.   <fty> = f32 / f16 / vNf32 / vNf16, <ity> = iN / vNiN.
+ * Semantics: round = half away from zero (Metal / C), rint / nearbyint / roundeven = ties to even, minnum / maxnum = the non-NaN operand (GLSL NMin / NMax),
+ * minimum / maximum = NaN propagating, copysign = sign bit of the second operand, exp10(x) = exp2(x * log2 10), log10(x) = log2(x) * log10 2, powi(x, n) = |x|^n with the sign
+ * of x when n is odd (pow() of a negative base is undefined in GLSL.std.450) and 1 for n == 0.
+ *
+ * air.* spellings [N] (extrapolated from the verified air.<op>.<ty> grammar; no capture contains them): air.{log10 exp10 rint fmod copysign fdim median3 faceforward length_squared}.<fty>,
+ * air.{isnan isinf isfinite isnormal signbit isunordered}.<fty> (i1 / <N x i1> result), air.{hadd rhadd absdiff median3}.{s,u}.<ity>, air.rotate.<ity>, air.select.<ty> (a, b, i1/vNi1: c ? b : a),
+ * air.bitselect.<ity>. Anything with a shape the code does not understand (width outside the listed ones, > 4 lanes) returns false BEFORE emitting.
+ * =================================================================== */
+static uint32_t fx_f16_bits(float v) {
+    uint32_t b; memcpy(&b, &v, 4); uint32_t sgn = (b >> 16) & 0x8000u; int e = (int)((b >> 23) & 0xffu) - 127 + 15; uint32_t m = b & 0x7fffffu;
+    if (((b >> 23) & 0xffu) == 0xffu) return sgn | 0x7c00u | (m ? 0x200u : 0u);
+    if (e >= 31) return sgn | 0x7c00u;
+    if (e <= 0) return sgn;                                        /* the constants used here are all normal; tiny values flush to 0 */
+    uint32_t r = sgn | ((uint32_t)e << 10) | (m >> 13);
+    if ((m & 0x1fffu) > 0x1000u || ((m & 0x1fffu) == 0x1000u && (r & 1u))) r++;
+    return r;
+}
+static uint32_t fx_const(ix_t *x, float v) {
+    xlate_ctx_t *c = x->c; uint32_t sid;
+    if (x->w == 32u) sid = emit_const_float32(c, v);
+    else {
+        uint32_t hty = emit_type_half(c), bits = fx_f16_bits(v);
+        sid = cache_lookup_const(c, 1, hty, bits);
+        if (!sid) { sid = lagfx_spv_builder_alloc_id(c->b); uint32_t o[] = { hty, sid, bits }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT, o, 3); cache_store_const(c, 1, hty, bits, sid); }
+    }
+    if (x->lanes <= 1u) return sid;
+    uint32_t vt = x->ty, cid = cache_lookup_const(c, 3, vt, sid);
+    if (cid) return cid;
+    cid = lagfx_spv_builder_alloc_id(c->b);
+    uint32_t o[6] = { vt, cid, sid, sid, sid, sid };
+    lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT_COMPOSITE, o, 2u + x->lanes);
+    cache_store_const(c, 3, vt, sid, cid);
+    return cid;
+}
+/* float / half scalar or 2..4 lane vector: x->w = 32 / 16 */
+static bool fx_shape(xlate_ctx_t *c, uint32_t air_ty, ix_t *x) {
+    uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+    if (air_ty == LAGFX_AIR_TYPE_NONE || air_ty >= nt) return false;
+    uint32_t lanes = 1u, elem = air_ty;
+    if (ts[air_ty].kind == LAGFX_AIR_TYPE_VECTOR && ts[air_ty].num_op >= 2u) { lanes = ts[air_ty].op[0]; elem = ts[air_ty].op[1]; }
+    if (elem >= nt || lanes < 1u || lanes > 4u) return false;
+    if (ts[elem].kind == LAGFX_AIR_TYPE_FLOAT) x->w = 32u; else if (ts[elem].kind == LAGFX_AIR_TYPE_HALF) x->w = 16u; else return false;
+    x->c = c; x->lanes = lanes; x->ty = emit_air_type(c, air_ty);
+    return true;
+}
+static uint32_t fx_isnan(ix_t *x, uint32_t v) { return ix_1(x->c, 156u /* OpIsNan */, ix_bty(x), 0u, v); }
+/* the same-width integer shape of a float shape (bit tricks) */
+static void fx_int_of(const ix_t *f, ix_t *i) { *i = *f; i->ty = ix_vec_of(f->c, emit_type_int_w(f->c, f->w, 0u), f->lanes); }
+
+typedef enum { EX_NONE, EX_GLSL1, EX_GLSL2, EX_COPY, EX_ROUND, EX_EXP10, EX_LOG10, EX_MINIMUM, EX_MAXIMUM, EX_COPYSIGN, EX_POWI, EX_FMOD, EX_FDIM, EX_MEDIAN3, EX_FACEFWD, EX_LENSQ,
+               EX_ISNAN, EX_ISINF, EX_ISFINITE, EX_ISNORMAL, EX_SIGNBIT, EX_ISUNORDERED } ex_kind_t;
+typedef struct { const char *name; ex_kind_t k; uint32_t glsl; uint32_t nargs; } ex_row_t;
+static const ex_row_t ex_float_rows[] = {
+    { "fabs", EX_GLSL1, LAGFX_SPV_GLSL_FABS, 1 }, { "sqrt", EX_GLSL1, 31, 1 }, { "floor", EX_GLSL1, 8, 1 }, { "ceil", EX_GLSL1, 9, 1 }, { "trunc", EX_GLSL1, LAGFX_SPV_GLSL_TRUNC, 1 },
+    { "rint", EX_GLSL1, 2, 1 }, { "nearbyint", EX_GLSL1, 2, 1 }, { "roundeven", EX_GLSL1, 2, 1 }, { "round", EX_ROUND, 0, 1 },
+    { "exp", EX_GLSL1, 27, 1 }, { "exp2", EX_GLSL1, LAGFX_SPV_GLSL_EXP2, 1 }, { "log", EX_GLSL1, 28, 1 }, { "log2", EX_GLSL1, LAGFX_SPV_GLSL_LOG2, 1 },
+    { "sin", EX_GLSL1, 13, 1 }, { "cos", EX_GLSL1, 14, 1 }, { "tan", EX_GLSL1, 15, 1 }, { "canonicalize", EX_COPY, 0, 1 },
+    { "exp10", EX_EXP10, 0, 1 }, { "log10", EX_LOG10, 0, 1 },
+    { "pow", EX_GLSL2, LAGFX_SPV_GLSL_POW, 2 }, { "minnum", EX_GLSL2, LAGFX_SPV_GLSL_NMIN, 2 }, { "maxnum", EX_GLSL2, LAGFX_SPV_GLSL_NMAX, 2 },
+    { "minimum", EX_MINIMUM, 0, 2 }, { "maximum", EX_MAXIMUM, 0, 2 }, { "copysign", EX_COPYSIGN, 0, 2 }, { "powi", EX_POWI, 0, 2 },
+};
+static const ex_row_t ex_air_float_rows[] = {      /* air.<op>.<fty> */
+    { "log10", EX_LOG10, 0, 1 }, { "exp10", EX_EXP10, 0, 1 }, { "rint", EX_GLSL1, 2, 1 }, { "fmod", EX_FMOD, 0, 2 }, { "copysign", EX_COPYSIGN, 0, 2 }, { "fdim", EX_FDIM, 0, 2 },
+    { "median3", EX_MEDIAN3, 0, 3 }, { "faceforward", EX_FACEFWD, 0, 3 }, { "length_squared", EX_LENSQ, 0, 1 },
+    { "isnan", EX_ISNAN, 0, 1 }, { "isinf", EX_ISINF, 0, 1 }, { "isfinite", EX_ISFINITE, 0, 1 }, { "isnormal", EX_ISNORMAL, 0, 1 }, { "signbit", EX_SIGNBIT, 0, 1 }, { "isunordered", EX_ISUNORDERED, 0, 2 },
+};
+
+static bool ex_float_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_air_inst_t *inst, uint32_t callee_slot_idx,
+                              uint32_t result_value_id, uint32_t result_ty_air, uint32_t next_val_id) {
+    const bool is_llvm = strncmp(fn_name, "llvm.", 5u) == 0;
+    const char *p = fn_name + (is_llvm ? 5 : 4);
+    const char *dot = strchr(p, '.');
+    if (!dot || (size_t)(dot - p) >= 24u) return false;
+    char op[24]; memcpy(op, p, (size_t)(dot - p)); op[dot - p] = 0;
+    const ex_row_t *rows = is_llvm ? ex_float_rows : ex_air_float_rows;
+    size_t nrows = is_llvm ? sizeof ex_float_rows / sizeof ex_float_rows[0] : sizeof ex_air_float_rows / sizeof ex_air_float_rows[0];
+    const ex_row_t *row = NULL;
+    for (size_t i = 0; i < nrows; i++) if (!strcmp(op, rows[i].name)) { row = &rows[i]; break; }
+    if (!row) return false;
+    const uint32_t a0 = callee_slot_idx + 1u;
+    if (inst->num_ops != a0 + row->nargs) return false;
+    uint32_t a_air = value_air_type_idx(c, resolve_relative((uint32_t)inst->ops[a0], next_val_id));
+    /* operand shape: the first operand (the result may be i1 / a scalar for the predicates and length_squared) */
+    ix_t x;
+    if (!fx_shape(c, row->k == EX_LENSQ || row->k >= EX_ISNAN ? a_air : result_ty_air, &x)) return false;
+    if (row->k != EX_LENSQ && row->k < EX_ISNAN && a_air != LAGFX_AIR_TYPE_NONE && a_air != result_ty_air && row->k != EX_POWI) return false;
+    uint32_t arg[3] = { 0, 0, 0 };
+    for (uint32_t i = 0; i < row->nargs; i++) {
+        uint32_t aty = x.ty;
+        if (row->k == EX_POWI && i == 1u) aty = emit_type_int_w(c, 32u, 0u);
+        arg[i] = resolve_or_undef(c, resolve_relative((uint32_t)inst->ops[a0 + i], next_val_id), aty);
+    }
+    uint32_t res = resolve_value_spv(c, result_value_id);
+    if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+    uint32_t T = x.ty, B = ix_bty(&x);
+    ix_t xi; fx_int_of(&x, &xi);
+    switch (row->k) {
+    case EX_GLSL1: ix_glsl1(c, T, res, row->glsl, arg[0]); break;
+    case EX_GLSL2: ix_glsl2(c, T, res, row->glsl, arg[0], arg[1]); break;
+    case EX_COPY: ix_1(c, 83u /* OpCopyObject */, T, res, arg[0]); break;
+    case EX_ROUND: {   /* half away from zero: t = trunc(x); |x - t| >= 0.5 ? t + sign(x) : t */
+        uint32_t t = ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_TRUNC, arg[0]);
+        uint32_t d = ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_FABS, ix_2(c, LAGFX_SPV_OP_FSUB, T, 0u, arg[0], t));
+        uint32_t ge = ix_2(c, LAGFX_SPV_OP_FORD_GREATER_EQUAL, B, 0u, d, fx_const(&x, 0.5f));
+        ix_3(c, LAGFX_SPV_OP_SELECT, T, res, ge, ix_2(c, LAGFX_SPV_OP_FADD, T, 0u, t, ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_FSIGN, arg[0])), t);
+        break;
+    }
+    case EX_EXP10: ix_glsl1(c, T, res, LAGFX_SPV_GLSL_EXP2, ix_2(c, LAGFX_SPV_OP_FMUL, T, 0u, arg[0], fx_const(&x, 3.32192809488736234787f))); break;
+    case EX_LOG10: ix_2(c, LAGFX_SPV_OP_FMUL, T, res, ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_LOG2, arg[0]), fx_const(&x, 0.301029995663981195214f)); break;
+    case EX_MINIMUM: case EX_MAXIMUM: {   /* NaN propagating */
+        uint32_t m = ix_glsl2(c, T, 0u, row->k == EX_MINIMUM ? LAGFX_SPV_GLSL_FMIN : LAGFX_SPV_GLSL_FMAX, arg[0], arg[1]);
+        uint32_t inner = ix_3(c, LAGFX_SPV_OP_SELECT, T, 0u, fx_isnan(&x, arg[1]), arg[1], m);
+        ix_3(c, LAGFX_SPV_OP_SELECT, T, res, fx_isnan(&x, arg[0]), arg[0], inner);
+        break;
+    }
+    case EX_COPYSIGN: {
+        uint32_t ai = ix_1(c, LAGFX_SPV_OP_BITCAST, xi.ty, 0u, arg[0]), bi = ix_1(c, LAGFX_SPV_OP_BITCAST, xi.ty, 0u, arg[1]);
+        uint64_t sm = (uint64_t)1 << (x.w - 1u);
+        uint32_t mag = ix_2(c, LAGFX_SPV_OP_BITWISE_AND, xi.ty, 0u, ai, ix_const(&xi, x.w, ~sm)), sg = ix_2(c, LAGFX_SPV_OP_BITWISE_AND, xi.ty, 0u, bi, ix_const(&xi, x.w, sm));
+        ix_1(c, LAGFX_SPV_OP_BITCAST, T, res, ix_2(c, LAGFX_SPV_OP_BITWISE_OR, xi.ty, 0u, mag, sg));
+        break;
+    }
+    case EX_POWI: {
+        ix_t n32 = x; n32.ty = ix_vec_of(c, emit_type_int_w(c, 32u, 0u), x.lanes); n32.w = 32u;
+        uint32_t nsplat = arg[1];
+        if (x.lanes > 1u) { uint32_t cc[6] = { n32.ty, lagfx_spv_builder_alloc_id(c->b) }; for (uint32_t k = 0; k < x.lanes; k++) cc[2u + k] = arg[1]; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_CONSTRUCT, cc, 2u + x.lanes); nsplat = cc[1]; }
+        uint32_t nf = ix_1(c, LAGFX_SPV_OP_CONVERT_S_TO_F, T, 0u, nsplat);
+        uint32_t ax = ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_FABS, arg[0]);
+        uint32_t mag = ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_EXP2, ix_2(c, LAGFX_SPV_OP_FMUL, T, 0u, nf, ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_LOG2, ax)));
+        uint32_t odd = ix_2(c, LAGFX_SPV_OP_INOT_EQUAL, B, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, n32.ty, 0u, nsplat, ix_const(&n32, 32u, 1u)), ix_const(&n32, 32u, 0u));
+        uint32_t neg = ix_2(c, LAGFX_SPV_OP_LOGICAL_AND, B, 0u, odd, ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, B, 0u, arg[0], fx_const(&x, 0.0f)));
+        uint32_t sgn = ix_3(c, LAGFX_SPV_OP_SELECT, T, 0u, neg, ix_1(c, LAGFX_SPV_OP_FNEGATE, T, 0u, mag), mag);
+        uint32_t nz = ix_2(c, LAGFX_SPV_OP_IEQUAL, B, 0u, nsplat, ix_const(&n32, 32u, 0u));
+        ix_3(c, LAGFX_SPV_OP_SELECT, T, res, nz, fx_const(&x, 1.0f), sgn);
+        break;
+    }
+    case EX_FMOD: ix_2(c, LAGFX_SPV_OP_FREM, T, res, arg[0], arg[1]); break;
+    case EX_FDIM: {   /* max(x - y, 0), NaN in -> NaN out via the compare */
+        uint32_t d = ix_2(c, LAGFX_SPV_OP_FSUB, T, 0u, arg[0], arg[1]);
+        ix_3(c, LAGFX_SPV_OP_SELECT, T, res, ix_2(c, LAGFX_SPV_OP_FORD_GREATER_THAN, B, 0u, d, fx_const(&x, 0.0f)), d, ix_3(c, LAGFX_SPV_OP_SELECT, T, 0u, fx_isnan(&x, d), d, fx_const(&x, 0.0f)));
+        break;
+    }
+    case EX_MEDIAN3: {   /* max(min(a,b), min(max(a,b),c)) */
+        uint32_t lo = ix_glsl2(c, T, 0u, LAGFX_SPV_GLSL_FMIN, arg[0], arg[1]), hi = ix_glsl2(c, T, 0u, LAGFX_SPV_GLSL_FMAX, arg[0], arg[1]);
+        ix_glsl2(c, T, res, LAGFX_SPV_GLSL_FMAX, lo, ix_glsl2(c, T, 0u, LAGFX_SPV_GLSL_FMIN, hi, arg[2]));
+        break;
+    }
+    case EX_FACEFWD: { uint32_t g[] = { c->id_glsl, 70u /* FaceForward */, arg[0], arg[1], arg[2] }; ix_e(c, LAGFX_SPV_OP_EXT_INST, T, res, g, 5u); break; }
+    case EX_LENSQ: {
+        if (x.lanes == 1u) { ix_2(c, LAGFX_SPV_OP_FMUL, T, res, arg[0], arg[0]); break; }
+        uint32_t o[] = { emit_air_type(c, result_ty_air), res, arg[0], arg[0] }; lagfx_spv_builder_emit_op(c->b, 148u /* OpDot */, o, 4); break;
+    }
+    case EX_ISNAN: lagfx_spv_builder_emit_op(c->b, 156u, (uint32_t[]){ B, res, arg[0] }, 3); break;
+    case EX_ISINF: lagfx_spv_builder_emit_op(c->b, 157u /* OpIsInf */, (uint32_t[]){ B, res, arg[0] }, 3); break;
+    case EX_ISFINITE: {
+        uint32_t bad = ix_2(c, LAGFX_SPV_OP_LOGICAL_OR, B, 0u, fx_isnan(&x, arg[0]), ix_1(c, 157u, B, 0u, arg[0]));
+        ix_1(c, 168u /* OpLogicalNot */, B, res, bad); break;
+    }
+    case EX_ISNORMAL: {   /* finite and |x| >= the smallest normal (2^-126 / 2^-14) */
+        uint32_t ax = ix_glsl1(c, T, 0u, LAGFX_SPV_GLSL_FABS, arg[0]);
+        uint32_t big = ix_2(c, LAGFX_SPV_OP_FORD_GREATER_EQUAL, B, 0u, ax, fx_const(&x, x.w == 32u ? 1.17549435e-38f : 6.103515625e-05f));
+        uint32_t fin = ix_1(c, 168u, B, 0u, ix_1(c, 157u, B, 0u, ax));
+        ix_2(c, LAGFX_SPV_OP_LOGICAL_AND, B, res, big, fin); break;
+    }
+    case EX_SIGNBIT: {
+        uint32_t bi = ix_1(c, LAGFX_SPV_OP_BITCAST, xi.ty, 0u, arg[0]);
+        ix_2(c, LAGFX_SPV_OP_INOT_EQUAL, B, res, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, xi.ty, 0u, bi, ix_const(&xi, x.w, (uint64_t)1 << (x.w - 1u))), ix_const(&xi, x.w, 0u)); break;
+    }
+    case EX_ISUNORDERED: ix_2(c, LAGFX_SPV_OP_LOGICAL_OR, B, res, fx_isnan(&x, arg[0]), fx_isnan(&x, arg[1])); break;
+    default: return false;
+    }
+    bind_value_spv(c, result_value_id, res);
+    set_result_air_type(c, result_value_id, result_ty_air);
+    return true;
+}
+
+/* integer / misc: sat, with.overflow, expect, assume, vector.reduce, and the air.* integer extras */
+static bool ex_int_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_air_inst_t *inst, uint32_t callee_slot_idx,
+                            uint32_t result_value_id, uint32_t result_ty_air, uint32_t next_val_id) {
+    const uint32_t a0 = callee_slot_idx + 1u, na = inst->num_ops > a0 ? inst->num_ops - a0 : 0u;
+#define ARG(i) resolve_relative((uint32_t)inst->ops[a0 + (i)], next_val_id)
+    if (!strcmp(fn_name, "llvm.assume")) return result_value_id == 0u && na == 1u;   /* a hint: no effect on the result of a program without UB */
+    char buf[96]; if (strlen(fn_name) >= sizeof buf) return false;
+    char *tok[6]; int nt_ = 0; strcpy(buf, fn_name);
+    for (char *q = buf; q && nt_ < 6; ) { tok[nt_++] = q; q = strchr(q, '.'); if (q) *q++ = 0; }
+    if (result_value_id == 0u || result_ty_air == LAGFX_AIR_TYPE_NONE) return false;
+    uint32_t res = 0;
+    const bool is_llvm = !strcmp(tok[0], "llvm");
+    /* ---- llvm.expect.<ty>: the first operand ---- */
+    if (is_llvm && nt_ == 3 && !strcmp(tok[1], "expect") && na == 2u) {
+        uint32_t v = resolve_or_undef(c, ARG(0), emit_air_type(c, result_ty_air));
+        res = resolve_value_spv(c, result_value_id); if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+        ix_1(c, 83u, emit_air_type(c, result_ty_air), res, v);
+        bind_value_spv(c, result_value_id, res); set_result_air_type(c, result_value_id, result_ty_air); return true;
+    }
+    /* ---- llvm.{u,s}{add,sub}.sat.<ity> ---- */
+    if (is_llvm && nt_ == 4 && !strcmp(tok[2], "sat") && na == 2u && strlen(tok[1]) == 4 && (tok[1][0] == 'u' || tok[1][0] == 's') && (!strcmp(tok[1] + 1, "add") || !strcmp(tok[1] + 1, "sub"))) {
+        ix_t x; if (!ix_shape(c, result_ty_air, &x)) return false;
+        uint32_t a = resolve_or_undef(c, ARG(0), x.ty), b = resolve_or_undef(c, ARG(1), x.ty);
+        res = resolve_value_spv(c, result_value_id); if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+        ix_add_sub_sat(&x, tok[1][0] == 's', !strcmp(tok[1] + 1, "add"), a, b, res);
+        bind_value_spv(c, result_value_id, res); set_result_air_type(c, result_value_id, result_ty_air); return true;
+    }
+    /* ---- llvm.{u,s}{add,sub,mul}.with.overflow.<ity>: { T, i1 } ---- */
+    if (is_llvm && nt_ == 5 && !strcmp(tok[2], "with") && !strcmp(tok[3], "overflow") && na == 2u && strlen(tok[1]) >= 4 && (tok[1][0] == 'u' || tok[1][0] == 's')) {
+        const char *k = tok[1] + 1; const bool sg = tok[1][0] == 's';
+        if (strcmp(k, "add") && strcmp(k, "sub") && strcmp(k, "mul")) return false;
+        uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+        if (result_ty_air >= nt || ts[result_ty_air].kind != LAGFX_AIR_TYPE_STRUCT_ANON || ts[result_ty_air].num_op != 3u) return false;
+        ix_t x; if (!ix_shape(c, ts[result_ty_air].op[1], &x)) return false;
+        if (x.w == 64u && t_narrow64) narrow_unsafe("64-bit overflow intrinsic");
+        uint32_t a = resolve_or_undef(c, ARG(0), x.ty), b = resolve_or_undef(c, ARG(1), x.ty), T = x.ty, B = ix_bty(&x), zero = ix_const(&x, x.w, 0u), val, ov;
+        if (!strcmp(k, "add")) {
+            val = ix_2(c, LAGFX_SPV_OP_IADD, T, 0u, a, b);
+            if (!sg) ov = ix_2(c, LAGFX_SPV_OP_ULESS_THAN, B, 0u, val, a);
+            else ov = ix_2(c, LAGFX_SPV_OP_SLESS_THAN, B, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, 0u, a, val), ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, 0u, b, val)), zero);
+        } else if (!strcmp(k, "sub")) {
+            val = ix_2(c, LAGFX_SPV_OP_ISUB, T, 0u, a, b);
+            if (!sg) ov = ix_2(c, LAGFX_SPV_OP_ULESS_THAN, B, 0u, a, b);
+            else ov = ix_2(c, LAGFX_SPV_OP_SLESS_THAN, B, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, 0u, a, b), ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, 0u, a, val)), zero);
+        } else {
+            val = ix_2(c, LAGFX_SPV_OP_IMUL, T, 0u, a, b);
+            uint32_t hi = ix_mul_hi(&x, sg, a, b, lagfx_spv_builder_alloc_id(c->b));
+            if (!sg) ov = ix_2(c, LAGFX_SPV_OP_INOT_EQUAL, B, 0u, hi, zero);
+            else ov = ix_2(c, LAGFX_SPV_OP_INOT_EQUAL, B, 0u, hi, ix_2(c, LAGFX_SPV_OP_SHIFT_RIGHT_ARITHMETIC, T, 0u, val, ix_const(&x, x.w, x.w - 1u)));
+        }
+        res = resolve_value_spv(c, result_value_id); if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+        uint32_t cc[] = { emit_air_type(c, result_ty_air), res, val, ov };
+        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_CONSTRUCT, cc, 4);
+        bind_value_spv(c, result_value_id, res); set_result_air_type(c, result_value_id, result_ty_air); return true;
+    }
+    /* ---- llvm.vector.reduce.<kind>.<vty> ---- */
+    if (is_llvm && nt_ == 5 && !strcmp(tok[1], "vector") && !strcmp(tok[2], "reduce") && na >= 1u) {
+        const char *k = tok[3];
+        const bool fk = !strcmp(k, "fadd") || !strcmp(k, "fmul"), fkm = !strcmp(k, "fmax") || !strcmp(k, "fmin");
+        const bool seeded = fk;   /* fadd / fmul take a start value first (reassociation-free reference order) */
+        if (na != (seeded ? 2u : 1u)) return false;
+        uint32_t vty = value_air_type_idx(c, ARG(seeded ? 1u : 0u));
+        uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+        if (vty >= nt || ts[vty].kind != LAGFX_AIR_TYPE_VECTOR || ts[vty].num_op < 2u) return false;
+        const uint32_t lanes = ts[vty].op[0], elem = ts[vty].op[1];
+        if (lanes < 2u || lanes > 4u) return false;
+        const bool isf = fk || fkm;
+        ix_t sx;   /* scalar element shape */
+        if (isf ? !fx_shape(c, elem, &sx) : !ix_shape(c, elem, &sx)) return false;
+        uint32_t vec = resolve_or_undef(c, ARG(seeded ? 1u : 0u), emit_air_type(c, vty));
+        uint32_t T = sx.ty, acc = seeded ? resolve_or_undef(c, ARG(0), T) : 0u;
+        for (uint32_t l = 0; l < lanes; l++) {
+            uint32_t e = lagfx_spv_builder_alloc_id(c->b);
+            uint32_t eo[] = { T, e, vec, l }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_EXTRACT, eo, 4);
+            if (!acc) { acc = e; continue; }
+            uint32_t B = ix_bty(&sx), last = l + 1u == lanes ? (resolve_value_spv(c, result_value_id) ? resolve_value_spv(c, result_value_id) : 0u) : 0u;
+            if (!strcmp(k, "add")) acc = ix_2(c, LAGFX_SPV_OP_IADD, T, last, acc, e);
+            else if (!strcmp(k, "mul")) acc = ix_2(c, LAGFX_SPV_OP_IMUL, T, last, acc, e);
+            else if (!strcmp(k, "and")) acc = ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, last, acc, e);
+            else if (!strcmp(k, "or")) acc = ix_2(c, LAGFX_SPV_OP_BITWISE_OR, T, last, acc, e);
+            else if (!strcmp(k, "xor")) acc = ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, last, acc, e);
+            else if (!strcmp(k, "smax")) acc = ix_glsl2(c, T, last, LAGFX_SPV_GLSL_SMAX, acc, e);
+            else if (!strcmp(k, "smin")) acc = ix_glsl2(c, T, last, 39u, acc, e);
+            else if (!strcmp(k, "umax")) acc = ix_glsl2(c, T, last, LAGFX_SPV_GLSL_UMAX, acc, e);
+            else if (!strcmp(k, "umin")) acc = ix_glsl2(c, T, last, 38u, acc, e);
+            else if (!strcmp(k, "fadd")) acc = ix_2(c, LAGFX_SPV_OP_FADD, T, last, acc, e);
+            else if (!strcmp(k, "fmul")) acc = ix_2(c, 133u /* OpFMul */, T, last, acc, e);
+            else if (!strcmp(k, "fmax")) acc = ix_glsl2(c, T, last, LAGFX_SPV_GLSL_NMAX, acc, e);
+            else if (!strcmp(k, "fmin")) acc = ix_glsl2(c, T, last, LAGFX_SPV_GLSL_NMIN, acc, e);
+            else return false;   /* nothing but the extracts was emitted: harmless dead code */
+            (void)B;
+        }
+        res = resolve_value_spv(c, result_value_id);
+        if (!res) { bind_value_spv(c, result_value_id, acc); }
+        else if (res != acc) { ix_1(c, 83u, T, res, acc); }
+        set_result_air_type(c, result_value_id, result_ty_air); return true;
+    }
+    /* ---- air.* integer extras: hadd rhadd absdiff median3 (.{s,u}.<ity>), rotate / bitselect (.<ity>), select (.<ty>) ---- */
+    if (!is_llvm && nt_ >= 3 && !strcmp(tok[0], "air")) {
+        const char *op = tok[1]; char sign = 0; int ti = 2;
+        if (nt_ >= 4 && (tok[2][0] == 's' || tok[2][0] == 'u') && !tok[2][1]) { sign = tok[2][0]; ti = 3; }
+        (void)ti;
+        enum { I_NONE, I_HADD, I_RHADD, I_ABSDIFF, I_MEDIAN3, I_ROTATE, I_BITSELECT, I_SELECT } k = I_NONE; uint32_t need = 0;
+        if (sign && !strcmp(op, "hadd")) { k = I_HADD; need = 2; } else if (sign && !strcmp(op, "rhadd")) { k = I_RHADD; need = 2; }
+        else if (sign && !strcmp(op, "absdiff")) { k = I_ABSDIFF; need = 2; } else if (sign && !strcmp(op, "median3")) { k = I_MEDIAN3; need = 3; }
+        else if (!sign && !strcmp(op, "rotate")) { k = I_ROTATE; need = 2; } else if (!sign && !strcmp(op, "bitselect")) { k = I_BITSELECT; need = 3; }
+        else if (!sign && !strcmp(op, "select")) { k = I_SELECT; need = 3; }
+        if (k == I_NONE || na != need) return false;
+        if (k == I_SELECT) {   /* select(a, b, c): c ? b : a, any scalar / vector type; c is i1 / <N x i1> */
+            uint32_t T = emit_air_type(c, result_ty_air);
+            uint32_t a = resolve_or_undef(c, ARG(0), T), b = resolve_or_undef(c, ARG(1), T);
+            uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+            uint32_t lanes = (result_ty_air < nt && ts[result_ty_air].kind == LAGFX_AIR_TYPE_VECTOR) ? (uint32_t)ts[result_ty_air].op[0] : 1u;
+            if (lanes > 4u) return false;
+            uint32_t cond = resolve_or_undef(c, ARG(2), ix_vec_of(c, emit_type_bool(c), lanes));
+            res = resolve_value_spv(c, result_value_id); if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+            ix_3(c, LAGFX_SPV_OP_SELECT, T, res, cond, b, a);
+            bind_value_spv(c, result_value_id, res); set_result_air_type(c, result_value_id, result_ty_air); return true;
+        }
+        ix_t x; if (!ix_shape(c, result_ty_air, &x)) return false;
+        uint32_t arg[3] = { 0, 0, 0 };
+        for (uint32_t i = 0; i < need; i++) arg[i] = resolve_or_undef(c, ARG(i), x.ty);
+        uint32_t T = x.ty, B = ix_bty(&x), w = x.w; const bool sg = sign == 's';
+        res = resolve_value_spv(c, result_value_id); if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+        uint32_t shr = sg ? LAGFX_SPV_OP_SHIFT_RIGHT_ARITHMETIC : LAGFX_SPV_OP_SHIFT_RIGHT_LOGICAL, one = ix_const(&x, w, 1u);
+        switch (k) {
+        case I_HADD: ix_2(c, LAGFX_SPV_OP_IADD, T, res, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, arg[0], arg[1]), ix_2(c, shr, T, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, 0u, arg[0], arg[1]), one)); break;   /* floor((a+b)/2) without overflow */
+        case I_RHADD: ix_2(c, LAGFX_SPV_OP_ISUB, T, res, ix_2(c, LAGFX_SPV_OP_BITWISE_OR, T, 0u, arg[0], arg[1]), ix_2(c, shr, T, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, 0u, arg[0], arg[1]), one)); break;   /* ceil((a+b)/2) */
+        case I_ABSDIFF: { uint32_t gt = ix_2(c, sg ? LAGFX_SPV_OP_SGREATER_THAN : LAGFX_SPV_OP_UGREATER_THAN, B, 0u, arg[0], arg[1]);
+            ix_3(c, LAGFX_SPV_OP_SELECT, T, res, gt, ix_2(c, LAGFX_SPV_OP_ISUB, T, 0u, arg[0], arg[1]), ix_2(c, LAGFX_SPV_OP_ISUB, T, 0u, arg[1], arg[0])); break; }
+        case I_MEDIAN3: { uint32_t mx = sg ? LAGFX_SPV_GLSL_SMAX : LAGFX_SPV_GLSL_UMAX, mn = sg ? 39u : 38u;
+            uint32_t lo = ix_glsl2(c, T, 0u, mn, arg[0], arg[1]), hi = ix_glsl2(c, T, 0u, mx, arg[0], arg[1]);
+            ix_glsl2(c, T, res, mx, lo, ix_glsl2(c, T, 0u, mn, hi, arg[2])); break; }
+        case I_ROTATE: {   /* rotate left by arg[1] mod width: (v << m) | ((v >> 1) >> (w-1-m)) */
+            uint32_t m = ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, arg[1], ix_const(&x, w, w - 1u));
+            uint32_t rem = ix_2(c, LAGFX_SPV_OP_ISUB, T, 0u, ix_const(&x, w, w - 1u), m);
+            ix_2(c, LAGFX_SPV_OP_BITWISE_OR, T, res, ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, T, 0u, arg[0], m),
+                 ix_2(c, LAGFX_SPV_OP_SHIFT_RIGHT_LOGICAL, T, 0u, ix_2(c, LAGFX_SPV_OP_SHIFT_RIGHT_LOGICAL, T, 0u, arg[0], one), rem));
+            break; }
+        case I_BITSELECT: ix_2(c, LAGFX_SPV_OP_BITWISE_OR, T, res, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, arg[0], ix_1(c, 200u /* OpNot */, T, 0u, arg[2])), ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, arg[1], arg[2])); break;
+        default: return false;
+        }
+        bind_value_spv(c, result_value_id, res); set_result_air_type(c, result_value_id, result_ty_air); return true;
+    }
+    return false;
+#undef ARG
 }
 
 /* ===================================================================
@@ -5511,6 +5953,231 @@ static unsigned emit_atomic_call(xlate_ctx_t *c, const atomic_name_t *an, const 
     return LAGFX_ATOMIC_R_NONE;
 }
 
+/* ===================================================================
+ * LLVM atomic INSTRUCTIONS: load atomic (raw 41), store atomic (45), atomicrmw (59), cmpxchg (46), fence (36)
+ *
+ * Apple's front end spells atomics as air.atomic.* calls (above); the LLVM instructions are what a hand-written / third-party / future AIR producer or an LLVM pass can leave
+ * behind, and without this family they were dropped (the result was never defined). Semantics are LangRef's; records (LLVM >= 15 writer, no forward-reference operands):
+ *   LOADATOMIC  [ptr, ty, align, vol, ordering, ssid]          STOREATOMIC [ptr, val, align, vol, ordering, ssid]
+ *   ATOMICRMW   [ptr, val, op, vol, ordering, ssid, align]     CMPXCHG     [ptr, cmp, new, vol, success, ssid, failure, weak, align]     FENCE [ordering, ssid]
+ * ordering: 0 notatomic 1 unordered 2 monotonic 3 acquire 4 release 5 acq_rel 6 seq_cst. ssid: 0 = singlethread, anything else = system / a named scope.
+ *
+ * Mapping (module memory model stays Logical GLSL450, scope follows the CHECKED storage class like the air.atomic.* path: StorageBuffer -> Device, Workgroup -> Workgroup):
+ *   monotonic / unordered -> Semantics None; acquire -> Acquire; release -> Release; acq_rel -> AcquireRelease; seq_cst -> AcquireRelease (Vulkan forbids SequentiallyConsistent
+ *   (spirv-val rejects it); Vulkan has no total order across locations, AcqRel is the strongest ordering it offers), plus the UniformMemory / WorkgroupMemory bit of the storage class.
+ *   load atomic / store atomic / xchg of a FLOAT on device or threadgroup memory: refused (they need the shaderBufferFloat32Atomics device feature, which src/vulkan/caps.c does not
+ *   track; the buffer is typed float, so a uint view for a bitcast does not exist either). Only fadd / fsub (AtomicFloat32AddEXT, which caps.c does track) are translated for floats.
+ *   atomicrmw: xchg add sub and or xor max min umax umin -> OpAtomic{Exchange IAdd ISub And Or Xor SMax SMin UMax UMin}; fadd / fsub -> OpAtomicFAddEXT (fsub negates the operand;
+ *   needs the AtomicFloat32AddEXT device feature, the same requirement as air.atomic.*.add.f32). 64-bit integers need Int64Atomics.
+ *   Pointer in FUNCTION storage (an alloca): no other thread can observe it, so every operation (including nand, fmax / fmin, uinc_wrap, udec_wrap) is a plain load / op / store.
+ *   fence: a no-op for syncscope("singlethread"), else OpMemoryBarrier(Device, order | Uniform | Workgroup memory).
+ * NOT translated (refused by name through the atomics refusal ledger, never guessed): on device / threadgroup memory nand, fmax, fmin, uinc_wrap, udec_wrap (no single SPIR-V atomic;
+ * a CAS loop needs new basic blocks in the middle of an instruction, fmax / fmin additionally need AtomicFloat32MinMaxEXT plumbed through src/vulkan/caps.c), i8 / i16 / vector /
+ * pointer element types, atomics whose operand is a forward reference.
+ * =================================================================== */
+static uint32_t atomic_inst_sem(uint32_t order, uint32_t sc, int kind /* 0 rmw, 1 load, 2 store */) {
+    uint32_t o = 0u;
+    switch (order) {
+        case 3u: o = kind == 2 ? 0u : 2u; break;                    /* acquire: a store has no acquire half */
+        case 4u: o = kind == 1 ? 0u : 4u; break;                    /* release: a load has no release half */
+        case 5u: case 6u: o = kind == 1 ? 2u : kind == 2 ? 4u : 8u; break;
+        default: break;
+    }
+    return o ? (o | (sc == 4u ? 0x100u : 0x40u)) : 0u;
+}
+
+typedef struct { uint32_t ptr, sc, elem_air, elem_spv, bits; bool is_float; } atom_ref_t;
+
+/* resolve the pointer + element of an atomic instruction; false = refused (already noted) */
+static bool atomic_inst_ref(xlate_ctx_t *c, const char *what, uint32_t ptr_id, uint32_t elem_air, atom_ref_t *r) {
+    uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+    if (elem_air == LAGFX_AIR_TYPE_NONE || elem_air >= nt) { note_unsupported_atomic(what, LAGFX_ATOMIC_R_TYPE); return false; }
+    const lagfx_air_type_t *e = &ts[elem_air];
+    r->is_float = e->kind == LAGFX_AIR_TYPE_FLOAT;
+    r->bits = r->is_float ? 32u : (e->kind == LAGFX_AIR_TYPE_INTEGER && e->num_op >= 1u) ? (uint32_t)e->op[0] : 0u;
+    if (!(r->is_float || r->bits == 32u || r->bits == 64u)) { note_unsupported_atomic(what, LAGFX_ATOMIC_R_TYPE); return false; }
+    r->ptr = resolve_value_spv(c, ptr_id);
+    if (!r->ptr) { note_unsupported_atomic(what, LAGFX_ATOMIC_R_POINTER); return false; }
+    r->sc = gep_base_storage_class(c, ptr_id);
+    r->elem_air = elem_air; r->elem_spv = emit_air_type(c, elem_air);
+    if (r->sc == LAGFX_SPV_STORAGE_STORAGE_BUFFER) {
+        uint32_t rt = buffer_arg_runtimearray_elem(c, ptr_id);
+        if (rt) {   /* the Block variable itself (a bare `device T*` argument): element 0 of its runtime array */
+            uint32_t ep = emit_type_pointer(c, rt, emit_air_type(c, rt), LAGFX_SPV_STORAGE_STORAGE_BUFFER);
+            uint32_t chain = lagfx_spv_builder_alloc_id(c->b), zero = emit_const_uint32(c, 0u);
+            uint32_t ac[] = { ep, chain, r->ptr, zero, zero };
+            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_ACCESS_CHAIN, ac, 5);
+            r->ptr = chain;
+        }
+    }
+    if (r->sc != LAGFX_SPV_STORAGE_FUNCTION && r->sc != LAGFX_SPV_STORAGE_STORAGE_BUFFER && r->sc != 4u) { note_unsupported_atomic(what, LAGFX_ATOMIC_R_POINTER); return false; }
+    if (r->bits == 64u && r->sc != LAGFX_SPV_STORAGE_FUNCTION) {
+        if (t_narrow64) narrow_unsafe("64-bit atomic");
+        if (!c->cap_atomic64) { c->cap_atomic64 = 1u; uint32_t cap[] = { 12u /* Int64Atomics */ }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap, 1); }
+    }
+    return true;
+}
+
+/* the {T, i1} struct type of a cmpxchg result: the module's type table must contain it (the instruction's own result type) */
+static uint32_t atomic_find_pair_type(xlate_ctx_t *c, uint32_t t) {
+    uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+    for (uint32_t i = 0; i < nt; i++) {
+        if (ts[i].kind != LAGFX_AIR_TYPE_STRUCT_ANON || ts[i].num_op != 3u || ts[i].op[1] != t) continue;
+        uint32_t b = ts[i].op[2];
+        if (b < nt && ts[b].kind == LAGFX_AIR_TYPE_INTEGER && ts[b].num_op >= 1u && ts[b].op[0] == 1u) return i;
+    }
+    return LAGFX_AIR_TYPE_NONE;
+}
+
+/* plain (single-thread, Function storage) read-modify-write: returns the new value; `old` is the loaded one */
+static uint32_t atomic_plain_rmw(xlate_ctx_t *c, uint32_t op, const atom_ref_t *r, uint32_t old, uint32_t v) {
+    uint32_t T = r->elem_spv, B = emit_type_bool(c), one;
+    ix_t x; bool xi = !r->is_float && ix_shape(c, r->elem_air, &x);
+    if (xi) one = ix_const(&x, x.w, 1u);
+    switch (op) {
+        case 0u: return v;
+        case 1u: return ix_2(c, r->is_float ? 0u : LAGFX_SPV_OP_IADD, T, 0u, old, v);
+        case 2u: return ix_2(c, LAGFX_SPV_OP_ISUB, T, 0u, old, v);
+        case 3u: return ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, old, v);
+        case 4u: return ix_1(c, 200u /* OpNot */, T, 0u, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, T, 0u, old, v));
+        case 5u: return ix_2(c, LAGFX_SPV_OP_BITWISE_OR, T, 0u, old, v);
+        case 6u: return ix_2(c, LAGFX_SPV_OP_BITWISE_XOR, T, 0u, old, v);
+        case 7u: return ix_glsl2(c, T, 0u, LAGFX_SPV_GLSL_SMAX, old, v);
+        case 8u: return ix_glsl2(c, T, 0u, 39u /* SMin */, old, v);
+        case 9u: return ix_glsl2(c, T, 0u, LAGFX_SPV_GLSL_UMAX, old, v);
+        case 10u: return ix_glsl2(c, T, 0u, 38u /* UMin */, old, v);
+        case 11u: return ix_2(c, LAGFX_SPV_OP_FADD, T, 0u, old, v);
+        case 12u: return ix_2(c, 131u /* OpFSub */, T, 0u, old, v);
+        case 13u: return ix_glsl2(c, T, 0u, LAGFX_SPV_GLSL_NMAX, old, v);
+        case 14u: return ix_glsl2(c, T, 0u, LAGFX_SPV_GLSL_NMIN, old, v);
+        case 15u: {   /* uinc_wrap: old >= v ? 0 : old + 1 */
+            if (!xi) return 0u;
+            uint32_t ge = ix_2(c, LAGFX_SPV_OP_UGREATER_EQUAL, B, 0u, old, v);
+            return ix_3(c, LAGFX_SPV_OP_SELECT, T, 0u, ge, ix_const(&x, x.w, 0u), ix_2(c, LAGFX_SPV_OP_IADD, T, 0u, old, one));
+        }
+        case 16u: {   /* udec_wrap: (old == 0 || old > v) ? v : old - 1 */
+            if (!xi) return 0u;
+            uint32_t z = ix_2(c, LAGFX_SPV_OP_IEQUAL, B, 0u, old, ix_const(&x, x.w, 0u));
+            uint32_t gt = ix_2(c, LAGFX_SPV_OP_UGREATER_THAN, B, 0u, old, v);
+            return ix_3(c, LAGFX_SPV_OP_SELECT, T, 0u, ix_2(c, LAGFX_SPV_OP_LOGICAL_OR, B, 0u, z, gt), v, ix_2(c, LAGFX_SPV_OP_ISUB, T, 0u, old, one));
+        }
+        default: return 0u;
+    }
+}
+
+static bool emit_inst_atomic_family(xlate_ctx_t *c, const lagfx_air_inst_t *inst, uint32_t result_value_id, uint32_t next_val_id) {
+    const uint32_t *o32 = NULL; (void)o32;
+#define OPV(k) ((uint32_t)inst->ops[(k)])
+#define REL(k) resolve_relative(OPV(k), next_val_id)
+    switch (inst->raw_code) {
+    case 36u: {   /* FENCE [ordering, ssid] */
+        if (inst->num_ops < 2u) return true;
+        if (OPV(1) == 0u) return true;                                  /* syncscope("singlethread"): no other invocation observes it */
+        uint32_t ord = OPV(0), o = ord == 3u ? 2u : ord == 4u ? 4u : (ord == 5u || ord == 6u) ? 8u : 0u;
+        uint32_t ops[] = { emit_const_uint32(c, 1u /* Device */), emit_const_uint32(c, o ? (o | 0x40u | 0x100u) : 0u) };
+        lagfx_spv_builder_emit_op(c->b, 225u /* OpMemoryBarrier */, ops, 2);
+        return true;
+    }
+    case 41u: {   /* LOADATOMIC [ptr, ty, align, vol, ordering, ssid] */
+        if (inst->num_ops != 6u) { note_unsupported_atomic("llvm.load.atomic", LAGFX_ATOMIC_R_OPERAND_COUNT); return true; }
+        atom_ref_t r; uint32_t ty = OPV(1);
+        if (!atomic_inst_ref(c, "llvm.load.atomic", REL(0), ty, &r)) return true;
+        if (r.is_float && r.sc != LAGFX_SPV_STORAGE_FUNCTION) { note_unsupported_atomic("llvm.load.atomic", LAGFX_ATOMIC_R_FLOAT); return true; }
+        uint32_t res = resolve_value_spv(c, result_value_id); if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+        if (r.sc == LAGFX_SPV_STORAGE_FUNCTION) { uint32_t lo[] = { r.elem_spv, res, r.ptr }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, lo, 3); }
+        else {
+            uint32_t scope = emit_const_uint32(c, r.sc == 4u ? 2u : 1u), sem = emit_const_uint32(c, atomic_inst_sem(OPV(4), r.sc, 1));
+            uint32_t lo[] = { r.elem_spv, res, r.ptr, scope, sem };
+            lagfx_spv_builder_emit_op(c->b, 227u /* OpAtomicLoad */, lo, 5);
+        }
+        bind_value_spv(c, result_value_id, res); set_result_air_type(c, result_value_id, ty);
+        return true;
+    }
+    case 45u: {   /* STOREATOMIC [ptr, val, align, vol, ordering, ssid] */
+        if (inst->num_ops != 6u) { note_unsupported_atomic("llvm.store.atomic", LAGFX_ATOMIC_R_OPERAND_COUNT); return true; }
+        uint32_t vid = REL(1);
+        atom_ref_t r;
+        if (!atomic_inst_ref(c, "llvm.store.atomic", REL(0), value_air_type_idx(c, vid), &r)) return true;
+        if (r.is_float && r.sc != LAGFX_SPV_STORAGE_FUNCTION) { note_unsupported_atomic("llvm.store.atomic", LAGFX_ATOMIC_R_FLOAT); return true; }
+        uint32_t v = resolve_or_undef(c, vid, r.elem_spv);
+        if (r.sc == LAGFX_SPV_STORAGE_FUNCTION) { uint32_t so[] = { r.ptr, v }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_STORE, so, 2); return true; }
+        uint32_t scope = emit_const_uint32(c, r.sc == 4u ? 2u : 1u), sem = emit_const_uint32(c, atomic_inst_sem(OPV(4), r.sc, 2));
+        uint32_t so[] = { r.ptr, scope, sem, v };
+        lagfx_spv_builder_emit_op(c->b, 228u /* OpAtomicStore */, so, 4);
+        return true;
+    }
+    case 59u: {   /* ATOMICRMW [ptr, val, op, vol, ordering, ssid, align] */
+        if (inst->num_ops != 7u) { note_unsupported_atomic("llvm.atomicrmw", LAGFX_ATOMIC_R_OPERAND_COUNT); return true; }
+        uint32_t vid = REL(1), opn = OPV(2), vty = value_air_type_idx(c, vid);
+        atom_ref_t r;
+        if (!atomic_inst_ref(c, "llvm.atomicrmw", REL(0), vty, &r)) return true;
+        const bool is_fop = opn >= 11u && opn <= 14u;
+        if (is_fop != r.is_float || opn > 16u) { note_unsupported_atomic("llvm.atomicrmw", LAGFX_ATOMIC_R_SPELLING); return true; }
+        uint32_t v = resolve_or_undef(c, vid, r.elem_spv);
+        uint32_t res = resolve_value_spv(c, result_value_id); if (!res) res = lagfx_spv_builder_alloc_id(c->b);
+        if (r.sc == LAGFX_SPV_STORAGE_FUNCTION) {
+            uint32_t lo[] = { r.elem_spv, res, r.ptr }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, lo, 3);   /* res = the old value */
+            uint32_t nv = atomic_plain_rmw(c, opn, &r, res, v);
+            if (!nv) { note_unsupported_atomic("llvm.atomicrmw", LAGFX_ATOMIC_R_SPELLING); return true; }
+            uint32_t so[] = { r.ptr, nv }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_STORE, so, 2);
+        } else {
+            static const uint16_t opc[] = { 229, 234, 235, 240, 0, 241, 242, 238, 236, 239, 237, 6035, 6035, 0, 0, 0, 0 };
+            uint32_t sp = opc[opn];
+            if (r.is_float && opn != 11u && opn != 12u) { note_unsupported_atomic("llvm.atomicrmw", LAGFX_ATOMIC_R_FLOAT); return true; }
+            if (!sp) { note_unsupported_atomic("llvm.atomicrmw", LAGFX_ATOMIC_R_SPELLING); return true; }   /* nand / fmax / fmin / uinc_wrap / udec_wrap: see the header */
+            uint32_t scope = emit_const_uint32(c, r.sc == 4u ? 2u : 1u), sem = emit_const_uint32(c, atomic_inst_sem(OPV(4), r.sc, 0));
+            if (opn == 11u || opn == 12u) {
+                if (!c->cap_atomic_f32add) {
+                    c->cap_atomic_f32add = 1u;
+                    uint32_t cap[] = { 6033u /* AtomicFloat32AddEXT */ }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap, 1);
+                    uint32_t ext[8]; memset(ext, 0, sizeof ext); memcpy(ext, "SPV_EXT_shader_atomic_float_add", 31u);
+                    lagfx_spv_builder_emit_op(c->b, 10u /* OpExtension */, ext, 8);
+                }
+                if (opn == 12u) v = ix_1(c, LAGFX_SPV_OP_FNEGATE, r.elem_spv, 0u, v);
+                uint32_t ao[] = { r.elem_spv, res, r.ptr, scope, sem, v };
+                lagfx_spv_builder_emit_op(c->b, sp, ao, 6);
+            } else {
+                uint32_t ao[] = { r.elem_spv, res, r.ptr, scope, sem, v };
+                lagfx_spv_builder_emit_op(c->b, sp, ao, 6);
+            }
+        }
+        bind_value_spv(c, result_value_id, res); set_result_air_type(c, result_value_id, vty);
+        return true;
+    }
+    case 46u: {   /* CMPXCHG [ptr, cmp, new, vol, success, ssid, failure, weak, align] */
+        if (inst->num_ops != 9u) { note_unsupported_atomic("llvm.cmpxchg", LAGFX_ATOMIC_R_OPERAND_COUNT); return true; }
+        uint32_t cid = REL(1), nid = REL(2), t = value_air_type_idx(c, cid);
+        atom_ref_t r;
+        if (!atomic_inst_ref(c, "llvm.cmpxchg", REL(0), t, &r)) return true;
+        if (r.is_float) { note_unsupported_atomic("llvm.cmpxchg", LAGFX_ATOMIC_R_TYPE); return true; }
+        uint32_t pair = atomic_find_pair_type(c, t);
+        if (pair == LAGFX_AIR_TYPE_NONE) { note_unsupported_atomic("llvm.cmpxchg", LAGFX_ATOMIC_R_TYPE); return true; }
+        uint32_t cmp = resolve_or_undef(c, cid, r.elem_spv), nv = resolve_or_undef(c, nid, r.elem_spv);
+        uint32_t seen = lagfx_spv_builder_alloc_id(c->b), B = emit_type_bool(c);
+        if (r.sc == LAGFX_SPV_STORAGE_FUNCTION) {
+            uint32_t lo[] = { r.elem_spv, seen, r.ptr }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, lo, 3);
+            uint32_t eq0 = ix_2(c, LAGFX_SPV_OP_IEQUAL, B, 0u, seen, cmp);
+            uint32_t so[] = { r.ptr, ix_3(c, LAGFX_SPV_OP_SELECT, r.elem_spv, 0u, eq0, nv, seen) }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_STORE, so, 2);
+        } else {
+            uint32_t scope = emit_const_uint32(c, r.sc == 4u ? 2u : 1u);
+            uint32_t eqs = emit_const_uint32(c, atomic_inst_sem(OPV(4), r.sc, 0)), uns = emit_const_uint32(c, atomic_inst_sem(OPV(6), r.sc, 1));
+            uint32_t ao[] = { r.elem_spv, seen, r.ptr, scope, eqs, uns, nv, cmp };
+            lagfx_spv_builder_emit_op(c->b, 230u /* OpAtomicCompareExchange */, ao, 8);
+        }
+        uint32_t ok = ix_2(c, LAGFX_SPV_OP_IEQUAL, B, 0u, seen, cmp);
+        uint32_t res = resolve_value_spv(c, result_value_id);
+        uint32_t cc[] = { emit_air_type(c, pair), res ? res : 0u, seen, ok };
+        if (!cc[1]) cc[1] = lagfx_spv_builder_alloc_id(c->b);
+        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_CONSTRUCT, cc, 4);
+        bind_value_spv(c, result_value_id, cc[1]); set_result_air_type(c, result_value_id, pair);
+        return true;
+    }
+    default: return false;
+    }
+#undef OPV
+#undef REL
+}
+
 static bool fn_reaches_atomic(const xlate_ctx_t *c, uint32_t fn_idx, int depth);
 
 static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
@@ -5785,6 +6452,25 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                         "(value-id %u)", fn_name, result_value_id);
             return;
         }
+        if ((dstkind == 'u' || dstkind == 's') && inst->num_ops > cvt_arg_slot && result_value_id != 0u && result_ty_air != LAGFX_AIR_TYPE_NONE) {
+            /* bool <-> integer conversions: SPIR-V bool is not an integer (OpUConvert / OpSConvert reject it, spirv-val). MSL: int(b) = b ? 1 : 0, bool(x) = (x != 0) (NOT the low bit). */
+            const uint32_t a_id2 = resolve_relative((uint32_t)inst->ops[cvt_arg_slot], next_val_id);
+            ix_t xs;
+            if (src_is_bool && !dst_is_bool && ix_shape(c, result_ty_air, &xs)) {
+                uint32_t cond = resolve_or_undef(c, a_id2, ix_bty(&xs));
+                uint32_t res2 = resolve_value_spv(c, result_value_id); if (!res2) res2 = lagfx_spv_builder_alloc_id(c->b);
+                ix_3(c, LAGFX_SPV_OP_SELECT, xs.ty, res2, cond, ix_const(&xs, xs.w, 1u), ix_const(&xs, xs.w, 0u));
+                bind_value_spv(c, result_value_id, res2); set_result_air_type(c, result_value_id, result_ty_air);
+                return;
+            }
+            if (dst_is_bool && !src_is_bool && (srckind == 'u' || srckind == 's') && ix_shape(c, value_air_type_idx(c, a_id2), &xs)) {
+                uint32_t v = resolve_or_undef(c, a_id2, xs.ty);
+                uint32_t res2 = resolve_value_spv(c, result_value_id); if (!res2) res2 = lagfx_spv_builder_alloc_id(c->b);
+                ix_2(c, LAGFX_SPV_OP_INOT_EQUAL, ix_bty(&xs), res2, v, ix_const(&xs, xs.w, 0u));
+                bind_value_spv(c, result_value_id, res2); set_result_air_type(c, result_value_id, result_ty_air);
+                return;
+            }
+        }
         if (conv_op != 0u && inst->num_ops > cvt_arg_slot &&
             result_value_id != 0u) {
             uint32_t dst_ty_spv = (result_ty_air != LAGFX_AIR_TYPE_NONE)
@@ -6023,6 +6709,109 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
             bind_value_spv(c, result_value_id, r);
             set_result_air_type(c, result_value_id, result_ty_air);
             return;
+        }
+
+
+        /* air.{simd,quad}_{sum,product,min,max,and,or,xor}[.s|.u].<ty> and the prefix_{inclusive,exclusive}_{sum,product} scans (32-bit int / float, scalar or vector).
+         * A whole simdgroup with no emulation uses the native OpGroupNonUniform*Arithmetic op (Reduce / InclusiveScan / ExclusiveScan); a quad group, or a logical
+         * simdgroup emulated on a larger subgroup (t_simd_emul), uses shuffles: an xor butterfly for the reduction, Hillis-Steele for the scans. */
+        if ((!strncmp(fn_name, "air.simd_", 9u) || !strncmp(fn_name, "air.quad_", 9u)) && result_value_id != 0u && result_ty_air != LAGFX_AIR_TYPE_NONE && inst->num_ops >= a0 + 1u) {
+            bool quad = fn_name[4] == 'q';
+            const char *r = fn_name + 9;
+            int mode = 0;
+            if (!strncmp(r, "prefix_inclusive_", 17u)) { mode = 1; r += 17; }
+            else if (!strncmp(r, "prefix_exclusive_", 17u)) { mode = 2; r += 17; }
+            static const struct { const char *n; int kind; } ops[] = { {"sum",0},{"product",1},{"min",2},{"max",3},{"and",4},{"or",5},{"xor",6} };
+            int kind = -1;
+            for (size_t q = 0; q < sizeof ops / sizeof ops[0]; q++) {
+                size_t l = strlen(ops[q].n);
+                if (!strncmp(r, ops[q].n, l) && r[l] == '.') { kind = ops[q].kind; break; }
+            }
+            cs_carrier_t k;
+            if (kind >= 0 && cs_carrier_for(c, result_ty_air, &k) && !k.widen && !k.split64 && !(mode == 0 ? false : (kind > 1)) &&
+                !(k.is_float && kind >= 4) && !(mode == 2 && k.lanes != 1u)) {
+                bool sg = strstr(r, ".s.") != NULL;
+                uint32_t ty = emit_air_type(c, result_ty_air);
+                uint32_t v = resolve_or_undef(c, CS_ARG(0), ty);
+                cs_cap(c, true);
+                uint32_t res;
+                if (!quad && !t_simd_emul) {
+                    uint32_t cap63[] = { 63u /* GroupNonUniformArithmetic */ };
+                    lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap63, 1);
+                    static const uint16_t iop[] = { 349, 351, 0, 0, 359, 360, 361 }, fop[] = { 350, 352, 355, 358 };
+                    uint32_t op = k.is_float ? (kind < 4 ? fop[kind] : 0u)
+                                : kind == 2 ? (sg ? 353u : 354u) : kind == 3 ? (sg ? 356u : 357u) : iop[kind];
+                    uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+                    uint32_t o[] = { ty, id, emit_const_uint32(c, 3u), (uint32_t)mode, v };
+                    lagfx_spv_builder_emit_op(c->b, op, o, 5);
+                    res = id;
+                } else {
+                    uint32_t W = quad ? 4u : t_simd_emul;
+                    uint32_t lane = cs_simd_lane(c), boolt = emit_type_bool(c);
+                    uint32_t wl = quad ? cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, u32, lane, emit_const_uint32(c, 3u)) : lane;
+                    if (mode == 0) {
+                        for (uint32_t s = 1u; s < W; s <<= 1) {
+                            uint32_t o = cs_shuffle(c, result_ty_air, v, cs_op2(c, LAGFX_SPV_OP_BITWISE_XOR, u32, lane, emit_const_uint32(c, s)), &k);
+                            v = cs_red_op(c, kind, k.is_float, sg, ty, v, o);
+                        }
+                        res = v;
+                    } else {
+                        for (uint32_t s = 1u; s < W; s <<= 1) {
+                            uint32_t sc = emit_const_uint32(c, s);
+                            uint32_t ok = cs_op2(c, LAGFX_SPV_OP_UGREATER_EQUAL, boolt, wl, sc);
+                            uint32_t src = cs_select(c, u32, ok, cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, sc), lane);
+                            uint32_t o = cs_shuffle(c, result_ty_air, v, src, &k);
+                            v = cs_select(c, ty, cs_splat_bool(c, ok, k.lanes), cs_red_op(c, kind, k.is_float, sg, ty, v, o), v);
+                        }
+                        res = v;
+                        if (mode == 2) {
+                            uint32_t one = emit_const_uint32(c, 1u);
+                            uint32_t ok = cs_op2(c, LAGFX_SPV_OP_UGREATER_EQUAL, boolt, wl, one);
+                            uint32_t src = cs_select(c, u32, ok, cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, one), lane);
+                            uint32_t o = cs_shuffle(c, result_ty_air, v, src, &k);
+                            uint32_t ident = k.is_float ? emit_const_float32(c, kind == 1 ? 1.0f : 0.0f) : emit_const_uint32(c, kind == 1 ? 1u : 0u);
+                            res = cs_select(c, ty, ok, o, ident);
+                        }
+                    }
+                }
+                bind_value_spv(c, result_value_id, res);
+                set_result_air_type(c, result_value_id, result_ty_air);
+                return;
+            }
+        }
+
+        /* air.quad_{broadcast,shuffle,shuffle_xor,shuffle_up,shuffle_down}.<ty>(value, lane|mask|delta) and air.simd_broadcast.<ty>(value, lane): shuffles inside the quad. */
+        {
+            static const struct { const char *pfx; int kind; } qs[] = {
+                { "air.quad_broadcast.", 0 }, { "air.quad_shuffle.", 0 }, { "air.quad_shuffle_xor.", 3 }, { "air.quad_shuffle_up.", 2 }, { "air.quad_shuffle_down.", 1 },
+                { "air.simd_broadcast.", 4 } };
+            for (size_t q = 0; q < sizeof qs / sizeof qs[0]; q++) {
+                if (strncmp(fn_name, qs[q].pfx, strlen(qs[q].pfx)) != 0) continue;
+                cs_carrier_t k;
+                if (result_value_id == 0u || result_ty_air == LAGFX_AIR_TYPE_NONE || inst->num_ops < a0 + 2u || !cs_carrier_for(c, result_ty_air, &k)) break;
+                uint32_t val = resolve_or_undef(c, CS_ARG(0), emit_air_type(c, result_ty_air));
+                uint32_t arg = cs_index_u32(c, CS_ARG(1));
+                cs_cap(c, true);
+                uint32_t lane = cs_simd_lane(c), idx, boolt = emit_type_bool(c);
+                if (qs[q].kind == 4) idx = arg;
+                else {
+                    uint32_t three = emit_const_uint32(c, 3u);
+                    uint32_t ql = cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, u32, lane, three);
+                    uint32_t qbase = cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, ql);
+                    uint32_t aq = cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, u32, arg, three);
+                    switch (qs[q].kind) {
+                    case 1: { uint32_t t = cs_op2(c, LAGFX_SPV_OP_IADD, u32, ql, arg);
+                              idx = cs_select(c, u32, cs_op2(c, LAGFX_SPV_OP_ULESS_THAN, boolt, t, emit_const_uint32(c, 4u)), cs_op2(c, LAGFX_SPV_OP_IADD, u32, qbase, t), lane); break; }
+                    case 2: idx = cs_select(c, u32, cs_op2(c, LAGFX_SPV_OP_UGREATER_EQUAL, boolt, ql, arg), cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, arg), lane); break;
+                    case 3: idx = cs_op2(c, LAGFX_SPV_OP_BITWISE_XOR, u32, lane, aq); break;
+                    default: idx = cs_op2(c, LAGFX_SPV_OP_IADD, u32, qbase, aq); break;
+                    }
+                }
+                uint32_t res = cs_shuffle(c, result_ty_air, val, idx, &k);
+                bind_value_spv(c, result_value_id, res);
+                set_result_air_type(c, result_value_id, result_ty_air);
+                return;
+            }
         }
 
         /* air.simd_shuffle{,_down,_up,_xor}.<ty>(value, lane|delta|mask): every lane computes its source lane and reads it with OpGroupNonUniformShuffle. */
@@ -6670,6 +7459,11 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
     /* === integer LLVM intrinsics (llvm.umax / smin / abs / ctlz / fshl ...): see llvm_try_emit === */
     if (!glsl_inst && llvm_try_emit(c, fn_name, inst, callee_slot_idx, result_value_id, result_ty_air, next_val_id))
         return;
+    /* === float / saturating / overflow / reduction intrinsics: see ex_float_try_emit / ex_int_try_emit === */
+    if (!glsl_inst && result_value_id != 0u && result_ty_air != LAGFX_AIR_TYPE_NONE && ex_float_try_emit(c, fn_name, inst, callee_slot_idx, result_value_id, result_ty_air, next_val_id))
+        return;
+    if (!glsl_inst && ex_int_try_emit(c, fn_name, inst, callee_slot_idx, result_value_id, result_ty_air, next_val_id))
+        return;
 
     /* === Registered UberShader helper → OpFunctionCall ===============
      * The callee is a real (non-proto) function in the SAME metallib that
@@ -7133,7 +7927,7 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
      * `OpVectorShuffle %v3float <half4> ...` (spirv-val: "Component Type of Vector 1 must be the same as ResultType"). Both sources take the first
      * operand's type; an operand of another type becomes an undef of it. */
     bool src_half = false, v2_replaced = false;
-    uint32_t src_lanes = 0, src_int_elem = LAGFX_AIR_TYPE_NONE;   /* src_int_elem: AIR element type of a 32-bit integer source vector */
+    uint32_t src_lanes = 0, src_int_elem = LAGFX_AIR_TYPE_NONE, src_int_w = 32u;   /* src_int_elem: AIR element type of an integer source vector (width src_int_w) */
     {
         uint32_t n_t = 0;
         const lagfx_air_type_t *tys = lagfx_air_module_types(c->m, &n_t);
@@ -7151,9 +7945,10 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
                  * only an operand tracked with a DIFFERENT type is replaced, and that is reported below if the mask actually reads it. */
                 v2_replaced = (t2 != LAGFX_AIR_TYPE_NONE && t2 != t1);
                 v2_spv = v2_replaced ? emit_undef(c, srcvec) : resolve_or_undef(c, v2_id, srcvec);
-            } else if (e < n_t && tys[e].kind == LAGFX_AIR_TYPE_INTEGER && tys[e].num_op >= 1u && tys[e].op[0] == 32u && lanes >= 2u && lanes <= 4u && !getenv("LAGFX_SHUFFLE_INT_OFF")) {
-                /* a <N x i32> source (an integer texel assembled lane by lane for write_texture): typed as uint vectors, not the float default */
-                uint32_t srcvec = emit_type_vec(c, emit_type_int_w(c, 32u, 0u), lanes);
+            } else if (e < n_t && tys[e].kind == LAGFX_AIR_TYPE_INTEGER && tys[e].num_op >= 1u && (tys[e].op[0] == 32u || tys[e].op[0] == 16u || tys[e].op[0] == 8u || tys[e].op[0] == 64u) && lanes >= 2u && lanes <= 4u && !getenv("LAGFX_SHUFFLE_INT_OFF")) {
+                /* a <N x iW> source (W = 32: an integer texel assembled lane by lane for write_texture; 8 / 16 / 64: plain integer vectors): typed as uint vectors of that width, not the float default */
+                src_int_w = tys[e].op[0];
+                uint32_t srcvec = emit_type_vec(c, emit_type_int_w(c, src_int_w, 0u), lanes);
                 src_int_elem = e;
                 src_lanes = lanes;
                 uint32_t t2 = value_air_type_idx(c, v2_id);
@@ -7246,7 +8041,7 @@ static void emit_inst_shufflevec(xlate_ctx_t *c, uint32_t inst_idx,
                        : (shuf_n == 3u) ? emit_type_vec3_f(c)
                        : vec4_f;
     if (src_half) result_ty = emit_type_vec(c, emit_type_half(c), shuf_n);
-    if (src_int_elem != LAGFX_AIR_TYPE_NONE) result_ty = emit_type_vec(c, emit_type_int_w(c, 32u, 0u), shuf_n);
+    if (src_int_elem != LAGFX_AIR_TYPE_NONE) result_ty = emit_type_vec(c, emit_type_int_w(c, src_int_w, 0u), shuf_n);
     uint32_t result_id = lagfx_spv_builder_alloc_id(c->b);
     uint32_t ops[8] = {
         result_ty, result_id, v1_spv, v2_spv,
@@ -7288,6 +8083,45 @@ static void emit_inst_insertval(xlate_ctx_t *c, uint32_t inst_idx,
 
     uint32_t agg_id  = resolve_relative(agg_rel, next_val_id);
     uint32_t val_id  = resolve_relative(val_rel, next_val_id);
+
+    /* General aggregates (any struct / array / vector value that is NOT the entry function's own return struct, which keeps the pre-emitted id_struct_v4f path below):
+     * the result has the aggregate operand's type; the indices are the literal ops[2..]. Without this every internal struct (helper returns, { iN, i1 } overflow / cmpxchg pairs,
+     * [N x T] arrays) lost its value and its AIR type, so the following extractvalue was dropped. */
+    {
+        uint32_t n_types = 0;
+        const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n_types);
+        uint32_t aty = value_air_type_idx(c, agg_id);
+        uint32_t fn_ty = c->fn ? c->fn->type_index : LAGFX_AIR_TYPE_NONE;
+        uint32_t ret_ty = (fn_ty < n_types && ts[fn_ty].kind == LAGFX_AIR_TYPE_FUNCTION && ts[fn_ty].num_op >= 2u) ? ts[fn_ty].op[1] : LAGFX_AIR_TYPE_NONE;
+        uint32_t n_idx = inst->num_ops - 2u;
+        if (aty != LAGFX_AIR_TYPE_NONE && aty < n_types && aty != ret_ty && n_idx >= 1u && n_idx <= 8u &&
+            (ts[aty].kind == LAGFX_AIR_TYPE_STRUCT_ANON || ts[aty].kind == LAGFX_AIR_TYPE_STRUCT_NAMED || ts[aty].kind == LAGFX_AIR_TYPE_ARRAY || ts[aty].kind == LAGFX_AIR_TYPE_VECTOR)) {
+            const lagfx_air_type_t *ty = &ts[aty];
+            bool ok = true;
+            for (uint32_t i = 0; i < n_idx && ok; i++) {
+                uint32_t idx = (uint32_t)inst->ops[2u + i], nt;
+                if (ty->kind == LAGFX_AIR_TYPE_STRUCT_ANON || ty->kind == LAGFX_AIR_TYPE_STRUCT_NAMED) { ok = ty->num_op >= 1u && idx < ty->num_op - 1u; nt = ok ? ty->op[1u + idx] : 0u; }
+                else if (ty->kind == LAGFX_AIR_TYPE_ARRAY || ty->kind == LAGFX_AIR_TYPE_VECTOR) { ok = ty->num_op >= 2u && idx < ty->op[0]; nt = ok ? ty->op[1] : 0u; }
+                else { ok = false; nt = 0u; }
+                if (ok && nt >= n_types) ok = false;
+                if (ok) ty = &ts[nt];
+            }
+            if (ok) {
+                uint32_t member_ty = (uint32_t)(ty - ts);
+                uint32_t agg_spv_ty = emit_air_type(c, aty);
+                uint32_t agg_spv2 = resolve_or_undef(c, agg_id, agg_spv_ty);
+                uint32_t val_spv2 = resolve_or_undef(c, val_id, emit_air_type(c, member_ty));
+                uint32_t rid = resolve_value_spv(c, result_value_id);
+                if (!rid) rid = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t o[16] = { agg_spv_ty, rid, val_spv2, agg_spv2 };
+                for (uint32_t i = 0; i < n_idx; i++) o[4u + i] = (uint32_t)inst->ops[2u + i];
+                lagfx_spv_builder_emit_op(c->b, 82 /* OpCompositeInsert */, o, 4u + n_idx);
+                bind_value_spv(c, result_value_id, rid);
+                set_result_air_type(c, result_value_id, aty);
+                return;
+            }
+        }
+    }
 
     /* Triangle's return type: <{ <4 x float> }> — struct with one
      * vec4 field. The struct type was pre-emitted in Pass 0. */
@@ -7935,8 +8769,9 @@ static void emit_inst_cmp(xlate_ctx_t *c, uint32_t inst_idx,
     int      pred    = (int)(inst->ops[2]);
 
     uint32_t spv_op = cmp_predicate_to_spv_op(pred);
-    if (spv_op == 0u) {
-        LAGFX_TRACE("cmp: predicate %d unmapped (FCMP_FALSE/TRUE?) — drop", pred);
+    const bool const_pred = (pred == 0 || pred == 15);   /* FCMP_FALSE / FCMP_TRUE: the answer does not depend on the operands */
+    if (spv_op == 0u && !const_pred) {
+        LAGFX_TRACE("cmp: predicate %d unmapped — drop", pred);
         return;
     }
 
@@ -7995,6 +8830,22 @@ static void emit_inst_cmp(xlate_ctx_t *c, uint32_t inst_idx,
     uint32_t result_spv = resolve_value_spv(c, result_value_id);
     if (!result_spv) result_spv = lagfx_spv_builder_alloc_id(c->b);
 
+    if (const_pred) {
+        uint32_t lanes = 1u;
+        { uint32_t n_t = 0; const lagfx_air_type_t *tys = lagfx_air_module_types(c->m, &n_t);
+          if (lhs_ty < n_t && tys[lhs_ty].kind == LAGFX_AIR_TYPE_VECTOR && tys[lhs_ty].num_op >= 1u) lanes = (uint32_t)tys[lhs_ty].op[0]; }
+        uint32_t sc = ix_e(c, pred == 15 ? 41u /* OpConstantTrue */ : 42u /* OpConstantFalse */, bool_spv, lanes > 1u ? 0u : result_spv, NULL, 0u);
+        if (lanes > 1u) { uint32_t cc[8] = { result_spv_type, result_spv }; for (uint32_t k = 0; k < lanes && k < 6u; k++) cc[2u + k] = sc;
+                          lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CONSTANT_COMPOSITE, cc, 2u + (lanes < 6u ? lanes : 6u)); }
+    } else
+    if (spv_op == LAGFX_SPV_OP_ORDERED || spv_op == LAGFX_SPV_OP_UNORDERED) {
+        /* fcmp ord / uno: OpOrdered / OpUnordered belong to the Kernel capability (spirv-val rejects them under Vulkan). Same truth table with OpIsNan:
+         * uno = isnan(a) | isnan(b); ord = !uno (OpLogicalNot). */
+        uint32_t na = ix_1(c, 156u /* OpIsNan */, result_spv_type, 0u, lhs_spv);
+        uint32_t nb = ix_1(c, 156u, result_spv_type, 0u, rhs_spv);
+        if (spv_op == LAGFX_SPV_OP_UNORDERED) ix_2(c, LAGFX_SPV_OP_LOGICAL_OR, result_spv_type, result_spv, na, nb);
+        else ix_1(c, 168u /* OpLogicalNot */, result_spv_type, result_spv, ix_2(c, LAGFX_SPV_OP_LOGICAL_OR, result_spv_type, 0u, na, nb));
+    } else {
     /* Emit: [result_type(bool), result_id, operand1, operand2] (§3.32.15) */
     uint32_t ops[4];
     ops[0] = result_spv_type;
@@ -8002,6 +8853,7 @@ static void emit_inst_cmp(xlate_ctx_t *c, uint32_t inst_idx,
     ops[2] = lhs_spv;
     ops[3] = rhs_spv;
     lagfx_spv_builder_emit_op(c->b, spv_op, ops, 4);
+    }
 
     bind_value_spv(c, result_value_id, result_spv);
     /* Record the SPIR-V-bool sentinel so a downstream SELECT over comparison
@@ -8600,7 +9452,9 @@ static void emit_block_body(xlate_ctx_t *c, uint32_t first, uint32_t last_excl,
             case LAGFX_AIR_INST_INSERTVAL: emit_inst_insertval(c, i, inst, result_value_id, next_val_id); break;
             case LAGFX_AIR_INST_BINOP:     emit_inst_binop(c, i, inst, result_value_id, next_val_id); break;
             case LAGFX_AIR_INST_UNOP:      emit_inst_unop(c, i, inst, result_value_id, next_val_id); break;
-            case LAGFX_AIR_INST_UNKNOWN:   if (inst->raw_code == 58u) emit_inst_freeze(c, inst, result_value_id, next_val_id); break;
+            case LAGFX_AIR_INST_UNKNOWN:   if (inst->raw_code == 58u) emit_inst_freeze(c, inst, result_value_id, next_val_id); else (void)emit_inst_atomic_family(c, inst, result_value_id, next_val_id); break;
+            case LAGFX_AIR_INST_FENCE:
+            case LAGFX_AIR_INST_CMPXCHG:   (void)emit_inst_atomic_family(c, inst, result_value_id, next_val_id); break;
             case LAGFX_AIR_INST_CMP:       emit_inst_cmp(c, i, inst, result_value_id, next_val_id); break;
             case LAGFX_AIR_INST_CMP2:      emit_inst_cmp2(c, i, inst, result_value_id, next_val_id); break;
             case LAGFX_AIR_INST_SELECT:
@@ -9360,7 +10214,9 @@ static void dispatch_emit_block(xlate_ctx_t *c, const lagfx_bb_t *bbs,
                 case LAGFX_AIR_INST_INSERTVAL: emit_inst_insertval(c, i, inst, result_value_id, next_val_id); break;
                 case LAGFX_AIR_INST_BINOP:     emit_inst_binop(c, i, inst, result_value_id, next_val_id); break;
                 case LAGFX_AIR_INST_UNOP:      emit_inst_unop(c, i, inst, result_value_id, next_val_id); break;
-                case LAGFX_AIR_INST_UNKNOWN:   if (inst->raw_code == 58u) emit_inst_freeze(c, inst, result_value_id, next_val_id); break;
+                case LAGFX_AIR_INST_UNKNOWN:   if (inst->raw_code == 58u) emit_inst_freeze(c, inst, result_value_id, next_val_id); else (void)emit_inst_atomic_family(c, inst, result_value_id, next_val_id); break;
+            case LAGFX_AIR_INST_FENCE:
+            case LAGFX_AIR_INST_CMPXCHG:   (void)emit_inst_atomic_family(c, inst, result_value_id, next_val_id); break;
                 case LAGFX_AIR_INST_CMP:       emit_inst_cmp(c, i, inst, result_value_id, next_val_id); break;
                 case LAGFX_AIR_INST_CMP2:      emit_inst_cmp2(c, i, inst, result_value_id, next_val_id); break;
                 case LAGFX_AIR_INST_SELECT:
@@ -10175,6 +11031,11 @@ static lagfx_status_t translate_body(xlate_ctx_t *c) {
                 break;
             case LAGFX_AIR_INST_UNKNOWN:
                 if (inst->raw_code == 58u) emit_inst_freeze(c, inst, result_value_id, next_val_id);
+                else (void)emit_inst_atomic_family(c, inst, result_value_id, next_val_id);
+                break;
+            case LAGFX_AIR_INST_FENCE:
+            case LAGFX_AIR_INST_CMPXCHG:
+                (void)emit_inst_atomic_family(c, inst, result_value_id, next_val_id);
                 break;
             case LAGFX_AIR_INST_CMP:
                 emit_inst_cmp(c, i, inst, result_value_id, next_val_id);

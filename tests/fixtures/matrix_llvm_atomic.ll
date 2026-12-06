@@ -1,0 +1,152 @@
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx15.6.0"
+declare float @air.convert.f.f32.u.i32(i32)
+define void @matrix_llvm_atomic(ptr addrspace(1) %o, ptr addrspace(1) %c, i32 %tid) {
+entry:
+  %o_t = zext i32 %tid to i64
+  %o_p = getelementptr i32, ptr addrspace(1) %o, i64 %o_t
+  %ct = getelementptr i32, ptr addrspace(1) %c, i64 %o_t
+  %v1 = add i32 %tid, 1
+  %res2 = atomicrmw xchg ptr addrspace(1) %ct, i32 %v1 monotonic
+  %v3 = add i32 %tid, 1
+  %res4 = atomicrmw add ptr addrspace(1) %ct, i32 %v3 monotonic
+  %v5 = xor i32 %res2, %res4
+  %v6 = add i32 %tid, 1
+  %res7 = atomicrmw sub ptr addrspace(1) %ct, i32 %v6 monotonic
+  %v8 = xor i32 %v5, %res7
+  %v9 = add i32 %tid, 1
+  %res10 = atomicrmw and ptr addrspace(1) %ct, i32 %v9 monotonic
+  %v11 = xor i32 %v8, %res10
+  %v12 = add i32 %tid, 1
+  %res13 = atomicrmw nand ptr addrspace(1) %ct, i32 %v12 monotonic
+  %v14 = xor i32 %v11, %res13
+  %v15 = add i32 %tid, 1
+  %res16 = atomicrmw or ptr addrspace(1) %ct, i32 %v15 monotonic
+  %v17 = xor i32 %v14, %res16
+  %v18 = add i32 %tid, 1
+  %res19 = atomicrmw xor ptr addrspace(1) %ct, i32 %v18 monotonic
+  %v20 = xor i32 %v17, %res19
+  %v21 = add i32 %tid, 1
+  %res22 = atomicrmw max ptr addrspace(1) %ct, i32 %v21 monotonic
+  %v23 = xor i32 %v20, %res22
+  %v24 = add i32 %tid, 1
+  %res25 = atomicrmw min ptr addrspace(1) %ct, i32 %v24 monotonic
+  %v26 = xor i32 %v23, %res25
+  %v27 = add i32 %tid, 1
+  %res28 = atomicrmw umax ptr addrspace(1) %ct, i32 %v27 monotonic
+  %v29 = xor i32 %v26, %res28
+  %v30 = add i32 %tid, 1
+  %res31 = atomicrmw umin ptr addrspace(1) %ct, i32 %v30 monotonic
+  %v32 = xor i32 %v29, %res31
+  %v33 = add i32 %tid, 1
+  %res34 = atomicrmw uinc_wrap ptr addrspace(1) %ct, i32 %v33 monotonic
+  %v35 = xor i32 %v32, %res34
+  %v36 = add i32 %tid, 1
+  %res37 = atomicrmw udec_wrap ptr addrspace(1) %ct, i32 %v36 monotonic
+  %v38 = xor i32 %v35, %res37
+  %v39 = add i32 %tid, 1
+  %res40 = atomicrmw add ptr addrspace(1) %ct, i32 %v39 acquire
+  %v41 = xor i32 %v38, %res40
+  %v42 = add i32 %tid, 1
+  %res43 = atomicrmw add ptr addrspace(1) %ct, i32 %v42 release
+  %v44 = xor i32 %v41, %res43
+  %v45 = add i32 %tid, 1
+  %res46 = atomicrmw add ptr addrspace(1) %ct, i32 %v45 acq_rel
+  %v47 = xor i32 %v44, %res46
+  %v48 = add i32 %tid, 1
+  %res49 = atomicrmw add ptr addrspace(1) %ct, i32 %v48 seq_cst
+  %v50 = xor i32 %v47, %res49
+  %v51 = add i32 %tid, 1
+  %res52 = atomicrmw add ptr addrspace(1) %ct, i32 %v51 syncscope("singlethread") monotonic
+  %v53 = xor i32 %v50, %res52
+  %v54 = add i32 %tid, 1
+  %res55 = atomicrmw volatile add ptr addrspace(1) %ct, i32 %v54 monotonic
+  %v56 = xor i32 %v53, %res55
+  %v57 = add i32 %tid, 1
+  %v58 = add i32 %tid, 4
+  %u58_1 = cmpxchg ptr addrspace(1) %ct, i32 %v57, i32 %v58 monotonic monotonic
+  %res60 = extractvalue { i32, i1 } %u58_1, 0
+  %v61 = xor i32 %v56, %res60
+  %v62 = add i32 %tid, 1
+  %v63 = add i32 %tid, 4
+  %u63_1 = cmpxchg ptr addrspace(1) %ct, i32 %v62, i32 %v63 monotonic monotonic
+  %res65 = extractvalue { i32, i1 } %u63_1, 1
+  %v66 = zext i1 %res65 to i32
+  %v67 = xor i32 %v61, %v66
+  %v68 = add i32 %tid, 1
+  %v69 = add i32 %tid, 4
+  %u69_1 = cmpxchg weak ptr addrspace(1) %ct, i32 %v68, i32 %v69 monotonic monotonic
+  %res71 = extractvalue { i32, i1 } %u69_1, 0
+  %v72 = xor i32 %v67, %res71
+  %v73 = add i32 %tid, 1
+  %v74 = add i32 %tid, 4
+  %u74_1 = cmpxchg ptr addrspace(1) %ct, i32 %v73, i32 %v74 acq_rel acquire
+  %res76 = extractvalue { i32, i1 } %u74_1, 0
+  %v77 = xor i32 %v72, %res76
+  %v78 = add i32 %tid, 1
+  %v79 = add i32 %tid, 4
+  %u79_1 = cmpxchg ptr addrspace(1) %ct, i32 %v78, i32 %v79 seq_cst seq_cst
+  %res81 = extractvalue { i32, i1 } %u79_1, 0
+  %v82 = xor i32 %v77, %res81
+  %v83 = add i32 %tid, 1
+  %v84 = add i32 %tid, 4
+  %res85 = cmpxchg ptr addrspace(1) %ct, i32 %v83, i32 %v84 monotonic monotonic
+  %v86 = extractvalue { i32, i1 } %res85, 0
+  %v87 = extractvalue { i32, i1 } %res85, 1
+  %v88 = zext i1 %v87 to i32
+  %v89 = xor i32 %v86, %v88
+  %v90 = xor i32 %v82, %v89
+  %res91 = load atomic i32, ptr addrspace(1) %ct monotonic, align 4
+  %v92 = xor i32 %v90, %res91
+  %res93 = load atomic i32, ptr addrspace(1) %ct acquire, align 4
+  %v94 = xor i32 %v92, %res93
+  %res95 = load atomic i32, ptr addrspace(1) %ct seq_cst, align 4
+  %v96 = xor i32 %v94, %res95
+  %v97 = add i32 %tid, 1
+  store atomic i32 %v97, ptr addrspace(1) %ct monotonic, align 4
+  %res98 = add i32 %v97, 0
+  %v99 = xor i32 %v96, %res98
+  %v100 = add i32 %tid, 1
+  store atomic i32 %v100, ptr addrspace(1) %ct release, align 4
+  %res101 = add i32 %v100, 0
+  %v102 = xor i32 %v99, %res101
+  %v103 = add i32 %tid, 1
+  store atomic i32 %v103, ptr addrspace(1) %ct seq_cst, align 4
+  %res104 = add i32 %v103, 0
+  %v105 = xor i32 %v102, %res104
+  %v106 = add i32 %tid, 1
+  fence acquire
+  %res107 = add i32 %v106, 0
+  %v108 = xor i32 %v105, %res107
+  %v109 = add i32 %tid, 1
+  fence release
+  %res110 = add i32 %v109, 0
+  %v111 = xor i32 %v108, %res110
+  %v112 = add i32 %tid, 1
+  fence acq_rel
+  %res113 = add i32 %v112, 0
+  %v114 = xor i32 %v111, %res113
+  %v115 = add i32 %tid, 1
+  fence seq_cst
+  %res116 = add i32 %v115, 0
+  %v117 = xor i32 %v114, %res116
+  %v118 = add i32 %tid, 1
+  fence syncscope("singlethread") seq_cst
+  %res119 = add i32 %v118, 0
+  %v120 = xor i32 %v117, %res119
+  store i32 %v120, ptr addrspace(1) %o_p
+  ret void
+}
+!llvm.module.flags = !{!0}
+!air.version = !{!1}
+!air.language_version = !{!2}
+!0 = !{i32 1, !"wchar_size", i32 4}
+!1 = !{i32 2, i32 7, i32 0}
+!2 = !{!"Metal", i32 3, i32 2, i32 0}
+!3 = !{}
+!air.kernel = !{!20}
+!20 = !{ptr @matrix_llvm_atomic, !3, !19}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"atomic_uint", !"air.arg_name", !"c"}
+!12 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}
+!19 = !{!10, !11, !12}
