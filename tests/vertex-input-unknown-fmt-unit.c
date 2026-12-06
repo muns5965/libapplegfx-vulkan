@@ -82,24 +82,27 @@ int main(void) {
 
     /* the reflection reports the declared scalar class: float4 / uint4 / int2 / scalar uint inputs */
     {
-        uint32_t m[64]; size_t k = 0;
+        uint32_t m[128]; size_t k = 0; const size_t mcap = sizeof m / sizeof m[0];
+        #define PUSH(x) do { if (k < mcap) m[k] = (uint32_t)(x); k++; } while (0)   /* bounded: an overflow is counted, never written */
         #define O(wc, op) (((uint32_t)(wc) << 16) | (uint32_t)(op))
-        m[k++] = 0x07230203u; m[k++] = 0x10000u; m[k++] = 0u; m[k++] = 40u; m[k++] = 0u;
-        m[k++] = O(3, 22); m[k++] = 1; m[k++] = 32;                    /* %1 float */
-        m[k++] = O(4, 21); m[k++] = 2; m[k++] = 32; m[k++] = 0;        /* %2 uint */
-        m[k++] = O(4, 21); m[k++] = 3; m[k++] = 32; m[k++] = 1;        /* %3 int */
-        m[k++] = O(4, 23); m[k++] = 4; m[k++] = 1; m[k++] = 4;         /* %4 vec4 */
-        m[k++] = O(4, 23); m[k++] = 5; m[k++] = 2; m[k++] = 4;         /* %5 uvec4 */
-        m[k++] = O(4, 23); m[k++] = 6; m[k++] = 3; m[k++] = 2;         /* %6 ivec2 */
+        PUSH(0x07230203u); PUSH(0x10000u); PUSH(0u); PUSH(40u); PUSH(0u);
+        PUSH(O(3, 22)); PUSH(1); PUSH(32);                    /* %1 float */
+        PUSH(O(4, 21)); PUSH(2); PUSH(32); PUSH(0);        /* %2 uint */
+        PUSH(O(4, 21)); PUSH(3); PUSH(32); PUSH(1);        /* %3 int */
+        PUSH(O(4, 23)); PUSH(4); PUSH(1); PUSH(4);         /* %4 vec4 */
+        PUSH(O(4, 23)); PUSH(5); PUSH(2); PUSH(4);         /* %5 uvec4 */
+        PUSH(O(4, 23)); PUSH(6); PUSH(3); PUSH(2);         /* %6 ivec2 */
         const uint32_t ty[4] = { 4, 5, 6, 2 };                          /* pointee types of inputs 0..3 */
         for (uint32_t i = 0; i < 4; i++) {
-            m[k++] = O(4, 32); m[k++] = 10 + i; m[k++] = 1; m[k++] = ty[i];             /* ptr Input */
-            m[k++] = O(4, 59); m[k++] = 10 + i; m[k++] = 20 + i; m[k++] = 1;           /* var Input */
-            m[k++] = O(4, 71); m[k++] = 20 + i; m[k++] = 30; m[k++] = i;                /* Location i */
+            PUSH(O(4, 32)); PUSH(10 + i); PUSH(1); PUSH(ty[i]);             /* ptr Input */
+            PUSH(O(4, 59)); PUSH(10 + i); PUSH(20 + i); PUSH(1);           /* var Input */
+            PUSH(O(4, 71)); PUSH(20 + i); PUSH(30); PUSH(i);                /* Location i */
         }
         #undef O
+        #undef PUSH
+        CHECK(k <= mcap, "the synthetic SPIR-V fits its buffer");
         lagfx_spv_vertex_input_t vin[8]; memset(vin, 0, sizeof vin);
-        size_t nv = lagfx_spv_reflect_vertex_inputs((const uint8_t *)m, k * 4u, vin, 8);
+        size_t nv = k <= mcap ? lagfx_spv_reflect_vertex_inputs((const uint8_t *)m, k * 4u, vin, 8) : 0;
         CHECK(nv == 4, "reflection finds the four inputs");
         if (nv == 4) {
             CHECK(vin[0].components == 4 && vin[0].scalar_class == 1, "float4 input: 4 components, class float");
