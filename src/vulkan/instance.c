@@ -1280,3 +1280,15 @@ void lagfx_vk_shutdown(struct lagfx_vk_state *state) {
 }
 
 #endif /* LAGFX_HAVE_VULKAN */
+
+#ifdef LAGFX_HAVE_VULKAN
+#include "vulkan/pipeline_build.h"
+int lagfx_vk_adopt_vtxcaps(const struct lagfx_vk_state *vk, lagfx_pipeline_desc_t *d) {
+    if (!vk || !d || !vk->vtx_fmt_valid) return 0;
+    const char *e = getenv("LAGFX_REPLAY_VTXFMT");
+    if (e && !strcmp(e, "original")) return 0;
+    if (lagfx_pdesc_vtxmask(d) == vk->vtx_fmt_mask && d->vtx_fmt_valid) return 0;
+    lagfx_pdesc_set_vtxmask(d, vk->vtx_fmt_mask), d->vtx_fmt_valid = 1u;
+    return 1;
+}
+#endif

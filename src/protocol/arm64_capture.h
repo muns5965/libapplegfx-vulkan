@@ -141,7 +141,7 @@ typedef struct {
     uint32_t index_start, index_type; uint64_t index_off; uint32_t index_buf;
     uint32_t pipe_ref; uint64_t pipe_gen, pipe_hash; uint32_t vs_spv, fs_spv;
     uint32_t vtx_buf_slot, vtx_buf; uint64_t vtx_off; uint32_t vtx_stride;
-    uint32_t n_vtx_in, vtx_in_loc[8], vtx_in_comp[8], n_vtx_attr, vtx_attr_fmt[8], vtx_attr_off[8];
+    uint32_t n_vtx_in, vtx_in_loc[8], vtx_in_comp[8], vtx_in_class[8]; uint64_t vtx_fmt_mask; uint32_t vtx_fmt_valid; uint32_t n_vtx_attr, vtx_attr_fmt[8], vtx_attr_off[8];
     float vp[6]; uint32_t sc[4];
     uint32_t cull, winding; float bias[3];
     uint32_t blend_set, blend, blend_rgb[3], blend_a[3], write_mask, ncolor_fmts, color_fmts[4];

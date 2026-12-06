@@ -258,4 +258,12 @@ bool lagfx_pipeline_vertex_input(const lagfx_pipeline_desc_t *desc, VkVertexInpu
 static inline uint64_t lagfx_pdesc_vtxmask(const lagfx_pipeline_desc_t *d) { return (uint64_t)d->vtx_fmt_mask | ((uint64_t)d->vtx_fmt_mask_hi << 32); }
 static inline void lagfx_pdesc_set_vtxmask(lagfx_pipeline_desc_t *d, uint64_t m) { d->vtx_fmt_mask = (uint32_t)m; d->vtx_fmt_mask_hi = (uint32_t)(m >> 32); }
 
+
+struct lagfx_vk_state;
+/* Replay of a captured descriptor: its vtx_fmt_mask / vtx_fmt_valid / vtx_in_class describe the device that CAPTURED it, which is not necessarily this one.
+ * Default (LAGFX_REPLAY_VTXFMT unset or "device"): the descriptor adopts THIS device's probed vertex-format mask, so the build takes the path this device needs (native SCALED fetch or the
+ * shader-side conversion). LAGFX_REPLAY_VTXFMT=original keeps the captured mask (reproduces the capturing device's translation path; a format this device cannot fetch is then refused or
+ * built unprobed exactly as the capture did). Returns 1 when the descriptor was changed. */
+int lagfx_vk_adopt_vtxcaps(const struct lagfx_vk_state *vk, lagfx_pipeline_desc_t *d);
+
 #endif /* LIBAPPLEGFX_VULKAN_PIPELINE_BUILD_H */

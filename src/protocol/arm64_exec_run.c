@@ -2064,7 +2064,8 @@ static void cap_fill(a64_run_t *r, const cap_dinfo_t *di, lagfx_a64_cap_draw_in_
     o->vtx_slot = pp->src.vertex_buffer_index, o->vtx_stride = pd->vtx_stride;
     if (pd->n_vtx_inputs && o->vtx_slot < A64_MAX_VB) o->vb = r->vb[o->vtx_slot].b, o->vb_off = r->vb[o->vtx_slot].off;
     o->n_vtx_in = pd->n_vtx_inputs < 8u ? pd->n_vtx_inputs : 8u;
-    for (uint32_t i = 0; i < o->n_vtx_in; i++) o->vtx_in_loc[i] = pd->vtx_in_loc[i], o->vtx_in_comp[i] = pd->vtx_in_comp[i];
+    for (uint32_t i = 0; i < o->n_vtx_in; i++) o->vtx_in_loc[i] = pd->vtx_in_loc[i], o->vtx_in_comp[i] = pd->vtx_in_comp[i], o->vtx_in_class[i] = pd->vtx_in_class[i];
+    o->vtx_fmt_mask = lagfx_pdesc_vtxmask(pd), o->vtx_fmt_valid = pd->vtx_fmt_valid;
     o->n_attr = pd->n_pso_attrs < 8u ? pd->n_pso_attrs : 8u;
     for (uint32_t i = 0; i < o->n_attr; i++) o->attr_fmt[i] = pd->pso_attr_fmt[i], o->attr_off[i] = pd->pso_attr_off[i];
     o->blend_set = pd->blend_set, o->blend = pd->blend_enable, o->blend_rgb[0] = pd->blend_src_rgb, o->blend_rgb[1] = pd->blend_dst_rgb, o->blend_rgb[2] = pd->blend_op_rgb;

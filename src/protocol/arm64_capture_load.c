@@ -147,6 +147,8 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
             d->pipe_ref = (uint32_t)u(kv, n, "pipe_ref"), d->pipe_gen = u(kv, n, "pipe_gen"), d->pipe_hash = hx(kv, n, "pipe_hash"), d->vs_spv = (uint32_t)u(kv, n, "vs_spv"), d->fs_spv = (uint32_t)u(kv, n, "fs_spv");
             d->vtx_buf_slot = (uint32_t)u(kv, n, "vtx_buf_slot"), d->vtx_buf = (uint32_t)u(kv, n, "vtx_buf"), d->vtx_off = u(kv, n, "vtx_off"), d->vtx_stride = (uint32_t)u(kv, n, "vtx_stride");
             d->n_vtx_in = ulist(get(kv, n, "vtx_in"), d->vtx_in_loc, 8, 0, d->vtx_in_comp);
+            ulist(get(kv, n, "vtx_cls"), d->vtx_in_class, 8, 0, NULL);   /* absent in older captures: class 0 = unknown, as before */
+            { const char *vf = get(kv, n, "vtx_fmt"); char *e = NULL; if (vf && *vf) { d->vtx_fmt_mask = strtoull(vf, &e, 16); d->vtx_fmt_valid = (e && *e == ',') ? (uint32_t)strtoul(e + 1, NULL, 10) : 0u; } }
             d->n_vtx_attr = ulist(get(kv, n, "vtx_attrs"), d->vtx_attr_fmt, 8, 0, d->vtx_attr_off);
             flist(get(kv, n, "vp"), d->vp, 6);
             { float t[4]; flist(get(kv, n, "sc"), t, 4); for (int i = 0; i < 4; i++) d->sc[i] = (uint32_t)t[i]; }

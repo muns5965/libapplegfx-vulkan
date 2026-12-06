@@ -272,6 +272,17 @@ int main(void) {
         assert(vkCreateRenderPass(g_vk->device, &rpi, NULL, &g_rp) == VK_SUCCESS); }
     VkShaderModule vm_a = mkmod(k_vs_a, sizeof k_vs_a / 4), vm_ac = mkmod(k_vs_ac, sizeof k_vs_ac / 4), fm = mkmod(k_fs, sizeof k_fs / 4);
 
+    /* ---- replay: a captured descriptor carries the CAPTURING device's mask; replay adopts this device's unless LAGFX_REPLAY_VTXFMT=original ---- */
+    {
+        lagfx_pipeline_desc_t rd; memset(&rd, 0, sizeof rd);
+        lagfx_pdesc_set_vtxmask(&rd, no_us), rd.vtx_fmt_valid = 1;
+        unsetenv("LAGFX_REPLAY_VTXFMT");
+        int ch = lagfx_vk_adopt_vtxcaps(g_vk, &rd);
+        CHECK(lagfx_pdesc_vtxmask(&rd) == dev_mask && rd.vtx_fmt_valid == 1 && (ch == 1 || dev_mask == no_us), "replay adopts the replaying device's probed mask");
+        lagfx_pdesc_set_vtxmask(&rd, no_us); setenv("LAGFX_REPLAY_VTXFMT", "original", 1);
+        CHECK(lagfx_vk_adopt_vtxcaps(g_vk, &rd) == 0 && lagfx_pdesc_vtxmask(&rd) == no_us, "LAGFX_REPLAY_VTXFMT=original keeps the captured mask");
+        unsetenv("LAGFX_REPLAY_VTXFMT");
+    }
     /* ---- rewrite on its own ---- */
     {
         uint32_t *o = NULL; size_t on = 0; char info[200]; bool ran = false;

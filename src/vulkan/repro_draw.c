@@ -334,6 +334,7 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     if (vkCreateShaderModule(dev, &ci, NULL, &fm) != VK_SUCCESS) { say(io, "DRAW: SKIPPED: fragment module"); res->verdict = LAGFX_RD_SKIPPED; return; }
     d.vertex_shader = vm, d.fragment_shader = fm, d.layout = layout, d.vertex_entry_point = b->vs_entry, d.fragment_entry_point = b->fs_entry;
     d.vertex_spv = (const uint32_t *)b->vs_spv, d.vertex_spv_bytes = b->vs_bytes, d.fragment_spv = (const uint32_t *)b->fs_spv, d.fragment_spv_bytes = b->fs_bytes, d.diag = NULL;
+    lagfx_vk_adopt_vtxcaps(vk, &d);
     lagfx_pipeline_bundle_suppress(1);
     lagfx_status_t bst = lagfx_pipeline_build(dev, &d, &pl);
     lagfx_pipeline_bundle_suppress(0);

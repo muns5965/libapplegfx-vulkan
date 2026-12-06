@@ -301,6 +301,7 @@ static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, 
     memset(out, 0, sizeof *out);
     out->desc.vertex_shader = g_vs, out->desc.fragment_shader = g_fs, out->desc.layout = vk->empty_layout;
     out->desc.n_vtx_inputs = 1, out->desc.vtx_in_loc[0] = 0, out->desc.vtx_in_comp[0] = 2, out->desc.vtx_stride = 8;
+    out->desc.vtx_in_class[0] = 1, lagfx_pdesc_set_vtxmask(&out->desc, 0x123456789abcdefull), out->desc.vtx_fmt_valid = 1;   /* round-tripped through the capture file */
     out->vertex_buffer_index = 0;
     if (g_blend.set) {
         if (!g_fs_half) { VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof k_fs_half_spv, .pCode = k_fs_half_spv }; assert(vkCreateShaderModule(vk->device, &ci, NULL, &g_fs_half) == VK_SUCCESS); }
@@ -419,6 +420,7 @@ static void test_capture_basic(void) {
     assert(c->passes[0].w == RT_W && c->passes[0].h == RT_H && c->passes[0].ncolor == 1 && c->passes[0].exec != c->passes[1].exec);
     const lagfx_cap_draw_t *d0 = &c->draws[0], *d1 = &c->draws[1];
     assert(d0->prim == 3 && d0->count == 3 && d0->instances == 1 && !d0->indexed && !d0->skip[0] && d0->pipe_ref == REF_PIPE && d0->pipe_hash == 0x1234u && d0->vtx_stride == 8 && d0->n_vtx_in == 1);
+    assert(d0->vtx_in_class[0] == 1 && d0->vtx_fmt_mask == 0x123456789abcdefull && d0->vtx_fmt_valid == 1);   /* the capturing device's mask is recorded, not assumed to be the replaying device's */
     assert(d1->indexed && d1->index_buf && d1->count == 3 && d1->index_type == 0);
     assert(d0->vp[2] == (float)RT_W && d0->vp[3] == (float)RT_H);
     /* shaders */

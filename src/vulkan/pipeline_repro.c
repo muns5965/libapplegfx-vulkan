@@ -76,6 +76,7 @@ static VkResult build_once(ctx_t *c, const lagfx_pipeline_desc_t *dsrc, const ui
         d.vertex_shader = vm, d.fragment_shader = fm, d.layout = c->layout, d.vertex_entry_point = ventry, d.fragment_entry_point = fentry;
         d.vertex_spv = vs, d.vertex_spv_bytes = vsn, d.fragment_spv = fs, d.fragment_spv_bytes = fsn, d.diag = NULL;
         VkPipeline pl = VK_NULL_HANDLE;
+        lagfx_vk_adopt_vtxcaps(c->vk, &d);
         lagfx_pipeline_bundle_suppress(1);
         lagfx_status_t st = lagfx_pipeline_build(c->dev, &d, &pl);
         lagfx_pipeline_bundle_suppress(0);
