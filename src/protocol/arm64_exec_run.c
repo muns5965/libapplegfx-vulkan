@@ -1015,6 +1015,15 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
                    pvar, (unsigned)pp->src.desc.n_color, (unsigned)pp->src.desc.color_formats[0], (unsigned)pp->src.desc.color_formats[1], (unsigned)pp->src.desc.color_formats[2], (unsigned)pp->src.desc.color_formats[3],
                    (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[0] : 0xfu), (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[1] : 0xfu),
                    (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[2] : 0xfu), (unsigned)(pp->src.desc.masks_valid ? pp->src.desc.color_write_masks[3] : 0xfu), (int)pp->src.desc.raster_order_access);
+        /* colour-path census (a separate line, the first 512 pipelines): the vertex attribute formats the PSO declared as fmt@offset (9 = UChar4Normalized, built as B8G8R8A8 unless LAGFX_VERTEX_FMT9=rgba), and the decoded
+         * blend / write mask of attachment 0 (Vulkan enum values). Tells whether any ARM64 pipeline uses format 9 at all, and which ones blend. */
+        static _Atomic uint32_t n_pc; const uint32_t q = atomic_fetch_add_explicit(&n_pc, 1u, memory_order_relaxed);
+        if (q < 512u) {
+            const lagfx_pipeline_desc_t *cd = &pp->src.desc; char af[96]; size_t ao = 0; int has9 = 0; af[0] = 0;
+            for (uint32_t i = 0; i < cd->n_pso_attrs && i < 8u && ao + 12u < sizeof af; i++) { has9 |= cd->pso_attr_fmt[i] == 9u || cd->pso_attr_fmt[i] == 42u; ao += (size_t)snprintf(af + ao, sizeof af - ao, "%s%u@%u", i ? "," : "", (unsigned)cd->pso_attr_fmt[i], (unsigned)cd->pso_attr_off[i]); }
+            LAGFX_WARN("g7-pipe-color: pipe_ref=%u attr_fmts=[%s] fmt9_or_42=%d blend_set=%d blend=%d rgb=%d/%d/%d a=%d/%d/%d mask0=%x", pp->ref, af, has9, (int)cd->blend_set, (int)cd->blend_enable,
+                       (int)cd->blend_src_rgb, (int)cd->blend_dst_rgb, (int)cd->blend_op_rgb, (int)cd->blend_src_a, (int)cd->blend_dst_a, (int)cd->blend_op_a, (unsigned)(cd->masks_valid ? cd->color_write_masks[0] : 0xfu));
+        }
     }
     {   /* a driver compile of seconds (seen: 26 s on Adreno 840 / 34 s on Adreno 730, each right before an exec whose fence never signalled): say WHICH pipeline it was */
         const uint64_t dt_ms = build_ns / 1000000ull;
