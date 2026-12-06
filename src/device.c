@@ -488,6 +488,12 @@ size_t lagfx_device_poll_completions(lagfx_device_t *device) {
     return lagfx_arm64_poll_completions((lagfx_protocol_t *)device->protocol_state);
 }
 
+size_t lagfx_device_poll_completions_ex(lagfx_device_t *device, uint32_t flags, uint32_t *held_out) {
+    if (held_out) *held_out = 0;
+    if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
+    return lagfx_arm64_poll_completions_ex((lagfx_protocol_t *)device->protocol_state, flags & LAGFX_POLL_NO_REDRIVE, held_out);
+}
+
 void lagfx_device_diag_tick(lagfx_device_t *device) {
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return;
     lagfx_diag_tick((lagfx_protocol_t *)device->protocol_state);

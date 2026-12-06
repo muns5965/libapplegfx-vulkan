@@ -123,6 +123,10 @@ void lagfx_a64_exec_unlock(lagfx_protocol_t *p);
 
 /* Retire every finished entry in per-channel order. Returns the number of stamps retired (>=0); at most one IRQ is raised for the batch. */
 size_t lagfx_arm64_poll_completions(lagfx_protocol_t *p);
+/* flags: LAGFX_POLL_NO_REDRIVE = retire finished entries only, never resume a held command (no submit, no fence wait); *held_out (optional) = 1 when a held command is left
+ * waiting for a redrive (only set with that flag; the redrive is then owed to a later full poll). flags == 0 is exactly lagfx_arm64_poll_completions. */
+#define LAGFX_POLL_NO_REDRIVE 1u
+size_t lagfx_arm64_poll_completions_ex(lagfx_protocol_t *p, uint32_t flags, uint32_t *held_out);
 size_t lagfx_arm64_cq_pending(lagfx_protocol_t *p);
 /* Counters (tests / diagnostics): retired, failed (incl. timed out), timed_out. */
 typedef struct {

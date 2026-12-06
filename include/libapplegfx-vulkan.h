@@ -354,6 +354,12 @@ LAGFX_EXPORT lagfx_device_t *lagfx_device_new_v2(const lagfx_device_descriptor_t
  * lagfx_device_poll_completions() from a timer (on the thread it already calls the library from, e.g. under the BQL; it raises the interrupt
  * through the raise_interrupt callback) for as long as lagfx_device_pending_completions() is non-zero. Returns the number of stamps retired. */
 LAGFX_EXPORT size_t lagfx_device_poll_completions(lagfx_device_t *device);
+/* Same, with flags. LAGFX_POLL_NO_REDRIVE (1): retire finished GPU work only (write-back, stamp, interrupt) and do NOT resume held ring commands: nothing is submitted and no fence is
+ * waited for, so the call is short and a shell may make it while it holds a lock it cannot afford to hold across a GPU wait. *held_out (optional) is set to 1 when a held command is
+ * left behind (its redrive is owed: call lagfx_device_poll_completions() from a thread that may block); it is 0 otherwise and always 0 with flags == 0. flags == 0 is exactly
+ * lagfx_device_poll_completions(). Unknown flag bits are ignored. Present only in libraries that export it (weak reference in the shell). */
+#define LAGFX_POLL_NO_REDRIVE 1u
+LAGFX_EXPORT size_t lagfx_device_poll_completions_ex(lagfx_device_t *device, uint32_t flags, uint32_t *held_out);
 LAGFX_EXPORT size_t lagfx_device_pending_completions(lagfx_device_t *device);
 
 /* Display cause bits for MMIO +0x1014 (bit n = display n; the guest reads it and it clears). The shell sets them when it has an event for the guest's display
