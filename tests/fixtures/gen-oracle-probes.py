@@ -18,7 +18,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("gm", os.path.join(here, "gen-matrix-probes.py"))
 gm = importlib.util.module_from_spec(spec); spec.loader.exec_module(gm)
 
-FAMILIES = ("air_math", "air_math2", "air_int", "air_convert", "llvm_float", "llvm_misc", "llvm_sat", "llvm_overflow", "oracle_extra")
+FAMILIES = ("air_simd", "air_math", "air_math2", "air_int", "air_convert", "llvm_float", "llvm_misc", "llvm_sat", "llvm_overflow", "oracle_extra")
 PER_MODULE = 48
 N = 1024
 
@@ -56,6 +56,9 @@ def extras(p):
 def supported(p):
     if p.kind != "call" or p.family not in FAMILIES:
         return False
+    if p.family == "air_simd":     # only the reductions and scans have a cross-lane CPU reference in the test
+        import re
+        return re.match(r"air\.(simd|quad)_(sum|product|prefix_(inclusive|exclusive)_(sum|product))\.", p.x) is not None
     if p.ret == "void":
         return False
     return True

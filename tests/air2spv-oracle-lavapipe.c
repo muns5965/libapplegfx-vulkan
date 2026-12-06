@@ -631,7 +631,43 @@ static int ref_lane2(const char *name, const rty_t *rt, const arg_t *a, int na, 
     }
     return -1;
 }
+/* ---- simd / quad reductions and scans (non-divergent, all lanes active): the Metal definition over the lanes of the invocation's (simd-)group. group = SubgroupSize lanes (the
+ * device's, queried at start-up; lane = tid % S because the workgroup size 64 is a multiple of it) or 4 consecutive lanes for quad_*. Sums / products: integers wrap at the type width;
+ * floats are compared with an absolute error of n * 2^-p * sum|x| (the summation order is unspecified in Metal) and 4 * n ULP for products; partial results leaving the float
+ * range or turning denormal, and non-finite operands, are not compared. Exclusive scans give the identity (0 / 1) in the first lane. */
+static const uint32_t *g_cbuf; static int g_t, g_S = 8; static ty_t g_at0;
+static int ref_simd(const char *name, const rty_t *rt, exp_t *x) {
+    x->n = 0; int quad = !strncmp(name, "air.quad_", 9);
+    if (!quad && strncmp(name, "air.simd_", 9)) return -1;
+    char op[48]; const char *dot = strrchr(name + 9, '.'); if (!dot || (size_t)(dot - (name + 9)) >= sizeof op) return -1;
+    memcpy(op, name + 9, (size_t)(dot - (name + 9))); op[dot - (name + 9)] = 0;
+    int prod = 0, incl = 0, excl = 0, red = 0;
+    if (!strcmp(op, "sum")) red = 1; else if (!strcmp(op, "product")) { red = 1; prod = 1; }
+    else if (!strcmp(op, "prefix_inclusive_sum")) incl = 1; else if (!strcmp(op, "prefix_inclusive_product")) { incl = 1; prod = 1; }
+    else if (!strcmp(op, "prefix_exclusive_sum")) excl = 1; else if (!strcmp(op, "prefix_exclusive_product")) { excl = 1; prod = 1; }
+    else return -1;
+    if (rt->nm != 1) return -1;
+    int G = quad ? 4 : g_S, base = g_t - (g_t % G), last = red ? base + G - 1 : incl ? g_t : g_t - 1;
+    int kind = rt->m[0].kind, lanes = rt->m[0].lanes, w = kbits(kind), h = kind == K_F16;
+    for (int l = 0; l < lanes; l++) {
+        int n = last - base + 1; double acc = prod ? 1.0 : 0.0, mag = 0; uint64_t ia = prod ? 1u : 0u; int bad = 0;
+        for (int q = base; q <= last; q++) {
+            arg_t a; memset(&a, 0, sizeof a); decode(g_cbuf, 0, q, g_at0, &a);
+            if (is_f(kind)) {
+                double d = a.d[l]; if (!isfinite(d)) { bad = 1; break; }
+                acc = prod ? acc * d : acc + d; mag += fabs(d);
+                if (fabs(acc) > (h ? 3e4 : 1e30) || (acc != 0 && fabs(acc) < (h ? 1e-3 : 1e-30)) || (prod && d != 0 && fabs(d) < (h ? 1e-3 : 1e-30))) { bad = 1; break; }
+            } else ia = prod ? ia * a.u[l] : ia + a.u[l];
+        }
+        if (bad) ex_any(x, kind);
+        else if (is_f(kind)) { ex_flt(x, kind, acc, prod ? 4.0 * (n > 1 ? n : 1) : 2, prod ? 0 : n * ldexp(1.0, h ? -10 : -23) * mag); x->e[x->n - 1].zsign = 0; }
+        else ex_int(x, kind, ia & (w >= 64 ? ~0ull : ((1ull << w) - 1)));
+    }
+    return 1;
+}
+
 static int ref_any(const char *name, const rty_t *rt, const arg_t *a, int na, exp_t *x) {
+    if (!strncmp(name, "air.simd_", 9) || !strncmp(name, "air.quad_", 9)) return ref_simd(name, rt, x);
     int r = ref_lane(name, rt, a, na, x);
     if (r >= 0) return r;
     return ref_lane2(name, rt, a, na, x);
@@ -673,6 +709,8 @@ int main(void) {
     uint32_t nd = 0; vkEnumeratePhysicalDevices(inst, &nd, NULL); if (!nd) SKIP("no device");
     VkPhysicalDevice *pds = malloc(nd * sizeof *pds); vkEnumeratePhysicalDevices(inst, &nd, pds); g_pd = pds[0];
     for (uint32_t i = 0; i < nd; i++) { VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pds[i], &pr); if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) { g_pd = pds[i]; break; } }
+    { VkPhysicalDeviceSubgroupProperties sgp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES }; VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp };
+      vkGetPhysicalDeviceProperties2(g_pd, &p2); if (sgp.subgroupSize >= 4 && sgp.subgroupSize <= 64 && 64 % sgp.subgroupSize == 0) g_S = (int)sgp.subgroupSize; else SKIP("subgroup size %u does not divide the workgroup size 64", sgp.subgroupSize); }
     VkPhysicalDeviceVulkan12Features e12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .shaderBufferInt64Atomics = 1, .shaderSharedInt64Atomics = 1, .shaderFloat16 = 1, .shaderInt8 = 1, .storageBuffer8BitAccess = 1, .uniformAndStorageBuffer8BitAccess = 1 };
     VkPhysicalDeviceVulkan11Features e11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .storageBuffer16BitAccess = 1, .uniformAndStorageBuffer16BitAccess = 1, .pNext = &e12 };
     VkPhysicalDeviceFeatures2 e2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &e11, .features = { .shaderInt64 = 1, .shaderInt16 = 1, .shaderFloat64 = 1 } };
@@ -706,6 +744,7 @@ int main(void) {
                 for (int t = 0; t < N && okty && !unsupported; t++) {
                     arg_t a[4]; memset(a, 0, sizeof a);
                     for (int j = 0; j < p->na; j++) decode(c.p, j, t, at[j], &a[j]);
+                    g_cbuf = c.p; g_t = t; g_at0 = at[0];
                     exp_t ex; int r = ref_any(p->name, &rt, a, p->na, &ex);
                     if (r < 0) { unsupported = 1; break; }
                     if (r == 0) continue;

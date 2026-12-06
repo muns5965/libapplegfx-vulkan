@@ -15,6 +15,26 @@ declare <2 x float> @air.unpack.snorm2x16.v2f32(i32)
 declare <2 x float> @air.unpack.half2x16.v2f32(i32)
 declare <4 x float> @air.unpack.unorm10a2.v4f32(i32)
 declare <4 x float> @air.unpack.unorm4x8_srgb.v4f32(i32)
+declare i32 @air.simd_sum.i32(i32)
+declare i32 @air.simd_product.i32(i32)
+declare i32 @air.simd_prefix_inclusive_sum.i32(i32)
+declare i32 @air.simd_prefix_exclusive_sum.i32(i32)
+declare i32 @air.simd_prefix_inclusive_product.i32(i32)
+declare i32 @air.simd_prefix_exclusive_product.i32(i32)
+declare i32 @air.quad_sum.i32(i32)
+declare i32 @air.quad_prefix_inclusive_sum.i32(i32)
+declare i32 @air.quad_prefix_exclusive_sum.i32(i32)
+declare i32 @air.quad_prefix_exclusive_product.i32(i32)
+declare i16 @air.simd_sum.i16(i16)
+declare i16 @air.simd_product.i16(i16)
+declare i16 @air.simd_prefix_inclusive_sum.i16(i16)
+declare i16 @air.simd_prefix_exclusive_sum.i16(i16)
+declare i16 @air.simd_prefix_inclusive_product.i16(i16)
+declare i16 @air.simd_prefix_exclusive_product.i16(i16)
+declare i16 @air.quad_sum.i16(i16)
+declare i16 @air.quad_prefix_inclusive_sum.i16(i16)
+declare i16 @air.quad_prefix_exclusive_sum.i16(i16)
+declare i16 @air.quad_prefix_exclusive_product.i16(i16)
 declare i32 @llvm.smul.fix.sat.i32(i32, i32, i32)
 declare i16 @llvm.smul.fix.sat.i16(i16, i16, i32)
 define void @oracle_13(ptr addrspace(1) %o, ptr addrspace(1) %c, i32 %tid) {
@@ -405,123 +425,403 @@ entry:
   %v360 = zext i32 %v359 to i64
   %p361 = getelementptr i32, ptr addrspace(1) %c, i64 %v360
   %v362 = load i32, ptr addrspace(1) %p361, align 4
-  %v364 = add i32 %tid, 0
-  %v365 = and i32 %v364, 1023
-  %v366 = add i32 %v365, 1024
-  %v367 = zext i32 %v366 to i64
-  %p368 = getelementptr i32, ptr addrspace(1) %c, i64 %v367
-  %v369 = load i32, ptr addrspace(1) %p368, align 4
-  %r371 = call i32 @llvm.smul.fix.sat.i32(i32 %v362, i32 %v369, i32 0)
-  %v372 = add i32 %tid, 14336
-  %v373 = shl i32 %v372, 2
-  %v374 = add i32 %v373, 0
-  %v375 = zext i32 %v374 to i64
-  %p376 = getelementptr i32, ptr addrspace(1) %o, i64 %v375
-  store i32 %r371, ptr addrspace(1) %p376, align 4
-  %v377 = add i32 %tid, 0
-  %v378 = and i32 %v377, 1023
-  %v379 = add i32 %v378, 0
-  %v380 = zext i32 %v379 to i64
-  %p381 = getelementptr i32, ptr addrspace(1) %c, i64 %v380
-  %v382 = load i32, ptr addrspace(1) %p381, align 4
-  %v384 = add i32 %tid, 0
-  %v385 = and i32 %v384, 1023
-  %v386 = add i32 %v385, 1024
-  %v387 = zext i32 %v386 to i64
-  %p388 = getelementptr i32, ptr addrspace(1) %c, i64 %v387
-  %v389 = load i32, ptr addrspace(1) %p388, align 4
-  %r391 = call i32 @llvm.smul.fix.sat.i32(i32 %v382, i32 %v389, i32 1)
-  %v392 = add i32 %tid, 15360
-  %v393 = shl i32 %v392, 2
-  %v394 = add i32 %v393, 0
-  %v395 = zext i32 %v394 to i64
-  %p396 = getelementptr i32, ptr addrspace(1) %o, i64 %v395
-  store i32 %r391, ptr addrspace(1) %p396, align 4
-  %v397 = add i32 %tid, 0
-  %v398 = and i32 %v397, 1023
-  %v399 = add i32 %v398, 0
-  %v400 = zext i32 %v399 to i64
-  %p401 = getelementptr i32, ptr addrspace(1) %c, i64 %v400
-  %v402 = load i32, ptr addrspace(1) %p401, align 4
-  %v404 = add i32 %tid, 0
-  %v405 = and i32 %v404, 1023
-  %v406 = add i32 %v405, 1024
+  %r364 = call i32 @air.simd_sum.i32(i32 %v362)
+  %v365 = add i32 %tid, 14336
+  %v366 = shl i32 %v365, 2
+  %v367 = add i32 %v366, 0
+  %v368 = zext i32 %v367 to i64
+  %p369 = getelementptr i32, ptr addrspace(1) %o, i64 %v368
+  store i32 %r364, ptr addrspace(1) %p369, align 4
+  %v370 = add i32 %tid, 0
+  %v371 = and i32 %v370, 1023
+  %v372 = add i32 %v371, 0
+  %v373 = zext i32 %v372 to i64
+  %p374 = getelementptr i32, ptr addrspace(1) %c, i64 %v373
+  %v375 = load i32, ptr addrspace(1) %p374, align 4
+  %r377 = call i32 @air.simd_product.i32(i32 %v375)
+  %v378 = add i32 %tid, 15360
+  %v379 = shl i32 %v378, 2
+  %v380 = add i32 %v379, 0
+  %v381 = zext i32 %v380 to i64
+  %p382 = getelementptr i32, ptr addrspace(1) %o, i64 %v381
+  store i32 %r377, ptr addrspace(1) %p382, align 4
+  %v383 = add i32 %tid, 0
+  %v384 = and i32 %v383, 1023
+  %v385 = add i32 %v384, 0
+  %v386 = zext i32 %v385 to i64
+  %p387 = getelementptr i32, ptr addrspace(1) %c, i64 %v386
+  %v388 = load i32, ptr addrspace(1) %p387, align 4
+  %r390 = call i32 @air.simd_prefix_inclusive_sum.i32(i32 %v388)
+  %v391 = add i32 %tid, 16384
+  %v392 = shl i32 %v391, 2
+  %v393 = add i32 %v392, 0
+  %v394 = zext i32 %v393 to i64
+  %p395 = getelementptr i32, ptr addrspace(1) %o, i64 %v394
+  store i32 %r390, ptr addrspace(1) %p395, align 4
+  %v396 = add i32 %tid, 0
+  %v397 = and i32 %v396, 1023
+  %v398 = add i32 %v397, 0
+  %v399 = zext i32 %v398 to i64
+  %p400 = getelementptr i32, ptr addrspace(1) %c, i64 %v399
+  %v401 = load i32, ptr addrspace(1) %p400, align 4
+  %r403 = call i32 @air.simd_prefix_exclusive_sum.i32(i32 %v401)
+  %v404 = add i32 %tid, 17408
+  %v405 = shl i32 %v404, 2
+  %v406 = add i32 %v405, 0
   %v407 = zext i32 %v406 to i64
-  %p408 = getelementptr i32, ptr addrspace(1) %c, i64 %v407
-  %v409 = load i32, ptr addrspace(1) %p408, align 4
-  %r411 = call i32 @llvm.smul.fix.sat.i32(i32 %v402, i32 %v409, i32 31)
-  %v412 = add i32 %tid, 16384
-  %v413 = shl i32 %v412, 2
-  %v414 = add i32 %v413, 0
-  %v415 = zext i32 %v414 to i64
-  %p416 = getelementptr i32, ptr addrspace(1) %o, i64 %v415
-  store i32 %r411, ptr addrspace(1) %p416, align 4
-  %v417 = add i32 %tid, 0
-  %v418 = and i32 %v417, 1023
+  %p408 = getelementptr i32, ptr addrspace(1) %o, i64 %v407
+  store i32 %r403, ptr addrspace(1) %p408, align 4
+  %v409 = add i32 %tid, 0
+  %v410 = and i32 %v409, 1023
+  %v411 = add i32 %v410, 0
+  %v412 = zext i32 %v411 to i64
+  %p413 = getelementptr i32, ptr addrspace(1) %c, i64 %v412
+  %v414 = load i32, ptr addrspace(1) %p413, align 4
+  %r416 = call i32 @air.simd_prefix_inclusive_product.i32(i32 %v414)
+  %v417 = add i32 %tid, 18432
+  %v418 = shl i32 %v417, 2
   %v419 = add i32 %v418, 0
   %v420 = zext i32 %v419 to i64
-  %p421 = getelementptr i32, ptr addrspace(1) %c, i64 %v420
-  %v422 = load i32, ptr addrspace(1) %p421, align 4
-  %v423 = trunc i32 %v422 to i16
-  %v424 = add i32 %tid, 0
-  %v425 = and i32 %v424, 1023
-  %v426 = add i32 %v425, 1024
-  %v427 = zext i32 %v426 to i64
-  %p428 = getelementptr i32, ptr addrspace(1) %c, i64 %v427
-  %v429 = load i32, ptr addrspace(1) %p428, align 4
-  %v430 = trunc i32 %v429 to i16
-  %r431 = call i16 @llvm.smul.fix.sat.i16(i16 %v423, i16 %v430, i32 0)
-  %v432 = zext i16 %r431 to i32
-  %v433 = add i32 %tid, 17408
-  %v434 = shl i32 %v433, 2
-  %v435 = add i32 %v434, 0
-  %v436 = zext i32 %v435 to i64
-  %p437 = getelementptr i32, ptr addrspace(1) %o, i64 %v436
-  store i32 %v432, ptr addrspace(1) %p437, align 4
-  %v438 = add i32 %tid, 0
-  %v439 = and i32 %v438, 1023
-  %v440 = add i32 %v439, 0
-  %v441 = zext i32 %v440 to i64
-  %p442 = getelementptr i32, ptr addrspace(1) %c, i64 %v441
-  %v443 = load i32, ptr addrspace(1) %p442, align 4
-  %v444 = trunc i32 %v443 to i16
-  %v445 = add i32 %tid, 0
-  %v446 = and i32 %v445, 1023
-  %v447 = add i32 %v446, 1024
-  %v448 = zext i32 %v447 to i64
-  %p449 = getelementptr i32, ptr addrspace(1) %c, i64 %v448
-  %v450 = load i32, ptr addrspace(1) %p449, align 4
-  %v451 = trunc i32 %v450 to i16
-  %r452 = call i16 @llvm.smul.fix.sat.i16(i16 %v444, i16 %v451, i32 8)
-  %v453 = zext i16 %r452 to i32
-  %v454 = add i32 %tid, 18432
-  %v455 = shl i32 %v454, 2
-  %v456 = add i32 %v455, 0
-  %v457 = zext i32 %v456 to i64
-  %p458 = getelementptr i32, ptr addrspace(1) %o, i64 %v457
-  store i32 %v453, ptr addrspace(1) %p458, align 4
-  %v459 = add i32 %tid, 0
-  %v460 = and i32 %v459, 1023
-  %v461 = add i32 %v460, 0
-  %v462 = zext i32 %v461 to i64
-  %p463 = getelementptr i32, ptr addrspace(1) %c, i64 %v462
-  %v464 = load i32, ptr addrspace(1) %p463, align 4
-  %v465 = trunc i32 %v464 to i16
-  %v466 = add i32 %tid, 0
-  %v467 = and i32 %v466, 1023
-  %v468 = add i32 %v467, 1024
-  %v469 = zext i32 %v468 to i64
-  %p470 = getelementptr i32, ptr addrspace(1) %c, i64 %v469
-  %v471 = load i32, ptr addrspace(1) %p470, align 4
-  %v472 = trunc i32 %v471 to i16
-  %r473 = call i16 @llvm.smul.fix.sat.i16(i16 %v465, i16 %v472, i32 15)
-  %v474 = zext i16 %r473 to i32
-  %v475 = add i32 %tid, 19456
-  %v476 = shl i32 %v475, 2
-  %v477 = add i32 %v476, 0
-  %v478 = zext i32 %v477 to i64
-  %p479 = getelementptr i32, ptr addrspace(1) %o, i64 %v478
-  store i32 %v474, ptr addrspace(1) %p479, align 4
+  %p421 = getelementptr i32, ptr addrspace(1) %o, i64 %v420
+  store i32 %r416, ptr addrspace(1) %p421, align 4
+  %v422 = add i32 %tid, 0
+  %v423 = and i32 %v422, 1023
+  %v424 = add i32 %v423, 0
+  %v425 = zext i32 %v424 to i64
+  %p426 = getelementptr i32, ptr addrspace(1) %c, i64 %v425
+  %v427 = load i32, ptr addrspace(1) %p426, align 4
+  %r429 = call i32 @air.simd_prefix_exclusive_product.i32(i32 %v427)
+  %v430 = add i32 %tid, 19456
+  %v431 = shl i32 %v430, 2
+  %v432 = add i32 %v431, 0
+  %v433 = zext i32 %v432 to i64
+  %p434 = getelementptr i32, ptr addrspace(1) %o, i64 %v433
+  store i32 %r429, ptr addrspace(1) %p434, align 4
+  %v435 = add i32 %tid, 0
+  %v436 = and i32 %v435, 1023
+  %v437 = add i32 %v436, 0
+  %v438 = zext i32 %v437 to i64
+  %p439 = getelementptr i32, ptr addrspace(1) %c, i64 %v438
+  %v440 = load i32, ptr addrspace(1) %p439, align 4
+  %r442 = call i32 @air.quad_sum.i32(i32 %v440)
+  %v443 = add i32 %tid, 20480
+  %v444 = shl i32 %v443, 2
+  %v445 = add i32 %v444, 0
+  %v446 = zext i32 %v445 to i64
+  %p447 = getelementptr i32, ptr addrspace(1) %o, i64 %v446
+  store i32 %r442, ptr addrspace(1) %p447, align 4
+  %v448 = add i32 %tid, 0
+  %v449 = and i32 %v448, 1023
+  %v450 = add i32 %v449, 0
+  %v451 = zext i32 %v450 to i64
+  %p452 = getelementptr i32, ptr addrspace(1) %c, i64 %v451
+  %v453 = load i32, ptr addrspace(1) %p452, align 4
+  %r455 = call i32 @air.quad_prefix_inclusive_sum.i32(i32 %v453)
+  %v456 = add i32 %tid, 21504
+  %v457 = shl i32 %v456, 2
+  %v458 = add i32 %v457, 0
+  %v459 = zext i32 %v458 to i64
+  %p460 = getelementptr i32, ptr addrspace(1) %o, i64 %v459
+  store i32 %r455, ptr addrspace(1) %p460, align 4
+  %v461 = add i32 %tid, 0
+  %v462 = and i32 %v461, 1023
+  %v463 = add i32 %v462, 0
+  %v464 = zext i32 %v463 to i64
+  %p465 = getelementptr i32, ptr addrspace(1) %c, i64 %v464
+  %v466 = load i32, ptr addrspace(1) %p465, align 4
+  %r468 = call i32 @air.quad_prefix_exclusive_sum.i32(i32 %v466)
+  %v469 = add i32 %tid, 22528
+  %v470 = shl i32 %v469, 2
+  %v471 = add i32 %v470, 0
+  %v472 = zext i32 %v471 to i64
+  %p473 = getelementptr i32, ptr addrspace(1) %o, i64 %v472
+  store i32 %r468, ptr addrspace(1) %p473, align 4
+  %v474 = add i32 %tid, 0
+  %v475 = and i32 %v474, 1023
+  %v476 = add i32 %v475, 0
+  %v477 = zext i32 %v476 to i64
+  %p478 = getelementptr i32, ptr addrspace(1) %c, i64 %v477
+  %v479 = load i32, ptr addrspace(1) %p478, align 4
+  %r481 = call i32 @air.quad_prefix_exclusive_product.i32(i32 %v479)
+  %v482 = add i32 %tid, 23552
+  %v483 = shl i32 %v482, 2
+  %v484 = add i32 %v483, 0
+  %v485 = zext i32 %v484 to i64
+  %p486 = getelementptr i32, ptr addrspace(1) %o, i64 %v485
+  store i32 %r481, ptr addrspace(1) %p486, align 4
+  %v487 = add i32 %tid, 0
+  %v488 = and i32 %v487, 1023
+  %v489 = add i32 %v488, 0
+  %v490 = zext i32 %v489 to i64
+  %p491 = getelementptr i32, ptr addrspace(1) %c, i64 %v490
+  %v492 = load i32, ptr addrspace(1) %p491, align 4
+  %v493 = trunc i32 %v492 to i16
+  %r494 = call i16 @air.simd_sum.i16(i16 %v493)
+  %v495 = zext i16 %r494 to i32
+  %v496 = add i32 %tid, 24576
+  %v497 = shl i32 %v496, 2
+  %v498 = add i32 %v497, 0
+  %v499 = zext i32 %v498 to i64
+  %p500 = getelementptr i32, ptr addrspace(1) %o, i64 %v499
+  store i32 %v495, ptr addrspace(1) %p500, align 4
+  %v501 = add i32 %tid, 0
+  %v502 = and i32 %v501, 1023
+  %v503 = add i32 %v502, 0
+  %v504 = zext i32 %v503 to i64
+  %p505 = getelementptr i32, ptr addrspace(1) %c, i64 %v504
+  %v506 = load i32, ptr addrspace(1) %p505, align 4
+  %v507 = trunc i32 %v506 to i16
+  %r508 = call i16 @air.simd_product.i16(i16 %v507)
+  %v509 = zext i16 %r508 to i32
+  %v510 = add i32 %tid, 25600
+  %v511 = shl i32 %v510, 2
+  %v512 = add i32 %v511, 0
+  %v513 = zext i32 %v512 to i64
+  %p514 = getelementptr i32, ptr addrspace(1) %o, i64 %v513
+  store i32 %v509, ptr addrspace(1) %p514, align 4
+  %v515 = add i32 %tid, 0
+  %v516 = and i32 %v515, 1023
+  %v517 = add i32 %v516, 0
+  %v518 = zext i32 %v517 to i64
+  %p519 = getelementptr i32, ptr addrspace(1) %c, i64 %v518
+  %v520 = load i32, ptr addrspace(1) %p519, align 4
+  %v521 = trunc i32 %v520 to i16
+  %r522 = call i16 @air.simd_prefix_inclusive_sum.i16(i16 %v521)
+  %v523 = zext i16 %r522 to i32
+  %v524 = add i32 %tid, 26624
+  %v525 = shl i32 %v524, 2
+  %v526 = add i32 %v525, 0
+  %v527 = zext i32 %v526 to i64
+  %p528 = getelementptr i32, ptr addrspace(1) %o, i64 %v527
+  store i32 %v523, ptr addrspace(1) %p528, align 4
+  %v529 = add i32 %tid, 0
+  %v530 = and i32 %v529, 1023
+  %v531 = add i32 %v530, 0
+  %v532 = zext i32 %v531 to i64
+  %p533 = getelementptr i32, ptr addrspace(1) %c, i64 %v532
+  %v534 = load i32, ptr addrspace(1) %p533, align 4
+  %v535 = trunc i32 %v534 to i16
+  %r536 = call i16 @air.simd_prefix_exclusive_sum.i16(i16 %v535)
+  %v537 = zext i16 %r536 to i32
+  %v538 = add i32 %tid, 27648
+  %v539 = shl i32 %v538, 2
+  %v540 = add i32 %v539, 0
+  %v541 = zext i32 %v540 to i64
+  %p542 = getelementptr i32, ptr addrspace(1) %o, i64 %v541
+  store i32 %v537, ptr addrspace(1) %p542, align 4
+  %v543 = add i32 %tid, 0
+  %v544 = and i32 %v543, 1023
+  %v545 = add i32 %v544, 0
+  %v546 = zext i32 %v545 to i64
+  %p547 = getelementptr i32, ptr addrspace(1) %c, i64 %v546
+  %v548 = load i32, ptr addrspace(1) %p547, align 4
+  %v549 = trunc i32 %v548 to i16
+  %r550 = call i16 @air.simd_prefix_inclusive_product.i16(i16 %v549)
+  %v551 = zext i16 %r550 to i32
+  %v552 = add i32 %tid, 28672
+  %v553 = shl i32 %v552, 2
+  %v554 = add i32 %v553, 0
+  %v555 = zext i32 %v554 to i64
+  %p556 = getelementptr i32, ptr addrspace(1) %o, i64 %v555
+  store i32 %v551, ptr addrspace(1) %p556, align 4
+  %v557 = add i32 %tid, 0
+  %v558 = and i32 %v557, 1023
+  %v559 = add i32 %v558, 0
+  %v560 = zext i32 %v559 to i64
+  %p561 = getelementptr i32, ptr addrspace(1) %c, i64 %v560
+  %v562 = load i32, ptr addrspace(1) %p561, align 4
+  %v563 = trunc i32 %v562 to i16
+  %r564 = call i16 @air.simd_prefix_exclusive_product.i16(i16 %v563)
+  %v565 = zext i16 %r564 to i32
+  %v566 = add i32 %tid, 29696
+  %v567 = shl i32 %v566, 2
+  %v568 = add i32 %v567, 0
+  %v569 = zext i32 %v568 to i64
+  %p570 = getelementptr i32, ptr addrspace(1) %o, i64 %v569
+  store i32 %v565, ptr addrspace(1) %p570, align 4
+  %v571 = add i32 %tid, 0
+  %v572 = and i32 %v571, 1023
+  %v573 = add i32 %v572, 0
+  %v574 = zext i32 %v573 to i64
+  %p575 = getelementptr i32, ptr addrspace(1) %c, i64 %v574
+  %v576 = load i32, ptr addrspace(1) %p575, align 4
+  %v577 = trunc i32 %v576 to i16
+  %r578 = call i16 @air.quad_sum.i16(i16 %v577)
+  %v579 = zext i16 %r578 to i32
+  %v580 = add i32 %tid, 30720
+  %v581 = shl i32 %v580, 2
+  %v582 = add i32 %v581, 0
+  %v583 = zext i32 %v582 to i64
+  %p584 = getelementptr i32, ptr addrspace(1) %o, i64 %v583
+  store i32 %v579, ptr addrspace(1) %p584, align 4
+  %v585 = add i32 %tid, 0
+  %v586 = and i32 %v585, 1023
+  %v587 = add i32 %v586, 0
+  %v588 = zext i32 %v587 to i64
+  %p589 = getelementptr i32, ptr addrspace(1) %c, i64 %v588
+  %v590 = load i32, ptr addrspace(1) %p589, align 4
+  %v591 = trunc i32 %v590 to i16
+  %r592 = call i16 @air.quad_prefix_inclusive_sum.i16(i16 %v591)
+  %v593 = zext i16 %r592 to i32
+  %v594 = add i32 %tid, 31744
+  %v595 = shl i32 %v594, 2
+  %v596 = add i32 %v595, 0
+  %v597 = zext i32 %v596 to i64
+  %p598 = getelementptr i32, ptr addrspace(1) %o, i64 %v597
+  store i32 %v593, ptr addrspace(1) %p598, align 4
+  %v599 = add i32 %tid, 0
+  %v600 = and i32 %v599, 1023
+  %v601 = add i32 %v600, 0
+  %v602 = zext i32 %v601 to i64
+  %p603 = getelementptr i32, ptr addrspace(1) %c, i64 %v602
+  %v604 = load i32, ptr addrspace(1) %p603, align 4
+  %v605 = trunc i32 %v604 to i16
+  %r606 = call i16 @air.quad_prefix_exclusive_sum.i16(i16 %v605)
+  %v607 = zext i16 %r606 to i32
+  %v608 = add i32 %tid, 32768
+  %v609 = shl i32 %v608, 2
+  %v610 = add i32 %v609, 0
+  %v611 = zext i32 %v610 to i64
+  %p612 = getelementptr i32, ptr addrspace(1) %o, i64 %v611
+  store i32 %v607, ptr addrspace(1) %p612, align 4
+  %v613 = add i32 %tid, 0
+  %v614 = and i32 %v613, 1023
+  %v615 = add i32 %v614, 0
+  %v616 = zext i32 %v615 to i64
+  %p617 = getelementptr i32, ptr addrspace(1) %c, i64 %v616
+  %v618 = load i32, ptr addrspace(1) %p617, align 4
+  %v619 = trunc i32 %v618 to i16
+  %r620 = call i16 @air.quad_prefix_exclusive_product.i16(i16 %v619)
+  %v621 = zext i16 %r620 to i32
+  %v622 = add i32 %tid, 33792
+  %v623 = shl i32 %v622, 2
+  %v624 = add i32 %v623, 0
+  %v625 = zext i32 %v624 to i64
+  %p626 = getelementptr i32, ptr addrspace(1) %o, i64 %v625
+  store i32 %v621, ptr addrspace(1) %p626, align 4
+  %v627 = add i32 %tid, 0
+  %v628 = and i32 %v627, 1023
+  %v629 = add i32 %v628, 0
+  %v630 = zext i32 %v629 to i64
+  %p631 = getelementptr i32, ptr addrspace(1) %c, i64 %v630
+  %v632 = load i32, ptr addrspace(1) %p631, align 4
+  %v634 = add i32 %tid, 0
+  %v635 = and i32 %v634, 1023
+  %v636 = add i32 %v635, 1024
+  %v637 = zext i32 %v636 to i64
+  %p638 = getelementptr i32, ptr addrspace(1) %c, i64 %v637
+  %v639 = load i32, ptr addrspace(1) %p638, align 4
+  %r641 = call i32 @llvm.smul.fix.sat.i32(i32 %v632, i32 %v639, i32 0)
+  %v642 = add i32 %tid, 34816
+  %v643 = shl i32 %v642, 2
+  %v644 = add i32 %v643, 0
+  %v645 = zext i32 %v644 to i64
+  %p646 = getelementptr i32, ptr addrspace(1) %o, i64 %v645
+  store i32 %r641, ptr addrspace(1) %p646, align 4
+  %v647 = add i32 %tid, 0
+  %v648 = and i32 %v647, 1023
+  %v649 = add i32 %v648, 0
+  %v650 = zext i32 %v649 to i64
+  %p651 = getelementptr i32, ptr addrspace(1) %c, i64 %v650
+  %v652 = load i32, ptr addrspace(1) %p651, align 4
+  %v654 = add i32 %tid, 0
+  %v655 = and i32 %v654, 1023
+  %v656 = add i32 %v655, 1024
+  %v657 = zext i32 %v656 to i64
+  %p658 = getelementptr i32, ptr addrspace(1) %c, i64 %v657
+  %v659 = load i32, ptr addrspace(1) %p658, align 4
+  %r661 = call i32 @llvm.smul.fix.sat.i32(i32 %v652, i32 %v659, i32 1)
+  %v662 = add i32 %tid, 35840
+  %v663 = shl i32 %v662, 2
+  %v664 = add i32 %v663, 0
+  %v665 = zext i32 %v664 to i64
+  %p666 = getelementptr i32, ptr addrspace(1) %o, i64 %v665
+  store i32 %r661, ptr addrspace(1) %p666, align 4
+  %v667 = add i32 %tid, 0
+  %v668 = and i32 %v667, 1023
+  %v669 = add i32 %v668, 0
+  %v670 = zext i32 %v669 to i64
+  %p671 = getelementptr i32, ptr addrspace(1) %c, i64 %v670
+  %v672 = load i32, ptr addrspace(1) %p671, align 4
+  %v674 = add i32 %tid, 0
+  %v675 = and i32 %v674, 1023
+  %v676 = add i32 %v675, 1024
+  %v677 = zext i32 %v676 to i64
+  %p678 = getelementptr i32, ptr addrspace(1) %c, i64 %v677
+  %v679 = load i32, ptr addrspace(1) %p678, align 4
+  %r681 = call i32 @llvm.smul.fix.sat.i32(i32 %v672, i32 %v679, i32 31)
+  %v682 = add i32 %tid, 36864
+  %v683 = shl i32 %v682, 2
+  %v684 = add i32 %v683, 0
+  %v685 = zext i32 %v684 to i64
+  %p686 = getelementptr i32, ptr addrspace(1) %o, i64 %v685
+  store i32 %r681, ptr addrspace(1) %p686, align 4
+  %v687 = add i32 %tid, 0
+  %v688 = and i32 %v687, 1023
+  %v689 = add i32 %v688, 0
+  %v690 = zext i32 %v689 to i64
+  %p691 = getelementptr i32, ptr addrspace(1) %c, i64 %v690
+  %v692 = load i32, ptr addrspace(1) %p691, align 4
+  %v693 = trunc i32 %v692 to i16
+  %v694 = add i32 %tid, 0
+  %v695 = and i32 %v694, 1023
+  %v696 = add i32 %v695, 1024
+  %v697 = zext i32 %v696 to i64
+  %p698 = getelementptr i32, ptr addrspace(1) %c, i64 %v697
+  %v699 = load i32, ptr addrspace(1) %p698, align 4
+  %v700 = trunc i32 %v699 to i16
+  %r701 = call i16 @llvm.smul.fix.sat.i16(i16 %v693, i16 %v700, i32 0)
+  %v702 = zext i16 %r701 to i32
+  %v703 = add i32 %tid, 37888
+  %v704 = shl i32 %v703, 2
+  %v705 = add i32 %v704, 0
+  %v706 = zext i32 %v705 to i64
+  %p707 = getelementptr i32, ptr addrspace(1) %o, i64 %v706
+  store i32 %v702, ptr addrspace(1) %p707, align 4
+  %v708 = add i32 %tid, 0
+  %v709 = and i32 %v708, 1023
+  %v710 = add i32 %v709, 0
+  %v711 = zext i32 %v710 to i64
+  %p712 = getelementptr i32, ptr addrspace(1) %c, i64 %v711
+  %v713 = load i32, ptr addrspace(1) %p712, align 4
+  %v714 = trunc i32 %v713 to i16
+  %v715 = add i32 %tid, 0
+  %v716 = and i32 %v715, 1023
+  %v717 = add i32 %v716, 1024
+  %v718 = zext i32 %v717 to i64
+  %p719 = getelementptr i32, ptr addrspace(1) %c, i64 %v718
+  %v720 = load i32, ptr addrspace(1) %p719, align 4
+  %v721 = trunc i32 %v720 to i16
+  %r722 = call i16 @llvm.smul.fix.sat.i16(i16 %v714, i16 %v721, i32 8)
+  %v723 = zext i16 %r722 to i32
+  %v724 = add i32 %tid, 38912
+  %v725 = shl i32 %v724, 2
+  %v726 = add i32 %v725, 0
+  %v727 = zext i32 %v726 to i64
+  %p728 = getelementptr i32, ptr addrspace(1) %o, i64 %v727
+  store i32 %v723, ptr addrspace(1) %p728, align 4
+  %v729 = add i32 %tid, 0
+  %v730 = and i32 %v729, 1023
+  %v731 = add i32 %v730, 0
+  %v732 = zext i32 %v731 to i64
+  %p733 = getelementptr i32, ptr addrspace(1) %c, i64 %v732
+  %v734 = load i32, ptr addrspace(1) %p733, align 4
+  %v735 = trunc i32 %v734 to i16
+  %v736 = add i32 %tid, 0
+  %v737 = and i32 %v736, 1023
+  %v738 = add i32 %v737, 1024
+  %v739 = zext i32 %v738 to i64
+  %p740 = getelementptr i32, ptr addrspace(1) %c, i64 %v739
+  %v741 = load i32, ptr addrspace(1) %p740, align 4
+  %v742 = trunc i32 %v741 to i16
+  %r743 = call i16 @llvm.smul.fix.sat.i16(i16 %v735, i16 %v742, i32 15)
+  %v744 = zext i16 %r743 to i32
+  %v745 = add i32 %tid, 39936
+  %v746 = shl i32 %v745, 2
+  %v747 = add i32 %v746, 0
+  %v748 = zext i32 %v747 to i64
+  %p749 = getelementptr i32, ptr addrspace(1) %o, i64 %v748
+  store i32 %v744, ptr addrspace(1) %p749, align 4
   ret void
 }
 !llvm.module.flags = !{!0}

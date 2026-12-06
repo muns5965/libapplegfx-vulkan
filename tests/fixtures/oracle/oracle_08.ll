@@ -41,7 +41,13 @@ declare i32 @air.pack.snorm2x16.v2f32(<2 x float>)
 declare i32 @air.pack.half2x16.v2f32(<2 x float>)
 declare i32 @air.pack.unorm10a2.v4f32(<4 x float>)
 declare i32 @air.pack.unorm4x8_srgb.v4f32(<4 x float>)
-declare i1 @llvm.is.fpclass.f32(float, i32)
+declare float @air.simd_sum.f32(float)
+declare float @air.simd_product.f32(float)
+declare float @air.simd_prefix_inclusive_sum.f32(float)
+declare float @air.simd_prefix_exclusive_sum.f32(float)
+declare float @air.simd_prefix_inclusive_product.f32(float)
+declare float @air.simd_prefix_exclusive_product.f32(float)
+declare float @air.quad_sum.f32(float)
 define void @oracle_08(ptr addrspace(1) %o, ptr addrspace(1) %c, i32 %tid) {
 entry:
   %t64 = zext i32 %tid to i64
@@ -1212,8 +1218,8 @@ entry:
   %p1102 = getelementptr i32, ptr addrspace(1) %c, i64 %v1101
   %v1103 = load i32, ptr addrspace(1) %p1102, align 4
   %v1104 = bitcast i32 %v1103 to float
-  %r1105 = call i1 @llvm.is.fpclass.f32(float %v1104, i32 1)
-  %v1106 = zext i1 %r1105 to i32
+  %r1105 = call float @air.simd_sum.f32(float %v1104)
+  %v1106 = bitcast float %r1105 to i32
   %v1107 = add i32 %tid, 41984
   %v1108 = shl i32 %v1107, 2
   %v1109 = add i32 %v1108, 0
@@ -1227,8 +1233,8 @@ entry:
   %p1116 = getelementptr i32, ptr addrspace(1) %c, i64 %v1115
   %v1117 = load i32, ptr addrspace(1) %p1116, align 4
   %v1118 = bitcast i32 %v1117 to float
-  %r1119 = call i1 @llvm.is.fpclass.f32(float %v1118, i32 2)
-  %v1120 = zext i1 %r1119 to i32
+  %r1119 = call float @air.simd_product.f32(float %v1118)
+  %v1120 = bitcast float %r1119 to i32
   %v1121 = add i32 %tid, 43008
   %v1122 = shl i32 %v1121, 2
   %v1123 = add i32 %v1122, 0
@@ -1242,8 +1248,8 @@ entry:
   %p1130 = getelementptr i32, ptr addrspace(1) %c, i64 %v1129
   %v1131 = load i32, ptr addrspace(1) %p1130, align 4
   %v1132 = bitcast i32 %v1131 to float
-  %r1133 = call i1 @llvm.is.fpclass.f32(float %v1132, i32 4)
-  %v1134 = zext i1 %r1133 to i32
+  %r1133 = call float @air.simd_prefix_inclusive_sum.f32(float %v1132)
+  %v1134 = bitcast float %r1133 to i32
   %v1135 = add i32 %tid, 44032
   %v1136 = shl i32 %v1135, 2
   %v1137 = add i32 %v1136, 0
@@ -1257,8 +1263,8 @@ entry:
   %p1144 = getelementptr i32, ptr addrspace(1) %c, i64 %v1143
   %v1145 = load i32, ptr addrspace(1) %p1144, align 4
   %v1146 = bitcast i32 %v1145 to float
-  %r1147 = call i1 @llvm.is.fpclass.f32(float %v1146, i32 8)
-  %v1148 = zext i1 %r1147 to i32
+  %r1147 = call float @air.simd_prefix_exclusive_sum.f32(float %v1146)
+  %v1148 = bitcast float %r1147 to i32
   %v1149 = add i32 %tid, 45056
   %v1150 = shl i32 %v1149, 2
   %v1151 = add i32 %v1150, 0
@@ -1272,8 +1278,8 @@ entry:
   %p1158 = getelementptr i32, ptr addrspace(1) %c, i64 %v1157
   %v1159 = load i32, ptr addrspace(1) %p1158, align 4
   %v1160 = bitcast i32 %v1159 to float
-  %r1161 = call i1 @llvm.is.fpclass.f32(float %v1160, i32 16)
-  %v1162 = zext i1 %r1161 to i32
+  %r1161 = call float @air.simd_prefix_inclusive_product.f32(float %v1160)
+  %v1162 = bitcast float %r1161 to i32
   %v1163 = add i32 %tid, 46080
   %v1164 = shl i32 %v1163, 2
   %v1165 = add i32 %v1164, 0
@@ -1287,8 +1293,8 @@ entry:
   %p1172 = getelementptr i32, ptr addrspace(1) %c, i64 %v1171
   %v1173 = load i32, ptr addrspace(1) %p1172, align 4
   %v1174 = bitcast i32 %v1173 to float
-  %r1175 = call i1 @llvm.is.fpclass.f32(float %v1174, i32 32)
-  %v1176 = zext i1 %r1175 to i32
+  %r1175 = call float @air.simd_prefix_exclusive_product.f32(float %v1174)
+  %v1176 = bitcast float %r1175 to i32
   %v1177 = add i32 %tid, 47104
   %v1178 = shl i32 %v1177, 2
   %v1179 = add i32 %v1178, 0
@@ -1302,8 +1308,8 @@ entry:
   %p1186 = getelementptr i32, ptr addrspace(1) %c, i64 %v1185
   %v1187 = load i32, ptr addrspace(1) %p1186, align 4
   %v1188 = bitcast i32 %v1187 to float
-  %r1189 = call i1 @llvm.is.fpclass.f32(float %v1188, i32 64)
-  %v1190 = zext i1 %r1189 to i32
+  %r1189 = call float @air.quad_sum.f32(float %v1188)
+  %v1190 = bitcast float %r1189 to i32
   %v1191 = add i32 %tid, 48128
   %v1192 = shl i32 %v1191, 2
   %v1193 = add i32 %v1192, 0
