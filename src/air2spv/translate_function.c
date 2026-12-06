@@ -4647,6 +4647,34 @@ static uint32_t cs_shuffle(xlate_ctx_t *c, uint32_t air_ty, uint32_t val, uint32
     return r;
 }
 
+
+/* Scalar bool -> bool vector of `lanes` (OpCompositeConstruct), the condition of an OpSelect on vectors. */
+static uint32_t cs_splat_bool(xlate_ctx_t *c, uint32_t b, uint32_t lanes) {
+    if (lanes <= 1u) return b;
+    uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+    uint32_t o[6] = { emit_type_vec(c, emit_type_bool(c), lanes), id, b, b, b, b };
+    lagfx_spv_builder_emit_op(c->b, 80u /* OpCompositeConstruct */, o, 2u + lanes);
+    return id;
+}
+
+/* Binary reduction op for the shuffle-based simd/quad reductions. kind: 0 sum, 1 product, 2 min, 3 max, 4 and, 5 or, 6 xor. */
+static uint32_t cs_red_op(xlate_ctx_t *c, int kind, bool fl, bool sg, uint32_t ty, uint32_t a, uint32_t b) {
+    switch (kind) {
+    case 0: return cs_op2(c, fl ? LAGFX_SPV_OP_FADD : LAGFX_SPV_OP_IADD, ty, a, b);
+    case 1: return cs_op2(c, fl ? LAGFX_SPV_OP_FMUL : LAGFX_SPV_OP_IMUL, ty, a, b);
+    case 2: case 3: {
+        uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+        uint32_t op = kind == 2 ? (fl ? 37u : sg ? 39u : 38u) : (fl ? 40u : sg ? 42u : 41u);   /* FMin SMin UMin / FMax SMax UMax */
+        uint32_t o[] = { ty, id, c->id_glsl, op, a, b };
+        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_EXT_INST, o, 6);
+        return id;
+    }
+    case 4: return cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, ty, a, b);
+    case 5: return cs_op2(c, LAGFX_SPV_OP_BITWISE_OR, ty, a, b);
+    default: return cs_op2(c, LAGFX_SPV_OP_BITWISE_XOR, ty, a, b);
+    }
+}
+
 /* ===================================================================
  * Integer intrinsics that are not a single GLSL.std.450 row (census X11)
  *
@@ -6681,6 +6709,109 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
             bind_value_spv(c, result_value_id, r);
             set_result_air_type(c, result_value_id, result_ty_air);
             return;
+        }
+
+
+        /* air.{simd,quad}_{sum,product,min,max,and,or,xor}[.s|.u].<ty> and the prefix_{inclusive,exclusive}_{sum,product} scans (32-bit int / float, scalar or vector).
+         * A whole simdgroup with no emulation uses the native OpGroupNonUniform*Arithmetic op (Reduce / InclusiveScan / ExclusiveScan); a quad group, or a logical
+         * simdgroup emulated on a larger subgroup (t_simd_emul), uses shuffles: an xor butterfly for the reduction, Hillis-Steele for the scans. */
+        if ((!strncmp(fn_name, "air.simd_", 9u) || !strncmp(fn_name, "air.quad_", 9u)) && result_value_id != 0u && result_ty_air != LAGFX_AIR_TYPE_NONE && inst->num_ops >= a0 + 1u) {
+            bool quad = fn_name[4] == 'q';
+            const char *r = fn_name + 9;
+            int mode = 0;
+            if (!strncmp(r, "prefix_inclusive_", 17u)) { mode = 1; r += 17; }
+            else if (!strncmp(r, "prefix_exclusive_", 17u)) { mode = 2; r += 17; }
+            static const struct { const char *n; int kind; } ops[] = { {"sum",0},{"product",1},{"min",2},{"max",3},{"and",4},{"or",5},{"xor",6} };
+            int kind = -1;
+            for (size_t q = 0; q < sizeof ops / sizeof ops[0]; q++) {
+                size_t l = strlen(ops[q].n);
+                if (!strncmp(r, ops[q].n, l) && r[l] == '.') { kind = ops[q].kind; break; }
+            }
+            cs_carrier_t k;
+            if (kind >= 0 && cs_carrier_for(c, result_ty_air, &k) && !k.widen && !k.split64 && !(mode == 0 ? false : (kind > 1)) &&
+                !(k.is_float && kind >= 4) && !(mode == 2 && k.lanes != 1u)) {
+                bool sg = strstr(r, ".s.") != NULL;
+                uint32_t ty = emit_air_type(c, result_ty_air);
+                uint32_t v = resolve_or_undef(c, CS_ARG(0), ty);
+                cs_cap(c, true);
+                uint32_t res;
+                if (!quad && !t_simd_emul) {
+                    uint32_t cap63[] = { 63u /* GroupNonUniformArithmetic */ };
+                    lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap63, 1);
+                    static const uint16_t iop[] = { 349, 351, 0, 0, 359, 360, 361 }, fop[] = { 350, 352, 355, 358 };
+                    uint32_t op = k.is_float ? (kind < 4 ? fop[kind] : 0u)
+                                : kind == 2 ? (sg ? 353u : 354u) : kind == 3 ? (sg ? 356u : 357u) : iop[kind];
+                    uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+                    uint32_t o[] = { ty, id, emit_const_uint32(c, 3u), (uint32_t)mode, v };
+                    lagfx_spv_builder_emit_op(c->b, op, o, 5);
+                    res = id;
+                } else {
+                    uint32_t W = quad ? 4u : t_simd_emul;
+                    uint32_t lane = cs_simd_lane(c), boolt = emit_type_bool(c);
+                    uint32_t wl = quad ? cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, u32, lane, emit_const_uint32(c, 3u)) : lane;
+                    if (mode == 0) {
+                        for (uint32_t s = 1u; s < W; s <<= 1) {
+                            uint32_t o = cs_shuffle(c, result_ty_air, v, cs_op2(c, LAGFX_SPV_OP_BITWISE_XOR, u32, lane, emit_const_uint32(c, s)), &k);
+                            v = cs_red_op(c, kind, k.is_float, sg, ty, v, o);
+                        }
+                        res = v;
+                    } else {
+                        for (uint32_t s = 1u; s < W; s <<= 1) {
+                            uint32_t sc = emit_const_uint32(c, s);
+                            uint32_t ok = cs_op2(c, LAGFX_SPV_OP_UGREATER_EQUAL, boolt, wl, sc);
+                            uint32_t src = cs_select(c, u32, ok, cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, sc), lane);
+                            uint32_t o = cs_shuffle(c, result_ty_air, v, src, &k);
+                            v = cs_select(c, ty, cs_splat_bool(c, ok, k.lanes), cs_red_op(c, kind, k.is_float, sg, ty, v, o), v);
+                        }
+                        res = v;
+                        if (mode == 2) {
+                            uint32_t one = emit_const_uint32(c, 1u);
+                            uint32_t ok = cs_op2(c, LAGFX_SPV_OP_UGREATER_EQUAL, boolt, wl, one);
+                            uint32_t src = cs_select(c, u32, ok, cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, one), lane);
+                            uint32_t o = cs_shuffle(c, result_ty_air, v, src, &k);
+                            uint32_t ident = k.is_float ? emit_const_float32(c, kind == 1 ? 1.0f : 0.0f) : emit_const_uint32(c, kind == 1 ? 1u : 0u);
+                            res = cs_select(c, ty, ok, o, ident);
+                        }
+                    }
+                }
+                bind_value_spv(c, result_value_id, res);
+                set_result_air_type(c, result_value_id, result_ty_air);
+                return;
+            }
+        }
+
+        /* air.quad_{broadcast,shuffle,shuffle_xor,shuffle_up,shuffle_down}.<ty>(value, lane|mask|delta) and air.simd_broadcast.<ty>(value, lane): shuffles inside the quad. */
+        {
+            static const struct { const char *pfx; int kind; } qs[] = {
+                { "air.quad_broadcast.", 0 }, { "air.quad_shuffle.", 0 }, { "air.quad_shuffle_xor.", 3 }, { "air.quad_shuffle_up.", 2 }, { "air.quad_shuffle_down.", 1 },
+                { "air.simd_broadcast.", 4 } };
+            for (size_t q = 0; q < sizeof qs / sizeof qs[0]; q++) {
+                if (strncmp(fn_name, qs[q].pfx, strlen(qs[q].pfx)) != 0) continue;
+                cs_carrier_t k;
+                if (result_value_id == 0u || result_ty_air == LAGFX_AIR_TYPE_NONE || inst->num_ops < a0 + 2u || !cs_carrier_for(c, result_ty_air, &k)) break;
+                uint32_t val = resolve_or_undef(c, CS_ARG(0), emit_air_type(c, result_ty_air));
+                uint32_t arg = cs_index_u32(c, CS_ARG(1));
+                cs_cap(c, true);
+                uint32_t lane = cs_simd_lane(c), idx, boolt = emit_type_bool(c);
+                if (qs[q].kind == 4) idx = arg;
+                else {
+                    uint32_t three = emit_const_uint32(c, 3u);
+                    uint32_t ql = cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, u32, lane, three);
+                    uint32_t qbase = cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, ql);
+                    uint32_t aq = cs_op2(c, LAGFX_SPV_OP_BITWISE_AND, u32, arg, three);
+                    switch (qs[q].kind) {
+                    case 1: { uint32_t t = cs_op2(c, LAGFX_SPV_OP_IADD, u32, ql, arg);
+                              idx = cs_select(c, u32, cs_op2(c, LAGFX_SPV_OP_ULESS_THAN, boolt, t, emit_const_uint32(c, 4u)), cs_op2(c, LAGFX_SPV_OP_IADD, u32, qbase, t), lane); break; }
+                    case 2: idx = cs_select(c, u32, cs_op2(c, LAGFX_SPV_OP_UGREATER_EQUAL, boolt, ql, arg), cs_op2(c, LAGFX_SPV_OP_ISUB, u32, lane, arg), lane); break;
+                    case 3: idx = cs_op2(c, LAGFX_SPV_OP_BITWISE_XOR, u32, lane, aq); break;
+                    default: idx = cs_op2(c, LAGFX_SPV_OP_IADD, u32, qbase, aq); break;
+                    }
+                }
+                uint32_t res = cs_shuffle(c, result_ty_air, val, idx, &k);
+                bind_value_spv(c, result_value_id, res);
+                set_result_air_type(c, result_value_id, result_ty_air);
+                return;
+            }
         }
 
         /* air.simd_shuffle{,_down,_up,_xor}.<ty>(value, lane|delta|mask): every lane computes its source lane and reads it with OpGroupNonUniformShuffle. */

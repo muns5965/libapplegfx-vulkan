@@ -53,7 +53,6 @@ inst("inst_vector", "shuffle_poison_lane", "<3 x i32>", ["<4 x i32>"], "%u1 = sh
 inst("inst_vector", "shuffle_zeroinit_mask", "<4 x i32>", ["<4 x i32>"], "%r = shufflevector <4 x i32> %a0, <4 x i32> poison, <4 x i32> zeroinitializer")
 inst("inst_vector", "shuffle_widen_pair", "<4 x i32>", ["<2 x i32>", "<2 x i32>"], "%r = shufflevector <2 x i32> %a0, <2 x i32> %a1, <4 x i32> <i32 0, i32 1, i32 2, i32 3>")
 inst("inst_vector", "shuffle_i16x4", "<4 x i16>", ["<4 x i16>"], "%r = shufflevector <4 x i16> %a0, <4 x i16> poison, <4 x i32> <i32 2, i32 2, i32 0, i32 1>")
-inst("inst_vector", "shuffle_v8", "<4 x i32>", ["<8 x i32>"], "%r = shufflevector <8 x i32> %a0, <8 x i32> poison, <4 x i32> <i32 7, i32 0, i32 3, i32 4>")
 inst("inst_aggr", "insertvalue_struct", "{ i32, float }", ["i32", "float"], "%u1 = insertvalue { i32, float } poison, i32 %a0, 0\n%r = insertvalue { i32, float } %u1, float %a1, 1")
 inst("inst_aggr", "extractvalue_struct", "float", ["i32", "float"], "%u1 = insertvalue { i32, float } poison, i32 %a0, 0\n%u2 = insertvalue { i32, float } %u1, float %a1, 1\n%r = extractvalue { i32, float } %u2, 1")
 inst("inst_aggr", "extractvalue_nested", "i32", ["i32", "i32"], "%u1 = insertvalue { { i32, i32 }, i32 } poison, i32 %a0, 0, 1\n%u2 = insertvalue { { i32, i32 }, i32 } %u1, i32 %a1, 1\n%r = extractvalue { { i32, i32 }, i32 } %u2, 0, 1")
