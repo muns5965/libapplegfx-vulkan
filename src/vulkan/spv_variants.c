@@ -819,3 +819,116 @@ int lagfx_spv_variant_drop_unused_inputs(const uint32_t *in, size_t words, uint3
     if (info && cap) snprintf(info, cap, "%s", what);
     return rc;
 }
+
+/* ---- PRODUCTION rewrite (not a diagnostic): float vertex inputs fetched as unsigned integers ---------------------------------------------------------------------------------------------------
+ * A Metal UChar4 attribute read by a float4 shader input is converted by the fetch to float VALUES (10,20,30,255 -> 10.0,...,255.0). Vulkan expresses that with R8G8B8A8_USCALED, an OPTIONAL vertex
+ * format. Without it the attribute stays R8G8B8A8_UINT and the shader does the conversion: every Input variable at a requested Location that is a 32-bit float scalar / vec2..4 is re-declared as the
+ * same-width 32-bit unsigned integer scalar / vector (the OpVariable keeps its id, Location decoration and place in the entry point interface), and each OpLoad of it becomes an OpLoad of the uint
+ * type followed by OpConvertUToF to the original float type into the ORIGINAL result id (so decorations and uses of the loaded value are untouched). Integer -> float of a value < 2^24 is exact: the
+ * result equals what USCALED delivers.
+ * Types are looked up before they are added (OpTypeInt 32 0, the uint vector, the Input pointer), so none is declared twice; the re-declared variables are re-emitted behind the new types at the end of the
+ * module-scope declarations. Returns the number of variables rewritten; 0 when loc_mask is 0; -1 (no output) when the rewrite does not apply - a requested Location that is absent, not a 32-bit float
+ * scalar / vector, carrying Component / BuiltIn, an initializer, or any use of the variable other than OpLoad (OpAccessChain, OpCopyObject, call argument, OpSpecConstantOp ...) - or on a malformed module / OOM.
+ * The caller then refuses the pipeline: nothing is guessed. `info` receives the reason / a summary. */
+int lagfx_spv_variant_float_inputs_as_uint(const uint32_t *in, size_t words, uint32_t loc_mask, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (info && cap) info[0] = 0;
+    if (!walk_ok(in, words)) { if (info && cap) snprintf(info, cap, "malformed module"); return -1; }
+    if (!loc_mask) { if (info && cap) snprintf(info, cap, "no location requested"); return 0; }
+    const uint32_t bound = in[3];
+    if (bound < 2u || bound > 0x1fffffffu) { if (info && cap) snprintf(info, cap, "bad id bound"); return -1; }
+    const size_t ff = first_function(in, words);
+    uint8_t *kind = calloc(bound, 1), *vcnt = calloc(bound, 1), *has_loc = calloc(bound, 1), *has_other = calloc(bound, 1), *tgt = calloc(bound, 1);
+    uint32_t *vct = calloc(bound, 4), *pin = calloc(bound, 4), *loc_of = calloc(bound, 4);
+    wbuf_t b = { 0 };
+    int rc = -1;
+    const char *why = "out of memory";
+    if (!kind || !vcnt || !has_loc || !has_other || !tgt || !vct || !pin || !loc_of) goto done;
+    uint32_t u32 = 0;
+    for (size_t w = 5; w < ff; w += in[w] >> 16) {
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        if (wc < 2u) continue;
+        const uint32_t id = in[w + 1];
+        if (op == OP_TYPE_FLOAT && wc == 3u && id < bound) kind[id] = in[w + 2] == 32u ? 1u : 0u;
+        else if (op == OP_TYPE_INT && wc == 4u && id < bound && in[w + 2] == 32u && in[w + 3] == 0u) { kind[id] = 2u; if (!u32) u32 = id; }
+        else if (op == OP_TYPE_VECTOR && wc == 4u && id < bound) vct[id] = in[w + 2], vcnt[id] = in[w + 3] <= 4u ? (uint8_t)in[w + 3] : 0u;
+        else if (op == OP_TYPE_POINTER && wc == 4u && id < bound) pin[id] = in[w + 2] == 1u ? in[w + 3] : 0u;   /* Input pointers only */
+        else if (op == 71u && wc >= 4u && id < bound) {   /* OpDecorate */
+            if (in[w + 2] == 30u) has_loc[id] = 1u, loc_of[id] = in[w + 3];
+            else if (in[w + 2] == 31u || in[w + 2] == 11u) has_other[id] = 1u;   /* Component / BuiltIn */
+        }
+    }
+    struct { uint32_t id, ptr, ty, n, loc; size_t w; } t[32];
+    unsigned nt = 0; uint32_t found = 0;
+    for (size_t w = 5; w < ff; w += in[w] >> 16) {
+        const uint32_t wc = in[w] >> 16;
+        if ((in[w] & 0xffffu) != OP_VARIABLE || wc < 4u || in[w + 3] != 1u) continue;
+        const uint32_t id = in[w + 2], pt = in[w + 1];
+        if (id >= bound || pt >= bound || !has_loc[id] || loc_of[id] >= 32u || !((loc_mask >> loc_of[id]) & 1u)) continue;
+        const uint32_t lc = loc_of[id], ty = pin[pt];
+        if (found & (1u << lc)) { why = "two variables share a requested Location"; goto done; }
+        if (has_other[id] || wc != 4u) { why = "requested input has Component / BuiltIn / initializer"; goto done; }
+        uint32_t n = 0;
+        if (ty && ty < bound && kind[ty] == 1u) n = 1u;
+        else if (ty && ty < bound && vct[ty] && vct[ty] < bound && kind[vct[ty]] == 1u && vcnt[ty] >= 1u) n = vcnt[ty];
+        if (!n) { why = "requested input is not a 32-bit float scalar / vector"; goto done; }
+        if (nt >= 32u) { why = "too many inputs"; goto done; }
+        t[nt].id = id, t[nt].ptr = pt, t[nt].ty = ty, t[nt].n = n, t[nt].loc = lc, t[nt].w = w, tgt[id] = (uint8_t)(nt + 1u), nt++;
+        found |= 1u << lc;
+    }
+    if ((found & loc_mask) != loc_mask) { why = "a requested Location has no Input variable in the module"; goto done; }
+    unsigned nload = 0;
+    for (size_t w = 5; w < words; w += in[w] >> 16) {   /* every use of a target must be an OpLoad of its own type */
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        if (w < ff) {
+            if (op == 52u) for (uint32_t k = 3u; k < wc; k++) if (in[w + k] < bound && tgt[in[w + k]]) { why = "used by OpSpecConstantOp"; goto done; }
+            continue;
+        }
+        if (op == 61u && wc >= 4u && in[w + 3] < bound && tgt[in[w + 3]]) {
+            if (in[w + 1] != t[tgt[in[w + 3]] - 1u].ty) { why = "OpLoad result type differs from the input type"; goto done; }
+            nload++;
+            continue;
+        }
+        if (op == 5u || op == 6u || op == 71u || op == 72u) continue;
+        for (uint32_t k = 1u; k < wc; k++) if (operand_is_id(op, k) && in[w + k] < bound && tgt[in[w + k]]) { why = "input used by something other than OpLoad (access chain / copy / call ...)"; goto done; }
+    }
+    uint32_t next = bound, uty[5] = { 0 }, pty[5] = { 0 }, newt[16][4]; unsigned nnew = 0;   /* new type instructions, in order (at most u32 + 3 vectors + 4 pointers) */
+    int need[5] = { 0 };
+    for (unsigned i = 0; i < nt; i++) need[t[i].n] = 1;
+    if (!u32) { u32 = next++; newt[nnew][0] = 4u << 16 | OP_TYPE_INT, newt[nnew][1] = u32, newt[nnew][2] = 32u, newt[nnew++][3] = 0u; }
+    for (unsigned n = 1; n <= 4; n++) {
+        if (!need[n]) continue;
+        if (n == 1u) uty[n] = u32;
+        else {
+            for (uint32_t id = 1; id < bound && !uty[n]; id++) if (vct[id] == u32 && vcnt[id] == n && kind[id] == 0u && id != u32) uty[n] = id;
+            if (!uty[n]) { uty[n] = next++; newt[nnew][0] = 4u << 16 | OP_TYPE_VECTOR, newt[nnew][1] = uty[n], newt[nnew][2] = u32, newt[nnew++][3] = n; }
+        }
+        for (uint32_t id = 1; id < bound && !pty[n]; id++) if (pin[id] == uty[n]) pty[n] = id;
+        if (!pty[n]) { pty[n] = next++; newt[nnew][0] = 4u << 16 | OP_TYPE_POINTER, newt[nnew][1] = pty[n], newt[nnew][2] = 1u, newt[nnew++][3] = uty[n]; }
+    }
+    if (wput(&b, in, 5) < 0) goto done;
+    for (size_t w = 5; w < ff; w += in[w] >> 16) {   /* module scope without the re-declared variables */
+        if ((in[w] & 0xffffu) == OP_VARIABLE && in[w + 2] < bound && tgt[in[w + 2]]) continue;
+        if (wput(&b, in + w, in[w] >> 16) < 0) goto done;
+    }
+    for (unsigned i = 0; i < nnew; i++) if (wput(&b, newt[i], 4) < 0) goto done;
+    for (unsigned i = 0; i < nt; i++) { uint32_t v[4] = { 4u << 16 | OP_VARIABLE, pty[t[i].n], t[i].id, 1u }; if (wput(&b, v, 4) < 0) goto done; }
+    for (size_t w = ff; w < words; w += in[w] >> 16) {
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        if (op == 61u && wc >= 4u && in[w + 3] < bound && tgt[in[w + 3]]) {
+            const unsigned i = tgt[in[w + 3]] - 1u; const uint32_t tmp = next++;
+            uint32_t ld[16]; if (wc > 16u) { why = "OpLoad with too many memory operands"; goto done; }
+            memcpy(ld, in + w, wc * 4u), ld[1] = uty[t[i].n], ld[2] = tmp;
+            uint32_t cv[4] = { 4u << 16 | 112u /* OpConvertUToF */, t[i].ty, in[w + 2], tmp };
+            if (wput(&b, ld, wc) < 0 || wput(&b, cv, 4) < 0) goto done;
+        } else if (wput(&b, in + w, wc) < 0) goto done;
+    }
+    b.w[3] = next;
+    *out = b.w, *out_words = b.n; b.w = NULL;
+    if (info && cap) snprintf(info, cap, "%u float input(s) fetched as uint + OpConvertUToF (%u OpLoad, %u new type(s), %u new ids)", nt, nload, nnew, (unsigned)(next - bound));
+    rc = (int)nt; why = NULL;
+done:
+    if (rc < 0 && info && cap && why) snprintf(info, cap, "float input -> uint rewrite does not apply: %s", why);
+    free(kind); free(vcnt); free(has_loc); free(has_other); free(tgt); free(vct); free(pin); free(loc_of); free(b.w);
+    return rc;
+}

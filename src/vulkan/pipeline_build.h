@@ -91,6 +91,12 @@ typedef struct {
     const uint32_t  *vertex_spv;   size_t vertex_spv_bytes;
     const uint32_t  *fragment_spv; size_t fragment_spv_bytes;
     uint32_t         caps_enabled;
+    /* Vertex-attribute formats of THE DEVICE this pipeline is built on (vtx_caps.h; lagfx_vk_state::vtx_fmt_mask / vtx_fmt_valid, set wherever caps_enabled is). vtx_fmt_valid = 0 (hand-built
+     * descriptors, tests): every format the builder can produce is accepted. With it set, a format whose bit is clear is refused (LAGFX_VIN_FMT_UNSUPPORTED) - except R8G8B8A8_USCALED, for which the
+     * attribute stays R8G8B8A8_UINT and the VERTEX SPIR-V is rewritten (float input -> uint input + OpConvertUToF, needs vertex_spv; without it the pipeline is refused). Part of the descriptor
+     * identity (k_fields): the desc alone decides which vertex module is built. */
+    uint32_t         vtx_fmt_mask;
+    uint8_t          vtx_fmt_valid;
     uint32_t         air_vs_hash32, air_fs_hash32;   /* OPTIONAL diagnostics: high 32 bits of the guest shader bitcode hashes = the vs= / fs= of the g7-draw lines (0 = unknown); printed in the failure line only */
     /* Colour attachment 0 blend state. blend_set == 0 keeps the fixed premultiplied source-over below (every existing caller); blend_set == 1 uses these
      * Vulkan values (enable false = blending off, the factors/ops/mask are then ignored except the write mask). */

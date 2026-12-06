@@ -803,6 +803,7 @@ void lagfx_emit_pending_draw(lagfx_protocol_t *p, lagfx_task_entry_t *task,
                         && LAGFX_POLICY("VTX_INPUT");
     if (vtx_input_on) {
         pdesc.n_vtx_inputs = task->pending_pipeline.n_vtx_inputs;
+        pdesc.vtx_fmt_mask = dev_with_vk->vk->vtx_fmt_mask, pdesc.vtx_fmt_valid = dev_with_vk->vk->vtx_fmt_valid;   /* no vertex_spv on this path: a USCALED-less device refuses the UChar4->float pipeline (cannot rewrite) */
         pdesc.vtx_stride   = task->pending_pipeline.vtx_stride;
         /* MULTI-STREAM (GOAL-M2x): the upload interleaves the separate guest
          * streams at the tight reflected layout — force the pipeline onto the

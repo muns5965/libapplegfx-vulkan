@@ -3340,3 +3340,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-sync-lavapipe.c') and 
   )
   test('arm64 compute / render / compute ordering inside one exec (lavapipe, CPU reference)', compute_sync_a64_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT'], timeout : 120)   # synchronization validation: hazards between the recorded compute / render commands fail the test (lavapipe itself cannot show them)
 endif
+
+# UChar4 -> float vertex input on a device without R8G8B8A8_USCALED: UINT attribute + vertex SPIR-V rewrite (OpConvertUToF), native vs fallback vs CPU reference on lavapipe.
+if fs.is_file(meson.current_source_dir() / 'vtx-uscaled-fallback-lavapipe.c') and vulkan_dep.found()
+  vtx_uscaled_fb_test = executable('vtx-uscaled-fallback-lavapipe',
+    'vtx-uscaled-fallback-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('vertex UChar4 -> float without USCALED: shader-side conversion vs native vs CPU (lavapipe)', vtx_uscaled_fb_test, timeout : 120)
+endif

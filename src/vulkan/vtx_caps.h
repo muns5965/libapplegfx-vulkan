@@ -1,17 +1,21 @@
 /*
- * libapplegfx-vulkan — which Vulkan vertex-attribute formats the DEVICE can fetch (VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT).
+ * libapplegfx-vulkan — which Vulkan vertex-attribute formats a DEVICE can fetch (VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT).
  * src/vulkan/vtx_caps.h
  *
  * Vulkan only guarantees a subset of vertex formats; the SCALED ones (the format lagfx_vin_adapt_class picks for a UChar4 read by a float input) are optional. Creating a
- * pipeline with a vertex format that lacks the bit is invalid usage (driver-dependent: VK_ERROR_UNKNOWN / garbage). The set is probed ONCE when the device is created and read
- * (lock-free) at every pipeline build. Not initialised (unit tests without a device) = every format is accepted = the old behaviour.
+ * pipeline with a vertex format that lacks the bit is invalid usage (driver-dependent: VK_ERROR_UNKNOWN / garbage).
  *
- * This module only DETECTS. A refused format fails that one pipeline explicitly (LAGFX_VIN_FMT_UNSUPPORTED, counted); it does not by itself convert the data
- * (UINT + a shader-side float conversion would be the semantic-preserving fallback; NOT implemented).
+ * PER DEVICE, no process state: lagfx_vtxcap_probe() returns the mask when the device is created; it is stored in lagfx_vk_state (vtx_fmt_mask / vtx_fmt_valid) and copied by the
+ * callers into lagfx_pipeline_desc_t (vtx_fmt_mask / vtx_fmt_valid) next to caps_enabled, so two devices can never overwrite each other and the descriptor alone decides
+ * (and is hashed / bundled as) which vertex format - and therefore which vertex SPIR-V variant - is built.
+ *
+ * A refused format fails that one pipeline explicitly (LAGFX_VIN_FMT_UNSUPPORTED). The one format with a semantic-preserving fallback is R8G8B8A8_USCALED (UChar4 read by a
+ * float input): the attribute stays R8G8B8A8_UINT and the vertex SPIR-V converts (lagfx_spv_variant_float_inputs_as_uint, applied by lagfx_pipeline_build).
  */
 #ifndef LAGFX_VULKAN_VTX_CAPS_H
 #define LAGFX_VULKAN_VTX_CAPS_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,16 +24,18 @@
 #define LAGFX_VTXCAP_NFMT 11u
 /* The formats the Metal -> Vulkan table (lagfx_pso_vertex_format_to_vk) and the class adaptation can produce, in a fixed order (bit i = lagfx_vtxcap_format(i)). */
 VkFormat lagfx_vtxcap_format(unsigned i);
+/* index of f in that list, -1 when f is not one the builder can produce */
+int lagfx_vtxcap_index(VkFormat f);
 
-/* mask: bit i set = lagfx_vtxcap_format(i) has VERTEX_BUFFER_BIT. Marks the module initialised. */
-void lagfx_vtxcap_set(uint32_t mask);
-/* Reads vkGetPhysicalDeviceFormatProperties for every listed format and calls lagfx_vtxcap_set. Returns the mask. */
+/* Reads vkGetPhysicalDeviceFormatProperties for every listed format: bit i set = lagfx_vtxcap_format(i) has VERTEX_BUFFER_BIT. Pure (stores nothing). */
 uint32_t lagfx_vtxcap_probe(VkPhysicalDevice phys);
-/* Back to "not initialised" (tests, device teardown). */
-void lagfx_vtxcap_reset(void);
-/* true when the format may be used: module not initialised, format not in the list, or its bit is set. */
-bool lagfx_vtxcap_ok(VkFormat f);
-/* "vtxfmt: unsupported=[R8G8B8A8_USCALED ...] of N probed" (or "all N supported" / "not probed"), for the device log. Returns the number of unsupported formats. */
-unsigned lagfx_vtxcap_describe(char *out, size_t n);
+/* May the builder use f on a device with this mask? A format that is not in the list is never accepted (the builder cannot produce one). valid == false = the descriptor carries no
+ * probe result (hand-built descriptors, unit tests without a device): every LISTED format is accepted, as before the probe existed. */
+bool lagfx_vtxcap_ok(uint32_t mask, bool valid, VkFormat f);
+/* "vtxfmt[<dev>]: unsupported=[R8G8B8A8_USCALED ...] of N probed" (or "all N supported" / "not probed"), for the device log. Returns the number of unsupported formats. */
+unsigned lagfx_vtxcap_describe(uint32_t mask, bool valid, const char *dev_name, char *out, size_t n);
+
+/* counters of the UINT + shader-side conversion fallback (lagfx_pipeline_build): rewrites applied / rewrites that bailed (the pipeline was refused) / vertex inputs converted in total */
+extern _Atomic uint64_t lagfx_vtxcap_uscaled_rewrites, lagfx_vtxcap_uscaled_bailouts, lagfx_vtxcap_uscaled_inputs;
 
 #endif
