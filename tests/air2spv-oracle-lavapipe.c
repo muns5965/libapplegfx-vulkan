@@ -702,6 +702,37 @@ static int load_manifest(probe_t **out) {
     fclose(f); *out = v; return n;
 }
 
+/* Compare-exchange loops under contention: fixtures/cas_contend.air.bc has every one of the 1024 invocations (16 workgroups) apply atomicrmw nand (all ones: a toggle), uinc_wrap (limit 100)
+ * and udec_wrap (limit 100) to the SAME cell. Any serialisation gives a result that does not depend on the order: the final value and the multiset of returned old values are those of
+ * the sequential chain (a lost update or a repeated old value changes the histogram). Repeated to give the scheduler a chance to interleave. */
+static int check_contention(void) {
+    char fx[700]; snprintf(fx, sizeof fx, "%s/fixtures/cas_contend.air.bc", SRCDIR);
+    uint8_t *spv = NULL; size_t sn = 0; if (translate_file(fx, &spv, &sn)) { printf("FAIL: cas_contend does not translate\n"); return 1; }
+    int bad = 0;
+    for (int rep = 0; rep < 8 && !bad; rep++) {
+        buf_t o, c; if (mkbuf(&o, 16 + 1024 * 16) || mkbuf(&c, 16)) return 1;
+        memset(o.p, 0, 16 + 1024 * 16); o.p[0] = 0x12345678u; o.p[1] = 37; o.p[2] = 60;
+        buf_t bufs[2] = { o, c }; if (run_kernel(spv, sn, bufs, 1, 16, 64)) { printf("FAIL: cas_contend run failed\n"); return 1; }
+        unsigned hn[2] = { 0, 0 }, hu[101] = { 0 }, hd[101] = { 0 }, eu[101] = { 0 }, ed[101] = { 0 };
+        for (int t = 0; t < 1024; t++) {
+            uint32_t a = o.p[16 + t * 4], b = o.p[16 + t * 4 + 1], d = o.p[16 + t * 4 + 2];
+            if (a == 0x12345678u) hn[0]++; else if (a == ~0x12345678u) hn[1]++; else bad |= 1;
+            if (b > 100 || d > 100) bad |= 2; else { hu[b]++; hd[d]++; }
+            eu[(37 + t) % 101]++; ed[((60 - t) % 101 + 101) % 101]++;
+        }
+        if (hn[0] != 512 || hn[1] != 512) bad |= 1;
+        for (int v = 0; v < 101; v++) if (hu[v] != eu[v] || hd[v] != ed[v]) bad |= 4;
+        if (o.p[0] != 0x12345678u) bad |= 8;
+        if (o.p[1] != (uint32_t)((37 + 1024) % 101)) bad |= 16;
+        if (o.p[2] != (uint32_t)(((60 - 1024) % 101 + 101) % 101)) bad |= 32;
+        if (bad) printf("FAIL: cas_contend rep %d: mask 0x%x (1 nand chain, 2 range, 4 histogram, 8/16/32 final nand/uinc/udec) nand=%u/%u uinc final %u (want %u) udec final %u (want %u)\n", rep, bad, hn[0], hn[1], o.p[1], (37 + 1024) % 101, o.p[2], ((60 - 1024) % 101 + 101) % 101);
+        rmbuf(&o); rmbuf(&c);
+    }
+    free(spv);
+    if (!bad) printf("contention: atomicrmw nand / uinc_wrap / udec_wrap on one cell from 1024 invocations x 8 runs: final values and old-value histograms equal the sequential chain\n");
+    return bad;
+}
+
 int main(void) {
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "oracle", .apiVersion = VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
@@ -771,6 +802,7 @@ int main(void) {
         }
     }
     if (log) fclose(log);
+    if (check_contention()) return 1;
     printf("oracle: %u of %d probes compared against a CPU reference (%lu lane comparisons), %u without a reference, %u mismatching probe(s), %u known deviation(s)\n", compared, np, lanes_total, uncovered, bad, known);
     if (bad) { printf("FAIL air2spv-oracle-lavapipe\n"); return 1; }
     printf("PASS air2spv-oracle-lavapipe\n");
