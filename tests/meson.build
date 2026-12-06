@@ -1390,6 +1390,17 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-glsl-intrinsic-table-unit.c'
   test('air2spv GLSL.std.450 intrinsic table audit (unit)', glsl_table_test)
 endif
 
+if fs.is_file(meson.current_source_dir() / 'vertex-format-output-unit.c') and vulkan_dep.found()
+  vertex_format_output_test = executable('vertex-format-output-unit',
+    'vertex-format-output-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_HAVE_VULKAN'],
+    build_by_default : true,
+  )
+  test('vertex attribute formats deliver real values at stride/offset/first vertex (unit, lavapipe)', vertex_format_output_test)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'metal-format-map-unit.c') and vulkan_dep.found()
   metal_fmt_test = executable('metal-format-map-unit',
     'metal-format-map-unit.c',
