@@ -97,7 +97,8 @@ static const want_glsl_t g_abs[] = { {LAGFX_SPV_GLSL_SABS, 2}, {0, 0} };
 /* extract_bits.s -> OpBitFieldSExtract, .u -> OpBitFieldUExtract, insert_bits (either sign) -> OpBitFieldInsert */
 static const want_op_t o_bf1[] = { {LAGFX_SPV_OP_BIT_FIELD_S_EXTRACT, 2}, {LAGFX_SPV_OP_BIT_FIELD_U_EXTRACT, 1}, {LAGFX_SPV_OP_BIT_FIELD_INSERT, 1}, {0, 0} };
 static const want_op_t o_bf2[] = { {LAGFX_SPV_OP_BIT_FIELD_S_EXTRACT, 0}, {LAGFX_SPV_OP_BIT_FIELD_U_EXTRACT, 1}, {LAGFX_SPV_OP_BIT_FIELD_INSERT, 3}, {0, 0} };
-static const want_op_t o_bf3[] = { {LAGFX_SPV_OP_BIT_FIELD_S_EXTRACT, 1}, {LAGFX_SPV_OP_BIT_FIELD_U_EXTRACT, 1}, {LAGFX_SPV_OP_BIT_FIELD_INSERT, 2}, {0, 0} };
+/* 64-bit fields: Vulkan's OpBitField* take a 32-bit base, so the 64-bit forms are lowered by shifts and a mask (no BitField opcode at all); their VALUES are checked pixel by pixel against a CPU reference in air2spv-int-intrinsics-lavapipe (rt_bitfield64_fragment). */
+static const want_op_t o_bf3[] = { {LAGFX_SPV_OP_BIT_FIELD_S_EXTRACT, 0}, {LAGFX_SPV_OP_BIT_FIELD_U_EXTRACT, 0}, {LAGFX_SPV_OP_BIT_FIELD_INSERT, 0}, {0, 0} };
 
 static const case_t cases[] = {
     { "int_bitcount_fragment.air.bc", g_bits, o_bits },

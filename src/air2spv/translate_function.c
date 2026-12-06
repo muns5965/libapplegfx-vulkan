@@ -4941,7 +4941,10 @@ static bool ix_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_air_ins
         } else {   /* 64: mask = ((1 << bits) - 1) << off; (base & ~mask) | ((ins << off) & mask) */
             if (x.lanes != 1u) return false;
             uint32_t off64 = ix_1(c, LAGFX_SPV_OP_UCONVERT, ix_uty(&x, 64u), 0u, arg[2]), bits64 = ix_1(c, LAGFX_SPV_OP_UCONVERT, ix_uty(&x, 64u), 0u, arg[3]);
-            uint32_t low = ix_2(c, LAGFX_SPV_OP_ISUB, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, ix_const(&x, 64u, 1u), bits64), ix_const(&x, 64u, 1u));
+            /* bits == 64 (a whole-word field, offset 0) must not shift by the full width: a SPIR-V shift by >= the bit width is undefined (x86 folds it to a shift by 0,
+             * which made the mask 0), so that case selects the all-ones mask explicitly. */
+            uint32_t low_sh = ix_2(c, LAGFX_SPV_OP_ISUB, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, ix_const(&x, 64u, 1u), bits64), ix_const(&x, 64u, 1u));
+            uint32_t low = ix_3(c, LAGFX_SPV_OP_SELECT, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_IEQUAL, ix_bty(&x), 0u, bits64, ix_const(&x, 64u, 64u)), ix_const(&x, 64u, ~(uint64_t)0), low_sh);
             uint32_t mask = ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, low, off64);
             uint32_t keep = ix_2(c, LAGFX_SPV_OP_BITWISE_AND, x.ty, 0u, arg[0], ix_1(c, 200u /* OpNot */, x.ty, 0u, mask));
             ix_2(c, LAGFX_SPV_OP_BITWISE_OR, x.ty, res, keep, ix_2(c, LAGFX_SPV_OP_BITWISE_AND, x.ty, 0u, ix_2(c, LAGFX_SPV_OP_SHIFT_LEFT_LOGICAL, x.ty, 0u, arg[1], off64), mask));

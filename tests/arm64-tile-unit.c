@@ -596,9 +596,9 @@ static void test_tile(const uint8_t *lib, size_t libn, uint32_t force_w) {
  * stored into the imageblock), counted as pipe_unsupported_simd; the dispatch then finds no pipeline and the attachment keeps its clear. */
 static void test_tile_unsupported_simd(struct lagfx_vk_state *vk) {
     size_t bn = 0, ln = 0;
-    uint8_t *bc = slurp("simd_unsup_sum.air.bc", &bn);
-    if (!bc) { puts("SKIP: fixture simd_unsup_sum.air.bc missing"); return; }
-    uint8_t *lib = synth_mtlb(bc, bn, "simd_unsup_sum", 2, &ln);
+    uint8_t *bc = slurp("simd_unsup_ballot.air.bc", &bn);
+    if (!bc) { puts("SKIP: fixture simd_unsup_ballot.air.bc missing"); return; }
+    uint8_t *lib = synth_mtlb(bc, bn, "simd_unsup_ballot", 2, &ln);
     g_vert = false; g_S = vk->sg_size; g_W = 2 * g_S, g_H = 8, g_TW = 3 * g_S + 4, g_TH = g_H;
     unsigned nc, nk;
     lagfx_task_entry_t *t; lagfx_protocol_t *p = new_task(&t, lib, ln);
@@ -608,7 +608,7 @@ static void test_tile_unsupported_simd(struct lagfx_vk_state *vk) {
     assert(compare(p, t, REF_DST, no_px, &nc, &nk) == 0);
     lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); pfree(p);
     free(lib); free(bc);
-    puts("PASS: a tile kernel with an untranslatable SIMD-group operation (air.simd_sum) is not built (tile.pipe_unsupported_simd counted), the attachment is untouched");
+    puts("PASS: a tile kernel with an untranslatable SIMD-group operation (air.simd_ballot; simd_sum is implemented since A2) is not built (tile.pipe_unsupported_simd counted), the attachment is untouched");
 }
 #include "air/bitcode_reader.h"
 #include "air2spv/translate.h"
