@@ -160,7 +160,7 @@ int main(void) {
     }
     if (!setup()) { printf("SKIP: no usable Vulkan device\n"); return g_fail ? 1 : 77; }
 
-    vcase_t cs[9]; memset(cs, 0, sizeof cs);
+    vcase_t cs[10]; memset(cs, 0, sizeof cs);
     int n = 0;
     cs[n] = (vcase_t){ .mtl = 3, .is_uint = 1, .nbytes = 4, .name = "UChar4 (3) -> R8G8B8A8_UINT", .want = { 1, 2, 3, 4 } }; cs[n].data[0] = 1; cs[n].data[1] = 2; cs[n].data[2] = 3; cs[n].data[3] = 4; n++;
     cs[n] = (vcase_t){ .mtl = 9, .nbytes = 4, .name = "UChar4Normalized (9) -> B8G8R8A8_UNORM (R/B swapped vs Metal, pinned)", .want = { 30, 20, 10, 40 } };   /* bytes 10,20,30,40 read as b,g,r,a */
@@ -183,6 +183,16 @@ int main(void) {
             printf("%s %s -> (%u,%u,%u,%u)\n", near4(px, cs[i].want) ? "ok  " : "BAD ", cs[i].name, px[0], px[1], px[2], px[3]);
         }
     }
+    /* LAGFX_VERTEX_FMT9=rgba: the Metal-conformant order for format 9, bytes 10,20,30,40 read as r,g,b,a; the default (above) stays the pinned b,g,r,a */
+    setenv("LAGFX_VERTEX_FMT9", "rgba", 1);
+    CHECK(lagfx_pso_vertex_format_to_vk(9) == VK_FORMAT_R8G8B8A8_UNORM, "LAGFX_VERTEX_FMT9=rgba must map format 9 to R8G8B8A8_UNORM");
+    { vcase_t c9 = { .mtl = 9, .nbytes = 4, .name = "UChar4Normalized (9) with LAGFX_VERTEX_FMT9=rgba -> R8G8B8A8_UNORM (Metal order)", .want = { 10, 20, 30, 40 } };
+      c9.data[0] = 10; c9.data[1] = 20; c9.data[2] = 30; c9.data[3] = 40;
+      uint8_t px[4] = { 0xee, 0xee, 0xee, 0xee };
+      bool ok = run_case(&c9, lagfx_pso_vertex_format_to_vk(9), px);
+      CHECK(ok && near4(px, c9.want), "%s: got (%u,%u,%u,%u)", c9.name, px[0], px[1], px[2], px[3]);
+      printf("%s %s -> (%u,%u,%u,%u)\n", ok && near4(px, c9.want) ? "ok  " : "BAD ", c9.name, px[0], px[1], px[2], px[3]); }
+    setenv("LAGFX_VERTEX_FMT9", "", 1); CHECK(lagfx_pso_vertex_format_to_vk(9) == VK_FORMAT_B8G8R8A8_UNORM, "any other value keeps the B8G8R8A8 default"); unsetenv("LAGFX_VERTEX_FMT9");
     if (g_fail) { printf("FAIL: %d check(s)\n", g_fail); return 1; }
     printf("PASS: the %d mapped vertex formats deliver the expected values at stride %u / offset %u / first vertex 1 on lavapipe; every other format below 80 is refused\n", n, STRIDE, AOFF);
     return 0;

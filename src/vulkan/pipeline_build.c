@@ -234,7 +234,12 @@ void lagfx_pipeline_build_quiet(int on) { g_quiet = on; }
 VkFormat lagfx_pso_vertex_format_to_vk(uint32_t f) {
     switch (f) {
     case 3:  return VK_FORMAT_R8G8B8A8_UINT;          /* UChar4 */
-    case 9:  return VK_FORMAT_B8G8R8A8_UNORM;         /* UChar4Normalized — CA pool colors are BGRA-ordered (the PBGRA pipes); R8G8B8A8 rendered blue UI as red */
+    case 9: {  /* UChar4Normalized. Metal defines this as (r,g,b,a) = bytes 0..3 (the BGRA-ordered one is 42, UChar4Normalized_BGRA). The default stays B8G8R8A8 (a compensation from a device observation, "R8G8B8A8 rendered blue UI as red";
+                * the observation's evidence is NOT in this repository's history: the line arrived in the import commit ba64016). LAGFX_VERTEX_FMT9=rgba selects the Metal-conformant R8G8B8A8_UNORM so a device run can show which one the
+                * screen needs, with nothing else changed. Read on every call (pipeline build only, not per draw). */
+        const char *e = getenv("LAGFX_VERTEX_FMT9");
+        return (e && e[0] == 'r' && e[1] == 'g' && e[2] == 'b' && e[3] == 'a' && e[4] == 0) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    }
     case 27: return VK_FORMAT_R16G16B16A16_SFLOAT;    /* Half4: dump pso 93 family, colour @32 of a 48 byte vertex */
     case 28: return VK_FORMAT_R32_SFLOAT;             /* Float */
     case 29: return VK_FORMAT_R32G32_SFLOAT;          /* Float2 */
