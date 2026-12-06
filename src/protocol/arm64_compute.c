@@ -350,7 +350,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
             lagfx_sampler_state_t ss = lagfx_sampler_state_default();
             if (kn->bind[i].cxs) { lagfx_constexpr_sampler_t cs; if (lagfx_constexpr_sampler_decode(kn->bind[i].cxs_raw, &cs)) ss = lagfx_sampler_state_from_constexpr_norm(&cs); }
             if (tsamp[i] != VK_NULL_HANDLE) { res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .sampler = tsamp[i] }; nb_samp++; continue; }
-            if (vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy);
+            if (vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init_caps(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy, vk->phys_props.limits.maxSamplerAnisotropy, vk->have_sampler_mirror_clamp);
             VkSampler sv = lagfx_sampler_cache_get(&vk->sampler_cache, &ss);
             if (!sv) { CNTC(p, skip_tex); return false; }
             res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .sampler = sv };

@@ -1068,7 +1068,7 @@ static void cubic_count(a64_run_t *r, lagfx_cubic_why_t w);
 static VkSampler cxs_sampler(a64_run_t *r, const a64_pipe_t *pp, uint32_t stage, uint64_t raw) {
     lagfx_constexpr_sampler_t cs;
     if (!lagfx_constexpr_sampler_decode(raw, &cs)) return VK_NULL_HANDLE;   /* the translator only names decodable words: a corrupt module */
-    if (r->vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init(&r->vk->sampler_cache, r->vk->device, r->vk->have_sampler_anisotropy);
+    if (r->vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init_caps(&r->vk->sampler_cache, r->vk->device, r->vk->have_sampler_anisotropy, r->vk->phys_props.limits.maxSamplerAnisotropy, r->vk->have_sampler_mirror_clamp);
     lagfx_sampler_state_t st = lagfx_sampler_state_from_constexpr_norm(&cs);
     if (pp && lagfx_cubic_optin() && (cs.mag_filter == 2u || cs.min_filter == 2u)) {   /* the would-be bicubic code: the opt-in path (the default stays LINEAR, counted by the cache) */
         lagfx_cubic_why_t w = cubic_stage_why(r, pp, stage, st.max_anisotropy <= 1.0f && !st.unnormalized);

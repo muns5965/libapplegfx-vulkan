@@ -754,7 +754,7 @@ static void test_tex_unbound_reasons(void) {
     t->objects_len = 12u * 64u;
     const uint32_t vb[3] = { REF_BUF_POS, REF_BUF_UV, REF_BUF_MAT };
     const uint32_t R_BC1 = 30, R_MSAA = 31, R_OK_UNLISTED = 32, R_CUBE = 33, R_EMPTY = 34, R_MAPPED = 36, R_DIMS = 37, R_BEYOND = 100;
-    put_texture_ex(R_BC1, 0x800, 130 /* BC1_RGBA */, 2, RT_W, RT_H, 1);
+    put_texture_ex(R_BC1, 0x800, 160 /* PVRTC_RGB_2BPP: iOS-only, never creatable here (BC1 130 became creatable with the pixfmt wiring: arm64-texfmt-unit covers it) */, 2, RT_W, RT_H, 1);
     put_texture_ex(R_MSAA, 0x900, 80, 2, RT_W, RT_H, 4);
     put_texture_ex(R_OK_UNLISTED, 0xa00, 80, 2, RT_W, RT_H, 1);
     put_texture_ex(R_CUBE, 0xb00, 80, 5 /* MTLTextureTypeCube */, RT_W, RT_H, 1);
@@ -791,7 +791,7 @@ static void test_tex_unbound_reasons(void) {
     assert(PIPE(p).desc_tex_why[TEXWHY_RECORD_BAD] == 1);
     /* the logged distinct texture of a reason names the object: entry type, Metal format, extent */
     assert(PIPE(p).desc_tex_nseen[TEXWHY_C_FORMAT] == 1 && PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].ref == R_BC1 && PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].type == 2 &&
-           PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].mtl_format == 130 && PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].w == RT_W && PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].h == RT_H);
+           PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].mtl_format == 160 && PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].w == RT_W && PIPE(p).desc_tex_seen[TEXWHY_C_FORMAT][0].h == RT_H);
     assert(PIPE(p).desc_tex_seen[TEXWHY_C_MAPPED_NODESC][0].type == 11 && PIPE(p).desc_tex_seen[TEXWHY_C_MAPPED_NODESC][0].mapping == 7);
     assert(PIPE(p).desc_tex_seen[TEXWHY_UNKNOWN_TYPE][0].type == LAGFX_A64_OBJ_FUNCTION);
     /* the diagnosis is also callable on its own, and follows the guest: the entry gets filled in later (created later than the first draw) */

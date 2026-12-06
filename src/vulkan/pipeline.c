@@ -935,7 +935,7 @@ static lagfx_status_t create_fallback_ds(struct lagfx_vk_state *vk) {
      * air2spv/constexpr_sampler.h). Owned by the sampler cache, which also
      * serves decoded constexpr states. Non-fatal on failure. */
     {
-        lagfx_sampler_cache_init(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy);
+        lagfx_sampler_cache_init_caps(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy, vk->phys_props.limits.maxSamplerAnisotropy, vk->have_sampler_mirror_clamp);
         lagfx_sampler_state_t def = lagfx_sampler_state_default();
         vk->default_sampler = lagfx_sampler_cache_get(&vk->sampler_cache, &def);
         if (vk->default_sampler == VK_NULL_HANDLE) {
