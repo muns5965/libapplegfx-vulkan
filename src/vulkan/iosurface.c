@@ -9,6 +9,7 @@
 #include "iosurface.h"
 #include "instance.h"
 #include "command.h"
+#include "pixfmt.h"
 #include "common/log.h"
 
 #include <stdlib.h>
@@ -28,38 +29,21 @@ static uint32_t find_memory_type(VkPhysicalDevice phys,
     return UINT32_MAX;
 }
 
-/* MTLPixelFormat (public Metal enum; numeric values as in Apple's Metal headers, checked against the objc2-metal generated bindings of MTLPixelFormat.h) -> the
- * exactly equivalent VkFormat. Every Vulkan equivalent below is the one MoltenVK (Apache-2.0, MVKPixelFormats.mm) pairs with that MTLPixelFormat. The uncompressed
- * colour rows are the same set as k_fmt[] in src/protocol/arm64_resources.c (the arm64 texture mapper); unmapped on purpose: 253 / 255 / 260 stencil and depth-stencil formats (this
- * function's depth caller passes a depth attachment format; 255 is also macOS-only in Metal and optional in Vulkan: the arm64 mapper has the fallback), 261/262 stencil views, the 16-bit packed (40-43), 91/94 and
- * XR formats and every compressed format. Formats that occur in the device dumps (runs 231501 / 230109): 1, 30, 70, 80, 115. An unknown value is reported and
- * substituted by BGRA8, as before. */
-static const struct { uint32_t mtl; VkFormat vk; } k_mtl_to_vk[] = {
-    {10, VK_FORMAT_R8_UNORM}, {11, VK_FORMAT_R8_SRGB}, {12, VK_FORMAT_R8_SNORM}, {13, VK_FORMAT_R8_UINT}, {14, VK_FORMAT_R8_SINT},
-    {20, VK_FORMAT_R16_UNORM}, {22, VK_FORMAT_R16_SNORM}, {23, VK_FORMAT_R16_UINT}, {24, VK_FORMAT_R16_SINT}, {25, VK_FORMAT_R16_SFLOAT},   /* R16Float is 25; Depth16Unorm is 250 */
-    {30, VK_FORMAT_R8G8_UNORM}, {31, VK_FORMAT_R8G8_SRGB}, {32, VK_FORMAT_R8G8_SNORM}, {33, VK_FORMAT_R8G8_UINT}, {34, VK_FORMAT_R8G8_SINT},
-    {53, VK_FORMAT_R32_UINT}, {54, VK_FORMAT_R32_SINT}, {55, VK_FORMAT_R32_SFLOAT},
-    {60, VK_FORMAT_R16G16_UNORM}, {62, VK_FORMAT_R16G16_SNORM}, {63, VK_FORMAT_R16G16_UINT}, {64, VK_FORMAT_R16G16_SINT}, {65, VK_FORMAT_R16G16_SFLOAT},
-    {70, VK_FORMAT_R8G8B8A8_UNORM}, {71, VK_FORMAT_R8G8B8A8_SRGB}, {72, VK_FORMAT_R8G8B8A8_SNORM}, {73, VK_FORMAT_R8G8B8A8_UINT}, {74, VK_FORMAT_R8G8B8A8_SINT},
-    {80, VK_FORMAT_B8G8R8A8_UNORM}, {81, VK_FORMAT_B8G8R8A8_SRGB},
-    {90, VK_FORMAT_A2B10G10R10_UNORM_PACK32}, {92, VK_FORMAT_B10G11R11_UFLOAT_PACK32}, {93, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32},
-    {103, VK_FORMAT_R32G32_UINT}, {104, VK_FORMAT_R32G32_SINT}, {105, VK_FORMAT_R32G32_SFLOAT},
-    {110, VK_FORMAT_R16G16B16A16_UNORM}, {112, VK_FORMAT_R16G16B16A16_SNORM}, {113, VK_FORMAT_R16G16B16A16_UINT}, {114, VK_FORMAT_R16G16B16A16_SINT}, {115, VK_FORMAT_R16G16B16A16_SFLOAT},
-    {123, VK_FORMAT_R32G32B32A32_UINT}, {124, VK_FORMAT_R32G32B32A32_SINT}, {125, VK_FORMAT_R32G32B32A32_SFLOAT},
-    {250, VK_FORMAT_D16_UNORM}, {252, VK_FORMAT_D32_SFLOAT},
-};
+/* MTLPixelFormat -> VkFormat: the full table lives in pixfmt.c (every public MTLPixelFormat, per-device probe, aspect / block helpers). This keeps the historical entry point and
+ * its device-independent NATIVE mapping; a value that has no Vulkan equivalent (unknown, PVRTC / XR) now returns VK_FORMAT_UNDEFINED and is reported, instead of being silently
+ * substituted by BGRA8. The two silent-fallback assertions of tests/metal-format-map-unit.c were the bug and are updated. Formats on the device dumps (runs 231501 / 230109): 1, 30, 70, 80, 115. */
+VkFormat lagfx_metal_pixel_format_to_vk(uint32_t pixel_format) { return lagfx_pixfmt_native_vk(pixel_format); }
 
-VkFormat lagfx_metal_pixel_format_to_vk(uint32_t pixel_format) {
-    if (pixel_format == 1u) return VK_FORMAT_R8_UNORM;   /* MTLPixelFormatA8Unorm — glyph-atlas coverage bytes (stored as one byte, as before) */
-    for (size_t i = 0; i < sizeof k_mtl_to_vk / sizeof *k_mtl_to_vk; i++)
-        if (k_mtl_to_vk[i].mtl == pixel_format) return k_mtl_to_vk[i].vk;
-    LAGFX_WARN("iosurface: unknown Metal pixel format %u, "
-                "falling back to BGRA8", (unsigned)pixel_format);
-    return VK_FORMAT_B8G8R8A8_UNORM;
-}
-
-static VkFormat metal_pixel_format_to_vk(uint32_t pixel_format) {
-    return lagfx_metal_pixel_format_to_vk(pixel_format);
+/* The pixel_format of the IOSurface wire (CmdCreateIOSurfaceBacking2) and of the compositor's own render targets: a MTLPixelFormat number, or an IOSurface FourCC of the common
+ * 32-/64-bit / 8-bit colour surfaces ('BGRA', 'RGBA', 'RGhA' = RGBA16F, 'L008'). VK_FORMAT_UNDEFINED = neither. */
+VkFormat lagfx_iosurface_wire_format_to_vk(uint32_t f) {
+    switch (f) {
+    case 0x42475241u: return VK_FORMAT_B8G8R8A8_UNORM;        /* 'BGRA' */
+    case 0x52474241u: return VK_FORMAT_R8G8B8A8_UNORM;        /* 'RGBA' */
+    case 0x52476841u: return VK_FORMAT_R16G16B16A16_SFLOAT;   /* 'RGhA' */
+    case 0x4c303038u: return VK_FORMAT_R8_UNORM;              /* 'L008' */
+    default: return lagfx_pixfmt_native_vk(f);
+    }
 }
 
 lagfx_status_t lagfx_vk_iosurface_create(struct lagfx_vk_state *vk,
@@ -77,7 +61,29 @@ lagfx_status_t lagfx_vk_iosurface_create(struct lagfx_vk_state *vk,
     lagfx_vk_iosurface_t *ios = calloc(1, sizeof(*ios));
     if (!ios) return LAGFX_ERR_OUT_OF_MEMORY;
 
-    VkFormat fmt = metal_pixel_format_to_vk(pixel_format);
+    /* a colour image: sampled + colour attachment + transfers; a format that is depth / stencil / block-compressed / unsupported / missing on this device is refused (reported),
+     * never replaced by BGRA8 */
+    VkFormat fmt = lagfx_iosurface_wire_format_to_vk(pixel_format);
+    if (fmt != VK_FORMAT_UNDEFINED) {
+        const lagfx_pixfmt_info_t *pi = lagfx_pixfmt_find(pixel_format);
+        lagfx_pixfmt_res_t pr;
+        if (pi && !lagfx_pixfmt_resolve(vk ? &vk->pixcap : NULL, pixel_format,
+              VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT, &pr)) {
+            LAGFX_WARN("iosurface_create: Metal pixel format %u (%s) is not usable as a colour surface here (%s)", (unsigned)pixel_format, pi->name, lagfx_pixres_name(pr.status));
+            fmt = VK_FORMAT_UNDEFINED;
+        } else if (pi && pi->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+            LAGFX_WARN("iosurface_create: Metal pixel format %u (%s) is depth / stencil, not a colour surface", (unsigned)pixel_format, pi->name);
+            fmt = VK_FORMAT_UNDEFINED;
+        } else if (pi && pi->block_w * pi->block_h > 1u) {
+            LAGFX_WARN("iosurface_create: Metal pixel format %u (%s) is block-compressed / packed 4:2:2, not a render-target surface", (unsigned)pixel_format, pi->name);
+            fmt = VK_FORMAT_UNDEFINED;
+        }
+    }
+    if (fmt == VK_FORMAT_UNDEFINED) {
+        LAGFX_ERR("iosurface_create: pixel format %u (0x%x) unsupported: no surface created", (unsigned)pixel_format, (unsigned)pixel_format);
+        free(ios);
+        return LAGFX_ERR_INVALID_ARG;
+    }
 
     VkImageCreateInfo ici = {
         .sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,

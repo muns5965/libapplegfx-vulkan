@@ -979,6 +979,11 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
         unsigned nb = lagfx_vtxcap_describe(s->vtx_fmt_mask, true, s->phys_props.deviceName, vl, sizeof vl);
         if (nb) LAGFX_WARN("%s", vl); else LAGFX_LOG("%s", vl);
     }
+    {   /* which Metal pixel formats the device supports natively / via fallback (pixfmt.h); an unsupported one is refused explicitly, never replaced by BGRA8 */
+        char pl[320]; lagfx_pixcap_probe(&s->pixcap, s->phys_device);
+        unsigned nm = lagfx_pixcap_describe(&s->pixcap, s->phys_props.deviceName, pl, sizeof pl);
+        if (nm) LAGFX_WARN("%s", pl); else LAGFX_LOG("%s", pl);
+    }
     {   /* record what the device was created with (read back by the pipeline failure bundle) */
         size_t eo = 0;
         s->dev_exts[0] = 0;

@@ -33,12 +33,15 @@ int main(void) {
         {123, VK_FORMAT_R32G32B32A32_UINT, "RGBA32Uint"}, {124, VK_FORMAT_R32G32B32A32_SINT, "RGBA32Sint"}, {125, VK_FORMAT_R32G32B32A32_SFLOAT, "RGBA32Float"},
     };
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) { char m[64]; snprintf(m, sizeof m, "pixel %u (%s)", k[i].mtl, k[i].name); EQ(lagfx_metal_pixel_format_to_vk(k[i].mtl), k[i].vk, m); }
-    /* values that are not (or deliberately not) mapped here keep the reported BGRA8 fallback: 0 Invalid, 29 (a gap in the enum; also a MTLVertexFormat value), 253/255/260 (stencil / depth-stencil: not mapped here), a compressed format, an unknown number */
-    EQ(lagfx_metal_pixel_format_to_vk(0), VK_FORMAT_B8G8R8A8_UNORM, "pixel 0 (Invalid) is reported + BGRA8 fallback");
-    EQ(lagfx_metal_pixel_format_to_vk(29), VK_FORMAT_B8G8R8A8_UNORM, "pixel 29 (not a MTLPixelFormat) is reported + BGRA8 fallback");
-    EQ(lagfx_metal_pixel_format_to_vk(255), VK_FORMAT_B8G8R8A8_UNORM, "pixel 255 (Depth24Unorm_Stencil8) is not mapped here");
-    EQ(lagfx_metal_pixel_format_to_vk(253), VK_FORMAT_B8G8R8A8_UNORM, "pixel 253 (Stencil8) is not mapped here");
-    EQ(lagfx_metal_pixel_format_to_vk(130), VK_FORMAT_B8G8R8A8_UNORM, "pixel 130 (BC1_RGBA) is not mapped here");
+    /* Deliberately updated (A4): these used to assert the SILENT BGRA8 fallback, which was the bug. 0 Invalid, 29 (a gap in the enum; also a MTLVertexFormat value) and a
+     * number outside the enum are now an explicit VK_FORMAT_UNDEFINED; 253 / 255 / 130 are now mapped (full table: pixel-format-table-unit.c). */
+    EQ(lagfx_metal_pixel_format_to_vk(0), VK_FORMAT_UNDEFINED, "pixel 0 (Invalid) is reported + UNDEFINED (was BGRA8)");
+    EQ(lagfx_metal_pixel_format_to_vk(29), VK_FORMAT_UNDEFINED, "pixel 29 (not a MTLPixelFormat) is reported + UNDEFINED (was BGRA8)");
+    EQ(lagfx_metal_pixel_format_to_vk(9999), VK_FORMAT_UNDEFINED, "an unknown number is UNDEFINED (was BGRA8)");
+    EQ(lagfx_metal_pixel_format_to_vk(255), VK_FORMAT_D24_UNORM_S8_UINT, "pixel 255 (Depth24Unorm_Stencil8) is mapped now (was BGRA8)");
+    EQ(lagfx_metal_pixel_format_to_vk(253), VK_FORMAT_S8_UINT, "pixel 253 (Stencil8) is mapped now (was BGRA8)");
+    EQ(lagfx_metal_pixel_format_to_vk(130), VK_FORMAT_BC1_RGBA_UNORM_BLOCK, "pixel 130 (BC1_RGBA) is mapped now (was BGRA8)");
+    EQ(lagfx_metal_pixel_format_to_vk(160), VK_FORMAT_UNDEFINED, "pixel 160 (PVRTC, iOS-only) is explicitly unsupported");
     /* MTLVertexFormat: UChar4 = 3, UChar4Normalized = 9, Half4 = 27, Float = 28..Float4 = 31, UInt2 = 37, ShortNormalized = 52 */
     EQ(lagfx_pso_vertex_format_to_vk(3), VK_FORMAT_R8G8B8A8_UINT, "vertex 3 (UChar4)");
     EQ(lagfx_pso_vertex_format_to_vk(9), VK_FORMAT_B8G8R8A8_UNORM, "vertex 9 (UChar4Normalized, observed on device)");

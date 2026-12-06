@@ -28,6 +28,7 @@
 #ifdef LAGFX_HAVE_VULKAN
 #  include <vulkan/vulkan.h>
 #  include "vulkan/sampler_cache.h"
+#  include "vulkan/pixfmt.h"
 #endif
 
 /* Internal Vulkan state. Opaque to callers outside src/vulkan/.
@@ -224,6 +225,10 @@ struct lagfx_vk_state {
     /* Keep this flag in both paths so callers can cheaply ask
      * "did we actually init Vulkan?" without #ifdefs. */
     bool initialized;
+#ifdef LAGFX_HAVE_VULKAN
+    /* Metal pixel formats THIS device supports (pixfmt.h): per-row VkFormatFeatureFlags of the native format and its fallbacks; probed once at device creation. Last field on purpose. */
+    lagfx_pixcap_t pixcap;
+#endif
 };
 
 /* Create VkInstance + select VkPhysicalDevice + create VkDevice +

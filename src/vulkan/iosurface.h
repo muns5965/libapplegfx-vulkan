@@ -85,8 +85,10 @@ void lagfx_vk_iosurface_destroy(struct lagfx_vk_state *vk,
  *   70 -> VK_FORMAT_R8G8B8A8_UNORM (MTLPixelFormatRGBA8Unorm)
  *   252 -> VK_FORMAT_D32_SFLOAT (MTLPixelFormatDepth32Float)
  *   25 -> VK_FORMAT_D16_UNORM (MTLPixelFormatDepth16Unorm)
- * Unknown formats fall back to BGRA8 with a WARN log. */
+ * Every MTLPixelFormat of pixfmt.c maps; a value with no Vulkan equivalent returns VK_FORMAT_UNDEFINED (reported with a WARN), never BGRA8. */
 VkFormat lagfx_metal_pixel_format_to_vk(uint32_t pixel_format);
+/* IOSurface wire pixel_format: a MTLPixelFormat number or a common IOSurface FourCC (BGRA / RGBA / RGhA / L008); VK_FORMAT_UNDEFINED when neither (src/vulkan/pixfmt.h) */
+VkFormat lagfx_iosurface_wire_format_to_vk(uint32_t pixel_format);
 
 #else
 
