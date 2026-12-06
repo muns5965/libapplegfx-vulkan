@@ -2053,6 +2053,33 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-atomic-lavapipe.c') and vulk
     workdir : meson.current_source_dir() / '..')
 endif
 
+# AIR -> SPIR-V translation matrix (docs/air-translation-matrix.md): the per-family fixtures of fixtures/gen-matrix-probes.py translate with an empty unlowered-call ledger and pass spirv-val; the
+# known-missing families still refuse. Skips (77) without spirv-val.
+if fs.is_file(meson.current_source_dir() / 'air2spv-matrix-unit.c')
+  air2spv_matrix_test = executable('air2spv-matrix-unit',
+    'air2spv-matrix-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv translation matrix + spirv-val (unit)', air2spv_matrix_test,
+    workdir : meson.current_source_dir() / '..')
+endif
+
+# The same matrix fixtures executed on a Vulkan 1.3 device (lavapipe) and compared with outputs of the same LLVM IR compiled natively with clang (fixtures/matrix_golden.txt). Skips (77) without a device.
+if fs.is_file(meson.current_source_dir() / 'air2spv-matrix-lavapipe.c') and vulkan_dep.found()
+  air2spv_matrix_vk_test = executable('air2spv-matrix-lavapipe',
+    'air2spv-matrix-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv translation matrix on lavapipe vs host LLVM', air2spv_matrix_vk_test,
+    workdir : meson.current_source_dir() / '..')
+endif
+
 # AIR atomics: the STRICT operand grammar (only the combinations seen in real Apple modules), the named refusal reasons and counters, LAGFX_ATOMIC_LENIENT. No device. The second entry runs the
 # environment switch (LAGFX_ATOMIC_LENIENT=1) in its own process.
 if fs.is_file(meson.current_source_dir() / 'air2spv-atomic-strict-unit.c')

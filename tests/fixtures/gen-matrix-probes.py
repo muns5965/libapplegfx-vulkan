@@ -188,6 +188,10 @@ def main():
         for p in PROBES:
             if p.family not in fams: fams.append(p.family)
         for f in fams:
+            if f == "inst_cf":   # phi nodes name their predecessor block literally, so control-flow probes cannot be chained into one kernel
+                for p in PROBES:
+                    if p.family == f: wr("matrix_inst_cf_" + p.id, module([p], "matrix_inst_cf_" + p.id))
+                continue
             wr("matrix_" + f, module([p for p in PROBES if p.family == f], "matrix_" + f))
 
 if __name__ == "__main__": main()
