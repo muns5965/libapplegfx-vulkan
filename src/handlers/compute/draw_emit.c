@@ -815,6 +815,7 @@ void lagfx_emit_pending_draw(lagfx_protocol_t *p, lagfx_task_entry_t *task,
         for (uint32_t a = 0; a < pdesc.n_vtx_inputs && a < 8u; a++) {
             pdesc.vtx_in_loc[a]  = task->pending_pipeline.vtx_in_loc[a];
             pdesc.vtx_in_comp[a] = task->pending_pipeline.vtx_in_comp[a];
+            pdesc.vtx_in_class[a] = task->pending_pipeline.vtx_in_class[a];   /* the shader input's scalar class (reflected at pipeline define); 0 = unknown = old behaviour */
         }
         /* The PSO blob omits the attribute-0 entry (offset 0 is serialized
          * implicitly): when the parsed list starts past 0 and we're exactly

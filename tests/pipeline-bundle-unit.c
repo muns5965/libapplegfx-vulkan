@@ -85,7 +85,7 @@ int main(void) {
     lagfx_pipeline_desc_t d;
     memset(&d, 0, sizeof d);
     d.vertex_shader = vs, d.fragment_shader = fs, d.layout = vk->empty_layout, d.color_format = VK_FORMAT_B8G8R8A8_UNORM;
-    d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_stride = 8;
+    d.n_vtx_inputs = 1, d.vtx_in_loc[0] = 0, d.vtx_in_comp[0] = 2, d.vtx_in_class[0] = 1, d.vtx_stride = 8;
     d.vertex_spv = k_vs_vin_spv, d.vertex_spv_bytes = sizeof k_vs_vin_spv, d.fragment_spv = k_fs_vin_spv, d.fragment_spv_bytes = sizeof k_fs_vin_spv;
     d.caps_enabled = vk->caps_enabled, d.diag = &dg;
 
@@ -144,6 +144,8 @@ int main(void) {
     CHECK(bl.result == (int)VK_ERROR_UNKNOWN || bl.result < 0, "recorded result %d", bl.result);
     CHECK(!strcmp(bl.fs_entry, "no_such_entry") && !strcmp(bl.vs_entry, "main") && bl.desc.color_format == VK_FORMAT_B8G8R8A8_UNORM && bl.desc.vtx_stride == 8 && bl.desc.n_vtx_inputs == 1 && bl.vs_bytes == sizeof k_vs_vin_spv, "loaded fields");
     CHECK(bl.have_dev && bl.dev_name[0] && bl.dev_caps == vk->caps_enabled && bl.vs_hash == lagfx_pipeline_spv_hash(k_vs_vin_spv, sizeof k_vs_vin_spv), "loaded device record / hashes");
+    CHECK(bl.desc.vtx_in_class[0] == 1, "vtx_in_class survives the bundle round trip (got %u)", (unsigned)bl.desc.vtx_in_class[0]);
+    { lagfx_pipeline_desc_t h1 = bl.desc, h2 = bl.desc; h2.vtx_in_class[0] = 2; CHECK(lagfx_pipeline_desc_hash(&h1) != lagfx_pipeline_desc_hash(&h2), "descs differing only by vtx_in_class hash differently"); }
     lagfx_bundle_free(&bl);
 
     /* bounded: at most 8 distinct failures per process */

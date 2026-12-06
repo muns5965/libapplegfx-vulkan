@@ -3328,3 +3328,15 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-real-kernel-sampler-un
   )
   test('arm64 real S23 compute kernel, non-uniform textures + sampler table (lavapipe, CPU reference)', compute_real_samp_a64_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
+
+# Memory visibility / ordering between GPU command classes inside ONE exec: Compute -> Render, Render -> Compute, Compute -> Compute (buffers and textures), lavapipe vs CPU references, each with a negative control. NOT a proof of GPU visibility on a hardware GPU (lavapipe is a CPU).
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-sync-lavapipe.c') and vulkan_dep.found()
+  compute_sync_a64_test = executable('arm64-compute-sync-lavapipe',
+    'arm64-compute-sync-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 compute / render / compute ordering inside one exec (lavapipe, CPU reference)', compute_sync_a64_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT'], timeout : 120)   # synchronization validation: hazards between the recorded compute / render commands fail the test (lavapipe itself cannot show them)
+endif
