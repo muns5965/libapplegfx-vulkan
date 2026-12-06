@@ -56,6 +56,8 @@ uint32_t lagfx_a64_sampler_decode(const uint8_t *d, uint32_t n, bool have_aniso,
 /* The same with have_mirror_clamp = the device enables samplerMirrorClampToEdge (Vulkan 1.2): MTLSamplerAddressModeMirrorClampToEdge then maps to
  * VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE exactly (no LAGFX_A64_SAMP_MIRROR_CLAMP_APPROX); without it, mirrored repeat as before. */
 uint32_t lagfx_a64_sampler_decode_ex(const uint8_t *d, uint32_t n, bool have_aniso, float max_aniso, bool have_mirror_clamp, VkSamplerCreateInfo *ci);
+/* The same, also returning in *smap_mask (may be NULL) the LAGFX_SMAP_* degraded reasons of the shared mapper (src/vulkan/sampler_map.h; already counted + logged there). */
+uint32_t lagfx_a64_sampler_decode_smap(const uint8_t *d, uint32_t n, bool have_aniso, float max_aniso, bool have_mirror_clamp, VkSamplerCreateInfo *ci, uint32_t *smap_mask);
 #endif
 
 #endif

@@ -222,6 +222,7 @@ if (!LAGFX_CXS_EXACT_BICUBIC_IMPLEMENTED || g_compat_mode) {
       static const uint32_t obs[4] = { 0x84000000u, 0x84000005u, 0x04000005u, 0x04000000u };
       for (int i = 0; i < 4; i++) { samp_blob(b, obs[i]); fl = lagfx_a64_sampler_decode_ex(b, 36, false, 0, false, &ci); CHECK(!(fl & (LAGFX_A64_SAMP_ADDR_UNKNOWN | LAGFX_A64_SAMP_MIP_UNKNOWN)) && ci.addressModeU == EDGE); }
       /* the counter / once-per-word log (0x84000600 and 0x87000000 are SYNTHETIC) */
+      g_nwarn = 0;   /* the decodes above also log (once per reason) through the shared mapper (lagfx_smap_note): only the diag lines are counted here */
       lagfx_sampler_diag_rt_count(true, false, false, 0x84000600u); lagfx_sampler_diag_rt_count(true, false, false, 0x84000600u); lagfx_sampler_diag_rt_count(false, true, false, 0x87000000u);
       lagfx_sampler_diag_t d = dg(); CHECK(d.rt_sampler_objs_addr_out_of_range == 2 && d.rt_sampler_objs_mip_out_of_range == 1 && g_nwarn == 2); }
     /* ---- runtime min / mag filter fields (2 bits each, INFER): 0 nearest, 1 linear are exact; 2 / 3 are outside MTLSamplerMinMagFilter -> LINEAR + FILTER_UNKNOWN. The old decoder read bit 0 only, so

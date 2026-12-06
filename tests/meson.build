@@ -2489,6 +2489,22 @@ if fs.is_file(meson.current_source_dir() / 'vulkan-sampler-matrix-unit.c')
        workdir : meson.current_source_dir() / '..')
 endif
 
+# ARM64 runtime sampler decode routed through lagfx_sampler_state_from_mtl: old-vs-new identity (captured words + sweep), reported degradations, lavapipe vkCreateSampler (self-skips).
+if fs.is_file(meson.current_source_dir() / 'arm64-sampler-wiring-unit.c')
+  a64_samp_wiring_deps = [libapplegfx_vulkan_dep]
+  if vulkan_dep.found()
+    a64_samp_wiring_deps += [vulkan_dep]
+  endif
+  a64_samp_wiring_test = executable('arm64-sampler-wiring-unit',
+    'arm64-sampler-wiring-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : a64_samp_wiring_deps,
+    build_by_default : true,
+  )
+  test('arm64 sampler decode through the shared mapper (old-vs-new identity + lavapipe)', a64_samp_wiring_test,
+       workdir : meson.current_source_dir() / '..')
+endif
+
 # Fragment [[position]]: BuiltIn FragCoord only with the pair keys (translate_module_ex), Location fallback without. Hand-written fixture.
 if fs.is_file(meson.current_source_dir() / 'air2spv-fragment-position-unit.c')
   air2spv_fpos_test = executable('air2spv-fragment-position-unit',
