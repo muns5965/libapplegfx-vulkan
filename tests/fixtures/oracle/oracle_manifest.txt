@@ -1,0 +1,547 @@
+oracle_00 fff 0 air.fma.f32 float | float float float
+oracle_00 fff 1 air.mix.f32 float | float float float
+oracle_00 fff 2 air.smoothstep.f32 float | float float float
+oracle_00 fff 3 air.fmin3.f32 float | float float float
+oracle_00 fff 4 air.fmax3.f32 float | float float float
+oracle_00 fff 5 air.median3.f32 float | float float float
+oracle_00 fff 6 air.fast_clamp.f32 float | float float float
+oracle_00 fff 7 air.clamp.f32 float | float float float
+oracle_00 fff 8 air.faceforward.f32 float | float float float
+oracle_00 fff 9 air.fma.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 10 air.mix.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 11 air.smoothstep.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 12 air.fmin3.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 13 air.fmax3.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 14 air.median3.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 15 air.fast_clamp.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 16 air.clamp.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 17 air.faceforward.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+oracle_00 fff 18 air.fma.f16 half | half half half
+oracle_00 fff 19 air.mix.f16 half | half half half
+oracle_00 fff 20 air.smoothstep.f16 half | half half half
+oracle_00 fff 21 air.fmin3.f16 half | half half half
+oracle_00 fff 22 air.fmax3.f16 half | half half half
+oracle_00 fff 23 air.median3.f16 half | half half half
+oracle_00 fff 24 air.fast_clamp.f16 half | half half half
+oracle_00 fff 25 air.clamp.f16 half | half half half
+oracle_00 fff 26 air.faceforward.f16 half | half half half
+oracle_00 fff 27 air.refract.v3f32 <3_x_float> | <3_x_float> <3_x_float> float
+oracle_01 ffi 0 llvm.copysign.f32 float | float float
+oracle_01 ffi 1 llvm.minnum.f32 float | float float
+oracle_01 ffi 2 llvm.maxnum.f32 float | float float
+oracle_01 ffi 3 llvm.minimum.f32 float | float float
+oracle_01 ffi 4 llvm.maximum.f32 float | float float
+oracle_01 ffi 5 llvm.pow.f32 float | float float
+oracle_01 ffi 6 llvm.copysign.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 7 llvm.minnum.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 8 llvm.maxnum.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 9 llvm.minimum.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 10 llvm.maximum.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 11 llvm.pow.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 12 llvm.copysign.f16 half | half half
+oracle_01 ffi 13 llvm.minnum.f16 half | half half
+oracle_01 ffi 14 llvm.maxnum.f16 half | half half
+oracle_01 ffi 15 llvm.minimum.f16 half | half half
+oracle_01 ffi 16 llvm.maximum.f16 half | half half
+oracle_01 ffi 17 llvm.pow.f16 half | half half
+oracle_01 ffi 18 llvm.vector.reduce.fadd.v4f32 float | float <4_x_float>
+oracle_01 ffi 19 air.fmin.f32 float | float float
+oracle_01 ffi 20 air.fmax.f32 float | float float
+oracle_01 ffi 21 air.pow.f32 float | float float
+oracle_01 ffi 22 air.powr.f32 float | float float
+oracle_01 ffi 23 air.atan2.f32 float | float float
+oracle_01 ffi 24 air.fmod.f32 float | float float
+oracle_01 ffi 25 air.step.f32 float | float float
+oracle_01 ffi 26 air.copysign.f32 float | float float
+oracle_01 ffi 27 air.fdim.f32 float | float float
+oracle_01 ffi 28 air.distance.f32 float | float float
+oracle_01 ffi 29 air.reflect.f32 float | float float
+oracle_01 ffi 30 air.fmin.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 31 air.fmax.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 32 air.pow.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 33 air.powr.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 34 air.atan2.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 35 air.fmod.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 36 air.step.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 37 air.copysign.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 38 air.fdim.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 39 air.distance.v4f32 float | <4_x_float> <4_x_float>
+oracle_01 ffi 40 air.reflect.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+oracle_01 ffi 41 air.fmin.f16 half | half half
+oracle_01 ffi 42 air.fmax.f16 half | half half
+oracle_01 ffi 43 air.pow.f16 half | half half
+oracle_01 ffi 44 air.powr.f16 half | half half
+oracle_01 ffi 45 air.atan2.f16 half | half half
+oracle_01 ffi 46 air.fmod.f16 half | half half
+oracle_01 ffi 47 air.step.f16 half | half half
+oracle_02 ffi 0 air.copysign.f16 half | half half
+oracle_02 ffi 1 air.fdim.f16 half | half half
+oracle_02 ffi 2 air.distance.f16 half | half half
+oracle_02 ffi 3 air.reflect.f16 half | half half
+oracle_02 ffi 4 air.isunordered.f32 i1 | float float
+oracle_02 ffi 5 air.dot.v4f32 float | <4_x_float> <4_x_float>
+oracle_02 ffi 6 air.dot.v3f32 float | <3_x_float> <3_x_float>
+oracle_02 ffi 7 air.cross.v3f32 <3_x_float> | <3_x_float> <3_x_float>
+oracle_02 ffi 8 air.select.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_i1>
+oracle_03 fii 0 llvm.fabs.f32 float | float
+oracle_03 fii 1 llvm.sqrt.f32 float | float
+oracle_03 fii 2 llvm.floor.f32 float | float
+oracle_03 fii 3 llvm.ceil.f32 float | float
+oracle_03 fii 4 llvm.trunc.f32 float | float
+oracle_03 fii 5 llvm.rint.f32 float | float
+oracle_03 fii 6 llvm.nearbyint.f32 float | float
+oracle_03 fii 7 llvm.round.f32 float | float
+oracle_03 fii 8 llvm.roundeven.f32 float | float
+oracle_03 fii 9 llvm.exp.f32 float | float
+oracle_03 fii 10 llvm.exp2.f32 float | float
+oracle_03 fii 11 llvm.exp10.f32 float | float
+oracle_03 fii 12 llvm.log.f32 float | float
+oracle_03 fii 13 llvm.log2.f32 float | float
+oracle_03 fii 14 llvm.log10.f32 float | float
+oracle_03 fii 15 llvm.sin.f32 float | float
+oracle_03 fii 16 llvm.cos.f32 float | float
+oracle_03 fii 17 llvm.tan.f32 float | float
+oracle_03 fii 18 llvm.canonicalize.f32 float | float
+oracle_03 fii 19 llvm.fabs.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 20 llvm.sqrt.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 21 llvm.floor.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 22 llvm.ceil.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 23 llvm.trunc.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 24 llvm.rint.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 25 llvm.nearbyint.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 26 llvm.round.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 27 llvm.roundeven.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 28 llvm.exp.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 29 llvm.exp2.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 30 llvm.exp10.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 31 llvm.log.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 32 llvm.log2.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 33 llvm.log10.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 34 llvm.sin.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 35 llvm.cos.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 36 llvm.tan.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 37 llvm.canonicalize.v4f32 <4_x_float> | <4_x_float>
+oracle_03 fii 38 llvm.fabs.f16 half | half
+oracle_03 fii 39 llvm.sqrt.f16 half | half
+oracle_03 fii 40 llvm.floor.f16 half | half
+oracle_03 fii 41 llvm.ceil.f16 half | half
+oracle_03 fii 42 llvm.trunc.f16 half | half
+oracle_03 fii 43 llvm.rint.f16 half | half
+oracle_03 fii 44 llvm.nearbyint.f16 half | half
+oracle_03 fii 45 llvm.round.f16 half | half
+oracle_03 fii 46 llvm.roundeven.f16 half | half
+oracle_03 fii 47 llvm.exp.f16 half | half
+oracle_04 fii 0 llvm.exp2.f16 half | half
+oracle_04 fii 1 llvm.exp10.f16 half | half
+oracle_04 fii 2 llvm.log.f16 half | half
+oracle_04 fii 3 llvm.log2.f16 half | half
+oracle_04 fii 4 llvm.log10.f16 half | half
+oracle_04 fii 5 llvm.sin.f16 half | half
+oracle_04 fii 6 llvm.cos.f16 half | half
+oracle_04 fii 7 llvm.tan.f16 half | half
+oracle_04 fii 8 llvm.canonicalize.f16 half | half
+oracle_04 fii 9 llvm.powi.f32.i32 float | float i32
+oracle_04 fii 10 llvm.is.fpclass.f32 i1 | float ;3
+oracle_04 fii 11 llvm.vector.reduce.fmax.v4f32 float | <4_x_float>
+oracle_04 fii 12 llvm.vector.reduce.fmin.v4f32 float | <4_x_float>
+oracle_04 fii 13 air.fabs.f32 float | float
+oracle_04 fii 14 air.floor.f32 float | float
+oracle_04 fii 15 air.ceil.f32 float | float
+oracle_04 fii 16 air.trunc.f32 float | float
+oracle_04 fii 17 air.fract.f32 float | float
+oracle_04 fii 18 air.sqrt.f32 float | float
+oracle_04 fii 19 air.rsqrt.f32 float | float
+oracle_04 fii 20 air.exp.f32 float | float
+oracle_04 fii 21 air.exp2.f32 float | float
+oracle_04 fii 22 air.log.f32 float | float
+oracle_04 fii 23 air.log2.f32 float | float
+oracle_04 fii 24 air.sin.f32 float | float
+oracle_04 fii 25 air.cos.f32 float | float
+oracle_04 fii 26 air.sign.f32 float | float
+oracle_04 fii 27 air.saturate.f32 float | float
+oracle_04 fii 28 air.round.f32 float | float
+oracle_04 fii 29 air.fast_fabs.f32 float | float
+oracle_04 fii 30 air.fast_floor.f32 float | float
+oracle_04 fii 31 air.fast_ceil.f32 float | float
+oracle_04 fii 32 air.fast_trunc.f32 float | float
+oracle_04 fii 33 air.fast_fract.f32 float | float
+oracle_04 fii 34 air.fast_sqrt.f32 float | float
+oracle_04 fii 35 air.fast_rsqrt.f32 float | float
+oracle_04 fii 36 air.fast_exp.f32 float | float
+oracle_04 fii 37 air.fast_exp2.f32 float | float
+oracle_04 fii 38 air.fast_log.f32 float | float
+oracle_04 fii 39 air.fast_log2.f32 float | float
+oracle_04 fii 40 air.fast_sin.f32 float | float
+oracle_04 fii 41 air.fast_cos.f32 float | float
+oracle_04 fii 42 air.fast_sign.f32 float | float
+oracle_04 fii 43 air.fast_saturate.f32 float | float
+oracle_04 fii 44 air.fast_round.f32 float | float
+oracle_04 fii 45 air.precise_fabs.f32 float | float
+oracle_04 fii 46 air.precise_floor.f32 float | float
+oracle_04 fii 47 air.precise_ceil.f32 float | float
+oracle_05 fii 0 air.precise_trunc.f32 float | float
+oracle_05 fii 1 air.precise_fract.f32 float | float
+oracle_05 fii 2 air.precise_sqrt.f32 float | float
+oracle_05 fii 3 air.precise_rsqrt.f32 float | float
+oracle_05 fii 4 air.precise_exp.f32 float | float
+oracle_05 fii 5 air.precise_exp2.f32 float | float
+oracle_05 fii 6 air.precise_log.f32 float | float
+oracle_05 fii 7 air.precise_log2.f32 float | float
+oracle_05 fii 8 air.precise_sin.f32 float | float
+oracle_05 fii 9 air.precise_cos.f32 float | float
+oracle_05 fii 10 air.precise_sign.f32 float | float
+oracle_05 fii 11 air.precise_saturate.f32 float | float
+oracle_05 fii 12 air.precise_round.f32 float | float
+oracle_05 fii 13 air.log10.f32 float | float
+oracle_05 fii 14 air.exp10.f32 float | float
+oracle_05 fii 15 air.rint.f32 float | float
+oracle_05 fii 16 air.tan.f32 float | float
+oracle_05 fii 17 air.asin.f32 float | float
+oracle_05 fii 18 air.acos.f32 float | float
+oracle_05 fii 19 air.atan.f32 float | float
+oracle_05 fii 20 air.sinh.f32 float | float
+oracle_05 fii 21 air.cosh.f32 float | float
+oracle_05 fii 22 air.tanh.f32 float | float
+oracle_05 fii 23 air.radians.f32 float | float
+oracle_05 fii 24 air.degrees.f32 float | float
+oracle_05 fii 25 air.normalize.f32 float | float
+oracle_05 fii 26 air.length.f32 float | float
+oracle_05 fii 27 air.fabs.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 28 air.floor.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 29 air.ceil.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 30 air.trunc.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 31 air.fract.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 32 air.sqrt.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 33 air.rsqrt.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 34 air.exp.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 35 air.exp2.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 36 air.log.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 37 air.log2.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 38 air.sin.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 39 air.cos.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 40 air.sign.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 41 air.saturate.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 42 air.round.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 43 air.fast_fabs.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 44 air.fast_floor.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 45 air.fast_ceil.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 46 air.fast_trunc.v4f32 <4_x_float> | <4_x_float>
+oracle_05 fii 47 air.fast_fract.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 0 air.fast_sqrt.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 1 air.fast_rsqrt.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 2 air.fast_exp.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 3 air.fast_exp2.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 4 air.fast_log.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 5 air.fast_log2.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 6 air.fast_sin.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 7 air.fast_cos.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 8 air.fast_sign.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 9 air.fast_saturate.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 10 air.fast_round.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 11 air.precise_fabs.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 12 air.precise_floor.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 13 air.precise_ceil.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 14 air.precise_trunc.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 15 air.precise_fract.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 16 air.precise_sqrt.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 17 air.precise_rsqrt.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 18 air.precise_exp.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 19 air.precise_exp2.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 20 air.precise_log.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 21 air.precise_log2.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 22 air.precise_sin.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 23 air.precise_cos.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 24 air.precise_sign.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 25 air.precise_saturate.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 26 air.precise_round.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 27 air.log10.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 28 air.exp10.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 29 air.rint.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 30 air.tan.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 31 air.asin.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 32 air.acos.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 33 air.atan.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 34 air.sinh.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 35 air.cosh.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 36 air.tanh.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 37 air.radians.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 38 air.degrees.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 39 air.normalize.v4f32 <4_x_float> | <4_x_float>
+oracle_06 fii 40 air.length.v4f32 float | <4_x_float>
+oracle_06 fii 41 air.fabs.f16 half | half
+oracle_06 fii 42 air.floor.f16 half | half
+oracle_06 fii 43 air.ceil.f16 half | half
+oracle_06 fii 44 air.trunc.f16 half | half
+oracle_06 fii 45 air.fract.f16 half | half
+oracle_06 fii 46 air.sqrt.f16 half | half
+oracle_06 fii 47 air.rsqrt.f16 half | half
+oracle_07 fii 0 air.exp.f16 half | half
+oracle_07 fii 1 air.exp2.f16 half | half
+oracle_07 fii 2 air.log.f16 half | half
+oracle_07 fii 3 air.log2.f16 half | half
+oracle_07 fii 4 air.sin.f16 half | half
+oracle_07 fii 5 air.cos.f16 half | half
+oracle_07 fii 6 air.sign.f16 half | half
+oracle_07 fii 7 air.saturate.f16 half | half
+oracle_07 fii 8 air.round.f16 half | half
+oracle_07 fii 9 air.fast_fabs.f16 half | half
+oracle_07 fii 10 air.fast_floor.f16 half | half
+oracle_07 fii 11 air.fast_ceil.f16 half | half
+oracle_07 fii 12 air.fast_trunc.f16 half | half
+oracle_07 fii 13 air.fast_fract.f16 half | half
+oracle_07 fii 14 air.fast_sqrt.f16 half | half
+oracle_07 fii 15 air.fast_rsqrt.f16 half | half
+oracle_07 fii 16 air.fast_exp.f16 half | half
+oracle_07 fii 17 air.fast_exp2.f16 half | half
+oracle_07 fii 18 air.fast_log.f16 half | half
+oracle_07 fii 19 air.fast_log2.f16 half | half
+oracle_07 fii 20 air.fast_sin.f16 half | half
+oracle_07 fii 21 air.fast_cos.f16 half | half
+oracle_07 fii 22 air.fast_sign.f16 half | half
+oracle_07 fii 23 air.fast_saturate.f16 half | half
+oracle_07 fii 24 air.fast_round.f16 half | half
+oracle_07 fii 25 air.precise_fabs.f16 half | half
+oracle_07 fii 26 air.precise_floor.f16 half | half
+oracle_07 fii 27 air.precise_ceil.f16 half | half
+oracle_07 fii 28 air.precise_trunc.f16 half | half
+oracle_07 fii 29 air.precise_fract.f16 half | half
+oracle_07 fii 30 air.precise_sqrt.f16 half | half
+oracle_07 fii 31 air.precise_rsqrt.f16 half | half
+oracle_07 fii 32 air.precise_exp.f16 half | half
+oracle_07 fii 33 air.precise_exp2.f16 half | half
+oracle_07 fii 34 air.precise_log.f16 half | half
+oracle_07 fii 35 air.precise_log2.f16 half | half
+oracle_07 fii 36 air.precise_sin.f16 half | half
+oracle_07 fii 37 air.precise_cos.f16 half | half
+oracle_07 fii 38 air.precise_sign.f16 half | half
+oracle_07 fii 39 air.precise_saturate.f16 half | half
+oracle_07 fii 40 air.precise_round.f16 half | half
+oracle_07 fii 41 air.log10.f16 half | half
+oracle_07 fii 42 air.exp10.f16 half | half
+oracle_07 fii 43 air.rint.f16 half | half
+oracle_07 fii 44 air.tan.f16 half | half
+oracle_07 fii 45 air.asin.f16 half | half
+oracle_07 fii 46 air.acos.f16 half | half
+oracle_07 fii 47 air.atan.f16 half | half
+oracle_08 fii 0 air.sinh.f16 half | half
+oracle_08 fii 1 air.cosh.f16 half | half
+oracle_08 fii 2 air.tanh.f16 half | half
+oracle_08 fii 3 air.radians.f16 half | half
+oracle_08 fii 4 air.degrees.f16 half | half
+oracle_08 fii 5 air.normalize.f16 half | half
+oracle_08 fii 6 air.length.f16 half | half
+oracle_08 fii 7 air.isnan.f32 i1 | float
+oracle_08 fii 8 air.isinf.f32 i1 | float
+oracle_08 fii 9 air.isfinite.f32 i1 | float
+oracle_08 fii 10 air.isnormal.f32 i1 | float
+oracle_08 fii 11 air.signbit.f32 i1 | float
+oracle_08 fii 12 air.isnan.v4f32 <4_x_i1> | <4_x_float>
+oracle_08 fii 13 air.isinf.v4f32 <4_x_i1> | <4_x_float>
+oracle_08 fii 14 air.isfinite.v4f32 <4_x_i1> | <4_x_float>
+oracle_08 fii 15 air.isnan.f16 i1 | half
+oracle_08 fii 16 air.length_squared.v4f32 float | <4_x_float>
+oracle_08 fii 17 air.ldexp.f32 float | float i32
+oracle_08 fii 18 air.ilogb.f32 i32 | float
+oracle_08 fii 19 air.frexp.f32 {_float,_i32_} | float
+oracle_08 fii 20 air.modf.f32 {_float,_float_} | float
+oracle_08 fii 21 air.normalize.v3f32 <3_x_float> | <3_x_float>
+oracle_08 fii 22 air.convert.s.i32.f.f32 i32 | float
+oracle_08 fii 23 air.convert.u.i32.f.f32 i32 | float
+oracle_08 fii 24 air.convert.s.v4i32.f.v4f32 <4_x_i32> | <4_x_float>
+oracle_08 fii 25 air.convert.u.v4i32.f.v4f32 <4_x_i32> | <4_x_float>
+oracle_08 fii 26 air.convert.f.f16.f.f32 half | float
+oracle_08 fii 27 air.convert.f.f32.f.f16 float | half
+oracle_08 fii 28 air.convert.f.v4f16.f.v4f32 <4_x_half> | <4_x_float>
+oracle_08 fii 29 air.convert.u.i8.f.f32 i8 | float
+oracle_08 fii 30 air.convert.s.i16.f.f16 i16 | half
+oracle_08 fii 31 air.convert.u.i64.f.f32 i64 | float
+oracle_08 fii 32 air.convert.s.i32.f.f16 i32 | half
+oracle_08 fii 33 air.pack.unorm4x8.v4f32 i32 | <4_x_float>
+oracle_08 fii 34 air.pack.unorm4x8.v4f32 i32 | <4_x_float>
+oracle_08 fii 35 air.pack.snorm4x8.v4f32 i32 | <4_x_float>
+oracle_08 fii 36 air.pack.unorm2x16.v2f32 i32 | <2_x_float>
+oracle_08 fii 37 air.pack.snorm2x16.v2f32 i32 | <2_x_float>
+oracle_08 fii 38 air.pack.half2x16.v2f32 i32 | <2_x_float>
+oracle_08 fii 39 air.pack.unorm10a2.v4f32 i32 | <4_x_float>
+oracle_08 fii 40 air.pack.unorm4x8_srgb.v4f32 i32 | <4_x_float>
+oracle_08 fii 41 llvm.is.fpclass.f32 i1 | float ;1
+oracle_08 fii 42 llvm.is.fpclass.f32 i1 | float ;2
+oracle_08 fii 43 llvm.is.fpclass.f32 i1 | float ;4
+oracle_08 fii 44 llvm.is.fpclass.f32 i1 | float ;8
+oracle_08 fii 45 llvm.is.fpclass.f32 i1 | float ;16
+oracle_08 fii 46 llvm.is.fpclass.f32 i1 | float ;32
+oracle_08 fii 47 llvm.is.fpclass.f32 i1 | float ;64
+oracle_09 fii 0 llvm.is.fpclass.f32 i1 | float ;128
+oracle_09 fii 1 llvm.is.fpclass.f32 i1 | float ;256
+oracle_09 fii 2 llvm.is.fpclass.f32 i1 | float ;512
+oracle_09 fii 3 llvm.is.fpclass.f32 i1 | float ;1023
+oracle_09 fii 4 llvm.is.fpclass.f32 i1 | float ;448
+oracle_09 fii 5 llvm.is.fpclass.f16 i1 | half ;1023
+oracle_09 fii 6 llvm.is.fpclass.f16 i1 | half ;60
+oracle_09 fii 7 llvm.is.fpclass.f16 i1 | half ;448
+oracle_09 fii 8 llvm.is.fpclass.f16 i1 | half ;515
+oracle_09 fii 9 llvm.is.fpclass.v4f32 <4_x_i1> | <4_x_float> ;1023
+oracle_10 iii 0 llvm.expect.i32 i32 | i32 i32
+oracle_10 iii 1 llvm.expect.i1 i1 | i1 i1
+oracle_10 iii 2 llvm.uadd.sat.i32 i32 | i32 i32
+oracle_10 iii 3 llvm.uadd.sat.i16 i16 | i16 i16
+oracle_10 iii 4 llvm.uadd.sat.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_10 iii 5 llvm.uadd.sat.i8 i8 | i8 i8
+oracle_10 iii 6 llvm.usub.sat.i32 i32 | i32 i32
+oracle_10 iii 7 llvm.usub.sat.i16 i16 | i16 i16
+oracle_10 iii 8 llvm.usub.sat.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_10 iii 9 llvm.usub.sat.i8 i8 | i8 i8
+oracle_10 iii 10 llvm.sadd.sat.i32 i32 | i32 i32
+oracle_10 iii 11 llvm.sadd.sat.i16 i16 | i16 i16
+oracle_10 iii 12 llvm.sadd.sat.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_10 iii 13 llvm.sadd.sat.i8 i8 | i8 i8
+oracle_10 iii 14 llvm.ssub.sat.i32 i32 | i32 i32
+oracle_10 iii 15 llvm.ssub.sat.i16 i16 | i16 i16
+oracle_10 iii 16 llvm.ssub.sat.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_10 iii 17 llvm.ssub.sat.i8 i8 | i8 i8
+oracle_10 iii 18 llvm.uadd.with.overflow.i32 {_i32,_i1_} | i32 i32
+oracle_10 iii 19 llvm.uadd.with.overflow.i16 {_i16,_i1_} | i16 i16
+oracle_10 iii 20 llvm.uadd.with.overflow.i64 {_i64,_i1_} | i64 i64
+oracle_10 iii 21 llvm.usub.with.overflow.i32 {_i32,_i1_} | i32 i32
+oracle_10 iii 22 llvm.usub.with.overflow.i16 {_i16,_i1_} | i16 i16
+oracle_10 iii 23 llvm.usub.with.overflow.i64 {_i64,_i1_} | i64 i64
+oracle_10 iii 24 llvm.sadd.with.overflow.i32 {_i32,_i1_} | i32 i32
+oracle_10 iii 25 llvm.sadd.with.overflow.i16 {_i16,_i1_} | i16 i16
+oracle_10 iii 26 llvm.sadd.with.overflow.i64 {_i64,_i1_} | i64 i64
+oracle_10 iii 27 llvm.ssub.with.overflow.i32 {_i32,_i1_} | i32 i32
+oracle_10 iii 28 llvm.ssub.with.overflow.i16 {_i16,_i1_} | i16 i16
+oracle_10 iii 29 llvm.ssub.with.overflow.i64 {_i64,_i1_} | i64 i64
+oracle_10 iii 30 llvm.umul.with.overflow.i32 {_i32,_i1_} | i32 i32
+oracle_10 iii 31 llvm.umul.with.overflow.i16 {_i16,_i1_} | i16 i16
+oracle_10 iii 32 llvm.umul.with.overflow.i64 {_i64,_i1_} | i64 i64
+oracle_10 iii 33 llvm.smul.with.overflow.i32 {_i32,_i1_} | i32 i32
+oracle_10 iii 34 llvm.smul.with.overflow.i16 {_i16,_i1_} | i16 i16
+oracle_10 iii 35 llvm.smul.with.overflow.i64 {_i64,_i1_} | i64 i64
+oracle_10 iii 36 llvm.vector.reduce.add.v4i32 i32 | <4_x_i32>
+oracle_10 iii 37 llvm.vector.reduce.smax.v4i32 i32 | <4_x_i32>
+oracle_10 iii 38 llvm.vector.reduce.umin.v4i32 i32 | <4_x_i32>
+oracle_10 iii 39 llvm.vector.reduce.and.v4i32 i32 | <4_x_i32>
+oracle_10 iii 40 llvm.vector.reduce.or.v4i32 i32 | <4_x_i32>
+oracle_10 iii 41 llvm.vector.reduce.xor.v4i32 i32 | <4_x_i32>
+oracle_10 iii 42 llvm.vector.reduce.mul.v4i32 i32 | <4_x_i32>
+oracle_10 iii 43 llvm.smul.fix.sat.i32 i32 | i32 i32 ;8
+oracle_10 iii 44 air.min.s.i32 i32 | i32 i32
+oracle_10 iii 45 air.min.u.i32 i32 | i32 i32
+oracle_10 iii 46 air.max.s.i32 i32 | i32 i32
+oracle_10 iii 47 air.max.u.i32 i32 | i32 i32
+oracle_11 iii 0 air.clamp.s.i32 i32 | i32 i32 i32
+oracle_11 iii 1 air.median3.s.i32 i32 | i32 i32 i32
+oracle_11 iii 2 air.mad_sat.s.i32 i32 | i32 i32 i32
+oracle_11 iii 3 air.hadd.s.i32 i32 | i32 i32
+oracle_11 iii 4 air.rhadd.s.i32 i32 | i32 i32
+oracle_11 iii 5 air.mul_hi.s.i32 i32 | i32 i32
+oracle_11 iii 6 air.add_sat.s.i32 i32 | i32 i32
+oracle_11 iii 7 air.sub_sat.s.i32 i32 | i32 i32
+oracle_11 iii 8 air.abs.s.i32 i32 | i32
+oracle_11 iii 9 air.absdiff.s.i32 i32 | i32 i32
+oracle_11 iii 10 air.clamp.u.i32 i32 | i32 i32 i32
+oracle_11 iii 11 air.median3.u.i32 i32 | i32 i32 i32
+oracle_11 iii 12 air.mad_sat.u.i32 i32 | i32 i32 i32
+oracle_11 iii 13 air.hadd.u.i32 i32 | i32 i32
+oracle_11 iii 14 air.rhadd.u.i32 i32 | i32 i32
+oracle_11 iii 15 air.mul_hi.u.i32 i32 | i32 i32
+oracle_11 iii 16 air.add_sat.u.i32 i32 | i32 i32
+oracle_11 iii 17 air.sub_sat.u.i32 i32 | i32 i32
+oracle_11 iii 18 air.abs.u.i32 i32 | i32
+oracle_11 iii 19 air.absdiff.u.i32 i32 | i32 i32
+oracle_11 iii 20 air.popcount.i32 i32 | i32
+oracle_11 iii 21 air.reverse_bits.i32 i32 | i32
+oracle_11 iii 22 air.clz.i32 i32 | i32 ;0
+oracle_11 iii 23 air.ctz.i32 i32 | i32 ;0
+oracle_11 iii 24 air.rotate.i32 i32 | i32 i32
+oracle_11 iii 25 air.extract_bits.u.i32 i32 | i32 i32 i32
+oracle_11 iii 26 air.insert_bits.u.i32 i32 | i32 i32 i32 i32
+oracle_11 iii 27 air.min.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 28 air.min.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 29 air.max.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 30 air.max.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 31 air.clamp.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32> <4_x_i32>
+oracle_11 iii 32 air.median3.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32> <4_x_i32>
+oracle_11 iii 33 air.mad_sat.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32> <4_x_i32>
+oracle_11 iii 34 air.hadd.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 35 air.rhadd.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 36 air.mul_hi.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 37 air.add_sat.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 38 air.sub_sat.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 39 air.abs.s.v4i32 <4_x_i32> | <4_x_i32>
+oracle_11 iii 40 air.absdiff.s.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 41 air.clamp.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32> <4_x_i32>
+oracle_11 iii 42 air.median3.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32> <4_x_i32>
+oracle_11 iii 43 air.mad_sat.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32> <4_x_i32>
+oracle_11 iii 44 air.hadd.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 45 air.rhadd.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 46 air.mul_hi.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_11 iii 47 air.add_sat.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_12 iii 0 air.sub_sat.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_12 iii 1 air.abs.u.v4i32 <4_x_i32> | <4_x_i32>
+oracle_12 iii 2 air.absdiff.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_12 iii 3 air.popcount.v4i32 <4_x_i32> | <4_x_i32>
+oracle_12 iii 4 air.reverse_bits.v4i32 <4_x_i32> | <4_x_i32>
+oracle_12 iii 5 air.clz.v4i32 <4_x_i32> | <4_x_i32> ;0
+oracle_12 iii 6 air.ctz.v4i32 <4_x_i32> | <4_x_i32> ;0
+oracle_12 iii 7 air.rotate.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32>
+oracle_12 iii 8 air.extract_bits.u.v4i32 <4_x_i32> | <4_x_i32> i32 i32
+oracle_12 iii 9 air.insert_bits.u.v4i32 <4_x_i32> | <4_x_i32> <4_x_i32> i32 i32
+oracle_12 iii 10 air.min.s.i16 i16 | i16 i16
+oracle_12 iii 11 air.min.u.i16 i16 | i16 i16
+oracle_12 iii 12 air.max.s.i16 i16 | i16 i16
+oracle_12 iii 13 air.max.u.i16 i16 | i16 i16
+oracle_12 iii 14 air.clamp.s.i16 i16 | i16 i16 i16
+oracle_12 iii 15 air.median3.s.i16 i16 | i16 i16 i16
+oracle_12 iii 16 air.mad_sat.s.i16 i16 | i16 i16 i16
+oracle_12 iii 17 air.hadd.s.i16 i16 | i16 i16
+oracle_12 iii 18 air.rhadd.s.i16 i16 | i16 i16
+oracle_12 iii 19 air.mul_hi.s.i16 i16 | i16 i16
+oracle_12 iii 20 air.add_sat.s.i16 i16 | i16 i16
+oracle_12 iii 21 air.sub_sat.s.i16 i16 | i16 i16
+oracle_12 iii 22 air.abs.s.i16 i16 | i16
+oracle_12 iii 23 air.absdiff.s.i16 i16 | i16 i16
+oracle_12 iii 24 air.clamp.u.i16 i16 | i16 i16 i16
+oracle_12 iii 25 air.median3.u.i16 i16 | i16 i16 i16
+oracle_12 iii 26 air.mad_sat.u.i16 i16 | i16 i16 i16
+oracle_12 iii 27 air.hadd.u.i16 i16 | i16 i16
+oracle_12 iii 28 air.rhadd.u.i16 i16 | i16 i16
+oracle_12 iii 29 air.mul_hi.u.i16 i16 | i16 i16
+oracle_12 iii 30 air.add_sat.u.i16 i16 | i16 i16
+oracle_12 iii 31 air.sub_sat.u.i16 i16 | i16 i16
+oracle_12 iii 32 air.abs.u.i16 i16 | i16
+oracle_12 iii 33 air.absdiff.u.i16 i16 | i16 i16
+oracle_12 iii 34 air.popcount.i16 i16 | i16
+oracle_12 iii 35 air.reverse_bits.i16 i16 | i16
+oracle_12 iii 36 air.clz.i16 i16 | i16 ;0
+oracle_12 iii 37 air.ctz.i16 i16 | i16 ;0
+oracle_12 iii 38 air.rotate.i16 i16 | i16 i16
+oracle_12 iii 39 air.extract_bits.u.i16 i16 | i16 i32 i32
+oracle_12 iii 40 air.insert_bits.u.i16 i16 | i16 i16 i32 i32
+oracle_12 iii 41 air.bitselect.i32 i32 | i32 i32 i32
+oracle_12 iii 42 air.select.i32 i32 | i32 i32 i1
+oracle_12 iii 43 air.convert.f.f32.s.i32 float | i32
+oracle_12 iii 44 air.convert.f.f32.u.i32 float | i32
+oracle_12 iii 45 air.convert.f.v4f32.u.v4i32 <4_x_float> | <4_x_i32>
+oracle_12 iii 46 air.convert.f.v4f32.s.v4i32 <4_x_float> | <4_x_i32>
+oracle_12 iii 47 air.convert.f.f32.s.i64 float | i64
+oracle_13 iii 0 air.convert.f.f32.u.i1 float | i1
+oracle_13 iii 1 air.convert.u.i32.u.i1 i32 | i1
+oracle_13 iii 2 air.convert.f.f16.u.i32 half | i32
+oracle_13 iii 3 air.convert.s.i64.s.i32 i64 | i32
+oracle_13 iii 4 air.convert.u.i64.u.i32 i64 | i32
+oracle_13 iii 5 air.convert.s.v2i32.u.v2i16 <2_x_i32> | <2_x_i16>
+oracle_13 iii 6 air.convert.f.v2f32.u.v2i16 <2_x_float> | <2_x_i16>
+oracle_13 iii 7 air.unpack.snorm4x8.v4f32 <4_x_float> | i32
+oracle_13 iii 8 air.unpack.unorm4x8.v4f32 <4_x_float> | i32
+oracle_13 iii 9 air.unpack.unorm2x16.v2f32 <2_x_float> | i32
+oracle_13 iii 10 air.unpack.snorm2x16.v2f32 <2_x_float> | i32
+oracle_13 iii 11 air.unpack.half2x16.v2f32 <2_x_float> | i32
+oracle_13 iii 12 air.unpack.unorm10a2.v4f32 <4_x_float> | i32
+oracle_13 iii 13 air.unpack.unorm4x8_srgb.v4f32 <4_x_float> | i32
+oracle_13 iii 14 llvm.smul.fix.sat.i32 i32 | i32 i32 ;0
+oracle_13 iii 15 llvm.smul.fix.sat.i32 i32 | i32 i32 ;1
+oracle_13 iii 16 llvm.smul.fix.sat.i32 i32 | i32 i32 ;31
+oracle_13 iii 17 llvm.smul.fix.sat.i16 i16 | i16 i16 ;0
+oracle_13 iii 18 llvm.smul.fix.sat.i16 i16 | i16 i16 ;8
+oracle_13 iii 19 llvm.smul.fix.sat.i16 i16 | i16 i16 ;15

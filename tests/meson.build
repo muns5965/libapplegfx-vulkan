@@ -2940,7 +2940,7 @@ endif
 pixel_convert_test = executable('pixel-convert-unit',
   'pixel-convert-unit.c',
   include_directories : [include_dir, internal_include_dir, include_directories('../src')],
-  dependencies : [libapplegfx_vulkan_dep, cc.find_library('m', required : false)],
+  dependencies : [libapplegfx_vulkan_dep, meson.get_compiler('c').find_library('m', required : false)],
   build_by_default : true,
 )
 test('pixel conversion RGhA/BGRA8 + readback sizing (CPU reference)', pixel_convert_test, timeout : 120)
@@ -3438,4 +3438,18 @@ if fs.is_file(meson.current_source_dir() / 'vertex-format-table-unit.c') and vul
     build_by_default : true,
   )
   test('vertex: every Metal vertex format -> Vulkan, integer-by-float adaptation and refusals', vtx_table_test)
+endif
+
+# CPU-reference oracle for the air.* / llvm.* probes whose matrix status was only "validity + smoke": boundary operands from fixtures/oracle/, results compared with C references
+# (ULP tolerances stated in the test header). Skips (77) without a Vulkan device.
+if fs.is_file(meson.current_source_dir() / 'air2spv-oracle-lavapipe.c') and vulkan_dep.found()
+  air2spv_oracle_vk_test = executable('air2spv-oracle-lavapipe',
+    'air2spv-oracle-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, meson.get_compiler('c').find_library('m', required : false)],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv oracle: boundary operands vs CPU reference on lavapipe', air2spv_oracle_vk_test,
+    workdir : meson.current_source_dir() / '..')
 endif
