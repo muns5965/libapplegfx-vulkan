@@ -28,10 +28,12 @@ endif
 # Host-memory import / AHardwareBuffer feasibility probe (tools/extmem-probe/extmem_probe.c; docs/zero-copy-feasibility.md): prints per-device support, alignment, memory types, import, coherence, alias
 # and image answers as SEPARATE lines. No lagfx code. The test only checks that it runs and prints its summary: a lavapipe result is NOT evidence for Adreno / Turnip.
 if vulkan_dep.found()
+  # AHardwareBuffer_* (the Android-only block of the probe) lives in libandroid; not found on a Linux host, where that block is compiled out
+  extmem_deps = [vulkan_dep, meson.get_compiler('c').find_library('android', required : false)]
   extmem_probe = executable('extmem_probe',
     'extmem-probe/extmem_probe.c',
     c_args : ['-w'],
-    dependencies : [vulkan_dep],
+    dependencies : extmem_deps,
     build_by_default : true,
   )
   test('extmem probe runs and prints its summary (lavapipe: NOT device evidence)', extmem_probe, timeout : 60)
