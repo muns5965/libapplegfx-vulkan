@@ -319,7 +319,8 @@ bool lagfx_a64_exec_trylock(lagfx_protocol_t *p) {
 void lagfx_a64_exec_lock(lagfx_protocol_t *p) { while (!lagfx_a64_exec_trylock(p)) { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); } }
 void lagfx_a64_exec_unlock(lagfx_protocol_t *p) { if (p->a64_exec_depth && --p->a64_exec_depth == 0) atomic_store(&p->a64_exec_owner, 0); }
 
-size_t lagfx_arm64_poll_completions(lagfx_protocol_t *p) {
+size_t lagfx_arm64_poll_completions_ex(lagfx_protocol_t *p, uint32_t flags, uint32_t *held_out) {
+    if (held_out) *held_out = 0;
     if (!lagfx_protocol_is_valid(p)) return 0;
     { struct timespec pts; clock_gettime(CLOCK_MONOTONIC, &pts); __atomic_store_n(&p->diag2.last_poll_ns, (uint64_t)pts.tv_sec * 1000000000ull + (uint64_t)pts.tv_nsec, __ATOMIC_RELAXED); }   /* diagnostics: when was the queue last given a chance to retire */
     if (!lagfx_a64_exec_trylock(p)) return 0;   /* another thread is draining / retiring / tearing down: it polls itself */
@@ -333,7 +334,11 @@ size_t lagfx_arm64_poll_completions(lagfx_protocol_t *p) {
         }
     }
     /* execution hold: commands left in the ring behind an exec that was still running resume HERE, without a new guest doorbell (not from a poll made inside a drain) */
-    if ((p->a64_held_chan_mask || lagfx_arm64_held_channels(p)) && p->a64_redrive && !p->a64_drain_depth) {
+    const bool held_now = p->a64_held_chan_mask || lagfx_arm64_held_channels(p);
+    if (held_now && (flags & LAGFX_POLL_NO_REDRIVE)) {
+        /* retire-only (the shell's tick holds its device lock): the redrive submits the held command and waits for its fence, so it is left to a caller that may block; reported through held_out */
+        if (held_out) *held_out = 1;
+    } else if (held_now && p->a64_redrive && !p->a64_drain_depth) {
         p->a64_redrive(p);
         if (p->a64cq && pthread_mutex_trylock(&p->a64cq->lock) == 0) { n += p->a64cq->pending ? retire_locked(p, p->a64cq) : 0; pthread_mutex_unlock(&p->a64cq->lock); }
     }
@@ -342,6 +347,8 @@ size_t lagfx_arm64_poll_completions(lagfx_protocol_t *p) {
     lagfx_a64_exec_unlock(p);
     return n;
 }
+
+size_t lagfx_arm64_poll_completions(lagfx_protocol_t *p) { return lagfx_arm64_poll_completions_ex(p, 0, NULL); }
 
 size_t lagfx_arm64_cq_pending(lagfx_protocol_t *p) {
     if (!lagfx_protocol_is_valid(p) || !p->a64cq) return 0;
