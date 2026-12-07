@@ -207,6 +207,7 @@ void lagfx_air2spv_atomic_totals(lagfx_atomic_totals_t *out);
 /* Int64 narrowing for devices without shaderInt64 (process-wide, default off): every LLVM i64 is translated as a 32-bit integer (index / address arithmetic); a module with genuine
  * 64-bit data (64-bit load / store / atomic / bit-count helpers) is refused (LAGFX_ERR_PROTOCOL). lagfx_air2spv_last_narrowed_int64(): the last translation of this thread narrowed an i64. */
 void lagfx_air2spv_set_narrow_int64(int on);
+void lagfx_air2spv_set_keep_unused_buffer_args(int on);   /* specialized-module ABI compat: unused opaque buffer args keep a { u32[] } binding (default off) */
 /* this thread only: translate with 64-bit integers kept wide even while the global narrowing mode is on (the caller then lowers them with lagfx_spv_lower_int64) */
 void lagfx_air2spv_force_wide_int64_thread(int on);
 /* re-install the narrowing refusal reason of the failed first attempt after a retry (so callers still see why narrowing was refused) */

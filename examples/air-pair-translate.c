@@ -16,6 +16,7 @@
 #include "air2spv/binding_alloc.h"
 #include "air2spv/spv_reflect.h"
 #include "air2spv/translate.h"
+#include "air2spv/translate_function.h"
 #include "libapplegfx-vulkan.h"
 #include "protocol/arm64_pipeline.h"
 
@@ -65,6 +66,7 @@ static int table(const char *label, const uint8_t *spv, size_t n, lagfx_spv_bind
 }
 
 int main(int argc, char **argv) {
+    { const char *k = getenv("LAGFX_KEEP_UNUSED_BUFFER_ARGS"); if (k && k[0] == '1') lagfx_air2spv_set_keep_unused_buffer_args(1); }
     if (argc != 4) { fprintf(stderr, "usage: %s <vs.air.bc> <fs.air.bc> <out-prefix>\n", argv[0]); return 2; }
     size_t vn = 0, fn = 0;
     uint8_t *vbc = slurp(argv[1], &vn), *fbc = slurp(argv[2], &fn);
@@ -103,6 +105,17 @@ int main(int argc, char **argv) {
         printf("== merged set-0 table (layout key %016llx)\n%s", (unsigned long long)lagfx_ba_key(ba), txt);
         ncol = (int)(ba->nconflict + ba->noverflow);
         free(ba);
+    }
+    {   /* the resolver's resource contract for the fragment stage: binding -> Metal argument index (the rank-by-kind rule of lagfx_a64_map_stage_bindings) */
+        lagfx_air_arg_binding_t ab[LAGFX_A64_MAX_ARGS];
+        size_t nab = lagfx_air_arg_bindings(fm, ab, LAGFX_A64_MAX_ARGS);
+        if (nab > LAGFX_A64_MAX_ARGS) nab = LAGFX_A64_MAX_ARGS;
+        lagfx_a64_bind_t *bm = calloc(LAGFX_A64_MAX_BINDINGS, sizeof *bm);
+        uint32_t nb = 0; int why = 0;
+        int mr = bm ? lagfx_a64_map_stage_bindings(fs, fsn, 1, ab, nab, true, true, bm, &nb, &why) : -1;
+        printf("== fragment resource contract (map result %d, %zu Metal args)\n", mr, nab);
+        for (uint32_t i = 0; bm && i < nb; i++) printf("contract binding %u kind %u metal_index %d%s\n", (unsigned)bm[i].binding, (unsigned)bm[i].kind, (int)bm[i].metal_index, bm[i].cxs ? " constexpr-sampler" : "");
+        free(bm);
     }
     printf("collisions: %d\n", ncol);
     free(vs); free(fs);

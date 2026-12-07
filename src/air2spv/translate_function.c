@@ -661,6 +661,10 @@ void lagfx_air2spv_restore_narrow_refusal(const char *why) { snprintf(t_narrow_r
 const char *lagfx_air2spv_last_narrow_refusal(void) { return t_narrow_unsafe ? t_narrow_reason : ""; }
 static _Thread_local int t_force_wide64;
 void lagfx_air2spv_force_wide_int64_thread(int on) { t_force_wide64 = on ? 1 : 0; }
+/* Short-term ABI-compat option for specialized modules (default OFF, nothing changes): an opaque-pointer buffer argument the body never touches still gets its variable + binding
+ * (a `{ u32[] }` Block), so the binding numbers of the REMAINING arguments equal the unspecialized module's. */
+static atomic_int g_keep_unused_buffers;
+void lagfx_air2spv_set_keep_unused_buffer_args(int on) { atomic_store(&g_keep_unused_buffers, on ? 1 : 0); }
 void lagfx_air2spv_set_narrow_int64(int on) { atomic_store(&g_narrow_i64_global, on ? 1 : 0); }
 bool lagfx_air2spv_last_narrowed_int64(void) { return t_narrow_used; }
 static uint32_t narrow_w(uint32_t w) { return (w == 64u && t_narrow64) ? 32u : w; }
@@ -11650,6 +11654,14 @@ static void prescan_buffer_arg_access_types(xlate_ctx_t *c) {
                 uint32_t f = air_atomic_wrapper_field(c, ts[aty0].op[0]);
                 if (f) { c->arg_pointee_override[a] = f; continue; }
             }
+        }
+        if (!access_ty[a] && !mixed[a] && atomic_load(&g_keep_unused_buffers) && lagfx_air_arg_is_buffer(c->m, a)) {
+            uint32_t aty1 = c->arg_air_type_ids[a];
+            uint32_t decl1 = (aty1 < n_types && ts[aty1].kind == LAGFX_AIR_TYPE_POINTER && ts[aty1].num_op >= 1u) ? ts[aty1].op[0] : n_types;
+            if (decl1 >= n_types)   /* opaque pointer, no access: model as u32[] */
+                for (uint32_t t = 0; t < n_types; t++)
+                    if (ts[t].kind == LAGFX_AIR_TYPE_INTEGER && ts[t].op[0] == 32u) { c->arg_pointee_override[a] = t; break; }
+            continue;
         }
         if (!access_ty[a] || mixed[a]) continue;
         /* Declared pointee (raw, no override yet). */

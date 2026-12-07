@@ -16,6 +16,7 @@
  */
 #include "air/bitcode_reader.h"
 #include "air2spv/translate.h"
+#include "air2spv/translate_function.h"
 #include "libapplegfx-vulkan.h"
 
 #include <stdio.h>
@@ -38,6 +39,7 @@ static uint8_t *slurp(const char *path, size_t *out_len) {
 }
 
 int main(int argc, char **argv) {
+    { const char *k = getenv("LAGFX_KEEP_UNUSED_BUFFER_ARGS"); if (k && k[0] == '1') lagfx_air2spv_set_keep_unused_buffer_args(1); }
     if (argc != 3) {
         fprintf(stderr, "usage: %s <in.air.bc> <out.spv>\n", argv[0]);
         return 2;

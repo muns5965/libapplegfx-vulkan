@@ -1,12 +1,13 @@
 #!/bin/sh
 # AIR-level specialization of the A2Xghfc uber-shader for one captured 52-byte Buffer0 config.
-# usage: air-specialize.sh <fs.bc> <52B-hex> <out.air.bc> <out.spv> [air-translate]
+# usage: air-specialize.sh <vs.bc> <fs.bc> <52B-hex> <out-prefix>   -> <prefix>.air.bc, <prefix>.fs.spv (product binding ranges, original resource contract), <prefix>.vs.spv
 # HOST EXPERIMENT ONLY (LLVM 18 opt/as). Folds: Buffer0 loads -> constants; air.any(all-false constant) -> false
+# Needs <dir of fs.bc>/fs.spv = the original product-translated module (for the input-attachment numbering).
 # (exact rule: any() of an all-zero vector is false; nothing else is folded). Not wired into the product.
 # SPDX-License-Identifier: MIT
 set -eu
-FS=${1:?fs.bc}; HEX=${2:?hex}; OUTBC=${3:?out.air.bc}; OUTSPV=${4:?out.spv}
-TR=${5:-$(dirname "$0")/../../builddir/examples/air-translate}
+VS=${1:?vs.bc}; FS=${2:?fs.bc}; HEX=${3:?hex}; PRE=${4:?out-prefix}; OUTBC=$PRE.air.bc
+TR=${AIR_PAIR_TRANSLATE:-$(dirname "$0")/../../builddir/examples/air-pair-translate}
 D=$(dirname "$0"); W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 llvm-dis-18 "$FS" -o "$W/a.ll"
 python3 -I "$D/air-fold-config.py" "$W/a.ll" "$W/b.ll" "$HEX"
@@ -27,5 +28,7 @@ opt-18 -S -passes=globaldce "$W/c.ll" -o "$W/d.ll"
 T=$(llvm-dis-18 "$FS" -o - | sed -n 's/^target triple = //p')
 sed -i "s|^target triple = .*|target triple = $T|" "$W/d.ll"
 llvm-as-18 "$W/d.ll" -o "$OUTBC"
-"$TR" "$OUTBC" "$OUTSPV"
-spirv-val --target-env vulkan1.2 "$OUTSPV" && echo "spirv-val ok"
+LAGFX_KEEP_UNUSED_BUFFER_ARGS=1 "$TR" "$VS" "$OUTBC" "$PRE" | grep -E "^contract|collisions|^==.*contract" > "$PRE.contract.txt"
+# input attachments: same binding numbers (by role) as the original so one pipeline layout serves both modules (harness only; the host identifies them by role)
+python3 -I "$D/spv-match-ia-bindings.py" "$(dirname "$FS")/fs.spv" "$PRE.fs.spv" "$PRE.fs.spv" >/dev/null
+spirv-val --target-env vulkan1.2 "$PRE.fs.spv" && echo "spirv-val ok"

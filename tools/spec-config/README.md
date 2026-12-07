@@ -14,7 +14,10 @@ Corrected measurement (418140e, fixed-point fold -> spirv-opt -O loop, 8-bit wid
 (LLVM 18) + fold of `air.any.vNi1(zeroinitializer)` -> false (the only Apple-intrinsic rule; any() of an all-false vector is false) + GlobalDCE + the real
 `air-translate`. Reproduces d5/d6/d8/d32 byte-identically (spv 2,392 / 3,660 / 2,848 / 3,504 B vs 276,936 B original).
 
-KNOWN ABI BREAK (do not ship as-is): the translator numbers bindings only for arguments the module still uses, and `lagfx_a64_map_stage_bindings` matches
-the n-th reflected binding of a kind to the n-th Metal argument of that kind. After Buffer0 folding, Buffer0 is unused, so SPIR-V binding 16 holds the
-224-byte Buffer1 struct but the resolver would feed it Buffer0. Use `air-pair-translate` (product binding ranges) and keep bindings for ALL arguments
-before wiring this into the pipeline path. `air-translate` alone numbers bindings from 0 (not the product ABI).
+ABI (ledger 347/348): the translator numbers bindings only for arguments it can model, and an opaque-pointer buffer argument the body never touches has no
+type, so after Buffer0 folding it lost its binding and `lagfx_a64_map_stage_bindings` (n-th reflected binding of a kind = n-th Metal argument of that kind)
+would have fed Buffer0 to the Buffer1 struct. `LAGFX_KEEP_UNUSED_BUFFER_ARGS=1` (`lagfx_air2spv_set_keep_unused_buffer_args`, default OFF, read by
+air-translate / air-pair-translate only) keeps such an argument as a `{ u32[] }` block. `air-pair-translate` now prints the resolver contract
+(`contract binding N kind K metal_index M`): original vs specialized differ only in two constexpr samplers (matched by binding, metal_index -1) and the input
+attachment binding numbers (matched by InputAttachmentIndex). Pixel equivalence: `spv-pixel-equiv <bundle> vs.spv fs.spv vs.spv <spec fs> --cfg0 <hex> --allow-subset`.
+NOT product wiring: nothing in the resolver selects a specialized module yet.

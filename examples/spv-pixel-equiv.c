@@ -1,6 +1,6 @@
 /* spv-pixel-equiv: PIXEL equivalence of two SPIR-V translations of the same captured AIR pair, on lavapipe (or whatever Vulkan device lagfx_vk_init picks).
  *
- *   usage: spv-pixel-equiv <bundle dir> <vsA.spv> <fsA.spv> <vsB.spv> <fsB.spv> [--seeds N] [--seed0 N] [--profile 0..5] [--size W] [--probe probe.spv] [--dump <dir>]
+ *   usage: spv-pixel-equiv <bundle dir> <vsA.spv> <fsA.spv> <vsB.spv> <fsB.spv> [--seeds N] [--seed0 N] [--profile 0..5] [--size W] [--probe probe.spv] [--dump <dir>] [--cfg0 <52B hex>] [--allow-subset]
  *
  * The bundle (pipefail_<hash>/, state file) supplies the pipeline state (colour formats, blend, input attachments); its own SPIR-V is NOT used. Both pairs are built
  * with the descriptor layout derived from pair A (pair B's table must derive to the same key). Per seed a deterministic synthetic input set is generated
@@ -252,7 +252,7 @@ static void pgm_dump(const char *dir, const char *tag, const scene_t *sc, const 
 
 int main(int argc, char **argv) {
     if (argc < 6) { fprintf(stderr, "usage: %s <bundle dir> <vsA.spv> <fsA.spv> <vsB.spv> <fsB.spv> [--seeds N] [--size W] [--dump dir]\n", argv[0]); return 2; }
-    uint32_t nseeds = 9, W = 64; const char *dump = NULL, *probe = NULL; int force_profile = -1; uint32_t seed0 = 0, n_nontriv = 0, n_nontriv_ident = 0;
+    uint32_t nseeds = 9, W = 64; const char *dump = NULL, *probe = NULL, *cfg0 = NULL; int allow_subset = 0; int force_profile = -1; uint32_t seed0 = 0, n_nontriv = 0, n_nontriv_ident = 0;
     for (int i = 6; i < argc; i++) {
         if (!strcmp(argv[i], "--seeds") && i + 1 < argc) nseeds = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) W = (uint32_t)atoi(argv[++i]);
@@ -260,6 +260,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--seed0") && i + 1 < argc) seed0 = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--probe") && i + 1 < argc) probe = argv[++i];
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--cfg0") && i + 1 < argc) cfg0 = argv[++i];   /* fixed 52-byte FragmentShaderConfig written to fragment buffer 0 (binding 16) of every seed */
+        else if (!strcmp(argv[i], "--allow-subset")) allow_subset = 1;      /* pair B may declare FEWER bindings than A (specialized module): every B binding must exist in A with the same kind */
     }
     uint32_t H = W;
     uint8_t *sp[4]; size_t sn[4];
@@ -279,7 +281,15 @@ int main(int argc, char **argv) {
     lagfx_layout_info_t liA, liB; VkDescriptorSetLayoutBinding tmp[LAGFX_LAYOUT_MAX_BINDINGS]; uint32_t nb2 = 0;
     if (lagfx_layout_derive(blobsA, lnA, 2, ly.b, LAGFX_LAYOUT_MAX_BINDINGS, &ly.n, &liA) != LAGFX_OK || lagfx_layout_derive(blobsB, lnB, 2, tmp, LAGFX_LAYOUT_MAX_BINDINGS, &nb2, &liB) != LAGFX_OK) { fprintf(stderr, "layout derive failed\n"); return 2; }
     printf("layout: A %u bindings key %016llx, B %u bindings key %016llx -> %s\n", ly.n, (unsigned long long)liA.key, nb2, (unsigned long long)liB.key, liA.key == liB.key ? "IDENTICAL" : "DIFFERENT (aborting)");
-    if (liA.key != liB.key) return 2;
+    if (liA.key != liB.key) {
+        if (!allow_subset) return 2;
+        for (uint32_t i = 0; i < nb2; i++) {
+            bool f = false;
+            for (uint32_t j = 0; j < ly.n; j++) if (ly.b[j].binding == tmp[i].binding && ly.b[j].descriptorType == tmp[i].descriptorType) f = true;
+            if (!f) { fprintf(stderr, "B binding %u (type %d) is not in A's layout\n", tmp[i].binding, (int)tmp[i].descriptorType); return 2; }
+        }
+        printf("layout: B is a SUBSET of A (%u of %u bindings, same numbers and types) -> continuing\n", nb2, ly.n);
+    }
     ly.nrb = lagfx_spv_reflect_bindings(sp[1], sn[1], ly.rb, LAGFX_LAYOUT_MAX_BINDINGS);
     VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = ly.n, .pBindings = ly.b };
     VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &ly.dsl };
@@ -343,6 +353,7 @@ int main(int argc, char **argv) {
             const VkDescriptorSetLayoutBinding *b = &ly.b[i];
             if (b->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b->binding >= 16) fill_words(sc.sb[b->binding].map, sc.sb[b->binding].n, profile);
         }
+        if (cfg0) { for (uint32_t i = 0; i < ly.n; i++) if (ly.b[i].binding == 16 && ly.b[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { for (uint32_t q = 0; q < 52 && cfg0[2 * q] && cfg0[2 * q + 1]; q++) { unsigned v; sscanf(cfg0 + 2 * q, "%2x", &v); sc.sb[16].map[q] = (uint8_t)v; } } }
         for (uint32_t b = 0; b < 5; b++) memset(sc.sb[b].map, 0, sc.sb[b].n);
         fill_vs(&sc.sb[0], &sc.sb[1], &sc.sb[2], &sc.sb[3], &sc.sb[4], seed);
         for (uint32_t k = 0; k < NC; k++) {
