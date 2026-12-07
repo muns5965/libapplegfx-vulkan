@@ -496,6 +496,11 @@ static void test_capture_filters_and_caps(void) {
     assert(c && c->ndraws == 2);
     for (size_t i = 0; i < c->nblobs; i++) assert(c->blobs[i].bytes <= 1024);
     lagfx_cap_free(c); free(p);
+    /* small-blob reserve: with an explicit tiny total the reserve is 0 (above); with a reserve given, small blobs still land beyond the total, bounded by total + reserve */
+    fresh_dir(); cap_env(NULL, NULL, "1024"); setenv("LAGFX_ARM64_DUMP_SMALL_RESERVE", "1048576", 1);
+    p = two_execs();
+    assert(p->diag2.exec.pipe.cap_bytes > 1024 && p->diag2.exec.pipe.cap_bytes <= 1024 + 1048576);
+    free(p); unsetenv("LAGFX_ARM64_DUMP_SMALL_RESERVE");
     {   /* the window summary says WHY and that it was only a per-blob skip: metadata kept flowing, nothing lost, run id present */
         char path[300], txt[262144]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
         FILE *f = fopen(path, "r"); assert(f);

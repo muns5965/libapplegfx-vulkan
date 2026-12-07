@@ -141,6 +141,11 @@ static uint64_t env_u64(const char *name, uint64_t def) {
     return end && !*end && v ? v : def;
 }
 static uint64_t max_obj(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_OBJ", 32ull << 20); }
+/* Small blobs (default <= 4 MiB: window-sized render targets, small textures) may use an extra reserve once the total cap is spent, so that a late pass's attachments (the S26 800x600 window pass 74
+ * came after 128 MiB of full-screen captures and its pre/post images were lost) are still stored. An explicit LAGFX_ARM64_DUMP_DATA_MAX_TOTAL turns the reserve off unless LAGFX_ARM64_DUMP_SMALL_RESERVE is also given. */
+static uint64_t env_u64(const char *name, uint64_t def);
+static uint64_t small_max(void) { return env_u64("LAGFX_ARM64_DUMP_SMALL_MAX", 4ull << 20); }
+static uint64_t small_reserve(void) { const char *t = getenv("LAGFX_ARM64_DUMP_DATA_MAX_TOTAL"), *r = getenv("LAGFX_ARM64_DUMP_SMALL_RESERVE"); return env_u64("LAGFX_ARM64_DUMP_SMALL_RESERVE", (t && t[0] && !(r && r[0])) ? 0 : (48ull << 20)); }
 static uint64_t max_total(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_TOTAL", 128ull << 20); }
 static uint64_t max_exec(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", 64ull << 20); }
 static uint64_t max_draws(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", 256); }
@@ -283,7 +288,7 @@ static uint32_t put_blob(lagfx_protocol_t *p, const void *data, uint64_t bytes, 
     uint64_t h = lagfx_a64_hash64(data, (size_t)bytes);
     for (uint32_t i = 0; i < C.nblobs; i++)
         if (C.blobs[i].hash == h && C.blobs[i].bytes == bytes && C.blobs[i].full == full) { p->diag2.exec.pipe.cap_blobs_dedup++; return C.blobs[i].id; }
-    if (C.total + bytes > max_total()) { p->diag2.exec.pipe.cap_skipped_cap++; C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
+    if (C.total + bytes > max_total() && !(bytes <= small_max() && C.total + bytes <= max_total() + small_reserve())) { p->diag2.exec.pipe.cap_skipped_cap++; C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
     char name[64];
     snprintf(name, sizeof name, "cap_%016llx.bin", (unsigned long long)h);
     bool existed;
