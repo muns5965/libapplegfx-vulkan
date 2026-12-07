@@ -2131,6 +2131,30 @@ static void dd_counters(lagfx_protocol_t *p, uint64_t *v) {
     v[DD_C_FB] = Q->desc_feedback, v[DD_C_DFAIL] = Q->desc_failed, v[DD_C_NOSIZE] = Q->point_no_size, v[DD_C_FBF] = Q->stub_fbfetch, v[DD_C_UNNORM] = CNT(p).ext_unnorm_skipped, v[DD_C_ZERO] = CNT(p).ext_draw_zero,
     v[DD_C_BADREC] = CNT(p).bad_rec, v[DD_C_TILE] = p->diag2.exec.tile.draws_ignored;
 }
+/* Bounded capture of the fragment config buffers (Buffer0 52 B, Buffer1 224 B) of a draw, for the uber-shader red-border analysis: at most 12 lines per process, the first
+ * 6 for draws that were NOT drawn (reason != OK) and the first 6 for drawn ones, one per distinct (pso, buffer-bytes) pair. Read from the object's host mirror only (no GPU
+ * readback); when the mirror is not current (!host_valid / no map / range) the line says so instead of printing bytes. Log only, default on, cheap (early out). */
+static void dd_cfg_capture(a64_run_t *r, const lagfx_draw_ev_t *ev) {
+    static unsigned n_bad, n_ok; static uint64_t seen[16]; static unsigned nseen;
+    bool bad = ev->reason != LAGFX_DD_OK;
+    if (bad ? n_bad >= 6 : n_ok >= 6) return;
+    static const unsigned want[2] = { 52, 224 };
+    char hx[2][2 * 224 + 1]; const char *st[2]; uint64_t h = 1469598103934665603ull ^ ev->pso;
+    for (unsigned i = 0; i < 2; i++) {
+        hx[i][0] = 0; st[i] = "unbound";
+        if (!r->fb[i].b) continue;
+        const lagfx_a64_obj_t *o = r->fb[i].b;
+        if (!o->map || !o->host_valid) { st[i] = "mirror_not_current"; continue; }
+        if (r->fb[i].off + want[i] > o->length) { st[i] = "range"; continue; }
+        st[i] = "ok";
+        for (unsigned k = 0; k < want[i]; k++) { uint8_t v = o->map[r->fb[i].off + k]; snprintf(hx[i] + 2 * k, 3, "%02x", v); h = (h ^ v) * 1099511628211ull; }
+    }
+    for (unsigned i = 0; i < nseen; i++) if (seen[i] == h) return;
+    if (nseen < 16) seen[nseen++] = h;
+    if (bad) n_bad++; else n_ok++;
+    LAGFX_WARN("g7-draw-cfg: %s task=%u pass=%u draw=%u pso=%u fs=%08x rt0_ref=%u buf0=%s[%s] buf1=%s[%s]", bad ? "NOT_DRAWN" : "drawn", ev->task, ev->pass, ev->draw, ev->pso, ev->fs, ev->rt_ref,
+        st[0], hx[0], st[1], hx[1]);
+}
 static void dd_report(a64_run_t *r, lagfx_protocol_t *p, struct lagfx_draw_diag *dd, const uint64_t *b) {
     uint64_t a[DD_C_N]; dd_counters(p, a);
     lagfx_draw_ev_t ev; memset(&ev, 0, sizeof ev);
@@ -2138,6 +2162,8 @@ static void dd_report(a64_run_t *r, lagfx_protocol_t *p, struct lagfx_draw_diag 
     ev.pso = r->pipe_req_ref;   /* the requested ref, also when the resolver failed (no r->pipe): was pso 0 */
     if (r->pipe) ev.pso = r->pipe->ref, ev.vs = (uint32_t)(r->pipe->src.vs_hash >> 32), ev.fs = (uint32_t)(r->pipe->src.fs_hash >> 32);
     if (r->rts[0]) ev.rt_w = r->rts[0]->width, ev.rt_h = r->rts[0]->height, ev.rt_fmt = (uint32_t)r->rts[0]->format;
+    if (r->rts[0]) ev.rt_ref = (uint32_t)r->rts[0]->ref, ev.rt_map = (uint32_t)(r->rts[0]->ms ? r->rts[0]->mapping : 0u);
+    if (r->rts[1]) ev.rt1_ref = (uint32_t)r->rts[1]->ref, ev.rt1_map = (uint32_t)(r->rts[1]->ms ? r->rts[1]->mapping : 0u), ev.rt1_w = r->rts[1]->width, ev.rt1_h = r->rts[1]->height;
 #define CH(i) (a[i] != b[i])
     if (CH(DD_C_DRAWS)) ev.reason = LAGFX_DD_OK;
     else if (CH(DD_C_NOPIPE)) ev.reason = LAGFX_DD_NO_PIPELINE, ev.why = r->pipe_failed ? "unresolved" : !r->pipe_set ? "none_set" : "vk_build_or_bind";   /* set_pipeline leaves pipe_set false when tag 116's pipeline did not resolve: pipe_failed has to be asked first or every unresolved pipeline reads as "none_set" */
@@ -2154,6 +2180,7 @@ static void dd_report(a64_run_t *r, lagfx_protocol_t *p, struct lagfx_draw_diag 
     }
     for (unsigned i = 2; i < DD_C_N; i++) if (CH(i)) ev.chg |= 1u << i;   /* every skip counter that moved (draws / skipped excluded) */
 #undef CH
+    dd_cfg_capture(r, &ev);
     lagfx_draw_diag_record(dd, &ev);
 }
 

@@ -48,13 +48,14 @@ int main(void) {
     for (int i = 0; i < 40; i++) lagfx_draw_diag_record(dd, &t);
     lagfx_draw_ev_t t2 = t; t2.slot = 4;                       /* another unbound slot: its own tuple */
     lagfx_draw_diag_record(dd, &t2);
-    lagfx_draw_ev_t np = ev(8, LAGFX_DD_NO_PIPELINE); np.why = "none_set"; np.rt_w = 0, np.rt_h = 0, np.rt_fmt = 0;
+    lagfx_draw_ev_t np = ev(8, LAGFX_DD_NO_PIPELINE); np.why = "none_set"; np.rt_w = 0, np.rt_h = 0, np.rt_fmt = 0; np.rt_ref = 15, np.rt_map = 9, np.rt1_ref = 21, np.rt1_map = 7, np.rt1_w = 832, np.rt1_h = 608;
     lagfx_draw_diag_record(dd, &np);
     lagfx_draw_ev_t t3 = t; t3.pass = 99, t3.draw = 9, t3.task = 6;   /* task / pass / draw are not part of the tuple */
     lagfx_draw_diag_record(dd, &t3);
     assert(dd && lagfx_draw_diag_flush(p, false) == 5);        /* 4 new tuples + 1 summary */
     assert(file_lines(path, "g7-draw: new") == 4 && file_lines(path, "g7-draw-summary") == 1);
     assert(file_lines(path, "reason=unbound_tex(tex slot=2 stage=fragment vkb=3 ref=17)") == 1 && file_lines(path, "n=41") == 1 && file_lines(path, "n=1000") == 1);
+    assert(file_lines(path, "reason=no_pipeline(none_set)") == 1 && file_lines(path, "rt0_ref=15 rt0_map=9 rt1_ref=21 rt1_map=7 rt1=832x608") == 1 && file_lines(path, "rt0_ref=") == 1);   /* identity only where a target exists */
     assert(file_lines(path, "pso=7 vs=ab12cd34 fs=99887766") == 3 && file_lines(path, "rt0=1170x2532 fmt=37") == 3 && file_lines(path, "reason=no_pipeline(none_set)") == 1);
     assert(file_lines(path, "draws=1043(+1043) ok=1000(+1000) no_pipeline=1(+1) unbound_tex=42(+42)") == 1 && file_lines(path, "table_overflow_draws=0 suppressed_lines=0 multi_reason=0(+0)") == 1);
 

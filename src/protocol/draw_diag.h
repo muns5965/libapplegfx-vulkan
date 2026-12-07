@@ -37,6 +37,7 @@ typedef struct {
     int16_t  slot;                 /* Metal slot, -1 unknown */
     uint32_t vkb, bref;            /* Vulkan binding, guest object ref of the unbound thing (0 unknown) */
     uint32_t rt_w, rt_h, rt_fmt;   /* colour attachment 0 size and Vulkan format (0 = no target) */
+    uint32_t rt_ref, rt_map, rt1_ref, rt1_map, rt1_w, rt1_h;   /* identity of colour attachments 0 / 1 (guest object ref and mapping id, 0 = none): LOG ONLY, not part of the dedup tuple (the first occurrence is kept) */
     uint32_t chg;                  /* bit i = skip counter i (LAGFX_DD_CTR_NAMES order) changed during this draw; not part of the tuple; draw/skipped totals excluded by the caller */
 } lagfx_draw_ev_t;
 

@@ -91,12 +91,13 @@ static void emit(const char *l) {
 
 static void fmt_entry(char *l, size_t n, const char *tag, const dd_entry_t *x) {   /* first / last in ms since start */
     const lagfx_draw_ev_t *v = &x->ev;
-    char why[200];
+    char why[200], rtid[160]; rtid[0] = 0;
+    if (v->rt_ref || v->rt1_ref) snprintf(rtid, sizeof rtid, " rt0_ref=%u rt0_map=%u rt1_ref=%u rt1_map=%u rt1=%ux%u", (unsigned)v->rt_ref, (unsigned)v->rt_map, (unsigned)v->rt1_ref, (unsigned)v->rt1_map, (unsigned)v->rt1_w, (unsigned)v->rt1_h);
     if (v->bkind) snprintf(why, sizeof why, "%s(%s slot=%d stage=%s vkb=%u ref=%u)", reason_name[v->reason], v->bkind == 1 ? "tex" : v->bkind == 2 ? "buf" : "bind", (int)v->slot, v->stage ? "fragment" : "vertex", (unsigned)v->vkb, (unsigned)v->bref);
     else if (v->why) snprintf(why, sizeof why, "%s(%s)", reason_name[v->reason], v->why);
     else snprintf(why, sizeof why, "%s", reason_name[v->reason]);
-    snprintf(l, n, "%s task=%u pass=%llu draw=%u pso=%u vs=%08x fs=%08x reason=%s rt0=%ux%u fmt=%u n=%llu first=%llums last=%llums", tag, (unsigned)v->task, (unsigned long long)v->pass, (unsigned)v->draw,
-             (unsigned)v->pso, (unsigned)v->vs, (unsigned)v->fs, why, (unsigned)v->rt_w, (unsigned)v->rt_h, (unsigned)v->rt_fmt, (unsigned long long)x->count, (unsigned long long)x->first_ms, (unsigned long long)x->last_ms);
+    snprintf(l, n, "%s task=%u pass=%llu draw=%u pso=%u vs=%08x fs=%08x reason=%s rt0=%ux%u fmt=%u n=%llu first=%llums last=%llums%s", tag, (unsigned)v->task, (unsigned long long)v->pass, (unsigned)v->draw,
+             (unsigned)v->pso, (unsigned)v->vs, (unsigned)v->fs, why, (unsigned)v->rt_w, (unsigned)v->rt_h, (unsigned)v->rt_fmt, (unsigned long long)x->count, (unsigned long long)x->first_ms, (unsigned long long)x->last_ms, rtid);
 }
 
 /* True when the MAX_LINES cap (not the per-flush rate) is what stops further lines now. */
