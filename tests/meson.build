@@ -1792,6 +1792,14 @@ if fs.is_file(meson.current_source_dir() / 'air-ref-pixels-lavapipe.c') and vulk
     build_by_default : true,
   )
   test('specialised A2Xghfc d6 (Texture1/Blend3) vs independent CPU reference (lavapipe)', arp_test, timeout : 120)
+  arpf_test = executable('air-ref-pixels-rgba16f-lavapipe',
+    'air-ref-pixels-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [vulkan_dep, cc.find_library('m', required : false)],
+    c_args : ['-DRT0_FLOAT'],
+    build_by_default : true,
+  )
+  test('specialised A2Xghfc d6 with RGBA16F RT0 + RGBA16F RT1 (PSO38 shape) vs independent CPU reference (lavapipe)', arpf_test, timeout : 120)
 endif
 
 if fs.is_file(meson.current_source_dir() / 'pipeline-fallback-draw-lavapipe.c') and vulkan_dep.found()

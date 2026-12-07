@@ -14,6 +14,16 @@
 #include <string.h>
 #include "air-ref-shaders.h"
 
+/* RT0 format: default BGRA8 UNORM (the PSO40 shape). -DRT0_FLOAT: RGBA16F (the PSO38 shape, RT0 + RT1 both RGBA16F): extended-range / negative dest_0 are
+ * representable and the alpha saturate is observable. -DMUT_NO_SAT / -DMUT_IGNORE_PREVIOUS are test-sensitivity mutations of the REFERENCE. */
+#ifdef RT0_FLOAT
+#define RT0_FMT VK_FORMAT_R16G16B16A16_SFLOAT
+#define RT0_BPP 8
+#else
+#define RT0_FMT VK_FORMAT_B8G8R8A8_UNORM
+#define RT0_BPP 4
+#endif
+
 #define N 4
 #define NP (N * N)
 typedef struct { float v[4]; } f4;
@@ -74,7 +84,13 @@ static float sat(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
 
 /* The test inputs: premultiplied texels, RT0 dest (stored BGRA8: only [0,1] values), RT1 dest (RGBA16F: extended range allowed). */
 static const f4 TEX[6] = { {{1,0,0,1}}, {{0,0,1,1}}, {{0,0,0,0}}, {{0.5f,0,0,0.5f}}, {{0,0,0.25f,0.25f}}, {{2.0f,-0.5f,0.5f,1.5f}} };
+#ifdef RT0_FLOAT
+static const f4 D0[7] = { {{1,0,0,1}}, {{0,0,1,1}}, {{0,0,0,0}}, {{0.5f,0.5f,0.5f,0.5f}}, {{1,1,1,1}}, {{3.0f,-1.0f,0.25f,0.75f}}, {{-0.5f,2.0f,1.5f,1.0f}} };
+#define ND0 7
+#else
 static const f4 D0[5] = { {{1,0,0,1}}, {{0,0,1,1}}, {{0,0,0,0}}, {{0.5f,0.5f,0.5f,0.5f}}, {{1,1,1,1}} };
+#define ND0 5
+#endif
 static const f4 D1[4] = { {{0,0,0,0}}, {{3.0f,-1.0f,0.5f,2.0f}}, {{0.25f,0.5f,0.75f,1.0f}}, {{65504.0f,0,0,0}} };
 
 /* Reference: Blend3 / Texture1 (specialised module d6) - clamp the coordinate to the uniform rect, nearest-sample the texture (bias 0, no mips), then
@@ -82,12 +98,14 @@ static const f4 D1[4] = { {{0,0,0,0}}, {{3.0f,-1.0f,0.5f,2.0f}}, {{0.25f,0.5f,0.
 static void ref_d6(const f4 *tex, const f4 *d0, const f4 *d1, f4 *o0, f4 *o1) {
     float ia = h(1.0f - h(tex->v[3]));
     for (int c = 0; c < 4; c++) o0->v[c] = h(h(ia * h(d0->v[c])) + h(tex->v[c]));
+#ifndef MUT_NO_SAT
     o0->v[3] = sat(o0->v[3]);
+#endif
     *o1 = *d1;
     for (int c = 0; c < 4; c++) o1->v[c] = h(d1->v[c]);
 }
 
-static uint8_t q8(float x) { x = sat(x); return (uint8_t)floorf(x * 255.0f + 0.5f); }
+__attribute__((unused)) static uint8_t q8(float x) { x = sat(x); return (uint8_t)floorf(x * 255.0f + 0.5f); }
 
 int main(void) {
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
@@ -114,7 +132,7 @@ int main(void) {
     /* images: texture RGBA16F (sampled), RT0 BGRA8, RT1 RGBA16F (colour + input attachments) */
     VkImage ti, r0, r1; VkDeviceMemory tm, m0, m1; VkImageView tv, v0, v1;
     mkimg(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &ti, &tm, &tv);
-    mkimg(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &r0, &m0, &v0);
+    mkimg(RT0_FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &r0, &m0, &v0);
     mkimg(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &r1, &m1, &v1);
 
     VkBuffer sb; VkDeviceMemory sm; void *smap; mkbuf(4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &sb, &sm, &smap);
@@ -123,10 +141,14 @@ int main(void) {
     uint16_t *d1h = (uint16_t *)((uint8_t *)smap + 2048);     /* RT1 dest, 4 halves per pixel */
     f4 tx[NP], dd0[NP], dd1[NP];
     for (int k = 0; k < NP; k++) {
-        tx[k] = TEX[k % 6]; dd0[k] = D0[(k / 2) % 5]; dd1[k] = D1[k % 4];
+        tx[k] = TEX[k % 6]; dd0[k] = D0[(k / 2) % ND0]; dd1[k] = D1[k % 4];
         for (int c = 0; c < 4; c++) { tex16[k * 4 + c] = hbits(tx[k].v[c]); d1h[k * 4 + c] = hbits(dd1[k].v[c]); }
+#ifdef RT0_FLOAT
+        for (int c = 0; c < 4; c++) { ((uint16_t *)d0b)[k * 4 + c] = hbits(dd0[k].v[c]); dd0[k].v[c] = h(dd0[k].v[c]); }
+#else
         d0b[k * 4 + 0] = q8(dd0[k].v[2]); d0b[k * 4 + 1] = q8(dd0[k].v[1]); d0b[k * 4 + 2] = q8(dd0[k].v[0]); d0b[k * 4 + 3] = q8(dd0[k].v[3]);
         for (int c = 0; c < 4; c++) dd0[k].v[c] = d0b[k * 4 + (c == 0 ? 2 : c == 2 ? 0 : c)] / 255.0f;   /* what the shader actually reads back from the UNORM8 attachment */
+#endif
     }
     {
         VkCommandBuffer cb = begin1();
@@ -172,7 +194,7 @@ int main(void) {
     vkUpdateDescriptorSets(g_dev, 6, w, 0, NULL);
 
     VkAttachmentDescription ad[2] = {
-        { .format = VK_FORMAT_B8G8R8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
+        { .format = RT0_FMT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL },
         { .format = VK_FORMAT_R16G16B16A16_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL } };
     VkAttachmentReference ar[2] = { { 0, VK_IMAGE_LAYOUT_GENERAL }, { 1, VK_IMAGE_LAYOUT_GENERAL } };
     VkSubpassDescription sp = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .inputAttachmentCount = 2, .pInputAttachments = ar, .colorAttachmentCount = 2, .pColorAttachments = ar };
@@ -205,7 +227,7 @@ int main(void) {
     VkBuffer rb1; VkDeviceMemory rm1; void *rmap1; mkbuf(4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb1, &rm1, &rmap1);
     const uint8_t *o0b = (const uint8_t *)smap + 3072; const uint16_t *o1h = rmap1;
     static const int NS[] = { 1, 2, 4, 8, 16 };
-    int bad = 0, cmp = 0;
+    int bad = 0, cmp = 0, exact = 0; float maxerr[10] = { 0 }, sumerr = 0;
     for (int mode = 0; mode < 2; mode++) for (unsigned ni = 0; ni < sizeof NS / sizeof NS[0]; ni++) {
         int nd = NS[ni];
         VkCommandBuffer cb = begin1();                          /* re-upload the initial attachments */
@@ -236,19 +258,34 @@ int main(void) {
 #ifdef MUT_IGNORE_PREVIOUS
                 s0 = dd0[k]; s1 = dd1[k];
 #else
+#ifdef RT0_FLOAT
+                for (int ch = 0; ch < 4; ch++) s0.v[ch] = h(e0.v[ch]);
+#else
                 for (int ch = 0; ch < 4; ch++) s0.v[ch] = q8(e0.v[ch]) / 255.0f;
+#endif
                 s1 = e1;
 #endif
             }
             for (int ch = 0; ch < 4; ch++) {
-                int got = o0b[k * 4 + (ch == 0 ? 2 : ch == 2 ? 0 : ch)], exp = q8(e0.v[ch]);
-                cmp += 2;
-                if (abs(got - exp) > nd) { if (bad < 12) printf("mode %d N=%d RT0 pixel %d ch %d: got %d expected %d\n", mode, nd, k, ch, got, exp); bad++; }
+#ifdef RT0_FLOAT
+                float got = hfrom(((const uint16_t *)o0b)[k * 4 + ch]), exp = h(e0.v[ch]);
+                /* tolerance: 2 half-ulps (2^-10 relative to the larger of the operands) per draw - fused vs separate multiply-add and cancellation */
+                float mag = fmaxf(fmaxf(fabsf(exp), fabsf(tx[k].v[ch])), fmaxf(fabsf(dd0[k].v[ch]), 0.001f));
+                float err = fabsf(got - exp) / (mag / 1024.0f), tol = 2.0f * nd; int bit_exact = (got == exp);
+#else
+                float got = o0b[k * 4 + (ch == 0 ? 2 : ch == 2 ? 0 : ch)], exp = q8(e0.v[ch]);
+                float err = fabsf(got - exp), tol = (float)nd; int bit_exact = (got == exp);   /* error in UNORM8 LSB; N LSB allowed = one rounding per draw */
+#endif
+                cmp += 2; if (bit_exact) exact++; if (err > maxerr[mode * 5 + (int)ni]) maxerr[mode * 5 + (int)ni] = err; sumerr += err;
+                if (err > tol) { if (bad < 12) printf("mode %d N=%d RT0 pixel %d ch %d: got %g expected %g (err %g > %g)\n", mode, nd, k, ch, got, exp, err, tol); bad++; }
                 float g1 = hfrom(o1h[k * 4 + ch]);
+                if (g1 == e1.v[ch]) exact++;
                 if (!(g1 == e1.v[ch])) { if (bad < 12) printf("mode %d N=%d RT1 pixel %d ch %d: got %g expected %g\n", mode, nd, k, ch, g1, e1.v[ch]); bad++; }
             }
         }
     }
-    printf("air-ref-pixels d6: %d channel compares (single draw + 2/4/8/16 sequential fetch, one pass and pass-per-draw), %d mismatches\n", cmp, bad);
+    printf("air-ref-pixels d6 [RT0 %s]: %d channel compares (single draw + 2/4/8/16 sequential fetch, one pass and pass-per-draw), %d mismatches, %d bit-exact, RT0 mean error %.4f %s\n",
+           RT0_BPP == 8 ? "RGBA16F" : "BGRA8", cmp, bad, exact, sumerr / (cmp / 2), RT0_BPP == 8 ? "(2^-10 relative units)" : "(UNORM8 LSB)");
+    for (int m = 0; m < 2; m++) { printf("  %s max RT0 error by N=1/2/4/8/16:", m ? "pass-per-draw" : "one pass"); for (int i = 0; i < 5; i++) printf(" %.3f", maxerr[m * 5 + i]); printf("\n"); }
     return bad ? 1 : 0;
 }
