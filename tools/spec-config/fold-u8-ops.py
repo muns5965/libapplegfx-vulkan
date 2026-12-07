@@ -33,7 +33,12 @@ def mkc(t,v):
 cache={}
 for k,v in list(val.items()): cache.setdefault((ty[k],v),k)
 subst={}
-def S(x): return subst.get(x,x)
+def S(x):
+    seen=set()
+    while x in subst:
+        if x in seen: raise SystemExit('substitution cycle at '+x)
+        seen.add(x); x=subst[x]
+    return x
 total=0
 for it in range(40):
     ch=0; out=[]
@@ -75,5 +80,5 @@ for l in L:
     if not ins and re.search(r'= OpFunction ',l): res+=['        '+c for c in newc]; ins=True
     res.append(l)
 body='\n'.join(res)
-body=re.sub(r'%\d+\b',lambda m: subst.get(m.group(0),m.group(0)),body)
+body=re.sub(r'%\d+\b',lambda m: S(m.group(0)),body)
 open(dst,'w').write(body); print('folded ops',total)
