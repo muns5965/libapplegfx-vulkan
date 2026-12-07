@@ -341,7 +341,6 @@ static uint32_t g_stampn = 100;
 
 /* Expected guest word, computed independently of the library: A=0xFF R=0x33 G=0x66 B=0x99 as the clear colour (R,G,B,A)/255, BGRA8 guest layout -> 0xFF336699 */
 #define EXP 0xFF336699u
-#define SENTW 0xabababababu
 static const double kclear[4] = { 0x33 / 255.0, 0x66 / 255.0, 0x99 / 255.0, 1.0 };
 static bool all_px(uint32_t v) { for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) if (*surf_px(x, y) != v) return false; return true; }
 static uint32_t fill_word(void) { return 0xababababu; }
