@@ -10,6 +10,7 @@
 #include "protocol/arm64_objects.h"
 #include "protocol/arm64_capture.h"
 #include "protocol/arm64_dump.h"
+#include "protocol/arm64_capture_rec.h"
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #ifdef LAGFX_HAVE_VULKAN
@@ -578,7 +579,22 @@ static void test_capture_loader_unknown(void) {
     puts("PASS: capture loader ignores unknown kinds / keys");
 }
 
+
+/* R-only saturation statistics (red-border signature): premultiplied (>=1,0,0,~0) in BGRA8 and RGBA16F, versus ordinary pixels and the near-misses */
+static void test_rstat(void) {
+    lagfx_a64_cap_rstat_t st;
+    const uint8_t b8[5 * 4] = { 0,0,255,0,  0,0,255,255,  24,24,255,0,  50,50,50,255,  0,0,0,0 };   /* B,G,R,A */
+    assert(lagfx_a64_cap_rstat(44, 5, 1, b8, sizeof b8, &st));
+    assert(st.rsat == 2 && st.rsat_a0 == 1 && st.a0 == 3 && st.nonfinite == 0 && st.minx == 0 && st.maxx == 1);   /* (255,24,24)-style: G,B not zero => NOT counted */
+    uint16_t f[6 * 4] = { 0x3C00,0,0,0,  0x7BFF,0,0,0x3C00,  0x7C00,0,0,0,  0x7E00,0,0,0,  0x3800,0,0,0,  0,0,0,0 };   /* R=1/A=0; R=65504,A=1; R=inf; R=NaN; R=0.5; zero */
+    assert(lagfx_a64_cap_rstat(97, 6, 1, (const uint8_t *)f, sizeof f, &st));
+    assert(st.rsat == 3 && st.rsat_a0 == 2 && st.nonfinite == 2 && st.a0 == 6 - 1 /* only index 1 has A=1 */);
+    assert(!lagfx_a64_cap_rstat(37, 2, 2, b8, sizeof b8, &st));          /* unsupported format */
+    assert(!lagfx_a64_cap_rstat(44, 8, 8, b8, sizeof b8, &st));          /* too few bytes */
+}
+
 int main(void) {
+    test_rstat();
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
     assert(g_dev);

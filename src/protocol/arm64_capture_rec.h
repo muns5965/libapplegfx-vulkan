@@ -57,3 +57,7 @@ uint32_t lagfx_a64_cap_draw_enter(lagfx_a64_cap_t *cap, uint32_t pipe_ref, bool 
 void lagfx_a64_cap_draw(lagfx_a64_cap_t *cap, uint32_t n, const char *skip, const lagfx_a64_cap_draw_in_t *d);
 #endif
 #endif
+
+/* R-only saturation statistics of one captured colour image (BGRA8 vk 44 / RGBA16F vk 97); false = unsupported format or too few bytes. */
+typedef struct { uint32_t rsat, rsat_a0, a0, nonfinite, minx, miny, maxx, maxy; } lagfx_a64_cap_rstat_t;
+bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, uint64_t bytes, lagfx_a64_cap_rstat_t *o);

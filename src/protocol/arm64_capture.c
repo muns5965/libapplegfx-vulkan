@@ -326,7 +326,7 @@ static size_t png_chunk(uint8_t *out, const char *type, const uint8_t *data, uin
     be32(out + 8 + n, crc32_upd(0, out + 4, 4 + (size_t)n));
     return 12u + n;
 }
-static float h2f(uint16_t h) {
+static float cap_h2f(uint16_t h) {
     uint32_t s = h >> 15, e = (h >> 10) & 31u, m = h & 1023u;
     float f = !e ? ldexpf((float)m, -24) : e == 31u ? (m ? NAN : INFINITY) : ldexpf((float)(m | 1024u), (int)e - 25);
     return s ? -f : f;
@@ -345,7 +345,7 @@ static bool write_png(lagfx_protocol_t *p, uint32_t vkfmt, uint32_t w, uint32_t 
         *o++ = 0;
         const uint8_t *s = src + (size_t)y * w * bpp;
         for (uint32_t x = 0; x < w; x++, s += bpp, o += 4) {
-            if (bpp == 8) { for (int c = 0; c < 4; c++) o[c] = q8(h2f((uint16_t)(s[2 * c] | s[2 * c + 1] << 8))); }
+            if (bpp == 8) { for (int c = 0; c < 4; c++) o[c] = q8(cap_h2f((uint16_t)(s[2 * c] | s[2 * c + 1] << 8))); }
             else if (vkfmt == VK_FORMAT_B8G8R8A8_UNORM || vkfmt == VK_FORMAT_B8G8R8A8_SRGB) o[0] = s[2], o[1] = s[1], o[2] = s[0], o[3] = s[3];
             else memcpy(o, s, 4);
         }
@@ -449,6 +449,37 @@ static int snap_new(lagfx_a64_cap_t *c, lagfx_a64_obj_t *o, int mode, uint32_t p
 }
 
 /* record the GPU copy now (outside a pass) if the per-exec memory allows */
+
+/* Per-image "R-only saturation" statistics, computed from the snapshot bytes at capture time so that EVERY repeated focus pass is characterised even when the byte budget only
+ * stores some of them (the analysis never has to guess from a missing blob). BGRA8 (vk 44) and RGBA16F (vk 97); rsat = R >= 0.98 && G < 0.02 && B < 0.02,
+ * rsat_a0 = rsat && A < 0.02 (the signature of the red border: premultiplied (>=1,0,0,~0)). */
+bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, uint64_t bytes, lagfx_a64_cap_rstat_t *o) {
+    memset(o, 0, sizeof *o); o->minx = o->miny = UINT32_MAX;
+    const uint32_t bpp = vkfmt == 44 ? 4u : vkfmt == 97 ? 8u : 0u;
+    if (!bpp || !d || bytes < (uint64_t)w * h * bpp) return false;
+    for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
+        const uint8_t *q = d + ((uint64_t)y * w + x) * bpp; float r, g, b, a;
+        if (vkfmt == 44) { b = q[0] / 255.0f; g = q[1] / 255.0f; r = q[2] / 255.0f; a = q[3] / 255.0f; }
+        else { uint16_t t[4]; memcpy(t, q, 8); r = cap_h2f(t[0]); g = cap_h2f(t[1]); b = cap_h2f(t[2]); a = cap_h2f(t[3]); }
+        if (a == 0.0f) o->a0++;
+        if (r != r || g != g || b != b || a != a || isinf(r) || isinf(g) || isinf(b) || isinf(a)) o->nonfinite++;
+        if (r >= 0.98f && g < 0.02f && b < 0.02f) {
+            o->rsat++; if (a < 0.02f) o->rsat_a0++;
+            if (x < o->minx) o->minx = x; if (y < o->miny) o->miny = y; if (x > o->maxx) o->maxx = x; if (y > o->maxy) o->maxy = y;
+        }
+    }
+    return true;
+}
+static void focus_stat_log(const csnap_t *s) {
+    if (!s->focus || s->mode != M_TEX_TIGHT || !s->ok) return;
+    lagfx_a64_cap_rstat_t st;
+    if (!lagfx_a64_cap_rstat((int)s->o->format, s->o->width, s->o->height, s->s.data, s->s.bytes, &st)) return;
+    static uint32_t n; n++;
+    LAGFX_WARN("g7-focus-stat: n=%u ref=%u gen=%llu vkfmt=%d %ux%u pass_idx=%d rsat=%u rsat_alpha0=%u alpha0=%u nonfinite=%u bbox=%u,%u-%u,%u",
+               n, s->ref, (unsigned long long)s->gen, (int)s->o->format, s->o->width, s->o->height, s->pass == UINT32_MAX ? -1 : (int)s->pass,
+               st.rsat, st.rsat_a0, st.a0, st.nonfinite, st.rsat ? st.minx : 0u, st.rsat ? st.miny : 0u, st.maxx, st.maxy);
+}
+
 static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     uint64_t want = s->mode == M_BUF ? (s->o->length - off < max_obj() ? s->o->length - off : max_obj()) : 0;
     if (s->mode != M_BUF) {
@@ -468,6 +499,7 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     if (s->s.bytes < s->s.full) C.drop_obj++;   /* truncated by max_obj */
     c->mem += s->s.bytes;
     s->ok = true;
+    focus_stat_log(s);
     c->p->diag2.exec.pipe.cap_snaps++;
 }
 
