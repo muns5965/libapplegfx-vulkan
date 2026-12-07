@@ -94,14 +94,14 @@ uint64_t lagfx_a64_exec_trace_dropped(void) { return T.dropped; }
 /* ---------------------------------------------------------------- resource-history trace (LAGFX_RES_HISTORY) ---- */
 /* One line per resource event, keyed by (task, ref, gen) + format + size, with the exec and pass id current at the time. Independent of the pixel capture and of its budget: LAGFX_RES_HISTORY=1
  * (file res_history.txt in the dump dir) or =/abs/path. Bounded: LAGFX_RES_HISTORY_MAX bytes in total (default 4 MiB), LAGFX_RES_HISTORY_PER_KEY lines per key (default 24; refs listed in
- * LAGFX_RES_HISTORY_WATCH are exempt), 512 keys. Events beyond a bound are COUNTED (rh_sum lines / census), never silently lost. Off (no file, no cost beyond a getenv) when unset.
+ * LAGFX_RES_HISTORY_WATCH or matching LAGFX_RES_HISTORY_WATCH_SIG=fmt:WxH are exempt, with 128 reserved of the 512 keys and an extra 1 MiB byte budget). Events beyond a bound are COUNTED (rh_sum lines / census), never silently lost. Off (no file, no cost beyond a getenv) when unset.
  * Event names: create upload download blit_src blit_dst att att_load compute_w sample bind write (anything else is counted as "other"). A key whose first event is not "create" is
  * tagged first=no_create (its creation predates this trace / the process window); a key whose (task, ref) was seen with another gen is tagged gen_from=<old gen> (recreated). */
 #define RH_KEYS 512u
 #define RH_N 12
 static const char *const rh_kind[RH_N] = { "create", "upload", "download", "blit_src", "blit_dst", "att", "att_load", "compute_w", "sample", "bind", "write", "other" };
 static struct {
-    int fd; bool tried; uint64_t bytes, lines, dropped_cap, dropped_keys, gen_changes, no_create_keys, suppressed;
+    int fd; bool tried; uint64_t bytes, lines, dropped_cap, dropped_keys, dropped_keys_watched, watched_extra_bytes, gen_changes, no_create_keys, suppressed;
     uint32_t exec, pass, nk;
     struct { uint32_t task, ref; uint64_t gen; int vkfmt; uint32_t w, h, n[RH_N], lines, sum_at, events; } k[RH_KEYS];
 } RH;
@@ -112,7 +112,24 @@ static uint64_t rh_env(const char *name, uint64_t def) {
     unsigned long long v = strtoull(e, &end, 0);
     return end && end != e ? (uint64_t)v : def;
 }
-static bool rh_watched(uint32_t ref) {
+/* Watched = a ref in LAGFX_RES_HISTORY_WATCH, or a (vkfmt, size) signature in LAGFX_RES_HISTORY_WATCH_SIG ("97:800x600,44:800x600"): refs are recycled between runs, so the signature is the
+ * stable handle. Watched resources have 128 reserved key slots and an extra byte budget (LAGFX_RES_HISTORY_WATCH_EXTRA, default 1 MiB) so ordinary traffic cannot starve them. */
+#define RH_KEYS_WATCH_RESERVE 128u
+static bool rh_watched_sig(int vkfmt, uint32_t w, uint32_t h) {
+    for (const char *e = getenv("LAGFX_RES_HISTORY_WATCH_SIG"); e && *e;) {
+        char *end = NULL;
+        unsigned long f = strtoul(e, &end, 10);
+        if (end == e || *end != ':') break;
+        unsigned long ww = strtoul(end + 1, &end, 10);
+        if (*end != 'x') break;
+        unsigned long hh = strtoul(end + 1, &end, 10);
+        if ((int)f == vkfmt && (uint32_t)ww == w && (uint32_t)hh == h) return true;
+        if (*end != ',') break;
+        e = end + 1;
+    }
+    return false;
+}
+static bool rh_watched_ref(uint32_t ref) {
     for (const char *e = getenv("LAGFX_RES_HISTORY_WATCH"); e && *e;) {
         char *end = NULL;
         unsigned long v = strtoul(e, &end, 10);
@@ -123,6 +140,7 @@ static bool rh_watched(uint32_t ref) {
     }
     return false;
 }
+static bool rh_watched(uint32_t ref, int vkfmt, uint32_t w, uint32_t h) { return rh_watched_ref(ref) || rh_watched_sig(vkfmt, w, h); }
 bool lagfx_a64_reshist_on(void) {
     const char *e = getenv("LAGFX_RES_HISTORY");
     if (!e || !e[0] || !strcmp(e, "0")) return false;
@@ -135,8 +153,14 @@ bool lagfx_a64_reshist_on(void) {
 }
 void lagfx_a64_reshist_ctx(uint32_t exec, uint32_t pass) { RH.exec = exec, RH.pass = pass; }
 void lagfx_a64_reshist_reset(void) { if (RH.tried && RH.fd >= 0) close(RH.fd); memset(&RH, 0, sizeof RH); RH.fd = -1; }
-static bool rh_put(const char *l, int len) {
-    if (RH.bytes + (uint64_t)len > rh_env("LAGFX_RES_HISTORY_MAX", 4ull << 20)) {
+static bool rh_put(const char *l, int len, bool watched) {
+    const uint64_t cap = rh_env("LAGFX_RES_HISTORY_MAX", 4ull << 20);
+    if (RH.bytes + (uint64_t)len > cap && watched && RH.watched_extra_bytes + (uint64_t)len <= rh_env("LAGFX_RES_HISTORY_WATCH_EXTRA", 1ull << 20)) {
+        if (write(RH.fd, l, (size_t)len) <= 0) return false;
+        RH.bytes += (uint64_t)len, RH.watched_extra_bytes += (uint64_t)len, RH.lines++;
+        return true;
+    }
+    if (RH.bytes + (uint64_t)len > cap) {
         if (!RH.dropped_cap++) { static const char m[] = "# res history byte cap reached: further lines dropped (count: reshist_dropped_cap in the census)\n"; if (write(RH.fd, m, sizeof m - 1) < 0) { /* best effort */ } }
         return false;
     }
@@ -152,7 +176,8 @@ void lagfx_a64_reshist(const char *ev, uint32_t task, uint32_t ref, uint64_t gen
     for (uint32_t i = 0; i < RH.nk; i++) if (RH.k[i].task == task && RH.k[i].ref == ref) { if (RH.k[i].gen == gen) idx = (int)i; else prev = (int)i; }
     char tag[64]; tag[0] = 0;
     if (idx < 0) {
-        if (RH.nk == RH_KEYS) { RH.dropped_keys++; return; }
+        const bool wnew = rh_watched(ref, vkfmt, w, h);
+        if (RH.nk >= RH_KEYS || (!wnew && RH.nk >= RH_KEYS - RH_KEYS_WATCH_RESERVE)) { RH.dropped_keys++; if (wnew) RH.dropped_keys_watched++; return; }
         idx = (int)RH.nk++;
         memset(&RH.k[idx], 0, sizeof RH.k[idx]);
         RH.k[idx].task = task, RH.k[idx].ref = ref, RH.k[idx].gen = gen;
@@ -164,7 +189,7 @@ void lagfx_a64_reshist(const char *ev, uint32_t task, uint32_t ref, uint64_t gen
     if (vkfmt || !k->vkfmt) k->vkfmt = vkfmt;
     if (w) k->w = w, k->h = h;
     k->n[ki]++, k->events++;
-    if (k->lines >= rh_env("LAGFX_RES_HISTORY_PER_KEY", 24) && !rh_watched(ref)) { RH.suppressed++; return; }
+    if (k->lines >= rh_env("LAGFX_RES_HISTORY_PER_KEY", 24) && !rh_watched(ref, k->vkfmt, k->w, k->h)) { RH.suppressed++; return; }
     char l[384];
     int o = snprintf(l, sizeof l, "rh %llu %s task=%u ref=%u gen=%llu vkfmt=%d %ux%u exec=%u pass=%u%s", (unsigned long long)(RH.lines + 1), rh_kind[ki], task, ref, (unsigned long long)gen, vkfmt, w, h, RH.exec, RH.pass, tag);
     if (o < 0 || (size_t)o >= sizeof l - 2) o = (int)sizeof l - 2;
@@ -177,7 +202,7 @@ void lagfx_a64_reshist(const char *ev, uint32_t task, uint32_t ref, uint64_t gen
         if (m > 0) o += m > (int)(sizeof l - (size_t)o - 2) ? (int)(sizeof l - (size_t)o - 2) : m;
     }
     l[o++] = '\n';
-    if (rh_put(l, o)) k->lines++;
+    if (rh_put(l, o, rh_watched(ref, k->vkfmt, k->w, k->h))) k->lines++;
 }
 /* rh_sum line for every key that had events beyond its line budget (once per change): the per-kind totals, so a suppressed event is still counted per key. */
 void lagfx_a64_reshist_flush(void) {
@@ -190,14 +215,14 @@ void lagfx_a64_reshist_flush(void) {
         int o = snprintf(l, sizeof l, "rh_sum task=%u ref=%u gen=%llu vkfmt=%d %ux%u events=%u lines=%u", k->task, k->ref, (unsigned long long)k->gen, k->vkfmt, k->w, k->h, k->events, k->lines);
         for (int j = 0; j < RH_N && o < (int)sizeof l - 24; j++) if (k->n[j]) o += snprintf(l + o, sizeof l - (size_t)o, " %s=%u", rh_kind[j], k->n[j]);
         l[o++] = '\n';
-        rh_put(l, o);
+        rh_put(l, o, false);
     }
 }
 int lagfx_a64_reshist_summary(char *buf, size_t n) {
     if (!buf || !n) return 0;
     if (!lagfx_a64_reshist_on()) return snprintf(buf, n, "reshist=off");
-    return snprintf(buf, n, "reshist_lines=%llu reshist_keys=%u reshist_suppressed=%llu reshist_dropped_cap=%llu reshist_dropped_keys=%llu reshist_gen_changes=%llu reshist_no_create_keys=%llu",
-                    (unsigned long long)RH.lines, RH.nk, (unsigned long long)RH.suppressed, (unsigned long long)RH.dropped_cap, (unsigned long long)RH.dropped_keys, (unsigned long long)RH.gen_changes, (unsigned long long)RH.no_create_keys);
+    return snprintf(buf, n, "reshist_lines=%llu reshist_keys=%u reshist_suppressed=%llu reshist_dropped_cap=%llu reshist_dropped_keys=%llu reshist_dropped_keys_watched=%llu reshist_watched_extra_bytes=%llu reshist_gen_changes=%llu reshist_no_create_keys=%llu",
+                    (unsigned long long)RH.lines, RH.nk, (unsigned long long)RH.suppressed, (unsigned long long)RH.dropped_cap, (unsigned long long)RH.dropped_keys, (unsigned long long)RH.dropped_keys_watched, (unsigned long long)RH.watched_extra_bytes, (unsigned long long)RH.gen_changes, (unsigned long long)RH.no_create_keys);
 }
 
 
@@ -209,11 +234,12 @@ static float mp_h2f(uint16_t h) {
 }
 static bool mp_rpos(uint16_t r) { return !(r & 0x8000u) && (r & 0x7fffu) != 0 && (r & 0x7fffu) <= 0x7c00u; }   /* R > 0 (finite or +inf, not NaN) */
 static bool mp_zero(uint16_t v) { return (v & 0x7fffu) == 0; }                                                      /* +0 or -0 */
-bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uint64_t row_bytes, const uint32_t rect[4], lagfx_a64_margin_probe_t *o) {
+bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uint64_t row_bytes, uint64_t buf_bytes, const uint32_t rect[4], lagfx_a64_margin_probe_t *o) {
     if (!o) return false;
     memset(o, 0, sizeof *o);
     o->minx = o->miny = UINT32_MAX;
     if (!rgba16f || !w || !h || row_bytes < (uint64_t)w * 8u) return false;
+    if (buf_bytes < (uint64_t)(h - 1u) * row_bytes + (uint64_t)w * 8u) return false;   /* the whole image must lie inside the buffer the caller owns */
     uint32_t x0 = rect ? rect[0] : 0, y0 = rect ? rect[1] : 0, rw = rect && rect[2] ? rect[2] : w, rh = rect && rect[3] ? rect[3] : h;
     if (x0 >= w || y0 >= h) return false;
     if (rw > w - x0) rw = w - x0;
@@ -225,6 +251,14 @@ bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uin
         memcpy(t, b + (uint64_t)y * row_bytes + (uint64_t)x * 8u, 8);
         const bool a0 = mp_zero(t[3]);
         if (a0) o->a0++;
+        for (int c = 0; c < 4; c++) { if ((t[c] & 0x7fffu) > 0x7c00u) o->nan_c[c]++; else if ((t[c] & 0x7fffu) == 0x7c00u) o->inf_c[c]++; }
+        {   /* alpha-independent statistics (a composited frame may already have A=1) */
+            const float fr = mp_h2f(t[0]), fg = mp_h2f(t[1]), fb = mp_h2f(t[2]), fa = mp_h2f(t[3]);
+            if (fr >= 1.0f) o->r_sat++;                                       /* +inf counts; NaN compares false */
+            if (fr > 1.0f) o->r_gt1++;
+            if (fr > 0.0f && fr > fg && fr > fb) o->r_dom++;                  /* red-dominant, any alpha */
+            if (!mp_zero(t[3]) && fa == fa && fabsf(fa) < (0.5f / 255.0f)) o->a_tiny++;   /* alpha that rounds to 0 in 8 bit but is not exactly 0 */
+        }
         if (a0 && mp_rpos(t[0])) {
             o->r_gt0_a0++;
             if (mp_zero(t[1]) && mp_zero(t[2])) o->r_only_a0++;
@@ -242,8 +276,9 @@ bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uin
 /* One log line. frame / swap / mapping / page_hash are the Henge-side identity of the frame (HvPvgCapMeta, frame_capture set number); pass 0 where unknown. */
 int lagfx_a64_cap_margin_line(const lagfx_a64_margin_probe_t *m, uint64_t frame_id, uint64_t swap_id, uint64_t mapping_id, uint64_t page_hash, char *buf, size_t n) {
     if (!m || !buf || !n) return 0;
-    int o = snprintf(buf, n, "g7-margin-probe: frame=%llu swap=%llu mapping=%llu page_hash=%016llx surface=%ux%u rect=%u,%u,%u,%u a0=%u r_gt0_a0=%u r_only_a0=%u bbox=%u,%u-%u,%u",
-                     (unsigned long long)frame_id, (unsigned long long)swap_id, (unsigned long long)mapping_id, (unsigned long long)page_hash, m->w, m->h, m->rx, m->ry, m->rw, m->rh, m->a0, m->r_gt0_a0, m->r_only_a0,
+    int o = snprintf(buf, n, "g7-margin-probe: frame=%llu swap=%llu mapping=%llu page_hash=%016llx surface=%ux%u rect=%u,%u,%u,%u a0=%u r_gt0_a0=%u r_only_a0=%u r_sat=%u r_gt1=%u r_dom=%u a_tiny=%u nan=%u/%u/%u/%u inf=%u/%u/%u/%u bbox=%u,%u-%u,%u",
+                     (unsigned long long)frame_id, (unsigned long long)swap_id, (unsigned long long)mapping_id, (unsigned long long)page_hash, m->w, m->h, m->rx, m->ry, m->rw, m->rh, m->a0, m->r_gt0_a0, m->r_only_a0, m->r_sat, m->r_gt1, m->r_dom, m->a_tiny,
+                     m->nan_c[0], m->nan_c[1], m->nan_c[2], m->nan_c[3], m->inf_c[0], m->inf_c[1], m->inf_c[2], m->inf_c[3],
                      m->r_gt0_a0 ? m->minx : 0u, m->r_gt0_a0 ? m->miny : 0u, m->r_gt0_a0 ? m->maxx : 0u, m->r_gt0_a0 ? m->maxy : 0u);
     for (int i = 0; i < 8 && o > 0 && (size_t)o < n; i++)
         o += snprintf(buf + o, n - (size_t)o, " px%d=(%u,%u):%04x,%04x,%04x,%04x=%g/%g/%g/%g", i, m->px[i].x, m->px[i].y, m->px[i].v[0], m->px[i].v[1], m->px[i].v[2], m->px[i].v[3],

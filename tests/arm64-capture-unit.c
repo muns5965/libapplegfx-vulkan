@@ -635,7 +635,7 @@ static void test_margin_probe(void) {
     SETPX(3, 3, 0x7c00, 0, 0, 0);          /* R=+inf, A=0        -> counted, red only */
     SETPX(5, 3, 0x0001, 0, 0, 0x8000);     /* R=subnormal, A=-0  -> counted, red only */
     lagfx_a64_margin_probe_t m;
-    assert(lagfx_a64_cap_margin_probe(W, H, buf, PITCH, NULL, &m));
+    assert(lagfx_a64_cap_margin_probe(W, H, buf, PITCH, sizeof buf, NULL, &m));
     assert(m.w == 6 && m.h == 4 && m.rx == 0 && m.ry == 0 && m.rw == 6 && m.rh == 4);
     assert(m.a0 == 23 && m.r_gt0_a0 == 4 && m.r_only_a0 == 3 && m.minx == 0 && m.miny == 0 && m.maxx == 5 && m.maxy == 3);
     assert(m.px[0].x == 0 && m.px[0].y == 0 && m.px[0].v[0] == 0x3c00 && m.px[0].v[3] == 0);                        /* TL */
@@ -647,23 +647,54 @@ static void test_margin_probe(void) {
     char ln[1200];
     int n = lagfx_a64_cap_margin_line(&m, 7, 9, 3, 0xabcdull, ln, sizeof ln);
     assert(n > 0 && (size_t)n < sizeof ln);
-    assert(strstr(ln, "g7-margin-probe: frame=7 swap=9 mapping=3 page_hash=000000000000abcd surface=6x4 rect=0,0,6,4 a0=23 r_gt0_a0=4 r_only_a0=3 bbox=0,0-5,3"));
+    assert(strstr(ln, "g7-margin-probe: frame=7 swap=9 mapping=3 page_hash=000000000000abcd surface=6x4 rect=0,0,6,4 a0=23 r_gt0_a0=4 r_only_a0=3 r_sat=4 r_gt1=1 r_dom=5 a_tiny=0 nan=1/0/0/0 inf=1/0/0/0 bbox=0,0-5,3"));
+    assert(m.r_sat == 4 && m.r_gt1 == 1 && m.r_dom == 5 && m.a_tiny == 0 && m.nan_c[0] == 1 && m.inf_c[0] == 1 && !m.nan_c[1] && !m.inf_c[3]);   /* hand count, see the SETPX table */
     assert(strstr(ln, " px5=(3,3):7c00,0000,0000,0000=inf/0/0/0") && strstr(ln, " px1=(5,0):3c00,3800,0000,0000=1/0.5/0/0"));
     printf("%s\n", ln);   /* one real line, for the report */
     /* a rect: x 3..5, y 2..3 (6 pixels: (3,2) NaN, (4,2), (5,2), (3,3) inf, (4,3) -0, (5,3) subnormal) */
     const uint32_t rect[4] = { 3, 2, 3, 2 };
-    assert(lagfx_a64_cap_margin_probe(W, H, buf, PITCH, rect, &m));
+    assert(lagfx_a64_cap_margin_probe(W, H, buf, PITCH, sizeof buf, rect, &m));
     assert(m.rx == 3 && m.ry == 2 && m.rw == 3 && m.rh == 2 && m.a0 == 6 && m.r_gt0_a0 == 2 && m.r_only_a0 == 2 && m.minx == 3 && m.miny == 3 && m.maxx == 5 && m.maxy == 3);
+    assert(m.r_sat == 1 && m.r_gt1 == 1 && m.r_dom == 2 && m.nan_c[0] == 1 && m.inf_c[0] == 1);   /* rect: inf, subnormal (dominant), NaN */
     assert(m.px[0].x == 3 && m.px[0].y == 2 && m.px[0].v[0] == 0x7e00 && m.px[3].x == 5 && m.px[3].y == 3 && m.px[5].x == 4 && m.px[5].y == 3 && m.px[5].v[0] == 0x8000 && m.px[6].x == 3 && m.px[6].y == 3);
     const uint32_t out[4] = { 6, 0, 2, 2 };
-    assert(!lagfx_a64_cap_margin_probe(W, H, buf, PITCH, out, &m));         /* rect starts outside the frame */
-    assert(!lagfx_a64_cap_margin_probe(W, H, buf, W * 8 - 1, NULL, &m));    /* pitch smaller than a row */
-    assert(!lagfx_a64_cap_margin_probe(W, H, NULL, PITCH, NULL, &m));
+    assert(!lagfx_a64_cap_margin_probe(W, H, buf, PITCH, sizeof buf, out, &m));         /* rect starts outside the frame */
+    assert(!lagfx_a64_cap_margin_probe(W, H, buf, W * 8 - 1, sizeof buf, NULL, &m));    /* pitch smaller than a row */
+    assert(!lagfx_a64_cap_margin_probe(W, H, NULL, PITCH, sizeof buf, NULL, &m));
+    /* buffer length contract: a buffer one byte short of (h-1)*pitch + w*8 is refused, the exact size is accepted */
+    assert(!lagfx_a64_cap_margin_probe(W, H, buf, PITCH, (uint64_t)(H - 1) * PITCH + W * 8 - 1, NULL, &m));
+    assert(lagfx_a64_cap_margin_probe(W, H, buf, PITCH, (uint64_t)(H - 1) * PITCH + W * 8, NULL, &m));
+    {   /* the review's table: cases the old (A==0 && R>0) rule missed. half: 0x3c00=1, 0x4000=2, 0x2e66~0.1, 0x1000=2^-12 (alpha tiny), 0x7e00 NaN, 0x7c00 inf */
+        uint16_t t5[5][4] = { { 0x3c00, 0, 0, 0x1000 }, { 0x3c00, 0x2e66, 0x2e66, 0x3c00 }, { 0x7e00, 0, 0, 0 }, { 0x4000, 0, 0, 0 }, { 0x7c00, 0, 0, 0 } };
+        assert(lagfx_a64_cap_margin_probe(5, 1, t5, 40, sizeof t5, NULL, &m));
+        assert(m.a0 == 3 && m.r_gt0_a0 == 2 && m.r_only_a0 == 2);                         /* old counters: only (2,0,0,0) and (inf,0,0,0) */
+        assert(m.r_sat == 4 && m.r_gt1 == 2 && m.r_dom == 4 && m.a_tiny == 1 && m.nan_c[0] == 1 && m.inf_c[0] == 1);   /* new: (1,0,0,.0002) and (1,.1,.1,1) are now seen */
+    }
     puts("PASS: margin probe: R>0 && A==0 (NaN, -0, negative, A=-0 cases), bbox, 8 raw pixels, rect clamp, line format");
 }
 
+static void test_reshist_reserve(void) {
+    /* 512 keys: ordinary resources may use 384, 128 are reserved for watched ones (ref list or fmt:WxH signature); a watched line also survives the byte cap (extra budget) */
+    char path[128]; snprintf(path, sizeof path, "/tmp/lagfx-capunit-rhr-%d.txt", (int)getpid());
+    unlink(path);
+    setenv("LAGFX_RES_HISTORY", path, 1); setenv("LAGFX_RES_HISTORY_WATCH_SIG", "97:800x600", 1); setenv("LAGFX_RES_HISTORY_MAX", "60000", 1);
+    lagfx_a64_reshist_reset();
+    for (uint32_t i = 0; i < 600; i++) lagfx_a64_reshist("create", 1, 1000 + i, 1, 44, 8, 8, NULL);   /* ordinary: only 384 admitted */
+    char sum[400]; lagfx_a64_reshist_summary(sum, sizeof sum);
+    assert(strstr(sum, "reshist_keys=384 ") && strstr(sum, "reshist_dropped_keys=216 ") && strstr(sum, "reshist_dropped_keys_watched=0 "));
+    lagfx_a64_reshist("create", 1, 21, 136, 97, 800, 600, "watched_by_signature");                    /* ref number differs run to run, the signature does not */
+    lagfx_a64_reshist("create", 1, 22, 1, 44, 800, 600, "not_watched");                                /* other format: refused, counted as an ordinary drop */
+    lagfx_a64_reshist_summary(sum, sizeof sum);
+    assert(strstr(sum, "reshist_keys=385 ") && strstr(sum, "reshist_dropped_keys=217 "));
+    const char *t = slurp(path);
+    assert(strstr(t, "ref=21 gen=136 vkfmt=97 800x600") && !strstr(t, "ref=22 gen=1 "));
+    unsetenv("LAGFX_RES_HISTORY_WATCH_SIG"); unsetenv("LAGFX_RES_HISTORY_MAX"); unsetenv("LAGFX_RES_HISTORY");
+    lagfx_a64_reshist_reset(); unlink(path);
+    puts("PASS: resource history: 128 key slots reserved for watched refs/signatures, ordinary keys stop at 384, drops counted");
+}
+
 static void test_reshist(void) {
-    char path[128]; snprintf(path, sizeof path, "/tmp/agentA/rh-%d.txt", (int)getpid());
+    char path[128]; snprintf(path, sizeof path, "/tmp/lagfx-capunit-rh-%d.txt", (int)getpid());
     unlink(path);
     unsetenv("LAGFX_RES_HISTORY"); lagfx_a64_reshist_reset();
     char sum[300];
@@ -766,7 +797,7 @@ static void test_named_pass(void) {
 }
 
 static void test_reshist_with_capture(void) {
-    char path[128]; snprintf(path, sizeof path, "/tmp/agentA/rhc-%d.txt", (int)getpid());
+    char path[128]; snprintf(path, sizeof path, "/tmp/lagfx-capunit-rhc-%d.txt", (int)getpid());
     unlink(path);
     setenv("LAGFX_RES_HISTORY", path, 1);
     fresh_dir(); cap_env(NULL, NULL, NULL);          /* fresh_dir resets the capture state and the history */
@@ -803,6 +834,7 @@ int main(void) {
         test_capture_skipped_draw();
         test_capture_loader_unknown();
         test_reshist();
+    test_reshist_reserve();
         test_census_st_surr();
         test_named_pass();
         test_reshist_with_capture();

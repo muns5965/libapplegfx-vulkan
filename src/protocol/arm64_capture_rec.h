@@ -20,8 +20,8 @@ void lagfx_a64_reshist_reset(void);
 /* Frame-linked RAW FP16 margin probe (pure C, no Vulkan; a Henge-side caller holds the RGBA16F 'RGhA' surface BEFORE hv_half_row_to_bgra). Over the rect (x,y,w,h; NULL or w/h 0 = the whole frame):
  * a0 = A == 0 (+-0), r_gt0_a0 = R > 0 && A == 0 (R finite positive or +inf; NaN excluded), r_only_a0 = of those G == 0 && B == 0, bbox of the r_gt0_a0 pixels, and 8 raw pixels: the 4 rect corners
  * (TL, TR, BL, BR) then the 4 edge midpoints (top, bottom, left, right). v[] = the raw half bits R,G,B,A. false = no / too small data or a rect outside the frame. */
-typedef struct { uint32_t w, h, rx, ry, rw, rh, a0, r_gt0_a0, r_only_a0, minx, miny, maxx, maxy; struct { uint32_t x, y; uint16_t v[4]; } px[8]; } lagfx_a64_margin_probe_t;
-bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uint64_t row_bytes, const uint32_t rect[4], lagfx_a64_margin_probe_t *o);
+typedef struct { uint32_t w, h, rx, ry, rw, rh, a0, r_gt0_a0, r_only_a0, r_sat, r_gt1, r_dom, a_tiny, nan_c[4], inf_c[4], minx, miny, maxx, maxy; struct { uint32_t x, y; uint16_t v[4]; } px[8]; } lagfx_a64_margin_probe_t;
+bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uint64_t row_bytes, uint64_t buf_bytes, const uint32_t rect[4], lagfx_a64_margin_probe_t *o);
 int lagfx_a64_cap_margin_line(const lagfx_a64_margin_probe_t *m, uint64_t frame_id, uint64_t swap_id, uint64_t mapping_id, uint64_t page_hash, char *buf, size_t n);
 
 #ifdef LAGFX_HAVE_VULKAN
