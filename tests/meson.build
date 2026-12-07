@@ -1357,6 +1357,15 @@ if fs.is_file(meson.current_source_dir() / 'diag-unit.c')
   test('command diagnostics (unit)', diag_test)
 endif
 
+if fs.is_file(meson.current_source_dir() / 'cfg-capture-unit.c')
+  cfg_cap_test = executable('cfg-capture-unit',
+    ['cfg-capture-unit.c', '../src/protocol/cfg_capture.c'],
+    include_directories : [include_dir, internal_include_dir],
+    build_by_default : true,
+  )
+  test('fragment config capture budget (unit)', cfg_cap_test)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'draw-diag-unit.c')
   draw_diag_test = executable('draw-diag-unit',
     'draw-diag-unit.c',

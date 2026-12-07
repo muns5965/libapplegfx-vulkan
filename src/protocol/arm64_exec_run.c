@@ -18,6 +18,7 @@
 #include "arm64_hold.h"
 #include "arm64_dump.h"
 #include "seg_census.h"
+#include "cfg_capture.h"
 #include "draw_diag.h"
 #include "gap_diag.h"
 #include "../device.h"
@@ -2131,30 +2132,41 @@ static void dd_counters(lagfx_protocol_t *p, uint64_t *v) {
     v[DD_C_FB] = Q->desc_feedback, v[DD_C_DFAIL] = Q->desc_failed, v[DD_C_NOSIZE] = Q->point_no_size, v[DD_C_FBF] = Q->stub_fbfetch, v[DD_C_UNNORM] = CNT(p).ext_unnorm_skipped, v[DD_C_ZERO] = CNT(p).ext_draw_zero,
     v[DD_C_BADREC] = CNT(p).bad_rec, v[DD_C_TILE] = p->diag2.exec.tile.draws_ignored;
 }
-/* Bounded capture of the fragment config buffers (Buffer0 52 B, Buffer1 224 B) of a draw, for the uber-shader red-border analysis: at most 12 lines per process, the first
- * 6 for draws that were NOT drawn (reason != OK) and the first 6 for drawn ones, one per distinct (pso, buffer-bytes) pair. Read from the object's host mirror only (no GPU
- * readback); when the mirror is not current (!host_valid / no map / range) the line says so instead of printing bytes. Log only, default on, cheap (early out). */
-static void dd_cfg_capture(a64_run_t *r, const lagfx_draw_ev_t *ev) {
-    static unsigned n_bad, n_ok; static uint64_t seen[16]; static unsigned nseen;
-    bool bad = ev->reason != LAGFX_DD_OK;
-    if (bad ? n_bad >= 6 : n_ok >= 6) return;
-    static const unsigned want[2] = { 52, 224 };
-    char hx[2][2 * 224 + 1]; const char *st[2]; uint64_t h = 1469598103934665603ull ^ ev->pso;
-    for (unsigned i = 0; i < 2; i++) {
-        hx[i][0] = 0; st[i] = "unbound";
-        if (!r->fb[i].b) continue;
-        const lagfx_a64_obj_t *o = r->fb[i].b;
-        if (!o->map || !o->host_valid) { st[i] = "mirror_not_current"; continue; }
-        if (r->fb[i].off + want[i] > o->length) { st[i] = "range"; continue; }
-        st[i] = "ok";
-        for (unsigned k = 0; k < want[i]; k++) { uint8_t v = o->map[r->fb[i].off + k]; snprintf(hx[i] + 2 * k, 3, "%02x", v); h = (h ^ v) * 1099511628211ull; }
+/* Bounded capture of the fragment config buffers (Buffer0 52 B, Buffer1 224 B, Buffer4 16 B colorP) for the uber-shader red-border analysis. Policy (budgets, dedup)
+ * is in cfg_capture.c. Target = fragment function name contains LAGFX_CFG_FS (default A2Xghfc), known also when the Vulkan build failed (r->pipe is the guest pipeline).
+ * Bytes: the host mirror when it is current and not GPU-dirty (src=mirror), else a read-only read of the guest pages (src=guest; guest copy = what the app wrote, NOT
+ * GPU output; gpu_dirty is printed). No GPU readback, no state change. Process-wide state: one VM per process is the production case. */
+static void dd_cfg_capture(a64_run_t *r, lagfx_protocol_t *p, const lagfx_draw_ev_t *ev) {
+    static lagfx_cfgcap_t cap;
+    static const unsigned slot[3] = { 0, 1, 4 }, want[3] = { 52, 224, 16 };
+    const char *fsn = r->pipe ? r->pipe->src.fs_name : "";
+    bool target = fsn[0] && strstr(fsn, lagfx_cfg_target()) != NULL, bad = ev->reason != LAGFX_DD_OK;
+    if (!lagfx_cfgcap_want(&cap, target, bad)) return;
+    uint8_t bytes[3][224]; const char *st[3], *src[3]; bool ok[3]; uint64_t key = 1469598103934665603ull;
+    uint32_t id[4] = { ev->task, ev->fs, ev->pso, ev->rt_ref }; key = lagfx_cfgcap_key(key, id, sizeof id), key = lagfx_cfgcap_key(key, &bad, 1);
+    for (unsigned i = 0; i < 3; i++) {
+        const lagfx_a64_obj_t *o = slot[i] < A64_MAX_FB ? r->fb[slot[i]].b : NULL; uint64_t off = slot[i] < A64_MAX_FB ? r->fb[slot[i]].off : 0;
+        ok[i] = false, st[i] = "unbound", src[i] = "-";
+        if (!o) continue;
+        if (off + want[i] > o->length) { st[i] = "range"; continue; }
+        if (o->map && o->host_valid && !o->gpu_dirty) { memcpy(bytes[i], o->map + off, want[i]), ok[i] = true, st[i] = "ok", src[i] = "mirror"; }
+        else if (o->has_pages && r->task && lagfx_arm64_task_read(p, r->task, (o->vpage << 14) + off, bytes[i], want[i])) ok[i] = true, st[i] = "ok", src[i] = "guest";
+        else st[i] = "unreadable";
+        if (ok[i]) key = lagfx_cfgcap_key(key, bytes[i], want[i]);
+        key = lagfx_cfgcap_key(key, st[i], 3);
     }
-    for (unsigned i = 0; i < nseen; i++) if (seen[i] == h) return;
-    if (nseen < 16) seen[nseen++] = h;
-    if (bad) n_bad++; else n_ok++;
-    LAGFX_WARN("g7-draw-cfg: %s task=%u pass=%u draw=%u pso=%u fs=%08x rt0_ref=%u buf0=%s[%s] buf1=%s[%s]", bad ? "NOT_DRAWN" : "drawn", ev->task, ev->pass, ev->draw, ev->pso, ev->fs, ev->rt_ref,
-        st[0], hx[0], st[1], hx[1]);
+    int d = lagfx_cfgcap_decide(&cap, target, bad, ok[0] && ok[1], key);
+    if (d == LAGFX_CFGCAP_SKIP) return;
+    char hx[3][2 * 224 + 1];
+    for (unsigned i = 0; i < 3; i++) { hx[i][0] = 0; if (ok[i]) for (unsigned k = 0; k < want[i]; k++) snprintf(hx[i] + 2 * k, 3, "%02x", bytes[i][k]); }
+    char meta[3][96];
+    for (unsigned i = 0; i < 3; i++) { const lagfx_a64_obj_t *o = slot[i] < A64_MAX_FB ? r->fb[slot[i]].b : NULL;
+        snprintf(meta[i], sizeof meta[i], "ref=%u off=%llu len=%u hv=%d dirty=%d", o ? o->ref : 0u, (unsigned long long)(slot[i] < A64_MAX_FB ? r->fb[slot[i]].off : 0), want[i], o ? (int)o->host_valid : -1, o ? (int)o->gpu_dirty : -1); }
+    LAGFX_WARN("g7-draw-cfg%s: %s %s task=%u pass=%u draw=%u pso=%u fs=%08x fsn=%s rt0_ref=%u rt0=%ux%u fmt=%u reason=%d | b0[%s %s %s]=%s | b1[%s %s %s]=%s | b4[%s %s %s]=%s",
+        d == LAGFX_CFGCAP_EMIT_MISS ? "-miss" : "", target ? "TARGET" : "other", bad ? "NOT_DRAWN" : "drawn", ev->task, ev->pass, ev->draw, ev->pso, ev->fs, fsn[0] ? fsn : "?", ev->rt_ref, ev->rt_w, ev->rt_h, ev->rt_fmt, (int)ev->reason,
+        st[0], src[0], meta[0], hx[0], st[1], src[1], meta[1], hx[1], st[2], src[2], meta[2], hx[2]);
 }
+
 static void dd_report(a64_run_t *r, lagfx_protocol_t *p, struct lagfx_draw_diag *dd, const uint64_t *b) {
     uint64_t a[DD_C_N]; dd_counters(p, a);
     lagfx_draw_ev_t ev; memset(&ev, 0, sizeof ev);
@@ -2180,7 +2192,7 @@ static void dd_report(a64_run_t *r, lagfx_protocol_t *p, struct lagfx_draw_diag 
     }
     for (unsigned i = 2; i < DD_C_N; i++) if (CH(i)) ev.chg |= 1u << i;   /* every skip counter that moved (draws / skipped excluded) */
 #undef CH
-    dd_cfg_capture(r, &ev);
+    dd_cfg_capture(r, p, &ev);
     lagfx_draw_diag_record(dd, &ev);
 }
 
