@@ -123,3 +123,14 @@ referenced item.
 - Report executed vs planned test counts and every skip reason; give before/after for a fix.
 - Single-variable changes (format, mask, blend, sampler, FB fetch, swizzle, uniform offset, load op): test both directions.
 - Licence origin: never read or copy GPL/LGPL/unknown-licence implementation sources; docs/README/release notes only.
+
+## Multi-agent resource rules (after the ENOSPC incident: one agent copied the repo 5x, ~8 GB, free space hit 0)
+
+- **No whole-repo copies** by default. Mutation tests copy only the target file or a minimal build; a `git worktree` needs the coordinator's approval.
+- **Reuse existing test binaries / the existing `builddir`.** No new build directories. Builds and edits of `tests/meson.build` go through
+  `flock /tmp/lagfx-build.lock <cmd>` so two agents never run meson/ninja at once.
+- **`df -h /tmp /home/claude` before any build or copy.** Under **4 GiB free** (initial limit, adjust after measuring a full build): stop large builds and copies and report.
+- Scratch per agent: <= 50 MB under `/tmp/agent<ID>/`; check with `du -sm` while working. Clean up only what you created.
+- Never delete user files, the repo itself, or baseline APKs / signing-cert records.
+- File ownership: an agent edits only the files its brief names; anything else is reported to the coordinator.
+- Tests must not depend on NDEBUG: `tests/meson.build` refuses `b_ndebug=true` / release+if-release at configure time and `assert-canary` fails if `assert()` is not evaluated.

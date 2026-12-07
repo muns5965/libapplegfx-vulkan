@@ -790,6 +790,30 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
     }
     if (rw_vm) vkDestroyShaderModule(device, rw_vm, NULL);
     g_last_vr = (int32_t)vr;
+    {   /* g7-pipe-final: the state that was PASSED TO vkCreateGraphicsPipelines, read back from the Vulkan structs (after the independentBlend copy rule, the unwritten-output mask, the M2_SRCOVER switch, ROAA and the sample state), with the VkResult. Distinct from g7-pipe-desc-mid (the caller's descriptor right after blend_for_formats). Budget: the first 64 builds, up to 512 more "interesting" ones (several colour attachments, a non-default mask, ROAA, MSAA state, an unwritten-output mask, a failure) and every ref named in LAGFX_PIPE_LOG_REFS (comma list). */
+        static _Atomic uint32_t n_any, n_int; static uint32_t want[64]; static uint32_t nwant; static _Atomic int want_init;
+        if (!atomic_load(&want_init)) { /* parsed once; a racing second parse stores the same values */
+            const char *e = getenv("LAGFX_PIPE_LOG_REFS"); uint32_t n = 0;
+            while (e && *e && n < 64u) { char *end; unsigned long v = strtoul(e, &end, 10); if (end == e) break; want[n++] = (uint32_t)v; e = *end == ',' ? end + 1 : end; if (*end != ',') break; }
+            nwant = n; atomic_store(&want_init, 1);
+        }
+        bool named = false; for (uint32_t i = 0; i < nwant; i++) if (desc->log_ref && want[i] == desc->log_ref) named = true;
+        bool interesting = vr != VK_SUCCESS || ncol > 1u || desc->raster_order_access || ms.alphaToCoverageEnable || ms.sampleShadingEnable || ms.rasterizationSamples != VK_SAMPLE_COUNT_1_BIT || unwritten_masked;
+        for (uint32_t i = 0; i < (cb.attachmentCount < 4u ? cb.attachmentCount : 4u); i++) if (cb.pAttachments[i].colorWriteMask != 0xfu) interesting = true;
+        const bool take = named || (atomic_fetch_add(&n_any, 1u) < 64u) || (interesting && atomic_fetch_add(&n_int, 1u) < 512u);
+        if (take) {
+            char sl[640]; size_t o = 0; sl[0] = 0;
+            for (uint32_t i = 0; i < (cb.attachmentCount < 4u ? cb.attachmentCount : 4u) && o + 120u < sizeof sl; i++) {
+                const VkPipelineColorBlendAttachmentState *a = &cb.pAttachments[i];
+                o += (size_t)snprintf(sl + o, sizeof sl - o, " a%u{fmt=%d en=%u rgb=%d/%d/%d a=%d/%d/%d wm=0x%x}", i, (int)(ncol > 1u ? color_fmts[i] : color_fmt), (unsigned)a->blendEnable,
+                                      (int)a->srcColorBlendFactor, (int)a->dstColorBlendFactor, (int)a->colorBlendOp, (int)a->srcAlphaBlendFactor, (int)a->dstAlphaBlendFactor, (int)a->alphaBlendOp, (unsigned)a->colorWriteMask);
+            }
+            LAGFX_WARN("g7-pipe-final: pipe_ref=%u gen=%llu vk=%d%s n=%u indep=%u roaa=%u samples=%u a2c=%u sshade=%u topo=%d blend_const_dyn=%u fs_out=%s0x%x unwritten=0x%x m2srcover=%d vs=%08x fs=%08x extra=%016llx%s",
+                       desc->log_ref, (unsigned long long)desc->log_gen, (int)vr, vr == VK_SUCCESS ? "" : "(FAILED)", (unsigned)cb.attachmentCount, (unsigned)desc->independent_blend, (unsigned)(cb.flags & 1u),
+                       (unsigned)ms.rasterizationSamples, (unsigned)ms.alphaToCoverageEnable, (unsigned)ms.sampleShadingEnable, (int)ia.topology, (unsigned)desc->blend_const_dyn,
+                       fs_out_known ? "" : "unknown/", fs_out_known ? fs_out_mask : 0u, unwritten_masked, (int)LAGFX_POLICY("M2_SRCOVER"), desc->air_vs_hash32, desc->air_fs_hash32, (unsigned long long)desc->ident_extra, sl);
+        }
+    }
     if (vr != VK_SUCCESS && g_quiet) return LAGFX_ERR_BACKEND;
     if (vr != VK_SUCCESS) {
         LAGFX_ERR("lagfx_pipeline_build: vkCreateGraphicsPipelines failed (%d)",

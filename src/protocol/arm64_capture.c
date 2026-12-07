@@ -488,7 +488,7 @@ bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, ui
 static void focus_stat_emit(lagfx_a64_cap_t *c, const cpass_t *q, uint32_t slot, const csnap_t *s, const char *use, const lagfx_a64_obj_t *o) {
     if (!q->focus) return;
     if (!s) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (no snapshot object was created)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, o ? o->ref : 0u, (unsigned long long)(o ? o->gen : 0ull)); return; }
-    if (s->mode != M_TEX_TIGHT) { LAGFX_WARN("g7-focus-stat-missing: run=%s pass=%u slot=%u use=%s ref=%u gen=%llu (snapshot mode %d is not a tight image)", run_id(), q->id, slot, use, s->ref, (unsigned long long)s->gen, s->mode); return; }
+    if (s->mode != M_TEX_TIGHT) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (snapshot mode %d is not a tight image)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen, s->mode); return; }
     lagfx_a64_cap_rstat_t st;
     if (!s->ok) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (snapshot not retained: budget/limit)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen); return; }
     if (!lagfx_a64_cap_rstat((int)s->o->format, s->o->width, s->o->height, s->s.data, s->s.bytes, &st)) {

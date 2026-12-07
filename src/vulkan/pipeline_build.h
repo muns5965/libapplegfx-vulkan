@@ -147,6 +147,9 @@ typedef struct {
     /* IDENTITY ONLY (lagfx_pipeline_desc_hash, the learned quarantine key): the caller's hash of what selects this VkPipeline beyond the fields above and is only reachable
      * through handles here (descriptor binding-table key of `layout`, which rewritten shader variant the two modules are). Never read by the builder; 0 = nothing more. */
     uint64_t         ident_extra;
+    /* LOG IDENTITY ONLY (g7-pipe-final in the builder): the guest pipeline object this build is for (ref, generation). Never read for any decision, never part of a hash or cache key; 0 = unknown. */
+    uint32_t         log_ref;
+    uint64_t         log_gen;
     /* Future fields (Stage 70b+):
      *   cull_mode, front_face, blend factor, depth-stencil state... */
 } lagfx_pipeline_desc_t;

@@ -899,6 +899,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     const uint64_t qkh = qmode ? lagfx_pipeline_spv_hash(&k, sizeof k) : 0;
     if (qmode) { CNT(p).quar_mode = (uint64_t)qmode; if (quar_skip_known(p, pp, qmode, qkh)) { r->pf_refuse = PF_QUARANTINE; return VK_NULL_HANDLE; } }   /* the same no_pipeline path as the Uber skip above */
     lagfx_pipeline_desc_t d = pp->src.desc;
+    d.log_ref = pp->ref, d.log_gen = pp->h.gen;   /* log identity only */
     if (key >> 4) {
         const uint32_t vi = (key >> 4) - 1u;
         if (vi < pp->nfv) {
@@ -933,11 +934,11 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
             char sl[320]; size_t o = 0; sl[0] = 0;
             const uint32_t ne = nslots > 1u ? (nslots > 4u ? 4u : nslots) : 1u;
             for (uint32_t i = 0; i < ne && o + 64u < sizeof sl; i++) {
-                const bool own = i >= 1u && d.slot_blend[i].set;
+                const bool own = i >= 1u && d.slot_blend[i].set && d.independent_blend;
                 const bool en = i == 0u ? (d.blend_set ? d.blend_enable != 0 : true) : (own ? d.slot_blend[i].enable != 0 : (d.blend_set ? d.blend_enable != 0 : true));
                 o += (size_t)snprintf(sl + o, sizeof sl - o, " s%u{fmt=%d blend=%d %s mask=0x%x}", i, (int)(ne > 1u ? fmts[i] : d.color_format), en, own ? "own" : (i ? "copy0" : "att0"), (unsigned)(d.masks_valid ? d.color_write_masks[i] : (i == 0u ? (d.blend_set ? d.color_write_mask : 0xfu) : 0xfu)));
             }
-            LAGFX_WARN("g7-pipe-effective: pipe_ref=%u n=%u indep=%u masks_valid=%u blend_set=%u%s", pp->ref, (unsigned)ne, (unsigned)d.independent_blend, (unsigned)d.masks_valid, (unsigned)d.blend_set, sl);
+            LAGFX_WARN("g7-pipe-desc-mid: (descriptor after blend_for_formats, BEFORE ROAA/samples/independentBlend copy/unwritten-output mask: see g7-pipe-final for what Vulkan got) pipe_ref=%u n=%u indep=%u masks_valid=%u blend_set=%u%s", pp->ref, (unsigned)ne, (unsigned)d.independent_blend, (unsigned)d.masks_valid, (unsigned)d.blend_set, sl);
         }
     }
     if (lagfx_vk_raster_order(r->vk)) for (uint32_t i = 0; i < pp->src.n_bind; i++) if (pp->src.bind[i].kind == LAGFX_A64_BIND_INPUT) d.raster_order_access = 1;

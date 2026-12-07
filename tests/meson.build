@@ -1,5 +1,17 @@
 # tests/meson.build — header, memory, lifecycle, and optional vulkan smoke.
 
+# assert() GUARD. ~100 of these tests verify through assert(); with NDEBUG defined the check AND any call inside it (assert(vkCreateImage(..) == VK_SUCCESS))
+# disappear and the test "passes" having verified nothing. Meson defines NDEBUG for -Db_ndebug=true, and for 'if-release' with a release/minsize buildtype.
+# Refuse such a configuration instead of silently running empty tests (the Android build uses -Dtests=false and is not affected).
+_nd = get_option('b_ndebug')
+_bt = get_option('buildtype')
+if _nd == 'true' or (_nd == 'if-release' and (_bt == 'release' or _bt == 'minsize'))
+  error('tests/ rely on assert(): configure with -Db_ndebug=false (or -Dtests=false). NDEBUG would turn their checks, and any call inside an assert, into no-ops.')
+endif
+# Canary: fails when assert() is NOT evaluated in a test binary (a future build-flag change that the guard above does not see).
+assert_canary = executable('assert-canary', 'assert-canary.c', build_by_default : true)
+test('assert canary (assert() must be evaluated in tests)', assert_canary)
+
 # Header syntax check — always runnable; also smoke-tests version.c
 # via libapplegfx_vulkan_dep.
 header_deps = [libapplegfx_vulkan_dep]
