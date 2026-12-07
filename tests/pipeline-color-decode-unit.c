@@ -155,6 +155,49 @@ static void check_slots(void) {
     assert(lagfx_a64_blend_to_desc(&o, &d) && d.blend_enable == 1 && d.color_write_masks[2] == 1u && !d.slot_blend[2].enable);
 }
 
+/* ---- synthetic records built with the grammar read off the real descriptors (offset table, count byte, 6-byte tokens), for conditions the six real PSOs do not contain ---- */
+typedef struct { uint32_t fmt; uint8_t nt; struct { uint8_t key; uint8_t val; } t[8]; } sslot_t;
+static size_t build_rec(uint8_t *o, uint32_t n, const sslot_t *sl) {
+    size_t p = 0; memset(o, 0, 16); p = 16;                       /* neutral prefix */
+    uint32_t off = 4u * n + 4u;
+    for (uint32_t k = 0; k < n; k++) { memcpy(o + p, &off, 4); p += 4; off += 1u + 6u * (2u + sl[k].nt); }
+    for (uint32_t k = 0; k < n; k++) {
+        o[p++] = (uint8_t)(2u + sl[k].nt);
+        const uint8_t i0[6] = { 0, 4, (uint8_t)k, 0, 0, 0 }; memcpy(o + p, i0, 6); p += 6;
+        o[p] = 1; o[p + 1] = 4; memcpy(o + p + 2, &sl[k].fmt, 4); p += 6;
+        for (uint32_t j = 0; j < sl[k].nt; j++) { o[p] = sl[k].t[j].key; o[p + 1] = 4; o[p + 2] = sl[k].t[j].val; o[p + 3] = o[p + 4] = o[p + 5] = 0; p += 6; }
+    }
+    o[p++] = 0; o[p++] = 0; o[p++] = 0;                           /* trailer as in the dumps */
+    return p;
+}
+static void check_synthetic(void) {
+    uint8_t buf[256]; lagfx_a64_blend_t b; lagfx_pipeline_desc_t d; lagfx_a64_slot_status_t st;
+    /* 4 attachments; RT3 alone: writeMask 4 (G), blend ON srcRGB=4 SRC_ALPHA dstRGB=5 ONE_MINUS_SRC_ALPHA */
+    sslot_t four[4] = { { 80, 1, { { 9, 0 } } }, { 115, 1, { { 9, 0 } } }, { 55, 1, { { 9, 8 } } }, { 70, 4, { { 2, 1 }, { 3, 4 }, { 4, 5 }, { 9, 4 } } } };
+    size_t n = build_rec(buf, 4, four);
+    lagfx_a64_decode_color_att(buf, (uint32_t)n, &b);
+    assert(b.found && b.n_att == 4 && b.slot[3].pixfmt == 70 && b.slot[3].mask == 4 && b.slot[3].b.enabled_value == 1 && b.slot[3].b.src_rgb == 4 && b.slot[3].b.dst_rgb == 5);
+    memset(&d, 0, sizeof d);
+    assert(lagfx_a64_blend_to_desc_ex(&b, &d, &st) && st.s[0] == 1 && st.s[1] == 1 && st.s[2] == 1 && st.s[3] == 1);
+    assert(d.color_write_masks[0] == 0 && d.color_write_masks[1] == 0 && d.color_write_masks[2] == 1u /* R */ && d.color_write_masks[3] == 2u /* Metal G(4) -> VK G bit (2) */);
+    assert(d.slot_blend[3].set && d.slot_blend[3].enable && d.slot_blend[3].src_rgb == 6u /* VK_BLEND_FACTOR_SRC_ALPHA */ && d.slot_blend[3].dst_rgb == 7u /* ONE_MINUS_SRC_ALPHA */);
+    assert(!d.slot_blend[2].enable && !d.slot_blend[1].enable && !d.blend_enable);
+    /* RT0 blend OFF with an out-of-range (unused) factor must NOT discard anything: mapped, RT1..3 still applied */
+    sslot_t u[3] = { { 80, 2, { { 3, 15 }, { 9, 0 } } }, { 115, 1, { { 9, 0 } } }, { 55, 2, { { 2, 1 }, { 9, 8 } } } };
+    n = build_rec(buf, 3, u); lagfx_a64_decode_color_att(buf, (uint32_t)n, &b); memset(&d, 0, sizeof d);
+    assert(b.found && lagfx_a64_blend_to_desc_ex(&b, &d, &st) && st.s[0] == 1 && st.s[2] == 1 && !d.blend_enable && d.color_write_masks[2] == 1u && d.slot_blend[2].enable);
+    /* RT0 blend ON with an unmappable factor: RT0 APPROX (counted), RT1..3 still exact and their masks applied */
+    sslot_t v[3] = { { 80, 2, { { 2, 1 }, { 3, 15 } } }, { 115, 1, { { 9, 0 } } }, { 55, 2, { { 2, 1 }, { 9, 8 } } } };
+    n = build_rec(buf, 3, v); lagfx_a64_decode_color_att(buf, (uint32_t)n, &b); memset(&d, 0, sizeof d);
+    assert(b.found && lagfx_a64_blend_to_desc_ex(&b, &d, &st) && st.s[0] == 2 && st.s[1] == 1 && st.s[2] == 1);
+    assert(!lagfx_a64_blend_to_desc(&b, &d));                       /* legacy bool = attachment 0 exact: false */
+    assert(d.color_write_masks[2] == 1u && d.slot_blend[2].set && d.slot_blend[2].enable && d.color_write_masks[0] == 0xfu && d.color_write_masks[1] == 0);
+    /* RT2 blend ON with an unmappable factor: RT2 APPROX (not mapped, copies RT0), RT0/RT1 exact */
+    sslot_t w[3] = { { 80, 0, {} }, { 115, 1, { { 9, 0 } } }, { 55, 3, { { 2, 1 }, { 4, 15 }, { 9, 8 } } } };
+    n = build_rec(buf, 3, w); lagfx_a64_decode_color_att(buf, (uint32_t)n, &b); memset(&d, 0, sizeof d);
+    assert(b.found && lagfx_a64_blend_to_desc_ex(&b, &d, &st) && st.s[0] == 1 && st.s[1] == 1 && st.s[2] == 2 && !d.slot_blend[2].set && d.color_write_masks[2] == 1u);
+}
+
 static void check_mutations(void) {
     lagfx_a64_blend_t n;
     uint8_t m[sizeof pso_6_13];
@@ -180,6 +223,7 @@ static void check_mutations(void) {
 int main(int argc, char **argv) {
     check_real();
     check_slots();
+    check_synthetic();
     check_mutations();
     unsigned same = 0, newly = 0, none = 0, gain1 = 0;
     for (int a = 1; a < argc; a++) {                               /* optional: compare against the legacy decoder on real dump files */

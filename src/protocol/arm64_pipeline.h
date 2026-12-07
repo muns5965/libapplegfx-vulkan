@@ -152,5 +152,8 @@ static inline bool lagfx_psus_has(const lagfx_psus_set_t *s, uint64_t vs, uint64
 static inline int lagfx_psus_decide(int st, bool enabled, bool was_lost) { return enabled && !was_lost && st == 1; }
 
 /* Decoded attachment state -> pipeline desc (blend of attachment 0, write masks and blend of attachments 0..3). false = not decoded/unmappable, desc untouched. */
+enum { LAGFX_A64_SLOT_ABSENT = 0, LAGFX_A64_SLOT_MAPPED = 1, LAGFX_A64_SLOT_APPROX = 2 };
+typedef struct { uint8_t s[4]; } lagfx_a64_slot_status_t;   /* per attachment: ABSENT / MAPPED (exact) / APPROX (blend ON with an unmappable factor or operation) */
+bool lagfx_a64_blend_to_desc_ex(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc, lagfx_a64_slot_status_t *st);
 bool lagfx_a64_blend_to_desc(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc);
 #endif /* LAGFX_PROTOCOL_ARM64_PIPELINE_H */

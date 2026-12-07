@@ -106,44 +106,64 @@ void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blen
     }
 }
 
-/* Decoded colour-attachment state -> pipeline desc (blend + write masks of attachments 0..3). false = not decoded / unmappable (desc untouched: the caller keeps its fixed state). Pure. */
-bool lagfx_a64_blend_to_desc(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc) {
-        static const uint8_t fac[15] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
-            VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
-            VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA };
-        static const uint8_t ops[5] = { VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX };
-        
-        /* BlendColor factors (Metal 11..14 = CONSTANT_COLOR, ONE_MINUS_CONSTANT_COLOR, CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA) are accepted: the pipeline makes the blend constants dynamic
-         * (desc.blend_const_dyn) and the exec sets them from setBlendColor (tag 101) before each draw (arm64_exec_run.c). 15.. (source-1 factors) stay unmapped (stub_blend). */
-        bool ok_vals = b->found && b->src_rgb < 15u && b->dst_rgb < 15u && b->src_a < 15u && b->dst_a < 15u && b->op_rgb < 5u && b->op_a < 5u && (b->mask & ~0xfu) == 0u;
-        if (ok_vals) {
-            desc->blend_set = 1;
-            if (lagfx_a64_blend_uses_constant(b->src_rgb, b->dst_rgb, b->src_a, b->dst_a)) desc->blend_const_dyn = 1;
-            desc->blend_enable = lagfx_a64_blend_on(b);   /* key 2 = blendingEnabled; absent = Metal default = off (factors can be serialized without it: 13 of the 36 dump descriptors) */
-            desc->blend_src_rgb = fac[b->src_rgb], desc->blend_dst_rgb = fac[b->dst_rgb], desc->blend_op_rgb = ops[b->op_rgb];
-            desc->blend_src_a = fac[b->src_a], desc->blend_dst_a = fac[b->dst_a], desc->blend_op_a = ops[b->op_a];
-            desc->color_write_mask = ((b->mask & 8u) ? VK_COLOR_COMPONENT_R_BIT : 0u) | ((b->mask & 4u) ? VK_COLOR_COMPONENT_G_BIT : 0u) | ((b->mask & 2u) ? VK_COLOR_COMPONENT_B_BIT : 0u) | ((b->mask & 1u) ? VK_COLOR_COMPONENT_A_BIT : 0u);
-            for (uint32_t i = 0; i < 4u; i++) desc->color_write_masks[i] = 0xfu;
-            desc->color_write_masks[0] = desc->color_write_mask;
-            desc->masks_valid = 1;
-            /* attachments 1..3: each decoded record carries its own writeMask (Metal bit 8 = R -> Vulkan R bit; never the raw number) and blend state; an absent slot keeps
-             * the 0xf / copy-of-attachment-0 default, an undecodable factor (source-1) leaves the slot copying attachment 0 (counted as a mismatch by the pipeline) */
-            for (uint32_t i = 1; i < 4u; i++) {
-                const lagfx_a64_slot_t *sl = &b->slot[i];
-                if (!sl->found) continue;
-                const lagfx_a64_att_blend_t *a = &sl->b;
-                const uint8_t m = sl->mask;
-                desc->color_write_masks[i] = ((m & 8u) ? VK_COLOR_COMPONENT_R_BIT : 0u) | ((m & 4u) ? VK_COLOR_COMPONENT_G_BIT : 0u) | ((m & 2u) ? VK_COLOR_COMPONENT_B_BIT : 0u) | ((m & 1u) ? VK_COLOR_COMPONENT_A_BIT : 0u);
-                if (a->src_rgb < 15u && a->dst_rgb < 15u && a->src_a < 15u && a->dst_a < 15u && a->op_rgb < 5u && a->op_a < 5u) {
-                    if (lagfx_a64_blend_uses_constant(a->src_rgb, a->dst_rgb, a->src_a, a->dst_a)) desc->blend_const_dyn = 1;
-                    desc->slot_blend[i].set = 1, desc->slot_blend[i].enable = a->enabled_token && a->enabled_value != 0u;
-                    desc->slot_blend[i].src_rgb = fac[a->src_rgb], desc->slot_blend[i].dst_rgb = fac[a->dst_rgb], desc->slot_blend[i].op_rgb = ops[a->op_rgb];
-                    desc->slot_blend[i].src_a = fac[a->src_a], desc->slot_blend[i].dst_a = fac[a->dst_a], desc->slot_blend[i].op_a = ops[a->op_a];
-                }
+/* Decoded colour-attachment state -> pipeline desc (blend of attachment 0, write masks and blend of attachments 0..3), with a per-slot outcome:
+ *   LAGFX_A64_SLOT_ABSENT      no record for the slot (the pipeline's fixed state / copy of attachment 0 stays)
+ *   LAGFX_A64_SLOT_MAPPED      the record maps exactly (blend OFF maps exactly whatever its unused factors are: they are not evaluated by the hardware)
+ *   LAGFX_A64_SLOT_APPROX      blend ON with a factor/operation the Vulkan mapping does not cover (source-1 factors): the slot copies attachment 0 / the default and is counted
+ * A slot's failure never discards the other slots: write masks are applied for every decoded slot independently. Returns false only when no record was found
+ * (desc untouched). st may be NULL. Pure. */
+bool lagfx_a64_blend_to_desc_ex(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc, lagfx_a64_slot_status_t *st);
+bool lagfx_a64_blend_to_desc_ex(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc, lagfx_a64_slot_status_t *st) {
+    static const uint8_t fac[15] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
+        VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+        VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA };
+    static const uint8_t ops[5] = { VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX };
+    lagfx_a64_slot_status_t local; if (!st) st = &local;
+    memset(st, 0, sizeof *st);
+    if (!b->found) return false;
+#define VKMASK(m) ((((m) & 8u) ? VK_COLOR_COMPONENT_R_BIT : 0u) | (((m) & 4u) ? VK_COLOR_COMPONENT_G_BIT : 0u) | (((m) & 2u) ? VK_COLOR_COMPONENT_B_BIT : 0u) | (((m) & 1u) ? VK_COLOR_COMPONENT_A_BIT : 0u))
+    for (uint32_t i = 0; i < 4u; i++) desc->color_write_masks[i] = 0xfu;
+    desc->masks_valid = 1;
+    desc->blend_set = 1;                                    /* the decoded state replaces the fixed default for attachment 0 (an unmappable attachment 0 is approximated below) */
+    for (uint32_t i = 0; i < 4u; i++) {
+        const lagfx_a64_slot_t *sl = &b->slot[i];
+        if (!sl->found) { st->s[i] = LAGFX_A64_SLOT_ABSENT; continue; }
+        const lagfx_a64_att_blend_t *a = &sl->b;
+        const bool on = a->enabled_token && a->enabled_value != 0u;
+        const bool vals = a->src_rgb < 15u && a->dst_rgb < 15u && a->src_a < 15u && a->dst_a < 15u && a->op_rgb < 5u && a->op_a < 5u;
+        const uint32_t vm = VKMASK(sl->mask);
+        desc->color_write_masks[i] = vm;
+        if (i == 0) desc->color_write_mask = vm;
+        if (on && !vals) {
+            st->s[i] = LAGFX_A64_SLOT_APPROX;
+            if (i == 0) {   /* attachment 0 keeps the pre-existing fixed premultiplied source-over (the same value a descriptor without any record gets) */
+                desc->blend_enable = 1;
+                desc->blend_src_rgb = VK_BLEND_FACTOR_ONE, desc->blend_dst_rgb = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, desc->blend_op_rgb = VK_BLEND_OP_ADD;
+                desc->blend_src_a = VK_BLEND_FACTOR_ONE, desc->blend_dst_a = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, desc->blend_op_a = VK_BLEND_OP_ADD;
             }
-            return true;
+            continue;
         }
-    return false;
+        /* blend OFF with out-of-range unused factors: they are not evaluated, map them to the neutral ONE/ZERO */
+        const uint32_t sr = vals ? fac[a->src_rgb] : VK_BLEND_FACTOR_ONE, dr = vals ? fac[a->dst_rgb] : VK_BLEND_FACTOR_ZERO, or_ = vals ? ops[a->op_rgb] : VK_BLEND_OP_ADD;
+        const uint32_t sa = vals ? fac[a->src_a] : VK_BLEND_FACTOR_ONE, da = vals ? fac[a->dst_a] : VK_BLEND_FACTOR_ZERO, oa = vals ? ops[a->op_a] : VK_BLEND_OP_ADD;
+        if (vals && lagfx_a64_blend_uses_constant(a->src_rgb, a->dst_rgb, a->src_a, a->dst_a)) desc->blend_const_dyn = 1;
+        if (i == 0) {
+            desc->blend_enable = on;
+            desc->blend_src_rgb = sr, desc->blend_dst_rgb = dr, desc->blend_op_rgb = or_, desc->blend_src_a = sa, desc->blend_dst_a = da, desc->blend_op_a = oa;
+        } else {
+            desc->slot_blend[i].set = 1, desc->slot_blend[i].enable = on;
+            desc->slot_blend[i].src_rgb = sr, desc->slot_blend[i].dst_rgb = dr, desc->slot_blend[i].op_rgb = or_;
+            desc->slot_blend[i].src_a = sa, desc->slot_blend[i].dst_a = da, desc->slot_blend[i].op_a = oa;
+        }
+        st->s[i] = LAGFX_A64_SLOT_MAPPED;
+    }
+#undef VKMASK
+    return true;
+}
+bool lagfx_a64_blend_to_desc(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc);
+bool lagfx_a64_blend_to_desc(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc) {
+    lagfx_a64_slot_status_t st;
+    return lagfx_a64_blend_to_desc_ex(b, desc, &st) && st.s[0] == LAGFX_A64_SLOT_MAPPED;   /* legacy meaning: attachment 0 decoded and mapped exactly */
 }
 
 uint32_t lagfx_a64_frag_base(const uint8_t *vspv, size_t vsz) { return lagfx_ba_stage_base(vspv, vsz, LAGFX_A64_FRAG_BINDING_BASE); }
@@ -697,12 +717,16 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
     out->desc.fragment_spv = (const uint32_t *)fspv, out->desc.fragment_spv_bytes = fsz;
     out->desc.caps_enabled = vk->caps_enabled;
     lagfx_pdesc_set_vtxmask(&out->desc, vk->vtx_fmt_mask), out->desc.vtx_fmt_valid = vk->vtx_fmt_valid;   /* per-device vertex format support (vtx_caps.h) */
-    if (lagfx_a64_blend_to_desc(&d.color0, &out->desc)) {
-        CNTP(p).blend_decoded++;
-        if (!out->desc.blend_enable) CNTP(p).blend_off++;
+    {
+        lagfx_a64_slot_status_t st;
+        if (lagfx_a64_blend_to_desc_ex(&d.color0, &out->desc, &st) && st.s[0] == LAGFX_A64_SLOT_MAPPED) {
+            CNTP(p).blend_decoded++;
+            if (!out->desc.blend_enable) CNTP(p).blend_off++;
+        } else CNTP(p).stub_blend++;          /* no record, or attachment 0 blend ON with an unmappable factor (approximated by the fixed source-over) */
         if (d.color0.found1) CNTP(p).color1_seen++;
         if (d.color0.slot[2].found || d.color0.slot[3].found) CNTP(p).color23_seen++;
-    } else CNTP(p).stub_blend++;
+        for (uint32_t i = 1; i < 4u; i++) if (st.s[i] == LAGFX_A64_SLOT_APPROX) { CNTP(p).blend_slot_approx++; break; }
+    }
     if (lagfx_pipeline_bundle_dir()) {   /* option on: keep what a failure bundle needs (the AIR bitcode is freed with the libraries below) */
         r->vbc = malloc(vf->bitcode_len), r->fbc = malloc(ff->bitcode_len);
         if (r->vbc) memcpy(r->vbc, vf->bitcode, vf->bitcode_len);
