@@ -153,9 +153,9 @@ bool lagfx_a64_reshist_on(void) {
 }
 void lagfx_a64_reshist_ctx(uint32_t exec, uint32_t pass) { RH.exec = exec, RH.pass = pass; }
 void lagfx_a64_reshist_reset(void) { if (RH.tried && RH.fd >= 0) close(RH.fd); memset(&RH, 0, sizeof RH); RH.fd = -1; }
-static bool rh_put(const char *l, int len, bool watched) {
+static bool rh_put(const char *l, int len, bool watched, bool is_sum) {
     const uint64_t cap = rh_env("LAGFX_RES_HISTORY_MAX", 4ull << 20);
-    if (RH.bytes + (uint64_t)len > cap && watched && RH.watched_extra_bytes + (uint64_t)len <= rh_env("LAGFX_RES_HISTORY_WATCH_EXTRA", 1ull << 20)) {
+    if (RH.bytes + (uint64_t)len > cap && watched && RH.watched_extra_bytes + (uint64_t)len <= rh_env("LAGFX_RES_HISTORY_WATCH_EXTRA", 1ull << 20) + (is_sum ? 65536u : 0u)) {   /* a watched key's rh_sum has its own 64 KiB on top, so the explanation of dropped events survives */
         if (write(RH.fd, l, (size_t)len) <= 0) return false;
         RH.bytes += (uint64_t)len, RH.watched_extra_bytes += (uint64_t)len, RH.lines++;
         return true;
@@ -202,7 +202,7 @@ void lagfx_a64_reshist(const char *ev, uint32_t task, uint32_t ref, uint64_t gen
         if (m > 0) o += m > (int)(sizeof l - (size_t)o - 2) ? (int)(sizeof l - (size_t)o - 2) : m;
     }
     l[o++] = '\n';
-    if (rh_put(l, o, rh_watched(ref, k->vkfmt, k->w, k->h))) k->lines++;
+    if (rh_put(l, o, rh_watched(ref, k->vkfmt, k->w, k->h), false)) k->lines++;
 }
 /* rh_sum line for every key that had events beyond its line budget (once per change): the per-kind totals, so a suppressed event is still counted per key. */
 void lagfx_a64_reshist_flush(void) {
@@ -215,7 +215,7 @@ void lagfx_a64_reshist_flush(void) {
         int o = snprintf(l, sizeof l, "rh_sum task=%u ref=%u gen=%llu vkfmt=%d %ux%u events=%u lines=%u", k->task, k->ref, (unsigned long long)k->gen, k->vkfmt, k->w, k->h, k->events, k->lines);
         for (int j = 0; j < RH_N && o < (int)sizeof l - 24; j++) if (k->n[j]) o += snprintf(l + o, sizeof l - (size_t)o, " %s=%u", rh_kind[j], k->n[j]);
         l[o++] = '\n';
-        rh_put(l, o, false);
+        rh_put(l, o, rh_watched(k->ref, k->vkfmt, k->w, k->h), true);   /* the summary of a watched key explains its dropped events: it has its own reserve */
     }
 }
 int lagfx_a64_reshist_summary(char *buf, size_t n) {
@@ -239,7 +239,11 @@ bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uin
     memset(o, 0, sizeof *o);
     o->minx = o->miny = UINT32_MAX;
     if (!rgba16f || !w || !h || row_bytes < (uint64_t)w * 8u) return false;
-    if (buf_bytes < (uint64_t)(h - 1u) * row_bytes + (uint64_t)w * 8u) return false;   /* the whole image must lie inside the buffer the caller owns */
+    {   /* the whole image must lie inside the buffer the caller owns; division form, no multiplication that can wrap */
+        const uint64_t row = (uint64_t)w * 8u;
+        if (buf_bytes < row) return false;
+        if (h > 1u && row_bytes > (buf_bytes - row) / (uint64_t)(h - 1u)) return false;
+    }
     uint32_t x0 = rect ? rect[0] : 0, y0 = rect ? rect[1] : 0, rw = rect && rect[2] ? rect[2] : w, rh = rect && rect[3] ? rect[3] : h;
     if (x0 >= w || y0 >= h) return false;
     if (rw > w - x0) rw = w - x0;
