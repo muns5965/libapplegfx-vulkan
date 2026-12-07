@@ -16,6 +16,7 @@
 #include "vulkan/pipeline_build.h"
 #include "vulkan/pipeline_bundle.h"
 #include "vulkan/render_pass.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -265,6 +266,11 @@ int main(int argc, char **argv) {
     }
     uint32_t H = W;
     uint8_t *sp[4]; size_t sn[4];
+    uint8_t cfg_bytes[52];
+    if (cfg0) {
+        if (strlen(cfg0) != 104) { fprintf(stderr, "--cfg0 needs exactly 104 hex digits (52 bytes), got %zu characters\n", strlen(cfg0)); return 2; }
+        for (int q = 0; q < 52; q++) { unsigned v; char h[3] = { cfg0[2 * q], cfg0[2 * q + 1], 0 }; char *e = NULL; v = (unsigned)strtoul(h, &e, 16); if (!isxdigit((unsigned char)h[0]) || !isxdigit((unsigned char)h[1]) || *e) { fprintf(stderr, "--cfg0: not a hex digit pair at byte %d\n", q); return 2; } cfg_bytes[q] = (uint8_t)v; }
+    }
     for (int i = 0; i < 4; i++) if (!(sp[i] = slurp(argv[2 + i], &sn[i]))) { fprintf(stderr, "cannot read %s\n", argv[2 + i]); return 2; }
     lagfx_bundle_t bn; char err[256];
     if (!lagfx_bundle_load(argv[1], &bn, err, sizeof err)) { fprintf(stderr, "bundle: %s\n", err); return 2; }
@@ -285,8 +291,8 @@ int main(int argc, char **argv) {
         if (!allow_subset) return 2;
         for (uint32_t i = 0; i < nb2; i++) {
             bool f = false;
-            for (uint32_t j = 0; j < ly.n; j++) if (ly.b[j].binding == tmp[i].binding && ly.b[j].descriptorType == tmp[i].descriptorType) f = true;
-            if (!f) { fprintf(stderr, "B binding %u (type %d) is not in A's layout\n", tmp[i].binding, (int)tmp[i].descriptorType); return 2; }
+            for (uint32_t j = 0; j < ly.n; j++) if (ly.b[j].binding == tmp[i].binding && ly.b[j].descriptorType == tmp[i].descriptorType && ly.b[j].descriptorCount == tmp[i].descriptorCount && (tmp[i].stageFlags & ~ly.b[j].stageFlags) == 0) f = true;
+            if (!f) { fprintf(stderr, "B binding %u (type %d) is not in A's layout (binding/type/count/stage flags must match or be a subset)\n", tmp[i].binding, (int)tmp[i].descriptorType); return 2; }
         }
         printf("layout: B is a SUBSET of A (%u of %u bindings, same numbers and types) -> continuing\n", nb2, ly.n);
     }
@@ -353,7 +359,8 @@ int main(int argc, char **argv) {
             const VkDescriptorSetLayoutBinding *b = &ly.b[i];
             if (b->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b->binding >= 16) fill_words(sc.sb[b->binding].map, sc.sb[b->binding].n, profile);
         }
-        if (cfg0) { for (uint32_t i = 0; i < ly.n; i++) if (ly.b[i].binding == 16 && ly.b[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) { for (uint32_t q = 0; q < 52 && cfg0[2 * q] && cfg0[2 * q + 1]; q++) { unsigned v; sscanf(cfg0 + 2 * q, "%2x", &v); sc.sb[16].map[q] = (uint8_t)v; } } }
+        if (cfg0) { bool put = false; for (uint32_t i = 0; i < ly.n; i++) if (ly.b[i].binding == 16 && ly.b[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && sc.sb[16].map && sc.sb[16].n >= 52) { memcpy(sc.sb[16].map, cfg_bytes, 52); put = true; }
+                    if (!put) { fprintf(stderr, "--cfg0: layout A has no storage buffer at binding 16 of >= 52 bytes\n"); return 2; } }
         for (uint32_t b = 0; b < 5; b++) memset(sc.sb[b].map, 0, sc.sb[b].n);
         fill_vs(&sc.sb[0], &sc.sb[1], &sc.sb[2], &sc.sb[3], &sc.sb[4], seed);
         for (uint32_t k = 0; k < NC; k++) {

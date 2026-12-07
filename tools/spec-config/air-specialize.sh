@@ -28,7 +28,8 @@ opt-18 -S -passes=globaldce "$W/c.ll" -o "$W/d.ll"
 T=$(llvm-dis-18 "$FS" -o - | sed -n 's/^target triple = //p')
 sed -i "s|^target triple = .*|target triple = $T|" "$W/d.ll"
 llvm-as-18 "$W/d.ll" -o "$OUTBC"
-LAGFX_KEEP_UNUSED_BUFFER_ARGS=1 "$TR" "$VS" "$OUTBC" "$PRE" | grep -E "^contract|collisions|^==.*contract" > "$PRE.contract.txt"
+LAGFX_KEEP_UNUSED_BUFFER_ARGS=1 "$TR" "$VS" "$OUTBC" "$PRE" > "$W/translate.log" || { cat "$W/translate.log"; echo "air-pair-translate failed (collision or contract map failure)"; exit 1; }
+grep -E "^contract|collisions|^==.*contract" "$W/translate.log" > "$PRE.contract.txt"
 # input attachments: same binding numbers (by role) as the original so one pipeline layout serves both modules (harness only; the host identifies them by role)
 python3 -I "$D/spv-match-ia-bindings.py" "$(dirname "$FS")/fs.spv" "$PRE.fs.spv" "$PRE.fs.spv" >/dev/null
 spirv-val --target-env vulkan1.2 "$PRE.fs.spv" && echo "spirv-val ok"

@@ -116,6 +116,7 @@ int main(int argc, char **argv) {
         printf("== fragment resource contract (map result %d, %zu Metal args)\n", mr, nab);
         for (uint32_t i = 0; bm && i < nb; i++) printf("contract binding %u kind %u metal_index %d%s\n", (unsigned)bm[i].binding, (unsigned)bm[i].kind, (int)bm[i].metal_index, bm[i].cxs ? " constexpr-sampler" : "");
         free(bm);
+        if (mr != 0) { printf("contract: map FAILED (%d)\n", mr); ncol += 100; }
     }
     printf("collisions: %d\n", ncol);
     free(vs); free(fs);
