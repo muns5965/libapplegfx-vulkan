@@ -10,6 +10,7 @@
  * command line it must produce exactly the same result as the new decoder whenever the legacy one found a record.
  */
 #include "protocol/arm64_pipeline.h"
+#include "vulkan/pipeline_build.h"
 #include "common/le.h"
 #include <assert.h>
 #include <stdio.h>
@@ -115,17 +116,62 @@ static void check_real(void) {
     }
 }
 
+/* Per-slot expectations read off the descriptor bytes by hand (Metal values: pixelFormat 80 BGRA8Unorm, 115 RGBA16Float, 55 R32Float; writeMask 8 = R). */
+typedef struct { bool found; uint32_t fmt; int en; uint8_t src, dst, srca, dsta, mask; } sw_t;
+static void check_slot(const lagfx_a64_slot_t *s, const sw_t *w, const char *nm, int k) {
+    if (s->found != w->found) { fprintf(stderr, "%s slot%d found=%d\n", nm, k, s->found); abort(); }
+    if (!w->found) return;
+    if (s->pixfmt != w->fmt || (w->en < 0) == s->b.enabled_token || (w->en >= 0 && s->b.enabled_value != (uint8_t)w->en) ||
+        s->b.src_rgb != w->src || s->b.dst_rgb != w->dst || s->b.src_a != w->srca || s->b.dst_a != w->dsta || s->mask != w->mask) { fprintf(stderr, "%s slot%d mismatch\n", nm, k); abort(); }
+}
+static void check_slots(void) {
+    /* {found, fmt, en, srcRGB, dstRGB, srcA, dstA, mask}: absent factor key = Metal default One/Zero */
+    const sw_t N = { false, 0, -1, 0, 0, 0, 0, 0 };
+    struct { const uint8_t *d; uint32_t n; uint8_t n_att; sw_t s[4]; const char *nm; } t[] = {
+        { pso_2_61, sizeof pso_2_61, 1, { { true, 80, -1, 1, 5, 1, 5, 0xf }, N, N, N }, "pso_2_61" },
+        { pso_6_7,  sizeof pso_6_7,  3, { { true, 80, -1, 1, 0, 1, 0, 0xf }, { true, 115, -1, 1, 0, 1, 0, 0 }, { true, 55, -1, 1, 0, 1, 0, 0 }, N }, "pso_6_7" },
+        { pso_6_10, sizeof pso_6_10, 3, { { true, 80, -1, 1, 0, 1, 0, 0xf }, { true, 115, -1, 1, 0, 1, 0, 0 }, { true, 55, -1, 1, 0, 1, 0, 0 }, N }, "pso_6_10" },
+        { pso_6_13, sizeof pso_6_13, 3, { { true, 80, -1, 1, 5, 1, 5, 0 }, { true, 115, -1, 1, 0, 1, 0, 0 }, { true, 55, 1, 1, 1, 1, 0, 8 }, N }, "pso_6_13" },
+        { pso_6_16, sizeof pso_6_16, 3, { { true, 80, -1, 1, 5, 1, 5, 0 }, { true, 115, -1, 1, 0, 1, 0, 0 }, { true, 55, 1, 1, 1, 1, 0, 8 }, N }, "pso_6_16" },
+        { pso_6_19, sizeof pso_6_19, 3, { { true, 80, 1, 1, 5, 1, 5, 0xf }, { true, 115, -1, 1, 0, 1, 0, 0 }, { true, 55, -1, 1, 0, 1, 0, 8 }, N }, "pso_6_19" },
+    };
+    for (size_t k = 0; k < sizeof t / sizeof t[0]; k++) {
+        lagfx_a64_blend_t o; lagfx_a64_decode_color_att(t[k].d, t[k].n, &o);
+        assert(o.found && o.n_att == t[k].n_att);
+        for (int i = 0; i < 4; i++) check_slot(&o.slot[i], &t[k].s[i], t[k].nm, i);
+    }
+    /* desc level: Metal writeMask 8 (R) must become VK_COLOR_COMPONENT_R_BIT (1), not 8; RT2 keeps its OWN blend, not attachment 0's. Before this fix attachments 2/3 stayed at 0xf and copied RT0. */
+    lagfx_a64_blend_t o; lagfx_pipeline_desc_t d;
+    memset(&d, 0, sizeof d); lagfx_a64_decode_color_att(pso_6_13, sizeof pso_6_13, &o);
+    assert(lagfx_a64_blend_to_desc(&o, &d) && d.masks_valid);
+    assert(d.color_write_masks[0] == 0 && d.color_write_masks[1] == 0 && d.color_write_masks[2] == 1u && d.color_write_masks[3] == 0xfu);
+    assert(d.blend_enable == 0);                                           /* RT0: no key 2 => Metal default off */
+    assert(d.slot_blend[1].set && !d.slot_blend[1].enable);
+    assert(d.slot_blend[2].set && d.slot_blend[2].enable && d.slot_blend[2].src_rgb == 1u /* ONE */ && d.slot_blend[2].dst_rgb == 1u /* ONE */ && !d.slot_blend[3].set);
+    memset(&d, 0, sizeof d); lagfx_a64_decode_color_att(pso_6_7, sizeof pso_6_7, &o);
+    assert(lagfx_a64_blend_to_desc(&o, &d));
+    assert(d.color_write_masks[0] == 0xfu && d.color_write_masks[1] == 0 && d.color_write_masks[2] == 0);
+    memset(&d, 0, sizeof d); lagfx_a64_decode_color_att(pso_6_19, sizeof pso_6_19, &o);
+    assert(lagfx_a64_blend_to_desc(&o, &d) && d.blend_enable == 1 && d.color_write_masks[2] == 1u && !d.slot_blend[2].enable);
+}
+
 static void check_mutations(void) {
     lagfx_a64_blend_t n;
+    uint8_t m[sizeof pso_6_13];
+    /* 1. first offset 0x10 -> 0x14 (n would be 4): the record must be REJECTED (exact: nothing found), not replaced by some other record */
+    memcpy(m, pso_6_13, sizeof m); m[92] = 0x14;
+    lagfx_a64_decode_color_att(m, sizeof m, &n); assert(!n.found);
+    /* 2. the second offset disagrees with the record sequence (47 -> 48): rejected */
+    memcpy(m, pso_6_13, sizeof m); assert(m[92 + 4] == 47); m[92 + 4] = 48;
+    lagfx_a64_decode_color_att(m, sizeof m, &n); assert(!n.found);
+    /* 3. attachment 1's slot index wrong (1 -> 3): the whole record is rejected (a partial record is not trusted) */
+    memcpy(m, pso_6_13, sizeof m);
+    { uint32_t i = 92 + 12 + 1 + 6 * 5; assert(m[i] == 3 && m[i + 3] == 1); m[i + 3] = 3; }
+    lagfx_a64_decode_color_att(m, sizeof m, &n); assert(!n.found);
+    /* 4. truncated blob: never reads past the limit, never claims a record that is cut */
+    for (uint32_t lim = 0; lim < sizeof pso_6_13; lim++) { lagfx_a64_decode_color_att(pso_6_13, lim, &n); if (n.found) assert(lim >= 92 + 12 + 1 + 6 * 5 + 1 + 6 * 3); }
+    /* 5. before/after of the write mask token: 9:0 -> mask 0; value f -> mask f */
     uint8_t t[sizeof pso_6_13]; memcpy(t, pso_6_13, sizeof t);
-    /* 1. wrong first offset of the table (not 4n+4) => no record */
-    uint8_t m[sizeof t]; memcpy(m, t, sizeof t);
-    for (uint32_t i = 0; i + 21u < sizeof t; i++) if (m[i] == 0x10 && !m[i + 1] && !m[i + 2] && !m[i + 3]) m[i] = 0x14;
-    lagfx_a64_decode_color_att(m, sizeof m, &n);
-    assert(!n.found || n.pixfmt != 0);                        /* either rejected or a different, well-formed record: never a crash */
-    /* 2. truncated blob => never reads past the limit */
-    for (uint32_t lim = 0; lim < sizeof t; lim += 7) { lagfx_a64_decode_color_att(t, lim, &n); }
-    /* 3. before/after of the write mask token: 9:0 -> mask 0; remove the token value (set to f) -> mask f */
     lagfx_a64_decode_color_att(t, sizeof t, &n); assert(n.found && n.mask == 0);
     for (uint32_t i = 0; i + 6u <= sizeof t; i++) if (t[i] == 0x09 && t[i + 1] == 0x04 && !t[i + 2] && !t[i + 3] && !t[i + 4] && !t[i + 5]) { t[i + 2] = 0x0f; break; }
     lagfx_a64_decode_color_att(t, sizeof t, &n); assert(n.found && n.mask == 0xf);
@@ -133,17 +179,18 @@ static void check_mutations(void) {
 
 int main(int argc, char **argv) {
     check_real();
+    check_slots();
     check_mutations();
-    unsigned same = 0, newly = 0, none = 0;
+    unsigned same = 0, newly = 0, none = 0, gain1 = 0;
     for (int a = 1; a < argc; a++) {                               /* optional: compare against the legacy decoder on real dump files */
         FILE *f = fopen(argv[a], "rb"); if (!f) continue;
         static uint8_t buf[1 << 16]; size_t n = fread(buf, 1, sizeof buf, f); fclose(f);
         lagfx_a64_blend_t o, w;
         old_decode_color0(buf, (uint32_t)n, &o); lagfx_a64_decode_color_att(buf, (uint32_t)n, &w);
-        if (o.found) { if (memcmp(&o, &w, sizeof o)) { fprintf(stderr, "DIFF %s\n", argv[a]); return 1; } same++; }
+        if (o.found) { if (!w.found || o.pixfmt != w.pixfmt || o.mask != w.mask || o.enabled_token != w.enabled_token || o.enabled_value != w.enabled_value || o.src_rgb != w.src_rgb || o.dst_rgb != w.dst_rgb || o.op_rgb != w.op_rgb || o.src_a != w.src_a || o.dst_a != w.dst_a || o.op_a != w.op_a || (o.found1 && !w.found1) || (o.found1 && (o.pixfmt1 != w.pixfmt1 || o.mask1 != w.mask1 || memcmp(&o.a1, &w.a1, sizeof o.a1)))) { fprintf(stderr, "DIFF %s\n", argv[a]); return 1; } same++; if (w.found1 && !o.found1) gain1++; }
         else if (w.found) newly++; else none++;
     }
-    if (argc > 1) printf("legacy-found identical: %u, newly decoded: %u, undecoded: %u\n", same, newly, none);
+    if (argc > 1) printf("legacy-found with identical attachment 0 (and slot 1 where legacy had it): %u (slot 1 newly decoded in %u of them), newly decoded: %u, undecoded: %u\n", same, gain1, newly, none);
     puts("OK");
     return 0;
 }

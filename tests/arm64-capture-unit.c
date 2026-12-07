@@ -591,10 +591,18 @@ static void test_rstat(void) {
     uint16_t f[9 * 4] = { 0x3C00,0,0,0,  0x7BFF,0,0,0x3C00,  0x7C00,0,0,0,  0x7E00,0,0,0,  0x3800,0,0,0,  0,0,0,0,  0x3C00,0xBC00,0,0x3C00,  0x3C00,0,0,0xB800,  0x4000,0,0,0x3E00 };
     assert(lagfx_a64_cap_rstat(97, 9, 1, (const uint8_t *)f, sizeof f, &st));
     assert(st.nonfinite == 2 && st.nan_n == 1 && st.inf_r == 1 && st.inf_g == 0 && st.inf_b == 0 && st.inf_a == 0);
-    assert(st.rsat == 4 && st.rsat_a0 == 2 && st.a0 == 3 /* idx0,4,5 */);
+    assert(st.rsat == 4 && st.rsat_a0 == 1 && st.a0 == 3 /* idx0,4,5 */);
     assert(st.r_high == 5 && st.r_high_a0 == 1 && st.r_over1 == 2 && st.red_dom == 5);
     assert(st.neg_rgb == 1 && st.neg_a == 1 && st.a_gt1 == 1);
-    assert(st.maxa == 1.5f && st.maxr == 65504.0f);
+    assert(st.maxa == 1.5f && st.maxr == 65504.0f && st.nfin == 7);
+    /* all-negative R: the true maximum is -0.5, not 0; no finite pixel => nfin 0 */
+    uint16_t ng[3 * 4] = { 0xC000,0,0,0x3C00,  0xBC00,0,0,0x3C00,  0xB800,0,0,0x3C00 };   /* R = -2, -1, -0.5 */
+    assert(lagfx_a64_cap_rstat(97, 3, 1, (const uint8_t *)ng, sizeof ng, &st) && st.maxr == -0.5f && st.nfin == 3 && st.neg_rgb == 3);
+    uint16_t nn[1 * 4] = { 0x7E00,0,0,0 };
+    assert(lagfx_a64_cap_rstat(97, 1, 1, (const uint8_t *)nn, sizeof nn, &st) && st.nfin == 0 && st.nonfinite == 1);
+    /* rsat_a0 follows |A| (same rule as r_high_a0): A=-0.5 is NOT near zero */
+    uint16_t na[2 * 4] = { 0x3C00,0,0,0xB800,  0x3C00,0,0,0xA000 };   /* A = -0.5 ; A = -2^-... small negative (0xA000 = -2^-13) */
+    assert(lagfx_a64_cap_rstat(97, 2, 1, (const uint8_t *)na, sizeof na, &st) && st.rsat == 2 && st.rsat_a0 == 1);
     /* 2-D bbox: 4x3 BGRA8, rsat pixels at (1,1) and (3,2) */
     uint8_t g2[4 * 3 * 4]; memset(g2, 0, sizeof g2);
     for (int k = 0; k < 12; k++) g2[k * 4 + 3] = 255;

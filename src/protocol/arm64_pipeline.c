@@ -33,75 +33,117 @@ uint64_t lagfx_a64_hash64(const void *data, size_t n) {
  * accepted when len/count/tokens agree, otherwise found stays false (partial decodes are not trusted). */
 static bool is_pixfmt(uint32_t f) { return f == 10u || f == 70u || f == 80u || f == 81u || f == 90u || f == 94u || f == 115u || f == 125u || f == 55u || f == 71u || f == 8u || f == 20u || f == 30u || f == 40u || f == 60u || f == 65u || f == 110u || f == 105u || f == 100u; }
 void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o);
+
+static void blend_defaults(lagfx_a64_att_blend_t *a) { memset(a, 0, sizeof *a); a->src_rgb = 1, a->src_a = 1; }
+/* One attachment record at `pos`: `<count u8>` then `count` tokens `<key u8> 04 <u32>`: key 0 = slot index (== k), key 1 = pixelFormat, then strictly increasing keys 2..9
+ * (2 blendingEnabled, 3 srcRGB, 4 dstRGB, 5 rgbOp, 6 srcAlpha, 7 dstAlpha, 8 alphaOp, 9 writeMask); a property at its Metal default is not serialized. false = malformed
+ * (nothing is trusted from a partial record). *next = position after the record. */
+static bool parse_att_slot(const uint8_t *b, uint32_t limit, uint32_t pos, uint32_t k, lagfx_a64_slot_t *s, uint32_t *next) {
+    memset(s, 0, sizeof *s); blend_defaults(&s->b); s->mask = 0xfu;
+    if (pos >= limit) return false;
+    const uint32_t count = b[pos];
+    if (count < 2u || count > 10u || (uint64_t)pos + 1u + 6u * count > limit) return false;
+    const uint8_t *t = b + pos + 1u;
+    if (t[0] != 0x00u || t[1] != 0x04u || lagfx_le32(t + 2) != k || t[6] != 0x01u || t[7] != 0x04u) return false;
+    s->pixfmt = lagfx_le32(t + 8);
+    uint32_t prev = 1u;
+    for (uint32_t j = 2; j < count; j++) {
+        const uint8_t *q = t + 6u * j; const uint32_t key = q[0], v = lagfx_le32(q + 2);
+        if (q[1] != 0x04u || key <= prev || key > 9u || v > 0xffu) return false;
+        switch (key) {
+        case 2: s->b.enabled_token = true; s->b.enabled_value = (uint8_t)v; break;
+        case 3: s->b.src_rgb = (uint8_t)v; s->b.any_blend_token = true; break;
+        case 4: s->b.dst_rgb = (uint8_t)v; s->b.any_blend_token = true; break;
+        case 5: s->b.op_rgb = (uint8_t)v; s->b.any_blend_token = true; break;
+        case 6: s->b.src_a = (uint8_t)v; s->b.any_blend_token = true; break;
+        case 7: s->b.dst_a = (uint8_t)v; s->b.any_blend_token = true; break;
+        case 8: s->b.op_a = (uint8_t)v; s->b.any_blend_token = true; break;
+        case 9: if (v > 0xfu) return false; s->mask = (uint8_t)v; break;
+        default: break;
+        }
+        prev = key;
+    }
+    if (s->b.enabled_token) s->b.any_blend_token = true;
+    s->found = true; s->ntok = (uint8_t)count;
+    *next = pos + 1u + 6u * count;
+    return true;
+}
+
 void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o) {
     memset(o, 0, sizeof *o);
     o->src_rgb = 1, o->dst_rgb = 0, o->op_rgb = 0, o->src_a = 1, o->dst_a = 0, o->op_a = 0, o->mask = 0xfu, o->mask1 = 0xfu;
     o->a1.src_rgb = 1, o->a1.src_a = 1;
+    for (uint32_t k = 0; k < 4u; k++) blend_defaults(&o->slot[k].b), o->slot[k].mask = 0xfu;
     if (limit < 21u) return;
-    for (uint32_t i = limit - 21u;; i--) {   /* last chunk first; every read below is < i + 21 + 4*(n-1) <= limit */
-        /* chunk = `<offset table: n u32, first == 4n+4>` `<count u8 at i+4n>` `<attachment 0 tokens>`; n = number of colour attachments (1..4). For n >= 2 the second
-         * offset is where attachment 1 starts relative to i (== 4n + 5 + 6*count). Metal's default (no token) is blendingEnabled = false, writeMask = all. */
+    for (uint32_t i = limit - 21u;; i--) {   /* last chunk first; every read below is bounds-checked against limit */
+        /* chunk = `<offset table: n u32, first == 4n+4>` then n attachment records (parse_att_slot) starting at the count byte at i+4n; n = number of colour attachments (1..4).
+         * Each later offset advances by 1 + 6*count of the previous record (== the record sequence). Metal's default (no token) is blendingEnabled = false, writeMask = all. */
         const uint32_t n = b[i] >= 8u && b[i] <= 20u && !(b[i] & 3u) ? (uint32_t)(b[i] - 4u) / 4u : 0u;
-        const uint32_t cb = i + 4u * n;                                                 /* count byte */
+        const uint32_t cb = i + 4u * n;
         if (n && n <= 4u && !b[i + 1] && !b[i + 2] && !b[i + 3] && (uint64_t)cb + 13u <= limit &&
-            b[cb + 1] == 0x00u && b[cb + 2] == 0x04u && !lagfx_le32(b + cb + 3) &&
-            b[cb + 7] == 0x01u && b[cb + 8] == 0x04u && is_pixfmt(lagfx_le32(b + cb + 9))) {
-            uint32_t count = b[cb];
-            bool shape = count >= 2u && count <= 10u;
-            if (shape && n >= 2u) shape = lagfx_le32(b + i + 4) == 4u * n + 5u + 6u * count && (uint64_t)i + lagfx_le32(b + i + 4) <= limit;
-            if (shape) {
-                lagfx_a64_blend_t t = *o;
-                t.pixfmt = lagfx_le32(b + cb + 9);
-                uint32_t at = cb + 13u, prev = 1u, ntok = 2u;
-                bool ok = true;
-                while (ntok < count) {
-                    if (at + 6u > limit || b[at + 1] != 0x04u || b[at] <= prev || b[at] > 9u || lagfx_le32(b + at + 2u) > 0xffu) { ok = false; break; }
-                    uint32_t key = b[at], v = lagfx_le32(b + at + 2u);
-                    switch (key) {
-                    case 2: t.enabled_token = true; t.enabled_value = (uint8_t)v; break;
-                    case 3: t.src_rgb = (uint8_t)v; t.any_blend_token = true; break;
-                    case 4: t.dst_rgb = (uint8_t)v; t.any_blend_token = true; break;
-                    case 5: t.op_rgb = (uint8_t)v; t.any_blend_token = true; break;
-                    case 6: t.src_a = (uint8_t)v; t.any_blend_token = true; break;
-                    case 7: t.dst_a = (uint8_t)v; t.any_blend_token = true; break;
-                    case 8: t.op_a = (uint8_t)v; t.any_blend_token = true; break;
-                    case 9: t.mask = (uint8_t)v; break;
-                    default: break;
-                    }
-                    prev = key; at += 6u; ntok++;
-                }
-                if (ok) {
-                    if (t.enabled_token) t.any_blend_token = true;
-                    t.found = true;
-                    /* attachment 1: `03 00 04 01 00 00 00 01 04 <fmt>` [`09 04 <writeMask>`] right after attachment 0 */
-                    if (at + 13u <= limit && b[at] == 0x03u && b[at + 1] == 0x00u && b[at + 2] == 0x04u && lagfx_le32(b + at + 3) == 1u && b[at + 7] == 0x01u && b[at + 8] == 0x04u && is_pixfmt(lagfx_le32(b + at + 9))) {
-                        t.found1 = true, t.pixfmt1 = lagfx_le32(b + at + 9);
-                        /* tokens of attachment 1 after its pixel format (same grammar as attachment 0: increasing keys 2..9, value <= 0xff); stops at the first byte that is not one */
-                        uint32_t q = at + 13u, pk = 1u;
-                        while (q + 6u <= limit && b[q + 1] == 0x04u && b[q] > pk && b[q] <= 9u && lagfx_le32(b + q + 2u) <= 0xffu) {
-                            uint32_t key = b[q], v = lagfx_le32(b + q + 2u);
-                            lagfx_a64_att_blend_t *a = &t.a1;
-                            switch (key) {
-                            case 2: a->enabled_token = true; a->enabled_value = (uint8_t)v; break;
-                            case 3: a->src_rgb = (uint8_t)v; a->any_blend_token = true; break;
-                            case 4: a->dst_rgb = (uint8_t)v; a->any_blend_token = true; break;
-                            case 5: a->op_rgb = (uint8_t)v; a->any_blend_token = true; break;
-                            case 6: a->src_a = (uint8_t)v; a->any_blend_token = true; break;
-                            case 7: a->dst_a = (uint8_t)v; a->any_blend_token = true; break;
-                            case 8: a->op_a = (uint8_t)v; a->any_blend_token = true; break;
-                            case 9: if (v <= 0xfu) t.mask1 = (uint8_t)v; break;
-                            default: break;
-                            }
-                            pk = key; q += 6u;
-                        }
-                    }
-                    *o = t;
-                    return;
-                }
+            b[cb + 1] == 0x00u && b[cb + 2] == 0x04u && !lagfx_le32(b + cb + 3) && b[cb + 7] == 0x01u && b[cb + 8] == 0x04u && is_pixfmt(lagfx_le32(b + cb + 9))) {
+            lagfx_a64_blend_t t = *o;
+            uint32_t pos = cb, nxt = 0, off0 = lagfx_le32(b + i);
+            bool ok = true;
+            for (uint32_t k = 0; k < n && ok; k++) {
+                lagfx_a64_slot_t sl;
+                if (!parse_att_slot(b, limit, pos, k, &sl, &nxt)) { ok = false; break; }   /* every announced attachment must be well-formed: a partial record is not trusted */
+                if (k >= 1u && lagfx_le32(b + i + 4u * k) != off0 + (pos - cb)) { ok = false; break; }   /* the offset table must agree with the record sequence */
+                t.slot[k] = sl; t.n_att = (uint8_t)(k + 1u);
+                pos = nxt;
+            }
+            if (ok && t.slot[0].found) {
+                const lagfx_a64_slot_t *s0 = &t.slot[0];
+                t.found = true; t.pixfmt = s0->pixfmt; t.mask = s0->mask;
+                t.enabled_token = s0->b.enabled_token, t.enabled_value = s0->b.enabled_value, t.any_blend_token = s0->b.any_blend_token;
+                t.src_rgb = s0->b.src_rgb, t.dst_rgb = s0->b.dst_rgb, t.op_rgb = s0->b.op_rgb, t.src_a = s0->b.src_a, t.dst_a = s0->b.dst_a, t.op_a = s0->b.op_a;
+                if (t.slot[1].found) t.found1 = true, t.pixfmt1 = t.slot[1].pixfmt, t.a1 = t.slot[1].b, t.mask1 = t.slot[1].mask;   /* legacy view of slot 1 */
+                *o = t;
+                return;
             }
         }
         if (!i) break;
     }
+}
+
+/* Decoded colour-attachment state -> pipeline desc (blend + write masks of attachments 0..3). false = not decoded / unmappable (desc untouched: the caller keeps its fixed state). Pure. */
+bool lagfx_a64_blend_to_desc(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc) {
+        static const uint8_t fac[15] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
+            VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+            VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA };
+        static const uint8_t ops[5] = { VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX };
+        
+        /* BlendColor factors (Metal 11..14 = CONSTANT_COLOR, ONE_MINUS_CONSTANT_COLOR, CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA) are accepted: the pipeline makes the blend constants dynamic
+         * (desc.blend_const_dyn) and the exec sets them from setBlendColor (tag 101) before each draw (arm64_exec_run.c). 15.. (source-1 factors) stay unmapped (stub_blend). */
+        bool ok_vals = b->found && b->src_rgb < 15u && b->dst_rgb < 15u && b->src_a < 15u && b->dst_a < 15u && b->op_rgb < 5u && b->op_a < 5u && (b->mask & ~0xfu) == 0u;
+        if (ok_vals) {
+            desc->blend_set = 1;
+            if (lagfx_a64_blend_uses_constant(b->src_rgb, b->dst_rgb, b->src_a, b->dst_a)) desc->blend_const_dyn = 1;
+            desc->blend_enable = lagfx_a64_blend_on(b);   /* key 2 = blendingEnabled; absent = Metal default = off (factors can be serialized without it: 13 of the 36 dump descriptors) */
+            desc->blend_src_rgb = fac[b->src_rgb], desc->blend_dst_rgb = fac[b->dst_rgb], desc->blend_op_rgb = ops[b->op_rgb];
+            desc->blend_src_a = fac[b->src_a], desc->blend_dst_a = fac[b->dst_a], desc->blend_op_a = ops[b->op_a];
+            desc->color_write_mask = ((b->mask & 8u) ? VK_COLOR_COMPONENT_R_BIT : 0u) | ((b->mask & 4u) ? VK_COLOR_COMPONENT_G_BIT : 0u) | ((b->mask & 2u) ? VK_COLOR_COMPONENT_B_BIT : 0u) | ((b->mask & 1u) ? VK_COLOR_COMPONENT_A_BIT : 0u);
+            for (uint32_t i = 0; i < 4u; i++) desc->color_write_masks[i] = 0xfu;
+            desc->color_write_masks[0] = desc->color_write_mask;
+            desc->masks_valid = 1;
+            /* attachments 1..3: each decoded record carries its own writeMask (Metal bit 8 = R -> Vulkan R bit; never the raw number) and blend state; an absent slot keeps
+             * the 0xf / copy-of-attachment-0 default, an undecodable factor (source-1) leaves the slot copying attachment 0 (counted as a mismatch by the pipeline) */
+            for (uint32_t i = 1; i < 4u; i++) {
+                const lagfx_a64_slot_t *sl = &b->slot[i];
+                if (!sl->found) continue;
+                const lagfx_a64_att_blend_t *a = &sl->b;
+                const uint8_t m = sl->mask;
+                desc->color_write_masks[i] = ((m & 8u) ? VK_COLOR_COMPONENT_R_BIT : 0u) | ((m & 4u) ? VK_COLOR_COMPONENT_G_BIT : 0u) | ((m & 2u) ? VK_COLOR_COMPONENT_B_BIT : 0u) | ((m & 1u) ? VK_COLOR_COMPONENT_A_BIT : 0u);
+                if (a->src_rgb < 15u && a->dst_rgb < 15u && a->src_a < 15u && a->dst_a < 15u && a->op_rgb < 5u && a->op_a < 5u) {
+                    if (lagfx_a64_blend_uses_constant(a->src_rgb, a->dst_rgb, a->src_a, a->dst_a)) desc->blend_const_dyn = 1;
+                    desc->slot_blend[i].set = 1, desc->slot_blend[i].enable = a->enabled_token && a->enabled_value != 0u;
+                    desc->slot_blend[i].src_rgb = fac[a->src_rgb], desc->slot_blend[i].dst_rgb = fac[a->dst_rgb], desc->slot_blend[i].op_rgb = ops[a->op_rgb];
+                    desc->slot_blend[i].src_a = fac[a->src_a], desc->slot_blend[i].dst_a = fac[a->dst_a], desc->slot_blend[i].op_a = ops[a->op_a];
+                }
+            }
+            return true;
+        }
+    return false;
 }
 
 uint32_t lagfx_a64_frag_base(const uint8_t *vspv, size_t vsz) { return lagfx_ba_stage_base(vspv, vsz, LAGFX_A64_FRAG_BINDING_BASE); }
@@ -655,41 +697,12 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
     out->desc.fragment_spv = (const uint32_t *)fspv, out->desc.fragment_spv_bytes = fsz;
     out->desc.caps_enabled = vk->caps_enabled;
     lagfx_pdesc_set_vtxmask(&out->desc, vk->vtx_fmt_mask), out->desc.vtx_fmt_valid = vk->vtx_fmt_valid;   /* per-device vertex format support (vtx_caps.h) */
-    {   /* blend state of colour attachment 0 (see lagfx_a64_blend_t: only what the descriptor actually carries) */
-        static const uint8_t fac[15] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
-            VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
-            VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA };
-        static const uint8_t ops[5] = { VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX };
-        const lagfx_a64_blend_t *b = &d.color0;
-        /* BlendColor factors (Metal 11..14 = CONSTANT_COLOR, ONE_MINUS_CONSTANT_COLOR, CONSTANT_ALPHA, ONE_MINUS_CONSTANT_ALPHA) are accepted: the pipeline makes the blend constants dynamic
-         * (desc.blend_const_dyn) and the exec sets them from setBlendColor (tag 101) before each draw (arm64_exec_run.c). 15.. (source-1 factors) stay unmapped (stub_blend). */
-        bool ok_vals = b->found && b->src_rgb < 15u && b->dst_rgb < 15u && b->src_a < 15u && b->dst_a < 15u && b->op_rgb < 5u && b->op_a < 5u && (b->mask & ~0xfu) == 0u;
-        if (ok_vals) {
-            out->desc.blend_set = 1;
-            if (lagfx_a64_blend_uses_constant(b->src_rgb, b->dst_rgb, b->src_a, b->dst_a)) out->desc.blend_const_dyn = 1;
-            out->desc.blend_enable = lagfx_a64_blend_on(b);   /* key 2 = blendingEnabled; absent = Metal default = off (factors can be serialized without it: 13 of the 36 dump descriptors) */
-            out->desc.blend_src_rgb = fac[b->src_rgb], out->desc.blend_dst_rgb = fac[b->dst_rgb], out->desc.blend_op_rgb = ops[b->op_rgb];
-            out->desc.blend_src_a = fac[b->src_a], out->desc.blend_dst_a = fac[b->dst_a], out->desc.blend_op_a = ops[b->op_a];
-            out->desc.color_write_mask = ((b->mask & 8u) ? VK_COLOR_COMPONENT_R_BIT : 0u) | ((b->mask & 4u) ? VK_COLOR_COMPONENT_G_BIT : 0u) | ((b->mask & 2u) ? VK_COLOR_COMPONENT_B_BIT : 0u) | ((b->mask & 1u) ? VK_COLOR_COMPONENT_A_BIT : 0u);
-            for (uint32_t i = 0; i < 4u; i++) out->desc.color_write_masks[i] = 0xfu;
-            out->desc.color_write_masks[0] = out->desc.color_write_mask;
-            out->desc.masks_valid = 1;
-            if (b->found1) {
-                const lagfx_a64_att_blend_t *a = &b->a1;
-                if (a->src_rgb < 15u && a->dst_rgb < 15u && a->src_a < 15u && a->dst_a < 15u && a->op_rgb < 5u && a->op_a < 5u) {
-                    if (lagfx_a64_blend_uses_constant(a->src_rgb, a->dst_rgb, a->src_a, a->dst_a)) out->desc.blend_const_dyn = 1;
-                    out->desc.slot_blend[1].set = 1, out->desc.slot_blend[1].enable = a->enabled_token && a->enabled_value != 0u;
-                    out->desc.slot_blend[1].src_rgb = fac[a->src_rgb], out->desc.slot_blend[1].dst_rgb = fac[a->dst_rgb], out->desc.slot_blend[1].op_rgb = ops[a->op_rgb];
-                    out->desc.slot_blend[1].src_a = fac[a->src_a], out->desc.slot_blend[1].dst_a = fac[a->dst_a], out->desc.slot_blend[1].op_a = ops[a->op_a];
-                }   /* else (source-1 factors): slot 1 copies attachment 0 and the pipeline counts it as a mismatch */   /* attachment 1's write mask (the dump's second attachment record carries writeMask 0) */
-                uint8_t m1 = b->mask1;
-                out->desc.color_write_masks[1] = ((m1 & 8u) ? VK_COLOR_COMPONENT_R_BIT : 0u) | ((m1 & 4u) ? VK_COLOR_COMPONENT_G_BIT : 0u) | ((m1 & 2u) ? VK_COLOR_COMPONENT_B_BIT : 0u) | ((m1 & 1u) ? VK_COLOR_COMPONENT_A_BIT : 0u);
-            }
-            CNTP(p).blend_decoded++;
-            if (!out->desc.blend_enable) CNTP(p).blend_off++;
-            if (b->found1) CNTP(p).color1_seen++;
-        } else CNTP(p).stub_blend++;
-    }
+    if (lagfx_a64_blend_to_desc(&d.color0, &out->desc)) {
+        CNTP(p).blend_decoded++;
+        if (!out->desc.blend_enable) CNTP(p).blend_off++;
+        if (d.color0.found1) CNTP(p).color1_seen++;
+        if (d.color0.slot[2].found || d.color0.slot[3].found) CNTP(p).color23_seen++;
+    } else CNTP(p).stub_blend++;
     if (lagfx_pipeline_bundle_dir()) {   /* option on: keep what a failure bundle needs (the AIR bitcode is freed with the libraries below) */
         r->vbc = malloc(vf->bitcode_len), r->fbc = malloc(ff->bitcode_len);
         if (r->vbc) memcpy(r->vbc, vf->bitcode, vf->bitcode_len);

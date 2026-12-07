@@ -61,7 +61,8 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *cap, uint32_t n, const char *skip, cons
 typedef struct {
     uint32_t rsat, rsat_a0, a0, nonfinite, minx, miny, maxx, maxy;
     uint32_t r_high, r_high_a0, r_over1, neg_rgb, neg_a, a_gt1, nan_n, inf_r, inf_g, inf_b, inf_a, red_dom;
-    float maxr, maxg, maxb, maxa;            /* finite maxima */
+    uint32_t nfin;                           /* pixels with all four channels finite (the maxima are valid only when nfin > 0) */
+    float maxr, maxg, maxb, maxa;            /* finite maxima (the true maximum, negative values included) */
 } lagfx_a64_cap_rstat_t;
 bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, uint64_t bytes, lagfx_a64_cap_rstat_t *o);
 #endif

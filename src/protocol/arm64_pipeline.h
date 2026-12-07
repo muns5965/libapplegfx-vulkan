@@ -50,7 +50,10 @@ typedef struct { uint32_t fmt, off, bufidx; } lagfx_a64_vattr_t;
  * (13 descriptors carry factors without it): this matches an independent implementation of the same serialization that renders macOS screens (medfa12/
  * apple-silicon-anyos-project, GPL: only the token meanings were compared, no code taken). found = the record was recognised; otherwise every field is the Metal default and the caller keeps its fixed state. */
 typedef struct { bool enabled_token, any_blend_token; uint8_t enabled_value, src_rgb, dst_rgb, op_rgb, src_a, dst_a, op_a; } lagfx_a64_att_blend_t;   /* one attachment's blend tokens (Metal defaults when absent) */
+typedef struct { bool found; uint8_t mask, ntok; uint32_t pixfmt; lagfx_a64_att_blend_t b; } lagfx_a64_slot_t;   /* one decoded colour attachment record (Metal pixelFormat / blend tokens / writeMask) */
 typedef struct {
+    lagfx_a64_slot_t slot[4];                     /* every attachment record of the descriptor, by slot (found == false: absent or malformed) */
+    uint8_t n_att;                                /* number of leading slots decoded */
     lagfx_a64_att_blend_t a1;                     /* attachment 1's blend tokens (keys 2..8 after its pixel format), valid when found1 */
     bool found, any_blend_token, enabled_token, found1;
     uint8_t enabled_value, mask1;                 /* key-2 value; attachment 1's writeMask (default 0xf) */
@@ -148,4 +151,6 @@ static inline bool lagfx_psus_has(const lagfx_psus_set_t *s, uint64_t vs, uint64
  * A FAILED exec on a lost device is the file quarantine's business (and every draw is refused by the latch anyway). */
 static inline int lagfx_psus_decide(int st, bool enabled, bool was_lost) { return enabled && !was_lost && st == 1; }
 
+/* Decoded attachment state -> pipeline desc (blend of attachment 0, write masks and blend of attachments 0..3). false = not decoded/unmappable, desc untouched. */
+bool lagfx_a64_blend_to_desc(const lagfx_a64_blend_t *b, lagfx_pipeline_desc_t *desc);
 #endif /* LAGFX_PROTOCOL_ARM64_PIPELINE_H */
