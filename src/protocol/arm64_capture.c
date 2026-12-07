@@ -152,9 +152,9 @@ static uint64_t max_exec(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_EXEC"
 /* Focus render target: passes whose first colour attachment is exactly WxH (default 800x600 = the S26 installer window backing; LAGFX_ARM64_DUMP_FOCUS=WxH, 0 = off). Their pre/post images, bound
  * resources and draws are recorded from a separate budget: first FOCUS_PASSES passes, FOCUS_DRAWS draws, FOCUS_BYTES blob bytes, blobs <= 16 MiB, per-exec +64 MiB. */
 static bool focus_size(uint32_t *w, uint32_t *h) { const char *e = getenv("LAGFX_ARM64_DUMP_FOCUS"); if (!e) e = "800x600"; unsigned a = 0, b = 0; if (e[0] == '0' && !e[1]) return false; if (sscanf(e, "%ux%u", &a, &b) != 2 || !a || !b) return false; *w = a, *h = b; return true; }
-static uint64_t focus_max_passes(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_PASSES", 8); }
+static uint64_t focus_max_passes(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_PASSES", 16); }
 static uint64_t focus_max_draws(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_DRAWS", 320); }
-static uint64_t focus_max_bytes(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_BYTES", 96ull << 20); }
+static uint64_t focus_max_bytes(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_BYTES", 128ull << 20); }
 static uint64_t focus_blob_max(void) { return 16ull << 20; }
 static uint64_t max_draws(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", 256); }
 
@@ -246,7 +246,7 @@ struct lagfx_a64_cap {
     csnap_t *snaps; uint32_t nsnaps, capsnaps;
     cpass_t *passes; uint32_t npasses, cappasses; bool pass_open;
     cdraw_t *draws; uint32_t ndraws, capdraws;
-    cspv_t *spv; uint32_t nspv, capspv; bool focus;   /* the open / being decided pass is a focus pass */
+    cspv_t *spv; uint32_t nspv, capspv; bool focus, focus_counted;   /* the open / being decided pass is a focus pass */
     struct { uint32_t ref; uint64_t gen; float lo, hi; uint32_t id; } samp[64]; uint32_t nsamp;
 };
 
@@ -412,7 +412,7 @@ bool lagfx_a64_cap_pass_wanted_focus(lagfx_a64_cap_t *c, const uint32_t *refs, u
     c->focus = false;
     uint32_t fw, fh;
     if (focus_size(&fw, &fh) && w0 == fw && h0 == fh && C.focus_passes < focus_max_passes() && C.focus_recorded < focus_max_draws()) {
-        ++C.pass_n; C.focus_passes++;
+        ++C.pass_n; c->focus_counted = false;   /* the pass is counted against focus_max_passes only once a draw is recorded (an 800x600 pass without a selected draw no longer uses the allowance) */
         c->focus = true;   /* decided here; the draw / pass-number / byte caps below do not apply to it */
         return true;
     }
@@ -546,7 +546,7 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const 
     for (uint32_t i = 0; i < LAGFX_A64_MAX_BINDINGS; i++) q->bind_snap[i] = -1;
     c->passes[c->npasses - 1u].ndraw++;
     c->ndraws++;
-    C.recorded++; if (c->focus) C.focus_recorded++;
+    C.recorded++; if (c->focus) { C.focus_recorded++; if (!c->focus_counted) { c->focus_counted = true; C.focus_passes++; } }
     c->p->diag2.exec.pipe.cap_draws++;
 }
 
