@@ -301,7 +301,7 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                  (unsigned long long)R->mapped_pages_skipped, (unsigned long long)R->swap_events, (unsigned long long)R->swap_flushed, (unsigned long long)R->swap_deferred, (unsigned long long)R->swap_failed, (unsigned long long)R->swap_dropped, (unsigned long long)R->mapped_remapped, (unsigned long long)R->swap_partial, (unsigned long long)R->swap_idle_flushes, tg);
         fprintf(stderr, "%s\n", rl);
         LAGFX_LOG("%s", rl);
-        { char cl[1100]; if (lagfx_a64_exec_census_line(p, cl, sizeof cl) > 0) { fprintf(stderr, "%s\n", cl); LAGFX_LOG("%s", cl); } }   /* g7-exec-census: totals vs captured, independent of the dump budget */
+        { char cl[1500]; if (lagfx_a64_exec_census_line(p, cl, sizeof cl) > 0) { fprintf(stderr, "%s\n", cl); LAGFX_LOG("%s", cl); } }   /* g7-exec-census: totals vs captured, independent of the dump budget */
         {   /* WHY the unsupported counters above counted: exec segments by type (1 compute, 4 information; 0 render and 2 blit are handled) and mapped_unsupported by the site that refused */
             char ul[700]; size_t uo = (size_t)snprintf(ul, sizeof ul, "g7-gpu-unsup: seg_unsupported=%llu by_type[1(compute)=%llu 4(info)=%llu other=%llu] mapped_unsupported=%llu by_site[",
                 (unsigned long long)R->seg_unsupported, (unsigned long long)R->seg_unsup_type[1], (unsigned long long)R->seg_unsup_type[4],

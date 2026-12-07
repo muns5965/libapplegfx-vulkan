@@ -775,11 +775,15 @@ static void test_reshist_with_capture(void) {
     assert(c && c->natts == 2);
     const uint64_t gen = c->atts[0].gen;              /* the mirror object's generation as the capture index records it */
     char want[2][200];
-    snprintf(want[0], sizeof want[0], "task=1 ref=%u gen=%llu vkfmt=44 16x16 exec=1 pass=1 first=no_create idx=0 of=2 captured=1 named=0\n", REF_TEX, (unsigned long long)gen);
+    snprintf(want[0], sizeof want[0], "task=1 ref=%u gen=%llu vkfmt=44 16x16 exec=1 pass=1 idx=0 of=2 captured=1 named=0\n", REF_TEX, (unsigned long long)gen);
     snprintf(want[1], sizeof want[1], "task=1 ref=%u gen=%llu vkfmt=44 16x16 exec=2 pass=2 idx=0 of=2 captured=1 named=0\n", REF_TEX, (unsigned long long)gen);
     const char *t = slurp(path);
     const char *a = strstr(t, " att "), *b = a ? strstr(a + 1, want[1]) : NULL;
     assert(a && strstr(a, want[0]) && b);
+    /* the real create hook (arm64_resources.c) now records the object's creation BEFORE its first attachment use: the key is not tagged first=no_create any more */
+    const char *cr = strstr(t, " create task=1 ref=");
+    assert(cr && cr < a);
+    assert(!strstr(t, "first=no_create"));
     assert(strstr(t, "att_load task=1") && strstr(t, "slot=0 load=2 clear=0,1,0,1\n") && strstr(t, "slot=0 load=1 clear=0,1,0,1\n"));
     lagfx_cap_free(c); free(p);
     unsetenv("LAGFX_RES_HISTORY"); cap_env_off(); unlink(path);

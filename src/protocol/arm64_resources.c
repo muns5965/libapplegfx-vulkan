@@ -26,6 +26,10 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include "arm64_capture_rec.h"
+/* resource-history hook (LAGFX_RES_HISTORY): free when off (one flag test), see arm64_capture.c lagfx_a64_reshist */
+#define RH_EV(ev, o, ...) do { if (lagfx_a64_reshist_on()) lagfx_a64_reshist((ev), (o)->task, (o)->ref, (o)->gen, (int)(o)->format, (o)->width, (o)->height, __VA_ARGS__); } while (0)
+
 
 bool lagfx_a64_res_enabled(void) {
     const char *e = getenv("LAGFX_ARM64_EXEC");
@@ -585,6 +589,7 @@ static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_
     o->rd_epoch = m->epoch, o->gpu_dirty = false;
     m->st.uploads++;
     o->life.up_n++, o->life.up_hash = life_hash4k(o->map);
+    RH_EV("upload", o, "bytes=%llu hash4k=%016llx", (unsigned long long)o->length, (unsigned long long)o->life.up_hash);
 }
 
 static _Atomic uint64_t g_dl_bytes;   /* bytes guest_download wrote into guest pages (hold ledger: f_wb / x_finish bytes) */
@@ -602,6 +607,7 @@ static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entr
         lagfx_wba_copy(wa, &wc);
     }
     o->life.dn_n++, o->life.dn_hash = life_hash4k(o->map);
+    RH_EV("download", o, "bytes=%llu hash4k=%016llx", (unsigned long long)o->length, (unsigned long long)o->life.dn_hash);
 }
 
 /* Texel block of a mirrored texture: 1 x 1 x bpp for an uncompressed one, the format's block for BC / ETC2 / ASTC (taken from the Metal format; only type 2 textures can be compressed). */
@@ -1438,6 +1444,7 @@ void lagfx_a64_res_target_mode(lagfx_a64_rexec_t *x, int mode) { if (x) x->tb_mo
 void lagfx_a64_res_rows_note(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t y1) { (void)x; if (o && o->ms) ms_mark_rows(o->ms, y0, y1); }
 void lagfx_a64_res_mark_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, int why) {
     (void)x;
+    if (o) RH_EV("write", o, "why=%d", why);
     if (o && o->ms) ms_mark_all(o->ms, why == LAGFX_A64_WBW_BLIT ? WBD_W_BLIT : why == LAGFX_A64_WBW_RESOLVE ? WBD_W_RESOLVE : why == LAGFX_A64_WBW_VIEWPORT ? WBD_W_VIEWPORT : WBD_W_TARGET);
 }
 
@@ -1498,6 +1505,7 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
       for (; k < nseen; k++) if (seen[k].task == t->id && seen[k].ref == ref) break;
       if (k == nseen && nseen < 64u) { seen[nseen].task = t->id, seen[nseen].ref = ref, seen[nseen].n = 0; nseen++; }
       if (k < nseen) o->life.recreated = seen[k].n++; }
+    RH_EV("create", o, "kind=%d len=%llu recreated=%u", o->kind, (unsigned long long)o->length, (unsigned)o->life.recreated);
     return o;
 }
 
@@ -2429,6 +2437,7 @@ static VkImageView base_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
 }
 
 VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    RH_EV("sample", o, "rd_n=%llu", (unsigned long long)(o->life.rd_n + 1u));
     o->life.rd_n++, o->life.rd_exec = x->gen; if (!o->life.wr_n && !o->life.up_n && !(o->ms && o->host_valid)) o->life.sampled_before_written = true;
     VkImageView v = base_sample_view(x, o);
     if (!v) return v;
@@ -2526,6 +2535,7 @@ bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImag
     if (!x || !o || o->kind != LAGFX_A64_TEXTURE || is_tex3d(o) || !(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return false;
     if (o->linear && !lin_pull_x(x, o)) return false;   /* Load / blend reads the buffer's bytes: counted linear_unsupported when the backing buffer is unusable */
     if (o->ms && o->ms->plane == MS_PLANE_RGB541) p541_note_write(x->p, o->ms, x->gen, "colour attachment");
+    RH_EV("att", o, "via=target_begin wr_n=%llu", (unsigned long long)(o->life.wr_n + 1u));
     o->life.wr_n++, o->life.wr_exec = x->gen;
     if (!o->view) {
         VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = o->format,
@@ -2788,13 +2798,14 @@ bool lagfx_a64_resource_cmd(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr) 
 }
 
 /* ---- linear texture sampling support (see arm64_resources.h) ---- */
-void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) { gpu_wrote(x, b); }
+void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) { if (b) RH_EV("compute_w", b, "buf"); gpu_wrote(x, b); }
 
 /* A compute dispatch wrote texture o (storage image). The wire resource list only carries the 'GPU wrote it' bit (flag 2) when the guest's encoder named the texture with a write
  * usage (useResource); a texture bound by setTexture alone is not in the list, so the write-back rules (flag 2 -> owed / written back, see exec_finish and res_end) never saw it. Mark
  * it here: the entry of the list gets flag 2, or one is appended (room reserved at begin). Textures only; a buffer goes through lagfx_a64_res_buf_written. */
 void lagfx_a64_res_tex_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     if (!x || !o || o->kind != LAGFX_A64_TEXTURE) return;
+    RH_EV("compute_w", o, "tex");
     if (o->ms) ms_mark_all(o->ms, WBD_W_LISTED);
     for (uint32_t i = 0; i < x->nres; i++) if (x->res[i].o == o) { x->res[i].flags |= 2u; return; }
     if (x->nres >= x->nres_cap) { x->m->st.cw_dropped++; return; }   /* counted: the write cannot be reported to the guest */

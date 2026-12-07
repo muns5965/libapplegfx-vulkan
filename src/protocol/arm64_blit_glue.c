@@ -3,6 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "arm64_capture_rec.h"
+/* resource-history hook (LAGFX_RES_HISTORY): free when off. Blit source / destination objects are only known here. */
+#define RH_EV(ev, o, ...) do { if (lagfx_a64_reshist_on()) lagfx_a64_reshist((ev), (o)->task, (o)->ref, (o)->gen, (int)(o)->format, (o)->width, (o)->height, __VA_ARGS__); } while (0)
+
+
 static int g_mode_override = -1;   /* tests */
 static int g_env_mode = -1;        /* cached LAGFX_SYNC_PLANNER */
 static lagfx_a64g_sync_stats_t g_st;
@@ -76,6 +81,7 @@ lagfx_a64g_why_t lagfx_a64g_bufimg_plan(const lagfx_a64_obj_t *b, const lagfx_a6
     return why_of(st);
 }
 void lagfx_a64g_bufimg_record(VkCommandBuffer cb, const lagfx_a64_obj_t *b, const lagfx_a64_obj_t *t, const lagfx_a64g_bufimg_t *p, bool to_tex) {
+    RH_EV(to_tex ? "blit_src" : "blit_dst", b, "op=bufimg"); RH_EV(to_tex ? "blit_dst" : "blit_src", t, "op=bufimg");
     const uint64_t buf = H(b->buf), im = H(t->img);
     if (to_tex) lagfx_a64g_bsync_pre(cb, &buf, 1, &im, 1); else lagfx_a64g_bsync_pre(cb, &im, 1, &buf, 1);
     if (to_tex) vkCmdCopyBufferToImage(cb, b->buf, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &p->c);
@@ -101,6 +107,7 @@ lagfx_a64g_why_t lagfx_a64g_imgimg_plan(const lagfx_a64_obj_t *a, const lagfx_a6
     return LAGFX_A64G_OK;
 }
 void lagfx_a64g_imgimg_record(VkCommandBuffer cb, const lagfx_a64_obj_t *a, const lagfx_a64_obj_t *b, const lagfx_a64g_imgimg_t *p) {
+    RH_EV("blit_src", a, "op=imgimg"); RH_EV("blit_dst", b, "op=imgimg");
     const uint64_t s = H(a->img), d = H(b->img);
     lagfx_a64g_bsync_pre(cb, &s, 1, &d, 1);
     vkCmdCopyImage(cb, a->img, VK_IMAGE_LAYOUT_GENERAL, b->img, VK_IMAGE_LAYOUT_GENERAL, 1, &p->c);
@@ -109,6 +116,7 @@ void lagfx_a64g_imgimg_record(VkCommandBuffer cb, const lagfx_a64_obj_t *a, cons
 /* ---------------------------------------------------------------- 301 ---------------------------------------------------------------- */
 lagfx_a64g_why_t lagfx_a64g_buffer_copy(VkCommandBuffer cb, const lagfx_a64_obj_t *a, uint64_t so, const lagfx_a64_obj_t *b, uint64_t dof, uint64_t n) {
     if (a->buf == b->buf && so < dof + n && dof < so + n) return LAGFX_A64G_OVERLAP;   /* decided before announcing the access: a refusal records nothing */
+    RH_EV("blit_src", a, "op=bufcopy"); RH_EV("blit_dst", b, "op=bufcopy");
     const uint64_t s = H(a->buf), d = H(b->buf);
     lagfx_a64g_bsync_pre(cb, &s, 1, &d, 1);
     lagfx_blit_status_t st = lagfx_blit_copy_buffer(cb, a->buf, a->length, so, b->buf, b->length, dof, n);
@@ -127,6 +135,7 @@ void lagfx_a64g_fill_plan_pattern(uint64_t loc, uint64_t n, lagfx_a64g_fillplan_
 }
 lagfx_a64g_why_t lagfx_a64g_fill_record(VkCommandBuffer cb, const lagfx_a64_obj_t *b, const lagfx_a64g_fillplan_t *p, uint32_t pattern, VkBuffer stage, uint64_t stage_len) {
     if ((p->head_len || p->tail_len) && (!stage || p->head_len > stage_len || p->tail_len > stage_len)) return LAGFX_A64G_RANGE;
+    RH_EV("blit_dst", b, "op=fill");
     const uint64_t d = H(b->buf);
     lagfx_a64g_bsync_pre(cb, NULL, 0, &d, 1);
     if (p->mid_len && lagfx_blit_fill_buffer(cb, b->buf, b->length, p->mid_off, p->mid_len, pattern) != LAGFX_BLIT_OK) return LAGFX_A64G_RANGE;
