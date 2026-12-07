@@ -199,32 +199,56 @@ int main(void) {
         .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cbs, .layout = pl, .renderPass = rp };
     VkPipeline pipe; assert(vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &gpi, NULL, &pipe) == VK_SUCCESS);
 
-    {
-        VkCommandBuffer cb = begin1();
-        VkRenderPassBeginInfo rb = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { N, N } } };
-        vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE); vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL); vkCmdDraw(cb, 3, 1, 0, 0); vkCmdEndRenderPass(cb);
-        barrier(cb, r0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); barrier(cb, r1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { N, N, 1 } };
-        c.bufferOffset = 3072; vkCmdCopyImageToBuffer(cb, r0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sb, 1, &c);
-        end1(cb);
-    }
-    /* RT1 does not fit after RT0 in the 4 KiB staging buffer: read it with a second copy into the bias buffer region (64 B per ... ) -> use a fresh buffer */
+    /* Sequential framebuffer fetch: N draws of the same full-screen triangle, each reading what the previous draw wrote (dest_0 / dest_1 = the attachments),
+     * either inside ONE render pass (per-draw self-dependency barrier) or as one render pass per draw (LOAD / STORE in between). The reference iterates the
+     * single-draw reference N times and re-quantises RT0 to UNORM8 after every draw, exactly what the attachment holds. */
     VkBuffer rb1; VkDeviceMemory rm1; void *rmap1; mkbuf(4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb1, &rm1, &rmap1);
-    { VkCommandBuffer cb = begin1(); VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { N, N, 1 } };
-      vkCmdCopyImageToBuffer(cb, r1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb1, 1, &c); end1(cb); }
-
     const uint8_t *o0b = (const uint8_t *)smap + 3072; const uint16_t *o1h = rmap1;
-    int bad = 0;
-    for (int k = 0; k < NP; k++) {
-        f4 e0, e1; ref_d6(&tx[k], &dd0[k], &dd1[k], &e0, &e1);
-        for (int c = 0; c < 4; c++) {
-            int got = o0b[k * 4 + (c == 0 ? 2 : c == 2 ? 0 : c)], exp = q8(e0.v[c]);
-            if (abs(got - exp) > 1) { printf("RT0 pixel %d ch %d: got %d expected %d (tex %g,%g,%g,%g dest0 %g,%g,%g,%g)\n", k, c, got, exp, tx[k].v[0], tx[k].v[1], tx[k].v[2], tx[k].v[3], dd0[k].v[0], dd0[k].v[1], dd0[k].v[2], dd0[k].v[3]); bad++; }
-            float g1 = hfrom(o1h[k * 4 + c]);
-            if (!(g1 == e1.v[c])) { printf("RT1 pixel %d ch %d: got %g expected %g\n", k, c, g1, e1.v[c]); bad++; }
+    static const int NS[] = { 1, 2, 4, 8, 16 };
+    int bad = 0, cmp = 0;
+    for (int mode = 0; mode < 2; mode++) for (unsigned ni = 0; ni < sizeof NS / sizeof NS[0]; ni++) {
+        int nd = NS[ni];
+        VkCommandBuffer cb = begin1();                          /* re-upload the initial attachments */
+        barrier(cb, r0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL); barrier(cb, r1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { N, N, 1 } };
+        c.bufferOffset = 1024; vkCmdCopyBufferToImage(cb, sb, r0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        c.bufferOffset = 2048; vkCmdCopyBufferToImage(cb, sb, r1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        barrier(cb, r0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL); barrier(cb, r1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        VkRenderPassBeginInfo rb = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { N, N } } };
+        if (mode == 0) { vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE); vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL); }
+        for (int d = 0; d < nd; d++) {
+            if (mode == 1) { vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE); vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL); }
+            else if (d) { VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT };
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, NULL, 0, NULL); }
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            if (mode == 1) vkCmdEndRenderPass(cb);
+        }
+        if (mode == 0) vkCmdEndRenderPass(cb);
+        barrier(cb, r0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); barrier(cb, r1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        c.bufferOffset = 3072; vkCmdCopyImageToBuffer(cb, r0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sb, 1, &c);
+        c.bufferOffset = 0; vkCmdCopyImageToBuffer(cb, r1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb1, 1, &c);
+        end1(cb);
+        /* the texture lives at sb+0 and was overwritten by nothing (readback of RT1 goes to rb1) */
+        for (int k = 0; k < NP; k++) {
+            f4 s0 = dd0[k], s1 = dd1[k], e0 = s0, e1 = s1;
+            for (int d = 0; d < nd; d++) {
+                ref_d6(&tx[k], &s0, &s1, &e0, &e1);
+#ifdef MUT_IGNORE_PREVIOUS
+                s0 = dd0[k]; s1 = dd1[k];
+#else
+                for (int ch = 0; ch < 4; ch++) s0.v[ch] = q8(e0.v[ch]) / 255.0f;
+                s1 = e1;
+#endif
+            }
+            for (int ch = 0; ch < 4; ch++) {
+                int got = o0b[k * 4 + (ch == 0 ? 2 : ch == 2 ? 0 : ch)], exp = q8(e0.v[ch]);
+                cmp += 2;
+                if (abs(got - exp) > nd) { if (bad < 12) printf("mode %d N=%d RT0 pixel %d ch %d: got %d expected %d\n", mode, nd, k, ch, got, exp); bad++; }
+                float g1 = hfrom(o1h[k * 4 + ch]);
+                if (!(g1 == e1.v[ch])) { if (bad < 12) printf("mode %d N=%d RT1 pixel %d ch %d: got %g expected %g\n", mode, nd, k, ch, g1, e1.v[ch]); bad++; }
+            }
         }
     }
-    printf("air-ref-pixels d6: %d pixels x 8 channels compared, %d mismatches\n", NP, bad);
+    printf("air-ref-pixels d6: %d channel compares (single draw + 2/4/8/16 sequential fetch, one pass and pass-per-draw), %d mismatches\n", cmp, bad);
     return bad ? 1 : 0;
 }
