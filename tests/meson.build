@@ -3585,3 +3585,14 @@ pipeline_color_decode_test = executable('pipeline-color-decode-unit',
   build_by_default : true,
 )
 test('pipeline colour attachment decode (unit)', pipeline_color_decode_test)
+
+# Per-attachment write mask + blend, real draw: the S26 PSO 6_13 condition (RT0 BGRA8 mask 0, RT1 RGBA16F mask 0, RT2 R32F mask R + ONE/ONE blend) and a 4-attachment variant, pre-fix variants as mutation check.
+if fs.is_file(meson.current_source_dir() / 'pipeline-mrt-blend-lavapipe.c') and vulkan_dep.found()
+  pipeline_mrt_blend_test = executable('pipeline-mrt-blend-lavapipe',
+    'pipeline-mrt-blend-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('MRT per-attachment write mask + blend pixel check, PSO 6_13 condition (lavapipe)', pipeline_mrt_blend_test, timeout : 120)
+endif
