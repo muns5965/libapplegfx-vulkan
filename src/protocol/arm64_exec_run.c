@@ -927,6 +927,19 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         }
     }
     blend_for_formats(r, p, &d, fmts, nslots);
+    {   /* the FINAL state this pipeline is built with, after the device constraints of blend_for_formats (bounded: the first 96 pipelines of the process). MAPPED (descriptor level) is not the same as effective. */
+        static _Atomic uint32_t eff_logged;
+        if (atomic_fetch_add(&eff_logged, 1u) < 96u) {
+            char sl[320]; size_t o = 0; sl[0] = 0;
+            const uint32_t ne = nslots > 1u ? (nslots > 4u ? 4u : nslots) : 1u;
+            for (uint32_t i = 0; i < ne && o + 64u < sizeof sl; i++) {
+                const bool own = i >= 1u && d.slot_blend[i].set;
+                const bool en = i == 0u ? (d.blend_set ? d.blend_enable != 0 : true) : (own ? d.slot_blend[i].enable != 0 : (d.blend_set ? d.blend_enable != 0 : true));
+                o += (size_t)snprintf(sl + o, sizeof sl - o, " s%u{fmt=%d blend=%d %s mask=0x%x}", i, (int)(ne > 1u ? fmts[i] : d.color_format), en, own ? "own" : (i ? "copy0" : "att0"), (unsigned)(d.masks_valid ? d.color_write_masks[i] : (i == 0u ? (d.blend_set ? d.color_write_mask : 0xfu) : 0xfu)));
+            }
+            LAGFX_WARN("g7-pipe-effective: pipe_ref=%u n=%u indep=%u masks_valid=%u blend_set=%u%s", pp->ref, (unsigned)ne, (unsigned)d.independent_blend, (unsigned)d.masks_valid, (unsigned)d.blend_set, sl);
+        }
+    }
     if (lagfx_vk_raster_order(r->vk)) for (uint32_t i = 0; i < pp->src.n_bind; i++) if (pp->src.bind[i].kind == LAGFX_A64_BIND_INPUT) d.raster_order_access = 1;
     d.topology_plus1 = (uint8_t)(topo + 1u);
     d.raster_samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u);   /* must equal the attachments' count; the pipeline descriptor's own count field is not decoded [N]: taken from the pass (Metal requires them equal) */
