@@ -33,6 +33,8 @@ lagfx_sources += files(
   'arm64_draw_decode.c',  # ARM64 render draw record decoder (tags 0-11, 0x10, 0x11)
   'arm64_exec_run.c',     # ARM64 Render segment execution on Vulkan (LAGFX_ARM64_EXEC=1)
   'draw_diag.c',
+  'spec_fs.c',        # pre-built AIR-specialized A2Xghfc fragment modules (fallback when the original pipeline cannot be built)
+  'spec_fs_data.c',
   'cfg_capture.c',    # bounded per-draw diagnostics (G7_DRAW_DIAG)
   'diag.c',         # command diagnostics (logging + counters only)
   'gap_diag.c',     # idle-gap diagnostics (default on): gap detector, op 0x0009 line, first swaps / pass / draw after a gap

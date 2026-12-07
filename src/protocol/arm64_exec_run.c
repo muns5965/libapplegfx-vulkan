@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — ARM64 GPU exec (0x43 / 0x45): execution of Render segments on Vulkan. See arm64_exec_run.h.
  */
 #include "protocol/color_load_op.h"
+#include "spec_fs.h"
 #include "arm64_exec_run.h"
 #include "../air2spv/spv_reflect.h"
 #include "../air2spv/spv_storage_swizzle.h"
@@ -114,7 +115,7 @@ typedef struct {
     uint32_t ncache;
     /* Shader variants for draws that bind an unnormalized-coordinates sampler (spv_unnorm.c): keyed by the set of unnormalized sampler slots of the vertex / fragment table. rc 0 = the shader never
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
-    struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; } fv[A64_FS_VARIANTS];   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
+    struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; uint8_t spec; } fv[A64_FS_VARIANTS];   /* spec: 1 + index into lagfx_specfs_table (a pre-built specialized fragment module, spec_fs.h), 0 = an unnormalized-sampler / msfetch variant */   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
     uint32_t ref;
     uint8_t uber_skipped;   /* LAGFX_SKIP_UBER: this object was counted once in uber_skip_pipes */
     /* learned quarantine (LAGFX_QUARANTINE_FILE): q_key 0 = not hashed yet, 1 = q_vs / q_fs are the SPIR-V hashes, 2 = no SPIR-V (never matched / recorded). q_cur: descriptor hash of the
@@ -881,6 +882,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         if (!pp->uber_skipped) { pp->uber_skipped = 1; CNT(p).uber_skip_pipes++; LAGFX_WARN("g7-uber-skip: LAGFX_SKIP_UBER=1 (TEMPORARY compatibility option, not a fix): pipe_ref=%u (Uber pair VfxXgh/A2Xghfc) is not built; its draws are skipped", pp->ref); }
         return VK_NULL_HANDLE;
     }
+    if (lagfx_specfs_test_fail_original && !(topo >> 4)) return VK_NULL_HANDLE;   /* unit-test hook: the original build is unavailable */
     const uint32_t key = topo; topo &= 15u;   /* bits 4..6 of the key: 1 + index of the unnormalized-sampler shader variant of the pipeline (0 = the shaders as resolved) */
     for (uint32_t i = 0; i < pp->ncache; i++)
         if (!memcmp(pp->cache[i].fmt, fmts, 4 * sizeof(VkFormat)) && !memcmp(pp->cache[i].dfmt, dfm, sizeof dfm) && pp->cache[i].topo == key && pp->cache[i].samples == (r->ms.samples > 1u ? r->ms.samples : 1u) && pp->cache[i].fmask == run_fetch_mask(r) && pp->cache[i].lkey == pp->src.layout_key) { pp->q_cur = pp->cache[i].qd; return pp->cache[i].pl; }
@@ -1450,10 +1452,10 @@ static uint32_t storage_swizzle_mask(const a64_run_t *r, const a64_pipe_t *pp, b
  * 1 + index = a variant of the pipeline (rewritten per use by lagfx_spv_unnorm_rewrite), -1 = skip the draw (an unsupported use, no SPIR-V to analyse, or the module could not be made; counted). */
 static int unnorm_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, uint32_t vmask, uint32_t fmask, bool msfetch, uint32_t swmask) {
     for (uint32_t i = 0; i < pp->nfv; i++)
-        if (pp->fv[i].vmask == vmask && pp->fv[i].fmask == fmask && pp->fv[i].swmask == swmask && pp->fv[i].ms == (uint8_t)msfetch) return pp->fv[i].rc < 0 ? -1 : pp->fv[i].rc == 0 ? 0 : (int)i + 1;
+        if (!pp->fv[i].spec && pp->fv[i].vmask == vmask && pp->fv[i].fmask == fmask && pp->fv[i].swmask == swmask && pp->fv[i].ms == (uint8_t)msfetch) return pp->fv[i].rc < 0 ? -1 : pp->fv[i].rc == 0 ? 0 : (int)i + 1;
     if (pp->nfv == A64_FS_VARIANTS) { CNT(p).ext_unnorm_unsup[4]++; return -1; }   /* more distinct sampler situations than the table holds (not seen in any capture) */
     const uint32_t slot = pp->nfv++;
-    pp->fv[slot].vmask = vmask, pp->fv[slot].fmask = fmask, pp->fv[slot].swmask = swmask, pp->fv[slot].ms = (uint8_t)msfetch, pp->fv[slot].rc = 0, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
+    pp->fv[slot].vmask = vmask, pp->fv[slot].fmask = fmask, pp->fv[slot].swmask = swmask, pp->fv[slot].ms = (uint8_t)msfetch, pp->fv[slot].spec = 0, pp->fv[slot].rc = 0, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
     int rc_all = 0;
     for (uint32_t st = 0; st < 2u; st++) {
         const uint32_t mask = st ? fmask : vmask;
@@ -1504,6 +1506,40 @@ static int unnorm_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, uin
     return rc_all < 0 ? -1 : rc_all == 0 ? 0 : (int)slot + 1;
 }
 
+
+/* ---- fallback to a pre-built AIR-specialized fragment module (spec_fs.h) ---------------------------------------------------------------------------------------------------
+ * Only reached when the draw's ORIGINAL VkPipeline could not be built. The specialized module is one more fragment-shader variant of the pipeline object (same slot table and
+ * cache key bits as the unnormalized-sampler variants), so the original's cached failure does not hide it, and a failure of the variant is cached on its own key.
+ * Returns 1 + slot, 0 = not applicable (counted by cause). Buffer0 is taken ONLY from the host mirror that the descriptor binds (host_valid, not GPU dirty): no guest-page fallback. */
+static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) {
+    if (!lagfx_specfs_enabled() || !lagfx_specfs_n()) return 0;
+    if (!lagfx_specfs_pair_known(pp->src.vs_hash, pp->src.fs_hash)) { if (pp->src.fs_name[0] && strstr(pp->src.fs_name, "A2Xghfc")) CNT(p).spec_pair_miss++; return 0; }   /* counted only for the uber fragment function itself (another VS / another build of it) */
+    /* the resource contract the module was verified against: fragment buffer 0 = SPIR-V binding 16 (see tools/spec-config, ledger 348) */
+    bool c0 = false;
+    for (uint32_t i = 0; i < pp->src.n_bind; i++) { const lagfx_a64_bind_t *b = &pp->src.bind[i]; if (b->kind == LAGFX_A64_BIND_BUFFER && b->stage == 1u && b->binding == 16u && b->metal_index == 0) c0 = true; }
+    const lagfx_a64_obj_t *o = A64_MAX_FB > 0 ? r->fb[0].b : NULL; const uint64_t off = r->fb[0].off;
+    uint8_t cfg[LAGFX_SPECFS_CFG_BYTES];
+    if (!c0 || !o || off + LAGFX_SPECFS_CFG_BYTES > o->length) { CNT(p).spec_cfg_unread++; return 0; }
+    if (!o->map || !o->host_valid || o->gpu_dirty) { CNT(p).spec_cfg_dirty++; return 0; }   /* not the bytes the GPU will read, or the GPU wrote the buffer: never specialize on a guess */
+    memcpy(cfg, o->map + off, sizeof cfg);
+    const unsigned m = lagfx_specfs_match(cfg);
+    if (!m) { CNT(p).spec_cfg_nomatch++; return 0; }
+    for (uint32_t i = 0; i < pp->nfv; i++) if (pp->fv[i].spec == m) return pp->fv[i].rc < 0 ? 0u : i + 1u;
+    if (pp->nfv >= 7u) { CNT(p).spec_build_failed++; return 0; }   /* the pipeline key holds a 3-bit variant index (1..7 = slot + 1) */
+    const lagfx_specfs_t *e = lagfx_specfs_entry(m);
+    const uint32_t slot = pp->nfv++;
+    pp->fv[slot].vmask = pp->fv[slot].fmask = pp->fv[slot].swmask = 0, pp->fv[slot].ms = 0, pp->fv[slot].spec = (uint8_t)m, pp->fv[slot].rc = -1, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
+    uint32_t caps = 0; const bool okc = lagfx_spv_required_caps_ex(e->spv, e->spv_bytes, &caps);
+    if (!okc || (caps & ~r->vk->caps_enabled)) { CNT(p).spec_build_failed++; LAGFX_WARN("g7-spec-fs: module %s needs a device capability that is not enabled (caps 0x%x): not used", e->name, caps); return 0; }
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = e->spv_bytes, .pCode = e->spv };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(r->vk->device, &ci, NULL, &mod) != VK_SUCCESS) { CNT(p).spec_build_failed++; return 0; }
+    pp->fv[slot].fm = mod, pp->fv[slot].rc = 1;
+    CNT(p).spec_built++;
+    LAGFX_WARN("g7-spec-fs: pipeline_ref=%u uses the pre-built specialized fragment module %s (config matched byte for byte) because its original pipeline could not be built", pp->ref, e->name);
+    return slot + 1u;
+}
+
 /* Everything a draw needs besides the vertex buffer: the VkPipeline of this primitive type (Metal 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip =
  * the VkPrimitiveTopology values) bound in the open pass, and the descriptor set. False = draw skipped (counted). */
 static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
@@ -1541,6 +1577,15 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     bool pend = false;
     VkPipeline vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | alt, &pend);
     if (!vp && pend) { CNT(p).draws_skipped++; return false; }   /* still compiling: this exec is thrown away at its end and re-run (counted there) */
+    if (!vp && !pend && alt == 0u) {   /* the original pipeline is unavailable (built and failed, or a cached failure): try the pre-built specialized fragment module for this draw's exact config */
+        const uint32_t sv = spec_variant(r, p, r->pipe);
+        if (sv) {
+            bool spend = false;
+            vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | (sv << 4), &spend);
+            if (!vp && spend) { CNT(p).draws_skipped++; return false; }
+            if (vp) CNT(p).spec_draws++; else if (r->pipe->fv[sv - 1u].rc > 0) CNT(p).spec_build_failed++;
+        }
+    }
     if (!vp) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[2]++; CNT(p).draws_skipped++; if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) p->diag2.exec.pipe.legacy_draws_dropped_pipe++; return false; }   /* 2: vkCreateGraphicsPipelines failed (now or earlier: failures are cached) */
     if (r->bound_vk != vp) {
         if (lagfx_translate_render_bind_vk_pipeline(&r->rs, vp, r->pipe->src.desc.layout) != LAGFX_OK) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[3]++; CNT(p).draws_skipped++; return false; }   /* 3: recording the bind failed */

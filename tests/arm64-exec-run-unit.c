@@ -10,6 +10,7 @@
 #include "protocol/arm64_objects.h"
 #include "protocol/arm64_completion.h"
 #include "protocol/draw_diag.h"
+#include "protocol/spec_fs.h"
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #ifdef LAGFX_HAVE_VULKAN
@@ -22,6 +23,7 @@
 #include "arm64-exec-ds-shaders.h"
 #endif
 #include <assert.h>
+#include "protocol/spec_fs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,6 +141,8 @@ static lagfx_task_entry_t *def_task(lagfx_protocol_t *p, uint32_t task) {
 #define VPN_TEX2 13u
 #define REF_TEX3 20u         /* arm64-exec-res-unit.c: a 3D texture */
 #define VPN_TEX3 16u
+#define REF_CFG 24u          /* spec_fs tests: fragment buffer 0 (52-byte config) */
+#define VPN_CFG 17u
 #define RT_W 16u
 #define RT_H 16u
 
@@ -233,6 +237,8 @@ static void cb_pass_n(const uint32_t ref[2], const uint16_t load[2], const doubl
 static void cb_viewport(double w, double h) { double v[6] = { 0, 0, w, h, 0, 1 }; cb_cmd(130, v, sizeof v); }
 static void cb_pipeline(uint32_t ref) { cb_cmd(116, &ref, 4); }
 static void cb_vbuf(uint32_t ref, uint64_t off) { uint8_t r[20]; uint32_t idx = 0, cnt = 1; memcpy(r, &idx, 4); memcpy(r + 4, &cnt, 4); memcpy(r + 8, &ref, 4); memcpy(r + 12, &off, 8); cb_cmd(125, r, 20); }
+static int g_res_cfg;
+static void cb_fbuf(uint32_t ref, uint64_t off) { uint8_t r[20]; uint32_t idx = 0, cnt = 1; memcpy(r, &idx, 4); memcpy(r + 4, &cnt, 4); memcpy(r + 8, &ref, 4); memcpy(r + 12, &off, 8); cb_cmd(110, r, 20); }
 static void cb_draw(uint32_t start, uint32_t count) { uint8_t r[8]; uint32_t prim = 3; uint16_t s = (uint16_t)start, c = (uint16_t)count; memcpy(r, &prim, 4); memcpy(r + 4, &s, 2); memcpy(r + 6, &c, 2); cb_cmd(1, r, 8); }
 static void cb_draw_inst(uint32_t start, uint32_t count, uint32_t inst, uint32_t prim) { uint8_t r[8]; uint16_t v[4] = { (uint16_t)start, (uint16_t)count, (uint16_t)inst, (uint16_t)prim }; memcpy(r, v, 8); cb_cmd(3, r, 8); }
 static void cb_draw_indexed_prim(uint32_t ref, uint32_t count, uint32_t prim_) { uint8_t r[12] = {0}; uint16_t prim = (uint16_t)prim_, it = 0, c = (uint16_t)count; memcpy(r, &prim, 2); memcpy(r + 2, &it, 2); memcpy(r + 4, &ref, 4); memcpy(r + 8, &c, 2); cb_cmd(7, r, 12); }
@@ -246,9 +252,9 @@ static uint32_t cb_finish(void) {
 static bool g_res_tex2;   /* also list the second render target in the exec's resource list */
 static bool g_res_tex3;   /* ... and the 3D texture of arm64-exec-res-unit.c */
 static void exec(lagfx_protocol_t *p, uint32_t task, uint32_t len, bool with_res) {
-    uint32_t w[3 + 12 + 4], n = 0;
-    w[n++] = task; w[n++] = with_res ? (4u + (g_res_tex2 ? 1u : 0u) + (g_res_tex3 ? 1u : 0u)) : 0; w[n++] = 1;
-    if (with_res) { w[n++] = REF_TEX; w[n++] = 2; w[n++] = REF_VB; w[n++] = 1; w[n++] = REF_PIPE; w[n++] = 0; w[n++] = REF_IB; w[n++] = 1; if (g_res_tex2) { w[n++] = REF_TEX2; w[n++] = 2; } if (g_res_tex3) { w[n++] = REF_TEX3; w[n++] = 2; } }
+    uint32_t w[3 + 14 + 4], n = 0;
+    w[n++] = task; w[n++] = with_res ? (4u + (g_res_tex2 ? 1u : 0u) + (g_res_tex3 ? 1u : 0u) + (g_res_cfg ? 1u : 0u)) : 0; w[n++] = 1;
+    if (with_res) { w[n++] = REF_TEX; w[n++] = 2; w[n++] = REF_VB; w[n++] = 1; w[n++] = REF_PIPE; w[n++] = 0; w[n++] = REF_IB; w[n++] = 1; if (g_res_tex2) { w[n++] = REF_TEX2; w[n++] = 2; } if (g_res_cfg) { w[n++] = REF_CFG; w[n++] = 1; } if (g_res_tex3) { w[n++] = REF_TEX3; w[n++] = 2; } }
     uint64_t off = VA_CMD, l = len;
     memcpy(w + n, &off, 8); n += 2; memcpy(w + n, &l, 8); n += 2;
     submit(p, 0x43, 0, w, n);
@@ -308,6 +314,7 @@ static struct { int set, enable, mrt; uint32_t sf, df, op, saf, daf, aop, mask, 
 static VkShaderModule g_fs_fetch2, g_fetch2_unused; static VkDescriptorSetLayout g_fetch2_dsl; static VkPipelineLayout g_fetch2_pl;
 static VkShaderModule g_fs_fetch; static VkDescriptorSetLayout g_fetch_dsl; static VkPipelineLayout g_fetch_pl;   /* desc.blend_* the resolver hands out (set == 0: the fixed state) */
 static int g_released;
+static int g_spec, g_spec_writable; static VkDescriptorSetLayout g_spec_dsl; static VkPipelineLayout g_spec_pl;   /* spec_fs fallback tests: 1 = pair known, 2 = other fragment hash */
 static int g_uber;   /* resolver: label the pipeline as the Uber pair (AIR hashes b3ff20df / a08c83bf) */
 static int g_bundle_spv;   /* resolver: hand out the SPIR-V (exec-failure bundle test) */
 static int g_quar_spv;     /* resolver: hand out the SPIR-V of exactly the modules it picked (arm64-quarantine-unit.c: the quarantine key is the SPIR-V hash pair, so REF_PIPE and REF_PIPE2 differ) */
@@ -390,6 +397,19 @@ static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, 
     if (g_quar_spv) {
         if (g_ds.on) out->desc.vertex_spv = k_vs3_spv, out->desc.vertex_spv_bytes = sizeof k_vs3_spv; else out->desc.vertex_spv = k_vs_spv, out->desc.vertex_spv_bytes = sizeof k_vs_spv;
         if (g_ds.on && ref == REF_PIPE2) out->desc.fragment_spv = k_fs_green_spv, out->desc.fragment_spv_bytes = sizeof k_fs_green_spv; else out->desc.fragment_spv = k_fs_spv, out->desc.fragment_spv_bytes = sizeof k_fs_spv;
+    }
+    if (g_spec && ref == REF_PIPE) {   /* spec_fs fallback tests: the pipeline is labelled as the uber pair and declares fragment buffer 0 at binding 16 (layout with that one storage buffer, unused by the shader) */
+        struct lagfx_vk_state *vk2 = ((lagfx_device_t *)p->dev)->vk;
+        if (!g_spec_pl) {
+            VkDescriptorSetLayoutBinding lb = { .binding = 16, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
+            VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &lb };
+            assert(vkCreateDescriptorSetLayout(vk2->device, &dl, NULL, &g_spec_dsl) == VK_SUCCESS);
+            VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_spec_dsl };
+            assert(vkCreatePipelineLayout(vk2->device, &pl, NULL, &g_spec_pl) == VK_SUCCESS);
+        }
+        out->desc.layout = g_spec_pl, out->dsl = g_spec_dsl;
+        out->n_bind = 1, out->bind[0].binding = 16, out->bind[0].kind = LAGFX_A64_BIND_BUFFER, out->bind[0].stage = 1, out->bind[0].metal_index = 0, out->bind[0].writable = g_spec_writable;
+        out->vs_hash = 0x1111; out->fs_hash = g_spec == 2 ? 0x3333 : 0x2222; snprintf(out->fs_name, sizeof out->fs_name, "A2Xghfc");
     }
     if (g_uber && ref == REF_PIPE) out->desc.air_vs_hash32 = 0xb3ff20dfu, out->desc.air_fs_hash32 = 0xa08c83bfu;
     out->release = rel;
@@ -691,6 +711,58 @@ static void test_exec_skip_uber(void) {
     }
     unsetenv("LAGFX_SKIP_UBER");
     puts("PASS: LAGFX_SKIP_UBER=1 drops only the Uber pair's draws (counted), the exec completes; ordinary pipelines and OFF unchanged");
+}
+
+/* spec_fs fallback (src/protocol/spec_fs.h): the ORIGINAL pipeline is forced to fail (test hook); a pre-built module (here: the test's half-red fragment shader) is used only when the pair hashes
+ * and the 52 bytes of fragment buffer 0 match its entry exactly. Different config / other pair / switch off / unreadable buffer keep the skipped-draw path. */
+static void test_exec_spec_fs(void) {
+    static const double blue[4] = { 0, 0, 1, 1 };
+    static uint8_t cfg_a[52], cfg_b[52];
+    for (int i = 0; i < 52; i++) cfg_a[i] = (uint8_t)(i * 7 + 3), cfg_b[i] = cfg_a[i];
+    cfg_b[37] ^= 0x01;   /* one bit differs: no match */
+    static lagfx_specfs_t tab[1];
+    tab[0].name = "unit"; memcpy(tab[0].cfg, cfg_a, 52); tab[0].spv = k_fs_half_spv; tab[0].spv_bytes = sizeof k_fs_half_spv;
+    lagfx_specfs_test_override(tab, 1, 0x1111, 0x2222);
+    lagfx_specfs_test_fail_original = 1;
+    for (int mode = 0; mode < 7; mode++) {   /* 6: the pipeline binds buffer 0 writable, so after the first draw the buffer is GPU dirty: the second draw must NOT be specialized; 0 match; 1 other config; 2 other fragment hash; 3 LAGFX_SPEC_FS=0; 4 match, run twice on one pipeline object (slot reused); 5 buffer 0 unbound */
+        if (mode == 3) setenv("LAGFX_SPEC_FS", "0", 1); else unsetenv("LAGFX_SPEC_FS");
+        setenv("LAGFX_ARM64_EXEC", "1", 1);
+        lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+        lagfx_task_entry_t *t = def_task(p, 1);
+        build_objects();
+        va_write((uint64_t)VPN_CFG << 14, mode == 1 ? cfg_b : cfg_a, 52);
+        put_buffer_object(REF_CFG, 0x240, 0x4000, VPN_CFG);
+        lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+        g_spec = mode == 2 ? 2 : 1; g_res_cfg = 1; g_spec_writable = mode == 6;
+        for (int rep = 0; rep < (mode == 4 ? 2 : 1); rep++) {
+            cb_reset(); cb_pass(REF_TEX, 2, blue); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0);
+            if (mode != 5) cb_fbuf(REF_CFG, 0);
+            cb_draw(0, 3);
+            if (mode == 6) cb_draw(0, 3);   /* same exec: the first draw's writable bind marks the buffer GPU dirty */
+            exec(p, 1, cb_finish(), true);
+        }
+        g_spec = 0; g_res_cfg = 0; g_spec_writable = 0;
+        __typeof__(p->diag2.exec.run) *R = &p->diag2.exec.run;
+        uint8_t img[RT_W * RT_H * 4]; uint32_t w, h;
+        assert(R->submit_failed == 0 && R->submit_pending == 0);
+        assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, sizeof img, &w, &h));
+        if (mode == 6) {
+            assert(R->draws == 1 && R->spec_draws == 1 && R->spec_built == 1 && R->spec_cfg_dirty == 1 && R->draws_skipped == 1);   /* draw 1 specialized, then the GPU-dirty buffer stops it */
+        } else if (mode == 0 || mode == 4) {
+            const uint64_t n = mode == 4 ? 2 : 1;
+            assert(R->draws == n && R->spec_draws == n && R->spec_built == 1 && R->spec_build_failed == 0);   /* the variant slot is built once and reused */
+            assert(px(img, 8, 8) != 0xff0000ffu);   /* drawn by the specialized module */
+        } else {
+            assert(R->draws == 0 && R->draws_skipped == 1 && R->spec_draws == 0 && R->spec_built == 0);
+            assert(px(img, 8, 8) == 0xff0000ffu);   /* only the clear */
+            if (mode == 1) assert(R->spec_cfg_nomatch == 1);
+            if (mode == 2) assert(R->spec_pair_miss == 1);
+            if (mode == 5) assert(R->spec_cfg_unread == 1);
+        }
+        lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
+    }
+    lagfx_specfs_test_fail_original = 0; lagfx_specfs_test_override(NULL, 0, 0, 0); unsetenv("LAGFX_SPEC_FS");
+    puts("PASS: spec_fs fallback runs only after the original pipeline failed and only for an exact pair + 52-byte config match (other config / other pair / off / unbound keep the skipped draw; slot reused)");
 }
 
 static void test_exec_fetch(void) {
@@ -1047,6 +1119,7 @@ int main(void) {
         test_exec_fail_cache();
         test_exec_fail_bundle_built_desc();
         test_exec_skip_uber();
+        test_exec_spec_fs();
         test_exec_fetch();
         test_exec_depth_stencil();
         test_exec_depth_unsupported();

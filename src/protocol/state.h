@@ -575,7 +575,7 @@ typedef struct lagfx_protocol {
             /* ARM64 render execution (src/protocol/arm64_exec_run.c, LAGFX_ARM64_EXEC=1 only; all zero otherwise). */
             struct {
                 uint64_t execs, passes, draws, draws_skipped, submits, submit_failed, submit_pending, pending_leaked;
-                uint64_t busy_skipped, pending_unqueued, seg_blit, held, exec_deferred_pipe, exec_redriven_pipe, uber_skip_draws, uber_skip_pipes, pipe_defer_sync_fallback, pipe_async_ok, pipe_async_fail, pipe_wait_timeouts, pipe_wait_stale_cleared, exec_conflict_deferred;
+                uint64_t busy_skipped, pending_unqueued, seg_blit, held, exec_deferred_pipe, exec_redriven_pipe, uber_skip_draws, uber_skip_pipes, spec_draws, spec_built, spec_build_failed, spec_pair_miss, spec_cfg_unread, spec_cfg_nomatch, spec_cfg_dirty, pipe_defer_sync_fallback, pipe_async_ok, pipe_async_fail, pipe_wait_timeouts, pipe_wait_stale_cleared, exec_conflict_deferred;
                 /* learned quarantine (LAGFX_QUARANTINE_FILE + LAGFX_QUARANTINE_MODE, src/vulkan/quarantine.h; all zero while the file is unset). quar_mode: 1 = record, 2 = apply. THIS RUN: quar_skip_draws /
                  * quar_skip_pipes = draws dropped / VkPipeline variants not built (mode apply only); quar_would_skip_pipes = variants that mode apply would have skipped (mode record: built and drawn);
                  * quar_suspect_pending = variants that are known suspects which do not qualify yet (built and drawn); quar_recorded = lines this run wrote. FILE (mirrors lagfx_quar_stats, refreshed on the
