@@ -9,6 +9,7 @@
  * 3..8 = factors/ops, 9 = writeMask) and are independent of the decoder under test. The legacy strict decoder (n == 2 only) is embedded as a reference: for every file given on the
  * command line it must produce exactly the same result as the new decoder whenever the legacy one found a record.
  */
+#undef NDEBUG   /* the asserts ARE the test */
 #include "protocol/arm64_pipeline.h"
 #include "vulkan/pipeline_build.h"
 #include "common/le.h"
@@ -212,7 +213,7 @@ static void check_mutations(void) {
     { uint32_t i = 92 + 12 + 1 + 6 * 5; assert(m[i] == 3 && m[i + 3] == 1); m[i + 3] = 3; }
     lagfx_a64_decode_color_att(m, sizeof m, &n); assert(!n.found);
     /* 4. truncated blob: never reads past the limit, never claims a record that is cut */
-    for (uint32_t lim = 0; lim < sizeof pso_6_13; lim++) { lagfx_a64_decode_color_att(pso_6_13, lim, &n); if (n.found) assert(lim >= 92 + 12 + 1 + 6 * 5 + 1 + 6 * 3); }
+    for (uint32_t lim = 0; lim < sizeof pso_6_13; lim++) { lagfx_a64_decode_color_att(pso_6_13, lim, &n); if (n.found) assert(lim >= 185 /* the whole pso_6_13 record: 92 + 12 + (1+6*5) + (1+6*3) + (1+6*5) */); }
     /* 5. before/after of the write mask token: 9:0 -> mask 0; value f -> mask f */
     uint8_t t[sizeof pso_6_13]; memcpy(t, pso_6_13, sizeof t);
     lagfx_a64_decode_color_att(t, sizeof t, &n); assert(n.found && n.mask == 0);

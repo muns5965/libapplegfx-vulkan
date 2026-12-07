@@ -601,7 +601,7 @@ static void test_rstat(void) {
     uint16_t nn[1 * 4] = { 0x7E00,0,0,0 };
     assert(lagfx_a64_cap_rstat(97, 1, 1, (const uint8_t *)nn, sizeof nn, &st) && st.nfin == 0 && st.nonfinite == 1);
     /* rsat_a0 follows |A| (same rule as r_high_a0): A=-0.5 is NOT near zero */
-    uint16_t na[2 * 4] = { 0x3C00,0,0,0xB800,  0x3C00,0,0,0xA000 };   /* A = -0.5 ; A = -2^-... small negative (0xA000 = -2^-13) */
+    uint16_t na[2 * 4] = { 0x3C00,0,0,0xB800,  0x3C00,0,0,0xA000 };   /* A = -0.5 ; A = -2^-... small negative (0xA000 = -2^-7 = -0.0078) */
     assert(lagfx_a64_cap_rstat(97, 2, 1, (const uint8_t *)na, sizeof na, &st) && st.rsat == 2 && st.rsat_a0 == 1);
     /* 2-D bbox: 4x3 BGRA8, rsat pixels at (1,1) and (3,2) */
     uint8_t g2[4 * 3 * 4]; memset(g2, 0, sizeof g2);

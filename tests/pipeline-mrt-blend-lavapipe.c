@@ -21,6 +21,7 @@
  *   f3: o0 = (1,0,0,1)  o1 = (.9,.9,.9,.9)  o2 = (.5,.5,.5,.5)
  *   f4: f3 + o3 = (.9,.8,.7,.5)
  */
+#undef NDEBUG   /* the asserts ARE the test */
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #include "vulkan/instance.h"

@@ -488,10 +488,14 @@ bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, ui
 static void focus_stat_emit(lagfx_a64_cap_t *c, const cpass_t *q, uint32_t slot, const csnap_t *s, const char *use, const lagfx_a64_obj_t *o) {
     if (!q->focus) return;
     if (!s) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (no snapshot object was created)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, o ? o->ref : 0u, (unsigned long long)(o ? o->gen : 0ull)); return; }
-    if (s->mode != M_TEX_TIGHT) return;
+    if (s->mode != M_TEX_TIGHT) { LAGFX_WARN("g7-focus-stat-missing: run=%s pass=%u slot=%u use=%s ref=%u gen=%llu (snapshot mode %d is not a tight image)", run_id(), q->id, slot, use, s->ref, (unsigned long long)s->gen, s->mode); return; }
     lagfx_a64_cap_rstat_t st;
     if (!s->ok) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (snapshot not retained: budget/limit)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen); return; }
-    if (!lagfx_a64_cap_rstat((int)s->o->format, s->o->width, s->o->height, s->s.data, s->s.bytes, &st)) return;
+    if (!lagfx_a64_cap_rstat((int)s->o->format, s->o->width, s->o->height, s->s.data, s->s.bytes, &st)) {
+        LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu vkfmt=%d %ux%u (%s)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen, (int)s->o->format, s->o->width, s->o->height,
+                   (s->o->format == 44 || s->o->format == 97) ? "bytes truncated (max_obj) or short" : "unsupported format (only vk 44 / 97)");
+        return;
+    }
     LAGFX_WARN("g7-focus-stat: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu vkfmt=%d %ux%u rsat=%u rsat_a0=%u a0=%u r_high=%u r_high_a0=%u r_over1=%u red_dom=%u neg_rgb=%u neg_a=%u a_gt1=%u nan=%u inf_rgba=%u/%u/%u/%u nfin=%u max_rgba=%g/%g/%g/%g bbox=%u,%u-%u,%u",
                run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen, (int)s->o->format, s->o->width, s->o->height,
                st.rsat, st.rsat_a0, st.a0, st.r_high, st.r_high_a0, st.r_over1, st.red_dom, st.neg_rgb, st.neg_a, st.a_gt1, st.nan_n, st.inf_r, st.inf_g, st.inf_b, st.inf_a,

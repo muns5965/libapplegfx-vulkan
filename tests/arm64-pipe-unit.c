@@ -1401,7 +1401,8 @@ static void test_pdesc_blend(void) {
         uint32_t L = lagfx_le32(u + 12) + 18u; u[12] = (uint8_t)L; u[13] = (uint8_t)(L >> 8);
         lagfx_a64_pdesc_t e;
         /* the real serialization announces the token count of every attachment record: attachment 1 (`03 00 04 01 ...`, 3 tokens) now carries 3 + 3 tokens */
-        for (size_t i = 0; i + 9 < sizeof u; i++) if (u[i] == 0x03 && u[i + 1] == 0x00 && u[i + 2] == 0x04 && u[i + 3] == 0x01 && !u[i + 4] && !u[i + 5] && !u[i + 6] && u[i + 7] == 0x01) u[i] = 6;   /* the LAST such record: earlier ones are vertex attributes */
+        { size_t last = 0; for (size_t i = 0; i + 9 < sizeof u; i++) if (u[i] == 0x03 && u[i + 1] == 0x00 && u[i + 2] == 0x04 && u[i + 3] == 0x01 && !u[i + 4] && !u[i + 5] && !u[i + 6] && u[i + 7] == 0x01) last = i;   /* the LAST such record: earlier ones are vertex attributes */
+          assert(last); u[last] = 6; }
         assert(lagfx_a64_pdesc_decode(u, sizeof u, NULL, NULL, &e) && e.color0.found1);
         assert(e.color0.a1.enabled_token && e.color0.a1.enabled_value == 1u && e.color0.a1.src_rgb == 4u && e.color0.a1.dst_rgb == 5u && e.color0.mask1 == 0u);
     }
