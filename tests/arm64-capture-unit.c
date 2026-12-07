@@ -585,10 +585,22 @@ static void test_rstat(void) {
     lagfx_a64_cap_rstat_t st;
     const uint8_t b8[5 * 4] = { 0,0,255,0,  0,0,255,255,  24,24,255,0,  50,50,50,255,  0,0,0,0 };   /* B,G,R,A */
     assert(lagfx_a64_cap_rstat(44, 5, 1, b8, sizeof b8, &st));
-    assert(st.rsat == 2 && st.rsat_a0 == 1 && st.a0 == 3 && st.nonfinite == 0 && st.minx == 0 && st.maxx == 1);   /* (255,24,24)-style: G,B not zero => NOT counted */
-    uint16_t f[6 * 4] = { 0x3C00,0,0,0,  0x7BFF,0,0,0x3C00,  0x7C00,0,0,0,  0x7E00,0,0,0,  0x3800,0,0,0,  0,0,0,0 };   /* R=1/A=0; R=65504,A=1; R=inf; R=NaN; R=0.5; zero */
-    assert(lagfx_a64_cap_rstat(97, 6, 1, (const uint8_t *)f, sizeof f, &st));
-    assert(st.rsat == 3 && st.rsat_a0 == 2 && st.nonfinite == 2 && st.a0 == 6 - 1 /* only index 1 has A=1 */);
+    assert(st.rsat == 2 && st.rsat_a0 == 1 && st.nonfinite == 0 && st.minx == 0 && st.maxx == 1);   /* (255,24,24): G,B not ~0 => NOT rsat */
+    assert(st.a0 == 3 && st.r_high == 3 && st.r_high_a0 == 2);
+    /* FP16 px: 0 R=1,A=0 | 1 R=65504,A=1 | 2 R=+inf | 3 R=NaN | 4 R=.5 | 5 zero | 6 R=1,G=-1,A=1 | 7 R=1,A=-.5 | 8 R=2,A=1.5   (expected values derived by hand per pixel) */
+    uint16_t f[9 * 4] = { 0x3C00,0,0,0,  0x7BFF,0,0,0x3C00,  0x7C00,0,0,0,  0x7E00,0,0,0,  0x3800,0,0,0,  0,0,0,0,  0x3C00,0xBC00,0,0x3C00,  0x3C00,0,0,0xB800,  0x4000,0,0,0x3E00 };
+    assert(lagfx_a64_cap_rstat(97, 9, 1, (const uint8_t *)f, sizeof f, &st));
+    assert(st.nonfinite == 2 && st.nan_n == 1 && st.inf_r == 1 && st.inf_g == 0 && st.inf_b == 0 && st.inf_a == 0);
+    assert(st.rsat == 4 && st.rsat_a0 == 2 && st.a0 == 3 /* idx0,4,5 */);
+    assert(st.r_high == 5 && st.r_high_a0 == 1 && st.r_over1 == 2 && st.red_dom == 5);
+    assert(st.neg_rgb == 1 && st.neg_a == 1 && st.a_gt1 == 1);
+    assert(st.maxa == 1.5f && st.maxr == 65504.0f);
+    /* 2-D bbox: 4x3 BGRA8, rsat pixels at (1,1) and (3,2) */
+    uint8_t g2[4 * 3 * 4]; memset(g2, 0, sizeof g2);
+    for (int k = 0; k < 12; k++) g2[k * 4 + 3] = 255;
+    g2[(1 * 4 + 1) * 4 + 2] = 255; g2[(2 * 4 + 3) * 4 + 2] = 255;
+    assert(lagfx_a64_cap_rstat(44, 4, 3, g2, sizeof g2, &st));
+    assert(st.rsat == 2 && st.minx == 1 && st.miny == 1 && st.maxx == 3 && st.maxy == 2);
     assert(!lagfx_a64_cap_rstat(37, 2, 2, b8, sizeof b8, &st));          /* unsupported format */
     assert(!lagfx_a64_cap_rstat(44, 8, 8, b8, sizeof b8, &st));          /* too few bytes */
 }

@@ -55,9 +55,14 @@ void lagfx_a64_cap_pass_close(lagfx_a64_cap_t *cap);                            
 uint32_t lagfx_a64_cap_draw_enter(lagfx_a64_cap_t *cap, uint32_t pipe_ref, bool *selected);
 /* skip == NULL: the draw executed; else the skip reason (recorded only with LAGFX_ARM64_DUMP_DATA_FAIL). Records state + binds at draw time. */
 void lagfx_a64_cap_draw(lagfx_a64_cap_t *cap, uint32_t n, const char *skip, const lagfx_a64_cap_draw_in_t *d);
-#endif
-#endif
 
-/* R-only saturation statistics of one captured colour image (BGRA8 vk 44 / RGBA16F vk 97); false = unsupported format or too few bytes. */
-typedef struct { uint32_t rsat, rsat_a0, a0, nonfinite, minx, miny, maxx, maxy; } lagfx_a64_cap_rstat_t;
+/* Per-image colour statistics of one captured colour image (BGRA8 vk 44 / RGBA16F vk 97); false = unsupported format or too few bytes.
+ * rsat = R>=0.98 && 0<=G<0.02 && 0<=B<0.02 (G,B must not be negative); bbox covers the rsat pixels only. */
+typedef struct {
+    uint32_t rsat, rsat_a0, a0, nonfinite, minx, miny, maxx, maxy;
+    uint32_t r_high, r_high_a0, r_over1, neg_rgb, neg_a, a_gt1, nan_n, inf_r, inf_g, inf_b, inf_a, red_dom;
+    float maxr, maxg, maxb, maxa;            /* finite maxima */
+} lagfx_a64_cap_rstat_t;
 bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, uint64_t bytes, lagfx_a64_cap_rstat_t *o);
+#endif
+#endif

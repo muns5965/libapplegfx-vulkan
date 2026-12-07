@@ -461,23 +461,38 @@ bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, ui
         const uint8_t *q = d + ((uint64_t)y * w + x) * bpp; float r, g, b, a;
         if (vkfmt == 44) { b = q[0] / 255.0f; g = q[1] / 255.0f; r = q[2] / 255.0f; a = q[3] / 255.0f; }
         else { uint16_t t[4]; memcpy(t, q, 8); r = cap_h2f(t[0]); g = cap_h2f(t[1]); b = cap_h2f(t[2]); a = cap_h2f(t[3]); }
+        const float v[4] = { r, g, b, a };
+        bool nf = false;
+        for (int k = 0; k < 4; k++) {
+            if (v[k] != v[k]) { o->nan_n++; nf = true; }
+            else if (isinf(v[k])) { nf = true; if (k == 0) o->inf_r++; else if (k == 1) o->inf_g++; else if (k == 2) o->inf_b++; else o->inf_a++; }
+        }
+        if (nf) { o->nonfinite++; continue; }          /* a pixel with any non-finite channel is classified only as non-finite */
         if (a == 0.0f) o->a0++;
-        if (r != r || g != g || b != b || a != a || isinf(r) || isinf(g) || isinf(b) || isinf(a)) o->nonfinite++;
-        if (r >= 0.98f && g < 0.02f && b < 0.02f) {
+        if (r < 0.0f || g < 0.0f || b < 0.0f) o->neg_rgb++;
+        if (a < 0.0f) o->neg_a++;
+        if (a > 1.0f) o->a_gt1++;
+        if (r > 1.0f) o->r_over1++;
+        if (r > o->maxr) o->maxr = r; if (g > o->maxg) o->maxg = g; if (b > o->maxb) o->maxb = b; if (a > o->maxa) o->maxa = a;
+        if (r >= 0.98f) { o->r_high++; if (fabsf(a) < 0.02f) o->r_high_a0++; }
+        if (r >= 0.5f && g < 0.25f * r && b < 0.25f * r && g >= 0.0f && b >= 0.0f) o->red_dom++;
+        if (r >= 0.98f && g >= 0.0f && g < 0.02f && b >= 0.0f && b < 0.02f) {
             o->rsat++; if (a < 0.02f) o->rsat_a0++;
             if (x < o->minx) o->minx = x; if (y < o->miny) o->miny = y; if (x > o->maxx) o->maxx = x; if (y > o->maxy) o->maxy = y;
         }
     }
     return true;
 }
-static void focus_stat_log(const csnap_t *s) {
-    if (!s->focus || s->mode != M_TEX_TIGHT || !s->ok) return;
+/* Called from the finish path (emit_window) only: the staging data is valid after the fence, and pass id / slot / pre-post role are known there. */
+static void focus_stat_emit(lagfx_a64_cap_t *c, const cpass_t *q, uint32_t slot, const csnap_t *s, const char *use) {
+    if (!s->focus || s->mode != M_TEX_TIGHT) return;
     lagfx_a64_cap_rstat_t st;
+    if (!s->ok) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (snapshot not retained: budget/limit)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen); return; }
     if (!lagfx_a64_cap_rstat((int)s->o->format, s->o->width, s->o->height, s->s.data, s->s.bytes, &st)) return;
-    static uint32_t n; n++;
-    LAGFX_WARN("g7-focus-stat: n=%u ref=%u gen=%llu vkfmt=%d %ux%u pass_idx=%d rsat=%u rsat_alpha0=%u alpha0=%u nonfinite=%u bbox=%u,%u-%u,%u",
-               n, s->ref, (unsigned long long)s->gen, (int)s->o->format, s->o->width, s->o->height, s->pass == UINT32_MAX ? -1 : (int)s->pass,
-               st.rsat, st.rsat_a0, st.a0, st.nonfinite, st.rsat ? st.minx : 0u, st.rsat ? st.miny : 0u, st.maxx, st.maxy);
+    LAGFX_WARN("g7-focus-stat: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu vkfmt=%d %ux%u rsat=%u rsat_a0=%u a0=%u r_high=%u r_high_a0=%u r_over1=%u red_dom=%u neg_rgb=%u neg_a=%u a_gt1=%u nan=%u inf_rgba=%u/%u/%u/%u max_rgba=%g/%g/%g/%g bbox=%u,%u-%u,%u",
+               run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen, (int)s->o->format, s->o->width, s->o->height,
+               st.rsat, st.rsat_a0, st.a0, st.r_high, st.r_high_a0, st.r_over1, st.red_dom, st.neg_rgb, st.neg_a, st.a_gt1, st.nan_n, st.inf_r, st.inf_g, st.inf_b, st.inf_a,
+               (double)st.maxr, (double)st.maxg, (double)st.maxb, (double)st.maxa, st.rsat ? st.minx : 0u, st.rsat ? st.miny : 0u, st.rsat ? st.maxx : 0u, st.rsat ? st.maxy : 0u);
 }
 
 static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
@@ -499,7 +514,6 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     if (s->s.bytes < s->s.full) C.drop_obj++;   /* truncated by max_obj */
     c->mem += s->s.bytes;
     s->ok = true;
-    focus_stat_log(s);
     c->p->diag2.exec.pipe.cap_snaps++;
 }
 
@@ -723,6 +737,8 @@ static void write_all(lagfx_a64_cap_t *c) {
             const lagfx_a64_obj_t *o = a->in.o;
             uint32_t pre = a->pre >= 0 ? emit_img(c, &c->snaps[a->pre], "pre", q->id) : 0;
             uint32_t post = a->post >= 0 ? emit_img(c, &c->snaps[a->post], "post", q->id) : 0;
+            if (a->pre >= 0) focus_stat_emit(c, q, a->in.slot, &c->snaps[a->pre], "pre");
+            if (a->post >= 0) focus_stat_emit(c, q, a->in.slot, &c->snaps[a->post], "post");
             char pn[96], cl[160];
             snprintf(pn, sizeof pn, "-");
             if (png && a->post >= 0 && c->snaps[a->post].ok) { char t[96]; if (write_png(c->p, o->format, o->width, o->height, c->snaps[a->post].s.data, c->snaps[a->post].s.bytes, t, sizeof t)) snprintf(pn, sizeof pn, "%s", t); }
