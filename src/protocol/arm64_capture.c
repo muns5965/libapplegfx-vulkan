@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — ARM64 render replay capture: writer. Format and sync assumptions: arm64_capture.h. Recorder interface: arm64_capture_rec.h.
  */
 #include "arm64_capture.h"
+#include "arm64_capture_rec.h"
 #include "arm64_dump.h"
 #include "arm64_pipeline.h"
 #include "../common/log.h"
@@ -34,6 +35,9 @@ int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n) {
     const __typeof__(X->pipe) *P = &X->pipe;
     cap_stats_t cs;
     cap_stats_get(&cs);
+    char rhs[200];
+    lagfx_a64_reshist_flush();                    /* rh_sum lines of keys over their line budget (no-op unless LAGFX_RES_HISTORY) */
+    lagfx_a64_reshist_summary(rhs, sizeof rhs);
     uint64_t dreq = R->draws + R->draws_skipped;
     double dpct = dreq ? 100.0 * (double)P->cap_draws / (double)dreq : 0.0;
     double ppct = R->passes ? 100.0 * (double)P->cap_passes / (double)R->passes : 0.0;
@@ -42,6 +46,7 @@ int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n) {
         "compute_dispatches=%llu compute_segments=%llu tile_dispatches=%llu blit_segments=%llu swaps=%llu "
         "pso_resolved=%llu pso_resolve_failed=%llu pso_built=%llu pso_build_failed=%llu shader_translated_air2spv=%llu shader_translate_failed=%llu "
         "mapped_created=%llu mapped_uploaded=%llu mapped_written_back=%llu mapped_unsupported=%llu objects_created=%llu objects_live=%llu "
+        "st_surr=%llu img_created=%llu img_trimmed=%llu %s "
         "cap_skipped_cap=%llu cap_failed=%llu trace_dropped=%llu cap_run_id=%s cap_execs_total=%llu cap_execs_begun=%u cap_execs_done=%u cap_execs_failed=%u cap_last_begin_exec=%u cap_draws_recorded=%u cap_draws_written=%u cap_never_called=%s (pct = captured/total; the pixel dump budget does not limit these counters)",
         (unsigned long long)dreq, (unsigned long long)R->draws, (unsigned long long)R->draws_skipped, (unsigned long long)P->cap_draws, dpct,
         (unsigned long long)R->passes, (unsigned long long)P->cap_passes, ppct,
@@ -50,6 +55,7 @@ int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n) {
         (unsigned long long)P->xlate_air2spv, (unsigned long long)P->rf_translate,
         (unsigned long long)R->mapped_created, (unsigned long long)R->mapped_uploaded, (unsigned long long)R->mapped_written_back, (unsigned long long)R->mapped_unsupported,
         (unsigned long long)P->obj_created, (unsigned long long)P->obj_live,
+        (unsigned long long)X->fmt.st_surr, (unsigned long long)X->fmt.img_created, (unsigned long long)X->fmt.img_trimmed, rhs,
         (unsigned long long)P->cap_skipped_cap, (unsigned long long)P->cap_failed, (unsigned long long)lagfx_a64_exec_trace_dropped(),
         cs.run_id, (unsigned long long)R->execs, cs.begun, cs.done, cs.failed, cs.last_begin, cs.recorded, cs.written,
         lagfx_a64_capture_enabled() && R->execs > cs.begun ? "yes(execs without capture context)" : "no");
@@ -84,8 +90,169 @@ void lagfx_a64_exec_trace(const char *kind, const char *fmt, ...) {
 }
 uint64_t lagfx_a64_exec_trace_dropped(void) { return T.dropped; }
 
+
+/* ---------------------------------------------------------------- resource-history trace (LAGFX_RES_HISTORY) ---- */
+/* One line per resource event, keyed by (task, ref, gen) + format + size, with the exec and pass id current at the time. Independent of the pixel capture and of its budget: LAGFX_RES_HISTORY=1
+ * (file res_history.txt in the dump dir) or =/abs/path. Bounded: LAGFX_RES_HISTORY_MAX bytes in total (default 4 MiB), LAGFX_RES_HISTORY_PER_KEY lines per key (default 24; refs listed in
+ * LAGFX_RES_HISTORY_WATCH are exempt), 512 keys. Events beyond a bound are COUNTED (rh_sum lines / census), never silently lost. Off (no file, no cost beyond a getenv) when unset.
+ * Event names: create upload download blit_src blit_dst att att_load compute_w sample bind write (anything else is counted as "other"). A key whose first event is not "create" is
+ * tagged first=no_create (its creation predates this trace / the process window); a key whose (task, ref) was seen with another gen is tagged gen_from=<old gen> (recreated). */
+#define RH_KEYS 512u
+#define RH_N 12
+static const char *const rh_kind[RH_N] = { "create", "upload", "download", "blit_src", "blit_dst", "att", "att_load", "compute_w", "sample", "bind", "write", "other" };
+static struct {
+    int fd; bool tried; uint64_t bytes, lines, dropped_cap, dropped_keys, gen_changes, no_create_keys, suppressed;
+    uint32_t exec, pass, nk;
+    struct { uint32_t task, ref; uint64_t gen; int vkfmt; uint32_t w, h, n[RH_N], lines, sum_at, events; } k[RH_KEYS];
+} RH;
+static uint64_t rh_env(const char *name, uint64_t def) {
+    const char *e = getenv(name);
+    if (!e || !e[0]) return def;
+    char *end = NULL;
+    unsigned long long v = strtoull(e, &end, 0);
+    return end && end != e ? (uint64_t)v : def;
+}
+static bool rh_watched(uint32_t ref) {
+    for (const char *e = getenv("LAGFX_RES_HISTORY_WATCH"); e && *e;) {
+        char *end = NULL;
+        unsigned long v = strtoul(e, &end, 10);
+        if (end == e) break;
+        if ((uint32_t)v == ref) return true;
+        if (*end != ',') break;
+        e = end + 1;
+    }
+    return false;
+}
+bool lagfx_a64_reshist_on(void) {
+    const char *e = getenv("LAGFX_RES_HISTORY");
+    if (!e || !e[0] || !strcmp(e, "0")) return false;
+    if (!RH.tried) {
+        RH.tried = true; RH.fd = -1;
+        if (e[0] == '/') RH.fd = open(e, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+        else { int dfd = lagfx_a64_dump_dir_fd(); if (dfd >= 0) RH.fd = openat(dfd, "res_history.txt", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600); }
+    }
+    return RH.fd >= 0;
+}
+void lagfx_a64_reshist_ctx(uint32_t exec, uint32_t pass) { RH.exec = exec, RH.pass = pass; }
+void lagfx_a64_reshist_reset(void) { if (RH.tried && RH.fd >= 0) close(RH.fd); memset(&RH, 0, sizeof RH); RH.fd = -1; }
+static bool rh_put(const char *l, int len) {
+    if (RH.bytes + (uint64_t)len > rh_env("LAGFX_RES_HISTORY_MAX", 4ull << 20)) {
+        if (!RH.dropped_cap++) { static const char m[] = "# res history byte cap reached: further lines dropped (count: reshist_dropped_cap in the census)\n"; if (write(RH.fd, m, sizeof m - 1) < 0) { /* best effort */ } }
+        return false;
+    }
+    if (write(RH.fd, l, (size_t)len) <= 0) return false;
+    RH.bytes += (uint64_t)len, RH.lines++;
+    return true;
+}
+void lagfx_a64_reshist(const char *ev, uint32_t task, uint32_t ref, uint64_t gen, int vkfmt, uint32_t w, uint32_t h, const char *fmt, ...) {
+    if (!lagfx_a64_reshist_on()) return;
+    int ki = RH_N - 1;
+    for (int i = 0; i < RH_N - 1; i++) if (ev && !strcmp(ev, rh_kind[i])) { ki = i; break; }
+    int idx = -1, prev = -1;
+    for (uint32_t i = 0; i < RH.nk; i++) if (RH.k[i].task == task && RH.k[i].ref == ref) { if (RH.k[i].gen == gen) idx = (int)i; else prev = (int)i; }
+    char tag[64]; tag[0] = 0;
+    if (idx < 0) {
+        if (RH.nk == RH_KEYS) { RH.dropped_keys++; return; }
+        idx = (int)RH.nk++;
+        memset(&RH.k[idx], 0, sizeof RH.k[idx]);
+        RH.k[idx].task = task, RH.k[idx].ref = ref, RH.k[idx].gen = gen;
+        int o = 0;
+        if (ki != 0) { o += snprintf(tag + o, sizeof tag - (size_t)o, " first=no_create"); RH.no_create_keys++; }
+        if (prev >= 0) { snprintf(tag + o, sizeof tag - (size_t)o, " gen_from=%llu", (unsigned long long)RH.k[prev].gen); RH.gen_changes++; }
+    }
+    __typeof__(RH.k[0]) *k = &RH.k[idx];
+    if (vkfmt || !k->vkfmt) k->vkfmt = vkfmt;
+    if (w) k->w = w, k->h = h;
+    k->n[ki]++, k->events++;
+    if (k->lines >= rh_env("LAGFX_RES_HISTORY_PER_KEY", 24) && !rh_watched(ref)) { RH.suppressed++; return; }
+    char l[384];
+    int o = snprintf(l, sizeof l, "rh %llu %s task=%u ref=%u gen=%llu vkfmt=%d %ux%u exec=%u pass=%u%s", (unsigned long long)(RH.lines + 1), rh_kind[ki], task, ref, (unsigned long long)gen, vkfmt, w, h, RH.exec, RH.pass, tag);
+    if (o < 0 || (size_t)o >= sizeof l - 2) o = (int)sizeof l - 2;
+    if (fmt && fmt[0] && o < (int)sizeof l - 4) {
+        l[o++] = ' ';
+        va_list ap;
+        va_start(ap, fmt);
+        int m = vsnprintf(l + o, sizeof l - (size_t)o - 1, fmt, ap);
+        va_end(ap);
+        if (m > 0) o += m > (int)(sizeof l - (size_t)o - 2) ? (int)(sizeof l - (size_t)o - 2) : m;
+    }
+    l[o++] = '\n';
+    if (rh_put(l, o)) k->lines++;
+}
+/* rh_sum line for every key that had events beyond its line budget (once per change): the per-kind totals, so a suppressed event is still counted per key. */
+void lagfx_a64_reshist_flush(void) {
+    if (!lagfx_a64_reshist_on()) return;
+    for (uint32_t i = 0; i < RH.nk; i++) {
+        __typeof__(RH.k[0]) *k = &RH.k[i];
+        if (k->events <= k->lines || k->events == k->sum_at) continue;
+        k->sum_at = k->events;
+        char l[384];
+        int o = snprintf(l, sizeof l, "rh_sum task=%u ref=%u gen=%llu vkfmt=%d %ux%u events=%u lines=%u", k->task, k->ref, (unsigned long long)k->gen, k->vkfmt, k->w, k->h, k->events, k->lines);
+        for (int j = 0; j < RH_N && o < (int)sizeof l - 24; j++) if (k->n[j]) o += snprintf(l + o, sizeof l - (size_t)o, " %s=%u", rh_kind[j], k->n[j]);
+        l[o++] = '\n';
+        rh_put(l, o);
+    }
+}
+int lagfx_a64_reshist_summary(char *buf, size_t n) {
+    if (!buf || !n) return 0;
+    if (!lagfx_a64_reshist_on()) return snprintf(buf, n, "reshist=off");
+    return snprintf(buf, n, "reshist_lines=%llu reshist_keys=%u reshist_suppressed=%llu reshist_dropped_cap=%llu reshist_dropped_keys=%llu reshist_gen_changes=%llu reshist_no_create_keys=%llu",
+                    (unsigned long long)RH.lines, RH.nk, (unsigned long long)RH.suppressed, (unsigned long long)RH.dropped_cap, (unsigned long long)RH.dropped_keys, (unsigned long long)RH.gen_changes, (unsigned long long)RH.no_create_keys);
+}
+
+
+/* ---------------------------------------------------------------- frame-linked RAW FP16 margin probe (pure; see rec.h) ---- */
+static float mp_h2f(uint16_t h) {
+    const uint32_t e = (h >> 10) & 31u, m = h & 1023u;
+    float v = e == 0 ? (float)m * (1.0f / 16777216.0f) : e == 31 ? (m ? NAN : INFINITY) : (1.0f + (float)m / 1024.0f) * ldexpf(1.0f, (int)e - 15);
+    return (h & 0x8000u) ? -v : v;
+}
+static bool mp_rpos(uint16_t r) { return !(r & 0x8000u) && (r & 0x7fffu) != 0 && (r & 0x7fffu) <= 0x7c00u; }   /* R > 0 (finite or +inf, not NaN) */
+static bool mp_zero(uint16_t v) { return (v & 0x7fffu) == 0; }                                                      /* +0 or -0 */
+bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uint64_t row_bytes, const uint32_t rect[4], lagfx_a64_margin_probe_t *o) {
+    if (!o) return false;
+    memset(o, 0, sizeof *o);
+    o->minx = o->miny = UINT32_MAX;
+    if (!rgba16f || !w || !h || row_bytes < (uint64_t)w * 8u) return false;
+    uint32_t x0 = rect ? rect[0] : 0, y0 = rect ? rect[1] : 0, rw = rect && rect[2] ? rect[2] : w, rh = rect && rect[3] ? rect[3] : h;
+    if (x0 >= w || y0 >= h) return false;
+    if (rw > w - x0) rw = w - x0;
+    if (rh > h - y0) rh = h - y0;
+    o->w = w, o->h = h, o->rx = x0, o->ry = y0, o->rw = rw, o->rh = rh;
+    const uint8_t *b = rgba16f;
+    for (uint32_t y = y0; y < y0 + rh; y++) for (uint32_t x = x0; x < x0 + rw; x++) {
+        uint16_t t[4];
+        memcpy(t, b + (uint64_t)y * row_bytes + (uint64_t)x * 8u, 8);
+        const bool a0 = mp_zero(t[3]);
+        if (a0) o->a0++;
+        if (a0 && mp_rpos(t[0])) {
+            o->r_gt0_a0++;
+            if (mp_zero(t[1]) && mp_zero(t[2])) o->r_only_a0++;
+            if (x < o->minx) o->minx = x;
+            if (y < o->miny) o->miny = y;
+            if (x > o->maxx) o->maxx = x;
+            if (y > o->maxy) o->maxy = y;
+        }
+    }
+    const uint32_t sx[8] = { x0, x0 + rw - 1, x0, x0 + rw - 1, x0 + rw / 2, x0 + rw / 2, x0, x0 + rw - 1 };
+    const uint32_t sy[8] = { y0, y0, y0 + rh - 1, y0 + rh - 1, y0, y0 + rh - 1, y0 + rh / 2, y0 + rh / 2 };
+    for (int i = 0; i < 8; i++) { o->px[i].x = sx[i], o->px[i].y = sy[i]; memcpy(o->px[i].v, b + (uint64_t)sy[i] * row_bytes + (uint64_t)sx[i] * 8u, 8); }
+    return true;
+}
+/* One log line. frame / swap / mapping / page_hash are the Henge-side identity of the frame (HvPvgCapMeta, frame_capture set number); pass 0 where unknown. */
+int lagfx_a64_cap_margin_line(const lagfx_a64_margin_probe_t *m, uint64_t frame_id, uint64_t swap_id, uint64_t mapping_id, uint64_t page_hash, char *buf, size_t n) {
+    if (!m || !buf || !n) return 0;
+    int o = snprintf(buf, n, "g7-margin-probe: frame=%llu swap=%llu mapping=%llu page_hash=%016llx surface=%ux%u rect=%u,%u,%u,%u a0=%u r_gt0_a0=%u r_only_a0=%u bbox=%u,%u-%u,%u",
+                     (unsigned long long)frame_id, (unsigned long long)swap_id, (unsigned long long)mapping_id, (unsigned long long)page_hash, m->w, m->h, m->rx, m->ry, m->rw, m->rh, m->a0, m->r_gt0_a0, m->r_only_a0,
+                     m->r_gt0_a0 ? m->minx : 0u, m->r_gt0_a0 ? m->miny : 0u, m->r_gt0_a0 ? m->maxx : 0u, m->r_gt0_a0 ? m->maxy : 0u);
+    for (int i = 0; i < 8 && o > 0 && (size_t)o < n; i++)
+        o += snprintf(buf + o, n - (size_t)o, " px%d=(%u,%u):%04x,%04x,%04x,%04x=%g/%g/%g/%g", i, m->px[i].x, m->px[i].y, m->px[i].v[0], m->px[i].v[1], m->px[i].v[2], m->px[i].v[3],
+                      (double)mp_h2f(m->px[i].v[0]), (double)mp_h2f(m->px[i].v[1]), (double)mp_h2f(m->px[i].v[2]), (double)mp_h2f(m->px[i].v[3]));
+    return o;
+}
+
 #ifndef LAGFX_HAVE_VULKAN
-void lagfx_a64_capture_reset(void) {}
+void lagfx_a64_capture_reset(void) { lagfx_a64_reshist_reset(); }
 static void cap_stats_get(cap_stats_t *o) { memset(o, 0, sizeof *o); snprintf(o->run_id, sizeof o->run_id, "none"); }
 #else
 
@@ -98,7 +265,9 @@ static struct {
     uint32_t next_blob, next_img, next_buf, next_samp, next_pass;
     uint32_t next_n;            /* process-wide draw number (survives header; reset only by lagfx_a64_capture_reset) */
     uint32_t recorded;          /* draws recorded (cap MAX_DRAWS) */
-    uint32_t focus_passes, focus_recorded; uint64_t focus_bytes; bool blob_focus;   /* focus render target (LAGFX_ARM64_DUMP_FOCUS): its own pass / draw / byte budget, independent of the caps above */
+    uint32_t focus_passes, focus_recorded; uint64_t focus_bytes; bool blob_focus;
+    uint32_t pass_rec, named_recorded, named_passes; uint64_t named_bytes, named_snap; bool blob_named;   /* LAGFX_ARM64_DUMP_PASS: passes closed with >= 1 recorded draw (= the cap_pass id the next such pass gets); the named passes' own draw / byte budget */
+      /* focus render target (LAGFX_ARM64_DUMP_FOCUS): its own pass / draw / byte budget, independent of the caps above */
     uint32_t execs;
     uint64_t total;             /* new blob bytes written */
     struct { uint64_t hash, bytes, full; uint32_t id; } blobs[BLOB_TAB];
@@ -128,7 +297,7 @@ static const char *run_id(void) {
 }
 static void set_stop(int why) { if (!C.stop) C.stop = why; }
 
-void lagfx_a64_capture_reset(void) { memset(&C, 0, sizeof C); }
+void lagfx_a64_capture_reset(void) { memset(&C, 0, sizeof C); lagfx_a64_reshist_reset(); }
 static void cap_stats_get(cap_stats_t *o) {
     o->begun = C.exec_begun, o->done = C.exec_done, o->failed = C.exec_failed, o->last_begin = C.last_begin_exec, o->recorded = C.recorded, o->written = C.written_draws;
     snprintf(o->run_id, sizeof o->run_id, "%s", run_id());
@@ -156,6 +325,27 @@ static uint64_t focus_max_passes(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_
 static uint64_t focus_max_draws(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_DRAWS", 320); }
 static uint64_t focus_max_bytes(void) { return env_u64("LAGFX_ARM64_DUMP_FOCUS_BYTES", 128ull << 20); }
 static uint64_t focus_blob_max(void) { return 16ull << 20; }
+/* LAGFX_ARM64_DUMP_PASS=<list>: the named passes get their own budget (draws, blob bytes) and bypass the draw range / draw cap / pipeline filter / total cap, so the ordinary window can never be
+ * exhausted before them. An entry N names the cap_pass id N of index.txt (= the id the pass gets when its exec is written: the count of earlier passes with a recorded draw + 1, PREDICTED here;
+ * a mismatch is reported as g7-pass-focus-mismatch), an entry pN names the process-wide pass number (every pass the executor reached, 1-based, as LAGFX_ARM64_DUMP_DATA_PASSES). Defaults of the
+ * other knobs are unchanged; LAGFX_ARM64_DUMP_PASS_BYTES (default 64 MiB; per-blob limit is max_obj) and LAGFX_ARM64_DUMP_PASS_DRAWS (default 2048) bound the named passes in total. */
+static uint64_t named_bytes_max(void) { return env_u64("LAGFX_ARM64_DUMP_PASS_BYTES", 64ull << 20); }
+static uint64_t named_draws_max(void) { return env_u64("LAGFX_ARM64_DUMP_PASS_DRAWS", 2048); }
+static bool named_match(uint32_t pred_id, uint32_t pass_n) {
+    const char *e = getenv("LAGFX_ARM64_DUMP_PASS");
+    while (e && *e) {
+        bool pn = *e == 'p' || *e == 'P';
+        if (pn) e++;
+        char *end = NULL;
+        unsigned long v = strtoul(e, &end, 10);
+        if (end == e) break;
+        if (v && (uint32_t)v == (pn ? pass_n : pred_id)) return true;
+        if (*end != ',') break;
+        e = end + 1;
+    }
+    return false;
+}
+static uint32_t norm_recorded(void) { return C.recorded - C.focus_recorded - C.named_recorded; }   /* draws against LAGFX_ARM64_DUMP_DATA_MAX_DRAWS */
 static uint64_t max_draws(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", 256); }
 
 /* draw number filter: "a-b", "a-", "a" ; false = no filter */
@@ -223,15 +413,17 @@ typedef struct {
     lagfx_a64_obj_t *o; uint64_t gen; uint32_t ref, task; int mode; uint32_t pass;   /* pass index (0-based within this cap), UINT32_MAX = pre snapshot not yet owned */
     uint64_t minoff; bool used;
     bool done, ok; lagfx_a64_snap_t s;
+    uint32_t blob_id;                                                                   /* blob written for it (0 = none: budget / readback) */
     uint32_t out_id;                                                                    /* id written to the index (0 = not written yet) */
     bool focus;                                                                         /* taken for a focus pass: exempt from max_total / max_exec up to the focus budget */
+    bool named;                                                                         /* taken for a LAGFX_ARM64_DUMP_PASS pass: exempt up to the named budget */
 } csnap_t;
 
 typedef struct { lagfx_a64_cap_att_in_t in; int pre, post; } catt_t;
 typedef struct {
     uint32_t seq; lagfx_a64_cap_pass_in_t in; catt_t att[4]; uint32_t natt;
     uint32_t ndraw, first_draw;
-    uint32_t id; bool focus;
+    uint32_t id; bool focus, named; uint32_t pred_id, pass_n;
 } cpass_t;
 typedef struct {
     uint32_t pass, n, seq; char skip[24];
@@ -246,7 +438,7 @@ struct lagfx_a64_cap {
     csnap_t *snaps; uint32_t nsnaps, capsnaps;
     cpass_t *passes; uint32_t npasses, cappasses; bool pass_open;
     cdraw_t *draws; uint32_t ndraws, capdraws;
-    cspv_t *spv; uint32_t nspv, capspv; bool focus, focus_counted;   /* the open / being decided pass is a focus pass */
+    cspv_t *spv; uint32_t nspv, capspv; bool focus, focus_counted, named; uint32_t named_pred, named_pn;   /* the open / being decided pass is a focus pass */
     struct { uint32_t ref; uint64_t gen; float lo, hi; uint32_t id; } samp[64]; uint32_t nsamp;
 };
 
@@ -298,12 +490,13 @@ static uint32_t put_blob(lagfx_protocol_t *p, const void *data, uint64_t bytes, 
     for (uint32_t i = 0; i < C.nblobs; i++)
         if (C.blobs[i].hash == h && C.blobs[i].bytes == bytes && C.blobs[i].full == full) { p->diag2.exec.pipe.cap_blobs_dedup++; return C.blobs[i].id; }
     const bool fok = C.blob_focus && bytes <= focus_blob_max() && C.focus_bytes + bytes <= focus_max_bytes();
-    if (C.total + bytes > max_total() && !fok && !(bytes <= small_max() && C.total + bytes <= max_total() + small_reserve())) { p->diag2.exec.pipe.cap_skipped_cap++; C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
+    const bool nok = C.blob_named && C.named_bytes + bytes <= named_bytes_max();
+    if (C.total + bytes > max_total() && !fok && !nok && !(bytes <= small_max() && C.total + bytes <= max_total() + small_reserve())) { p->diag2.exec.pipe.cap_skipped_cap++; C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
     char name[64];
     snprintf(name, sizeof name, "cap_%016llx.bin", (unsigned long long)h);
     bool existed;
     if (!write_file(name, data, bytes, &existed)) { p->diag2.exec.pipe.cap_failed++; set_stop(STOP_FILE_ERR); return 0; }
-    if (!existed) { C.total += bytes, p->diag2.exec.pipe.cap_bytes += bytes; if (C.blob_focus) C.focus_bytes += bytes; }
+    if (!existed) { C.total += bytes, p->diag2.exec.pipe.cap_bytes += bytes; if (C.blob_focus) C.focus_bytes += bytes; if (C.blob_named) C.named_bytes += bytes; }
     uint32_t id = ++C.next_blob;
     if (C.nblobs < BLOB_TAB) C.blobs[C.nblobs].hash = h, C.blobs[C.nblobs].bytes = bytes, C.blobs[C.nblobs].full = full, C.blobs[C.nblobs].id = id, C.nblobs++;
     iline("cap_blob id=%u file=%s bytes=%llu full=%llu trunc=%d hash=%016llx", id, name, (unsigned long long)bytes, (unsigned long long)full, bytes < full, (unsigned long long)h);
@@ -390,6 +583,7 @@ lagfx_a64_cap_t *lagfx_a64_cap_begin(lagfx_protocol_t *p, lagfx_a64_rexec_t *x, 
     if (!c) return NULL;
     c->p = p, c->x = x, c->task = task, c->exec = exec_seq ? exec_seq : ++C.execs;
     C.exec_begun++, C.last_begin_exec = c->exec;
+    lagfx_a64_reshist_ctx(c->exec, 0);
     lagfx_a64_res_set_finish_hook(x, on_finish, c);
     return c;
 }
@@ -400,16 +594,23 @@ bool lagfx_a64_cap_pass_wanted(lagfx_a64_cap_t *c) {
     uint64_t lo, hi;
     draw_range(&lo, &hi);
     if (C.next_n > hi) { set_stop(STOP_RANGE_END); return false; }
-    if (C.recorded - C.focus_recorded >= max_draws()) { set_stop(STOP_DRAW_CAP); return false; }
+    if (norm_recorded() >= max_draws()) { set_stop(STOP_DRAW_CAP); return false; }
     return true;
 }
 
 
 /* Selective capture (AND with the draw range): LAGFX_ARM64_DUMP_DATA_SWAPS="a-b" (swaps completed so far, run.swap_events), LAGFX_ARM64_DUMP_DATA_PASSES="a-b"
  * (process-wide pass number, 1-based), LAGFX_ARM64_DUMP_DATA_REFS="r,.." (a pass whose colour / depth attachment texture ref is listed). Sampled refs are not known yet. */
-bool lagfx_a64_cap_pass_wanted_focus(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0) {
-    if (!c) return false;
-    c->focus = false;
+static bool wanted_focus_impl(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0) {
+    c->focus = false, c->named = false;
+    {   /* LAGFX_ARM64_DUMP_PASS: decided first; a named pass uses its own budget and leaves the focus / ordinary counters alone */
+        uint32_t pred = C.pass_rec + 1u;
+        if (named_match(pred, C.pass_n + 1u) && C.named_recorded < named_draws_max()) {
+            ++C.pass_n; c->named = true; C.named_passes++;
+            c->named_pred = pred, c->named_pn = C.pass_n;
+            return true;
+        }
+    }
     uint32_t fw, fh;
     if (focus_size(&fw, &fh) && w0 == fw && h0 == fh && C.focus_passes < focus_max_passes() && C.focus_recorded < focus_max_draws()) {
         ++C.pass_n; c->focus_counted = false;   /* the pass is counted against focus_max_passes only once a draw is recorded (an 800x600 pass without a selected draw no longer uses the allowance) */
@@ -417,6 +618,19 @@ bool lagfx_a64_cap_pass_wanted_focus(lagfx_a64_cap_t *c, const uint32_t *refs, u
         return true;
     }
     return lagfx_a64_cap_pass_wanted_sel(c, refs, nrefs);
+}
+bool lagfx_a64_cap_pass_wanted_focus(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0) {
+    if (!c) return false;
+    bool w = wanted_focus_impl(c, refs, nrefs, w0, h0);
+    lagfx_a64_reshist_ctx(c->exec, C.pass_n);
+    if (lagfx_a64_reshist_on())   /* every pass the executor reaches (capture on): which resources it renders to, before anything is decided about their pixels */
+        for (uint32_t i = 0; i < nrefs; i++) {
+            if (!refs[i]) continue;
+            const lagfx_a64_obj_t *o = lagfx_a64_res_lookup(c->p, c->task, refs[i]);
+            if (o) lagfx_a64_reshist("att", o->task, o->ref, o->gen, (int)o->format, o->width, o->height, "idx=%u of=%u captured=%d named=%d", i, nrefs, w ? 1 : 0, c->named ? 1 : 0);
+            else lagfx_a64_reshist("att", c->task, refs[i], 0, 0, 0, 0, "idx=%u of=%u unresolved=1", i, nrefs);
+        }
+    return w;
 }
 bool lagfx_a64_cap_pass_wanted_sel(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs) {
     if (!c) return false;
@@ -444,7 +658,7 @@ static int snap_new(lagfx_a64_cap_t *c, lagfx_a64_obj_t *o, int mode, uint32_t p
     GROW(c->snaps, c->nsnaps, c->capsnaps);
     csnap_t *s = &c->snaps[c->nsnaps];
     memset(s, 0, sizeof *s);
-    s->o = o, s->gen = o->gen, s->ref = o->ref, s->task = o->task, s->mode = mode, s->pass = pass, s->minoff = UINT64_MAX, s->focus = c->focus;
+    s->o = o, s->gen = o->gen, s->ref = o->ref, s->task = o->task, s->mode = mode, s->pass = pass, s->minoff = UINT64_MAX, s->focus = c->focus, s->named = c->named;
     return (int)c->nsnaps++;
 }
 
@@ -486,7 +700,7 @@ bool lagfx_a64_cap_rstat(int vkfmt, uint32_t w, uint32_t h, const uint8_t *d, ui
 }
 /* Called from the finish path (emit_window) only: the staging data is valid after the fence, and pass id / slot / pre-post role are known there. */
 static void focus_stat_emit(lagfx_a64_cap_t *c, const cpass_t *q, uint32_t slot, const csnap_t *s, const char *use, const lagfx_a64_obj_t *o) {
-    if (!q->focus) return;
+    if (!q->focus && !q->named) return;
     if (!s) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (no snapshot object was created)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, o ? o->ref : 0u, (unsigned long long)(o ? o->gen : 0ull)); return; }
     if (s->mode != M_TEX_TIGHT) { LAGFX_WARN("g7-focus-stat-missing: run=%s exec=%u task=%u pass=%u seq=%u slot=%u use=%s ref=%u gen=%llu (snapshot mode %d is not a tight image)", run_id(), c->exec, c->task, q->id, q->seq, slot, use, s->ref, (unsigned long long)s->gen, s->mode); return; }
     lagfx_a64_cap_rstat_t st;
@@ -510,7 +724,8 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     }
     s->done = true;
     const bool fx = s->focus && want <= focus_blob_max() && c->mem + want <= max_exec() + (64ull << 20);
-    if (!want || (c->mem + want > max_exec() && !fx)) {
+    const bool nx = s->named && C.named_snap + want <= named_bytes_max();   /* named pass: its own memory budget (counted when the copy is recorded; deduped blobs cost less on disk) */
+    if (!want || (c->mem + want > max_exec() && !fx && !nx)) {
         c->p->diag2.exec.pipe.cap_skipped_cap++;
         if (want) C.drop_exec++, set_stop(STOP_EXEC_CAP);
         return;
@@ -520,6 +735,7 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     if (!ok) { c->p->diag2.exec.pipe.cap_failed++; return; }
     if (s->s.bytes < s->s.full) C.drop_obj++;   /* truncated by max_obj */
     c->mem += s->s.bytes;
+    if (s->named) C.named_snap += s->s.bytes;
     s->ok = true;
     c->p->diag2.exec.pipe.cap_snaps++;
 }
@@ -541,7 +757,7 @@ void lagfx_a64_cap_pass_open(lagfx_a64_cap_t *c, const lagfx_a64_cap_pass_in_t *
     }
     cpass_t *q = &c->passes[c->npasses];
     memset(q, 0, sizeof *q);
-    q->seq = ++c->seq, q->in = *pi, q->first_draw = c->ndraws, q->focus = c->focus;
+    q->seq = ++c->seq, q->in = *pi, q->first_draw = c->ndraws, q->focus = c->focus, q->named = c->named, q->pred_id = c->named_pred, q->pass_n = C.pass_n;
     for (uint32_t i = 0; i < natt && i < 4u; i++) {
         q->att[i].in = atts[i], q->att[i].post = -1;
         int k = snap_find(c, atts[i].o, M_TEX_TIGHT, UINT32_MAX);
@@ -549,6 +765,12 @@ void lagfx_a64_cap_pass_open(lagfx_a64_cap_t *c, const lagfx_a64_cap_pass_in_t *
         if (k >= 0) c->snaps[k].pass = c->npasses;   /* owned by this pass now (a later pass snapshots again) */
     }
     q->natt = natt < 4u ? natt : 4u;
+    if (lagfx_a64_reshist_on())
+        for (uint32_t i = 0; i < q->natt; i++) {
+            const lagfx_a64_obj_t *o = q->att[i].in.o;
+            lagfx_a64_reshist("att_load", o->task, o->ref, o->gen, (int)o->format, o->width, o->height, "slot=%u load=%u clear=%.9g,%.9g,%.9g,%.9g", q->att[i].in.slot, q->att[i].in.load,
+                              (double)q->att[i].in.clear[0], (double)q->att[i].in.clear[1], (double)q->att[i].in.clear[2], (double)q->att[i].in.clear[3]);
+        }
     c->npasses++;
     c->pass_open = true;
     c->p->diag2.exec.pipe.cap_passes++;
@@ -558,9 +780,10 @@ uint32_t lagfx_a64_cap_draw_enter(lagfx_a64_cap_t *c, uint32_t pipe_ref, bool *s
     uint32_t n = C.next_n++;
     uint64_t lo, hi;
     draw_range(&lo, &hi);
-    bool sel = c && c->pass_open && n >= lo && n <= hi && pipe_filter_ok(pipe_ref) && (c->focus ? C.focus_recorded < focus_max_draws() : C.recorded - C.focus_recorded < max_draws());
-    if (c && c->pass_open && n > hi) set_stop(STOP_RANGE_END);
-    else if (c && c->pass_open && !c->focus && n >= lo && C.recorded - C.focus_recorded >= max_draws()) set_stop(STOP_DRAW_CAP);
+    bool sel = c && c->pass_open && (c->named ? C.named_recorded < named_draws_max()
+               : n >= lo && n <= hi && pipe_filter_ok(pipe_ref) && (c->focus ? C.focus_recorded < focus_max_draws() : norm_recorded() < max_draws()));
+    if (c && c->pass_open && !c->named && n > hi) set_stop(STOP_RANGE_END);
+    else if (c && c->pass_open && !c->focus && !c->named && n >= lo && norm_recorded() >= max_draws()) set_stop(STOP_DRAW_CAP);
     if (c && !sel) c->p->diag2.exec.pipe.cap_skipped_filter++;
     *selected = sel;
     return n;
@@ -582,7 +805,7 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const 
     if (!c || !d || !c->pass_open) return;
     int fm = fail_mode();
     if ((skip && fm == 0) || (!skip && fm == 2)) { c->p->diag2.exec.pipe.cap_skipped_filter++; return; }
-    if (c->focus ? C.focus_recorded >= focus_max_draws() : C.recorded - C.focus_recorded >= max_draws()) { c->p->diag2.exec.pipe.cap_skipped_cap++; set_stop(STOP_DRAW_CAP); return; }
+    if (c->named ? C.named_recorded >= named_draws_max() : c->focus ? C.focus_recorded >= focus_max_draws() : norm_recorded() >= max_draws()) { c->p->diag2.exec.pipe.cap_skipped_cap++; set_stop(STOP_DRAW_CAP); return; }
     if (c->ndraws == c->capdraws) {
         uint32_t nc = c->capdraws ? c->capdraws * 2u : 16u;
         void *t = realloc(c->draws, nc * sizeof *c->draws);
@@ -599,7 +822,7 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const 
     for (uint32_t i = 0; i < LAGFX_A64_MAX_BINDINGS; i++) q->bind_snap[i] = -1;
     c->passes[c->npasses - 1u].ndraw++;
     c->ndraws++;
-    C.recorded++; if (c->focus) { C.focus_recorded++; if (!c->focus_counted) { c->focus_counted = true; C.focus_passes++; } }
+    C.recorded++; if (c->named) C.named_recorded++; else if (c->focus) { C.focus_recorded++; if (!c->focus_counted) { c->focus_counted = true; C.focus_passes++; } }
     c->p->diag2.exec.pipe.cap_draws++;
 }
 
@@ -614,12 +837,14 @@ static int use_obj(lagfx_a64_cap_t *c, lagfx_a64_obj_t *o, int mode, uint32_t pi
     return k;
 }
 
+static const char *kind_name(uint32_t k);
 void lagfx_a64_cap_pass_close(lagfx_a64_cap_t *c) {
     if (!c || !c->pass_open) return;
     c->pass_open = false;
     uint32_t pi = c->npasses - 1u;
     cpass_t *q = &c->passes[pi];
     if (!q->ndraw) return;
+    C.pass_rec++;   /* this pass will get a cap_pass id when its exec is written */
     /* what the pass's draws bind, grouped per object */
     for (uint32_t di = q->first_draw; di < c->ndraws; di++) {
         cdraw_t *d = &c->draws[di];
@@ -631,6 +856,9 @@ void lagfx_a64_cap_pass_close(lagfx_a64_cap_t *c) {
             if (!bi->obj) continue;
             if (bi->kind == LAGFX_A64_BIND_BUFFER) d->bind_snap[b] = use_obj(c, bi->obj, M_BUF, pi, bi->off);
             else if (bi->kind == LAGFX_A64_BIND_IMAGE) d->bind_snap[b] = use_obj(c, bi->obj, bi->obj->has_pages ? M_TEX_MIRROR : M_TEX_TIGHT, pi, 0);
+            if (lagfx_a64_reshist_on() && (bi->kind == LAGFX_A64_BIND_IMAGE || bi->kind == LAGFX_A64_BIND_BUFFER))
+                lagfx_a64_reshist("bind", bi->obj->task, bi->obj->ref, bi->obj->gen, (int)bi->obj->format, bi->obj->width, bi->obj->height, "kind=%s stage=%s binding=%u off=%llu range=%llu draw=%u",
+                                  kind_name(bi->kind), bi->stage ? "fs" : "vs", bi->binding, (unsigned long long)bi->off, (unsigned long long)bi->range, d->n);
         }
     }
     for (uint32_t k = 0; k < c->nsnaps; k++) {
@@ -659,9 +887,10 @@ static uint32_t emit_img(lagfx_a64_cap_t *c, csnap_t *s, const char *use, uint32
     if (s->out_id) return s->out_id;
     if (!s->ok) return 0;
     const lagfx_a64_obj_t *o = s->o;
-    C.blob_focus = s->focus;
+    C.blob_focus = s->focus, C.blob_named = s->named;
     uint32_t blob = put_blob(c->p, s->s.data, s->s.bytes, s->s.full);
-    C.blob_focus = false;
+    C.blob_focus = C.blob_named = false;
+    s->blob_id = blob;
     uint32_t id = ++C.next_img;
     char mt[LAGFX_A64_MAX_MIPS * 48 + 8];
     mt[0] = 0;
@@ -684,9 +913,10 @@ static uint32_t emit_img(lagfx_a64_cap_t *c, csnap_t *s, const char *use, uint32
 static uint32_t emit_buf(lagfx_a64_cap_t *c, csnap_t *s, uint32_t pass_id) {
     if (s->out_id) return s->out_id;
     if (!s->ok) return 0;
-    C.blob_focus = s->focus;
+    C.blob_focus = s->focus, C.blob_named = s->named;
     uint32_t blob = put_blob(c->p, s->s.data, s->s.bytes, s->s.full);
-    C.blob_focus = false;
+    C.blob_focus = C.blob_named = false;
+    s->blob_id = blob;
     uint32_t id = ++C.next_buf;
     iline("cap_buf id=%u task=%u ref=%u gen=%llu length=%llu off=%llu len=%llu blob=%u pass=%u", id, s->task, s->ref, (unsigned long long)s->gen, (unsigned long long)s->o->length,
           (unsigned long long)s->s.off, (unsigned long long)s->s.bytes, blob, pass_id);
@@ -737,6 +967,12 @@ static void write_all(lagfx_a64_cap_t *c) {
         q->id = ++C.next_pass;
         if (!C.win) C.win = true, C.start_pass = q->id, C.start_exec = c->exec, C.start_n = UINT32_MAX;
         C.end_pass = q->id, C.end_exec = c->exec;
+        lagfx_a64_reshist_ctx(c->exec, q->id);
+        uint32_t nm_buf = 0, nm_buf_ok = 0, nm_vb = 0, nm_vb_ok = 0;   /* named pass: buffer snapshots / vertex-buffer blobs actually written */
+        if (q->named) {
+            iline("cap_pass_named pass=%u predicted=%u match=%d process_pass=%u", q->id, q->pred_id, q->id == q->pred_id, q->pass_n);
+            if (q->id != q->pred_id) LAGFX_WARN("g7-pass-focus-mismatch: run=%s exec=%u pass=%u predicted=%u (an earlier exec was lost or wrote fewer passes than recorded; the named pass is the one at process pass %u)", run_id(), c->exec, q->id, q->pred_id, q->pass_n);
+        }
         iline("cap_pass id=%u seq=%u exec=%u task=%u w=%u h=%u ncolor=%u depth=%d depth_ref=%u depth_vkfmt=%u depth_load=%u depth_clear=%.9g stencil=%d stencil_load=%u stencil_clear=%u",
               q->id, q->seq, c->exec, c->task, q->in.w, q->in.h, q->natt, q->in.depth, q->in.depth_ref, q->in.depth_vkfmt, q->in.depth_load, (double)q->in.depth_clear, q->in.stencil, q->in.stencil_load, q->in.stencil_clear);
         for (uint32_t i = 0; i < q->natt; i++) {
@@ -767,8 +1003,14 @@ static void write_all(lagfx_a64_cap_t *c) {
                 if (d->bind_snap[b] >= 0) { csnap_t *s = &c->snaps[d->bind_snap[b]]; bid[b] = s->mode == M_BUF ? emit_buf(c, s, q->id) : emit_img(c, s, "tex", q->id); }
                 if (in->binds[b].has_samp) sid[b] = emit_samp(c, &in->binds[b].samp);
             }
+            C.blob_named = q->named;
             uint32_t vs = d->vs_spv >= 0 ? put_blob(c->p, c->spv[d->vs_spv].w, c->spv[d->vs_spv].bytes, c->spv[d->vs_spv].bytes) : 0;
             uint32_t fs = d->fs_spv >= 0 ? put_blob(c->p, c->spv[d->fs_spv].w, c->spv[d->fs_spv].bytes, c->spv[d->fs_spv].bytes) : 0;
+            C.blob_named = false;
+            if (q->named) {
+                if (d->vb_snap >= 0) { nm_vb++; if (c->snaps[d->vb_snap].blob_id) nm_vb_ok++; }
+                for (uint32_t b = 0; b < in->nbind; b++) if (in->binds[b].kind == LAGFX_A64_BIND_BUFFER && d->bind_snap[b] >= 0) { nm_buf++; if (c->snaps[d->bind_snap[b]].blob_id) nm_buf_ok++; }
+            }
             char vi[160], vc[40], at[160], vp[200], bias[100], cf[80], bcs[100];
             size_t o1 = 0, o2 = 0;
             vi[0] = at[0] = vc[0] = 0;
@@ -789,6 +1031,14 @@ static void write_all(lagfx_a64_cap_t *c) {
                 bool buf = bi->kind == LAGFX_A64_BIND_BUFFER;
                 iline("cap_bind draw=%u binding=%u kind=%s stage=%s idx=%u writable=%u buf=%u off=%llu range=%llu img=%u samp=%u", d->n, bi->binding, kind_name(bi->kind), bi->stage ? "fs" : "vs", bi->idx, bi->writable,
                       buf ? bid[b] : 0, (unsigned long long)bi->off, (unsigned long long)bi->range, bi->kind == LAGFX_A64_BIND_IMAGE ? bid[b] : 0, sid[b]);
+            }
+        }
+        if (q->named) {   /* proof, per named pass, of what its own budget bought (blob ids are the index.txt cap_blob ids; 0 = not written) */
+            for (uint32_t i = 0; i < q->natt; i++) {
+                const catt_t *a = &q->att[i];
+                LAGFX_WARN("g7-pass-focus: run=%s exec=%u pass=%u predicted=%u process_pass=%u draws=%u att_slot=%u ref=%u gen=%llu vkfmt=%u %ux%u pre_blob=%u post_blob=%u vtx_buf_blobs=%u/%u buffer_bind_blobs=%u/%u named_bytes=%llu named_draws=%u",
+                           run_id(), c->exec, q->id, q->pred_id, q->pass_n, q->ndraw, a->in.slot, a->in.o->ref, (unsigned long long)a->in.o->gen, (unsigned)a->in.o->format, a->in.o->width, a->in.o->height,
+                           a->pre >= 0 ? c->snaps[a->pre].blob_id : 0u, a->post >= 0 ? c->snaps[a->post].blob_id : 0u, nm_vb_ok, nm_vb, nm_buf_ok, nm_buf, (unsigned long long)C.named_bytes, C.named_recorded);
             }
         }
     }

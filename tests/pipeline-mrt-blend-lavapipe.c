@@ -399,12 +399,17 @@ int main(void) {
     }
     for (int pass = 0; pass < 2; pass++) {
         const bool legacy = pass == 0;
-        if (!legacy && !g_vk->have_dynamic_rendering) { printf("SKIP (part): dynamic rendering not available: dynamic path cases not run\n"); skipped += 6; planned += 6; continue; }
-        planned += 6;
+        if (!legacy && !g_vk->have_dynamic_rendering) { printf("SKIP (part): dynamic rendering not available: dynamic path cases not run\n"); skipped += 7; planned += 7; continue; }
+        planned += 7;
         run_case("3att direct (fix)", &CFG3, &da, legacy, good3);
         if (dec) run_case("3att decoded pso_6_13 (fix)", &CFG3, &db, legacy, good3); else { skipped++; }
         lagfx_pipeline_desc_t x = da; prefix_a(&x); run_case("3att PRE-FIX A (slot copies RT0)", &CFG3, &x, legacy, fix_a3);
         x = da; prefix_b(&x); run_case("3att PRE-FIX B (mask 0xf, blend off)", &CFG3, &x, legacy, fix_b3);
+        {   /* independentBlend = 0 descriptor (what pipeline_for gives a device without the feature): every attachment gets attachment 0's state (mask 0, blend off), so RT2 is NEVER written
+             * (stays 0.25) although slot 2 carries mask R + ONE/ONE: documents the real behaviour (counted as blend_indep_mismatch by pipeline_for; see pipeline-e2e-pso613-lavapipe). */
+            lagfx_pipeline_desc_t x0 = da; x0.independent_blend = 0;
+            run_case("3att independent_blend=0 (att 0 state for all)", &CFG3, &x0, legacy, (want_t){ 0.25f, -1, false });
+        }
         if (have4) {
             lagfx_pipeline_desc_t d4; desc_direct4(&d4);
             run_case("4att direct (fix)", &CFG4, &d4, legacy, good4);

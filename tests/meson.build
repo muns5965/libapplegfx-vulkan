@@ -3608,3 +3608,43 @@ if fs.is_file(meson.current_source_dir() / 'pipeline-mrt-blend-lavapipe.c') and 
   )
   test('MRT per-attachment write mask + blend pixel check, PSO 6_13 condition (lavapipe)', pipeline_mrt_blend_test, timeout : 120)
 endif
+
+# Track E: D2 (mapped render target write-back visibility per documented mode, expected 0xFF336699) + D3 (identical 12-byte entry re-registration vs changed entry vs 0x25); oracle mutants inside. Host/lavapipe only.
+if fs.is_file(meson.current_source_dir() / 'sync-mapped-wb-lavapipe.c') and vulkan_dep.found()
+  sync_mapped_wb_test = executable('sync-mapped-wb-lavapipe',
+    'sync-mapped-wb-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('sync mapped write-back visibility + identical-entry re-registration (lavapipe)', sync_mapped_wb_test, timeout : 120)
+endif
+
+# Track B: END-TO-END PSO 6_13 through the real pipeline_for / blend_for_formats (arm64_exec_run.c) via the arm64-exec-run-unit.c harness; mutations M1/M2, independentBlend=0, fmtcap-injected blend_off_format. Host/lavapipe only.
+if fs.is_file(meson.current_source_dir() / 'pipeline-e2e-pso613-lavapipe.c') and vulkan_dep.found()
+  pipeline_e2e_pso613_test = executable('pipeline-e2e-pso613-lavapipe',
+    'pipeline-e2e-pso613-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('pipeline e2e PSO 6_13 via pipeline_for (lavapipe)', pipeline_e2e_pso613_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
+
+# Independent CPU reference for the PRODUCT-table specialised A2Xghfc modules d5 / d6 / d8 (src/protocol/spec_fs_data.c), lavapipe only; BGRA8+RGBA16F (PSO40 shape) and RGBA16F x2 (PSO38 shape).
+if fs.is_file(meson.current_source_dir() / 'air-ref-pixels-spec-lavapipe.c') and vulkan_dep.found()
+  arps_srcs = ['air-ref-pixels-spec-lavapipe.c', '../src/protocol/spec_fs.c', '../src/protocol/spec_fs_data.c']
+  arps_test = executable('air-ref-pixels-spec-lavapipe', arps_srcs,
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [vulkan_dep, cc.find_library('m', required : false)],
+    build_by_default : true,
+  )
+  test('product-table specialised A2Xghfc d5/d6/d8 vs independent CPU reference (BGRA8+RGBA16F, lavapipe)', arps_test, timeout : 120)
+  arpsf_test = executable('air-ref-pixels-spec-rgba16f-lavapipe', arps_srcs,
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [vulkan_dep, cc.find_library('m', required : false)],
+    c_args : ['-DRT0_FLOAT'],
+    build_by_default : true,
+  )
+  test('product-table specialised A2Xghfc d5/d6/d8 vs independent CPU reference (RGBA16F x2, PSO38 shape, lavapipe)', arpsf_test, timeout : 120)
+endif

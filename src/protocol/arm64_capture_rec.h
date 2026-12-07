@@ -6,6 +6,24 @@
 #define LAGFX_PROTOCOL_ARM64_CAPTURE_REC_H
 
 #include "arm64_capture.h"
+
+/* ---- resource-history trace (LAGFX_RES_HISTORY, src/protocol/arm64_capture.c; available on every build, independent of the pixel capture) ----
+ * lagfx_a64_reshist(): one line per event. ev = create upload download blit_src blit_dst att att_load compute_w sample bind write (else "other"); vkfmt / w / h = the object's (0 if unknown);
+ * fmt = free-form " k=v" detail (may be NULL). The exec / pass id on the line come from lagfx_a64_reshist_ctx() (the capture sets them itself while LAGFX_ARM64_DUMP_DATA=1). */
+bool lagfx_a64_reshist_on(void);
+void lagfx_a64_reshist_ctx(uint32_t exec, uint32_t pass);
+void lagfx_a64_reshist(const char *ev, uint32_t task, uint32_t ref, uint64_t gen, int vkfmt, uint32_t w, uint32_t h, const char *fmt, ...) __attribute__((format(printf, 8, 9)));
+void lagfx_a64_reshist_flush(void);                       /* rh_sum lines for keys whose events exceeded their line budget */
+int lagfx_a64_reshist_summary(char *buf, size_t n);       /* "reshist_lines=.. reshist_keys=.." or "reshist=off" */
+void lagfx_a64_reshist_reset(void);
+
+/* Frame-linked RAW FP16 margin probe (pure C, no Vulkan; a Henge-side caller holds the RGBA16F 'RGhA' surface BEFORE hv_half_row_to_bgra). Over the rect (x,y,w,h; NULL or w/h 0 = the whole frame):
+ * a0 = A == 0 (+-0), r_gt0_a0 = R > 0 && A == 0 (R finite positive or +inf; NaN excluded), r_only_a0 = of those G == 0 && B == 0, bbox of the r_gt0_a0 pixels, and 8 raw pixels: the 4 rect corners
+ * (TL, TR, BL, BR) then the 4 edge midpoints (top, bottom, left, right). v[] = the raw half bits R,G,B,A. false = no / too small data or a rect outside the frame. */
+typedef struct { uint32_t w, h, rx, ry, rw, rh, a0, r_gt0_a0, r_only_a0, minx, miny, maxx, maxy; struct { uint32_t x, y; uint16_t v[4]; } px[8]; } lagfx_a64_margin_probe_t;
+bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uint64_t row_bytes, const uint32_t rect[4], lagfx_a64_margin_probe_t *o);
+int lagfx_a64_cap_margin_line(const lagfx_a64_margin_probe_t *m, uint64_t frame_id, uint64_t swap_id, uint64_t mapping_id, uint64_t page_hash, char *buf, size_t n);
+
 #ifdef LAGFX_HAVE_VULKAN
 #include <vulkan/vulkan.h>
 #include "arm64_resources.h"

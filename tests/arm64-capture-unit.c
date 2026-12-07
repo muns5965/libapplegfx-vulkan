@@ -613,8 +613,182 @@ static void test_rstat(void) {
     assert(!lagfx_a64_cap_rstat(44, 8, 8, b8, sizeof b8, &st));          /* too few bytes */
 }
 
+/* ---- Track A: raw FP16 margin probe, resource history, census st_surr, named pass (every expected value is written out by hand, not computed by the code under test) ---- */
+static char g_slurp[262144];
+static const char *slurp(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { g_slurp[0] = 0; return g_slurp; }
+    size_t n = fread(g_slurp, 1, sizeof g_slurp - 1, f); g_slurp[n] = 0; fclose(f);
+    return g_slurp;
+}
+static void test_margin_probe(void) {
+    /* 6x4 RGBA16F, row pitch padded to w*8+16 bytes; half bits: 3c00 = 1.0, 3800 = 0.5, 7c00 = +inf, 7e00 = NaN, 8000 = -0, bc00 = -1, 0001 = smallest subnormal */
+    enum { W = 6, H = 4, PITCH = W * 8 + 16 };
+    uint8_t buf[PITCH * H]; memset(buf, 0, sizeof buf);
+#define SETPX(x, y, r, g, b, a) do { uint16_t q_[4] = { r, g, b, a }; memcpy(buf + (y) * PITCH + (x) * 8, q_, 8); } while (0)
+    SETPX(0, 0, 0x3c00, 0, 0, 0);          /* R=1, A=0           -> counted, red only */
+    SETPX(5, 0, 0x3c00, 0x3800, 0, 0);     /* R=1, G=.5, A=0     -> counted, not red only */
+    SETPX(2, 1, 0x3c00, 0, 0, 0x3c00);     /* A=1                -> not A==0 */
+    SETPX(3, 2, 0x7e00, 0, 0, 0);          /* R=NaN              -> not R>0 */
+    SETPX(4, 3, 0x8000, 0, 0, 0);          /* R=-0               -> not R>0 */
+    SETPX(1, 3, 0xbc00, 0, 0, 0);          /* R=-1               -> not R>0 */
+    SETPX(3, 3, 0x7c00, 0, 0, 0);          /* R=+inf, A=0        -> counted, red only */
+    SETPX(5, 3, 0x0001, 0, 0, 0x8000);     /* R=subnormal, A=-0  -> counted, red only */
+    lagfx_a64_margin_probe_t m;
+    assert(lagfx_a64_cap_margin_probe(W, H, buf, PITCH, NULL, &m));
+    assert(m.w == 6 && m.h == 4 && m.rx == 0 && m.ry == 0 && m.rw == 6 && m.rh == 4);
+    assert(m.a0 == 23 && m.r_gt0_a0 == 4 && m.r_only_a0 == 3 && m.minx == 0 && m.miny == 0 && m.maxx == 5 && m.maxy == 3);
+    assert(m.px[0].x == 0 && m.px[0].y == 0 && m.px[0].v[0] == 0x3c00 && m.px[0].v[3] == 0);                        /* TL */
+    assert(m.px[1].x == 5 && m.px[1].y == 0 && m.px[1].v[0] == 0x3c00 && m.px[1].v[1] == 0x3800);                    /* TR */
+    assert(m.px[2].x == 0 && m.px[2].y == 3 && m.px[2].v[0] == 0);                                                    /* BL */
+    assert(m.px[3].x == 5 && m.px[3].y == 3 && m.px[3].v[0] == 0x0001 && m.px[3].v[3] == 0x8000);                    /* BR */
+    assert(m.px[4].x == 3 && m.px[4].y == 0 && m.px[5].x == 3 && m.px[5].y == 3 && m.px[5].v[0] == 0x7c00);          /* top / bottom midpoint */
+    assert(m.px[6].x == 0 && m.px[6].y == 2 && m.px[7].x == 5 && m.px[7].y == 2);                                     /* left / right midpoint */
+    char ln[1200];
+    int n = lagfx_a64_cap_margin_line(&m, 7, 9, 3, 0xabcdull, ln, sizeof ln);
+    assert(n > 0 && (size_t)n < sizeof ln);
+    assert(strstr(ln, "g7-margin-probe: frame=7 swap=9 mapping=3 page_hash=000000000000abcd surface=6x4 rect=0,0,6,4 a0=23 r_gt0_a0=4 r_only_a0=3 bbox=0,0-5,3"));
+    assert(strstr(ln, " px5=(3,3):7c00,0000,0000,0000=inf/0/0/0") && strstr(ln, " px1=(5,0):3c00,3800,0000,0000=1/0.5/0/0"));
+    printf("%s\n", ln);   /* one real line, for the report */
+    /* a rect: x 3..5, y 2..3 (6 pixels: (3,2) NaN, (4,2), (5,2), (3,3) inf, (4,3) -0, (5,3) subnormal) */
+    const uint32_t rect[4] = { 3, 2, 3, 2 };
+    assert(lagfx_a64_cap_margin_probe(W, H, buf, PITCH, rect, &m));
+    assert(m.rx == 3 && m.ry == 2 && m.rw == 3 && m.rh == 2 && m.a0 == 6 && m.r_gt0_a0 == 2 && m.r_only_a0 == 2 && m.minx == 3 && m.miny == 3 && m.maxx == 5 && m.maxy == 3);
+    assert(m.px[0].x == 3 && m.px[0].y == 2 && m.px[0].v[0] == 0x7e00 && m.px[3].x == 5 && m.px[3].y == 3 && m.px[5].x == 4 && m.px[5].y == 3 && m.px[5].v[0] == 0x8000 && m.px[6].x == 3 && m.px[6].y == 3);
+    const uint32_t out[4] = { 6, 0, 2, 2 };
+    assert(!lagfx_a64_cap_margin_probe(W, H, buf, PITCH, out, &m));         /* rect starts outside the frame */
+    assert(!lagfx_a64_cap_margin_probe(W, H, buf, W * 8 - 1, NULL, &m));    /* pitch smaller than a row */
+    assert(!lagfx_a64_cap_margin_probe(W, H, NULL, PITCH, NULL, &m));
+    puts("PASS: margin probe: R>0 && A==0 (NaN, -0, negative, A=-0 cases), bbox, 8 raw pixels, rect clamp, line format");
+}
+
+static void test_reshist(void) {
+    char path[128]; snprintf(path, sizeof path, "/tmp/agentA/rh-%d.txt", (int)getpid());
+    unlink(path);
+    unsetenv("LAGFX_RES_HISTORY"); lagfx_a64_reshist_reset();
+    char sum[300];
+    lagfx_a64_reshist("create", 1, 107, 162, 44, 800, 600, "src=guest");           /* off: nothing happens, no file */
+    assert(access(path, F_OK) != 0 && lagfx_a64_reshist_summary(sum, sizeof sum) > 0 && !strcmp(sum, "reshist=off"));
+    setenv("LAGFX_RES_HISTORY", path, 1); setenv("LAGFX_RES_HISTORY_PER_KEY", "3", 1); setenv("LAGFX_RES_HISTORY_WATCH", "9,56", 1);
+    lagfx_a64_reshist_reset();
+    lagfx_a64_reshist_ctx(5, 74);
+    lagfx_a64_reshist("create", 1, 107, 162, 44, 800, 600, "src=guest");
+    lagfx_a64_reshist("att", 1, 107, 162, 44, 800, 600, "idx=%u", 0u);
+    lagfx_a64_reshist("att", 1, 34, 184, 44, 82, 82, NULL);                         /* first event is not a create: its creation predates the trace */
+    lagfx_a64_reshist("create", 1, 34, 190, 44, 82, 82, NULL);                      /* same (task, ref), other gen: recreated */
+    for (int i = 0; i < 5; i++) lagfx_a64_reshist("sample", 1, 107, 162, 44, 800, 600, "n=%d", i);   /* key 107/162: 2 + 5 = 7 events, per-key budget 3 */
+    lagfx_a64_reshist_ctx(6, 75);
+    for (int i = 0; i < 6; i++) lagfx_a64_reshist(i ? "blit_dst" : "upload", 1, 56, 183, 44, 126, 30, NULL);   /* watched ref: exempt from the per-key budget */
+    lagfx_a64_reshist("bogus", 1, 77, 1, 0, 0, 0, NULL);                              /* unknown event name -> "other" */
+    lagfx_a64_reshist_flush();
+    const char *t = slurp(path);
+    const char *want[] = {
+        "rh 1 create task=1 ref=107 gen=162 vkfmt=44 800x600 exec=5 pass=74 src=guest\n",
+        "rh 2 att task=1 ref=107 gen=162 vkfmt=44 800x600 exec=5 pass=74 idx=0\n",
+        "rh 3 att task=1 ref=34 gen=184 vkfmt=44 82x82 exec=5 pass=74 first=no_create\n",
+        "rh 4 create task=1 ref=34 gen=190 vkfmt=44 82x82 exec=5 pass=74 gen_from=184\n",
+        "rh 5 sample task=1 ref=107 gen=162 vkfmt=44 800x600 exec=5 pass=74 n=0\n",
+        "rh 6 upload task=1 ref=56 gen=183 vkfmt=44 126x30 exec=6 pass=75 first=no_create\n",
+        "rh 11 blit_dst task=1 ref=56 gen=183 vkfmt=44 126x30 exec=6 pass=75\n",
+        "rh 12 other task=1 ref=77 gen=1 vkfmt=0 0x0 exec=6 pass=75 first=no_create\n",
+        "rh_sum task=1 ref=107 gen=162 vkfmt=44 800x600 events=7 lines=3 create=1 att=1 sample=5\n",
+    };
+    const char *at = t;
+    for (size_t i = 0; i < sizeof want / sizeof *want; i++) { const char *f = strstr(at, want[i]); if (!f) fprintf(stderr, "missing line %zu: %s\n--- got:\n%s", i, want[i], t); assert(f); at = f + 1; }
+    assert(!strstr(t, "n=1\n") && !strstr(t, "n=4\n"));                             /* suppressed sample lines are not in the file ... */
+    lagfx_a64_reshist_summary(sum, sizeof sum);                                     /* ... but counted */
+    assert(strstr(sum, "reshist_lines=13 ") && strstr(sum, "reshist_keys=5 ") && strstr(sum, "reshist_suppressed=4 ") && strstr(sum, "reshist_gen_changes=1 ") && strstr(sum, "reshist_no_create_keys=3") && strstr(sum, "reshist_dropped_cap=0 "));
+    /* byte cap: a tiny budget drops lines and counts them, the file stays bounded */
+    unlink(path); setenv("LAGFX_RES_HISTORY_MAX", "300", 1); lagfx_a64_reshist_reset();
+    for (uint32_t i = 0; i < 20; i++) lagfx_a64_reshist("create", 1, 200 + i, 1, 44, 8, 8, NULL);
+    lagfx_a64_reshist_summary(sum, sizeof sum);
+    struct stat st; assert(stat(path, &st) == 0 && st.st_size <= 300 + 120 && st.st_size > 100);
+    assert(strstr(sum, "reshist_dropped_cap=") && !strstr(sum, "reshist_dropped_cap=0 "));
+    unsetenv("LAGFX_RES_HISTORY_MAX"); unsetenv("LAGFX_RES_HISTORY_PER_KEY"); unsetenv("LAGFX_RES_HISTORY_WATCH"); unsetenv("LAGFX_RES_HISTORY");
+    lagfx_a64_reshist_reset(); unlink(path);
+    puts("PASS: resource history: create / gen_from / first=no_create tags, per-key budget + watch exemption, rh_sum counts, byte cap, off by default");
+}
+
+static void test_census_st_surr(void) {
+    unsetenv("LAGFX_RES_HISTORY");
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    p->diag2.exec.fmt.st_surr = 7; p->diag2.exec.fmt.img_created = 9; p->diag2.exec.fmt.img_trimmed = 3;
+    char cl[1100];   /* diag.c prints the census through a 1100 byte buffer: the line must fit */
+    int n = lagfx_a64_exec_census_line(p, cl, sizeof cl);
+    assert(n > 0 && (size_t)n < sizeof cl);
+    assert(strstr(cl, " st_surr=7 img_created=9 img_trimmed=3 reshist=off cap_skipped_cap="));
+    free(p);
+    printf("census line length %d of 1100\n", n);
+    puts("PASS: census: st_surr / img_created / img_trimmed are printed, line fits the 1100 byte buffer");
+}
+
+static void test_named_pass(void) {
+    /* ordinary draw cap 1 + total cap 1024 B + no focus: pass 1 is recorded, pass 2 would not be. LAGFX_ARM64_DUMP_PASS=2 gives pass 2 its own budget (draws and blob bytes) */
+    setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    fresh_dir(); cap_env(NULL, NULL, "1024");
+    lagfx_protocol_t *p = two_execs();
+    assert(p->diag2.exec.pipe.cap_draws == 1);                                      /* baseline: no named pass */
+    free(p);
+    setenv("LAGFX_ARM64_DUMP_PASS", "2", 1);
+    fresh_dir(); cap_env(NULL, NULL, "1024");
+    p = two_execs();
+    assert(p->diag2.exec.pipe.cap_draws == 2 && p->diag2.exec.pipe.cap_passes == 2);
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->npasses == 2 && c->ndraws == 2 && c->natts == 2);
+    const lagfx_cap_buf_t *vb0 = lagfx_cap_find_buf(c, c->draws[0].vtx_buf), *vb1 = lagfx_cap_find_buf(c, c->draws[1].vtx_buf);
+    assert(vb0 && vb0->blob == 0);                                                  /* pass 1: vertex buffer (16 KiB) refused by the 1 KiB total cap */
+    assert(vb1 && vb1->blob != 0 && vb1->len == 0x4000);                            /* pass 2 (named): written */
+    size_t n; uint8_t *vd = lagfx_cap_read_blob(c, vb1->blob, &n);
+    const float v[8] = { -0.9f, -0.9f, 0.9f, -0.9f, 0.0f, 0.9f, 0.0f, 0.0f };      /* the guest bytes the test wrote */
+    assert(vd && n == 0x4000 && !memcmp(vd, v, sizeof v)); free(vd);
+    const lagfx_cap_img_t *pre = lagfx_cap_find_img(c, c->atts[1].pre), *post = lagfx_cap_find_img(c, c->atts[1].post);
+    assert(pre && pre->blob && post && post->blob);                                 /* ref107-style pre / post snapshots of the named pass */
+    uint8_t *pd = lagfx_cap_read_blob(c, post->blob, &n);
+    assert(pd && n == RT_W * RT_H * 4u && px(pd, 8, 8) == RED); free(pd);
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    assert(strstr(slurp(path), "cap_pass_named pass=2 predicted=2 match=1 process_pass=2"));
+    lagfx_cap_free(c); free(p);
+    /* the id list is ANDed with nothing: a list that names no pass changes nothing */
+    setenv("LAGFX_ARM64_DUMP_PASS", "7,p9", 1);
+    fresh_dir(); cap_env(NULL, NULL, "1024");
+    p = two_execs();
+    assert(p->diag2.exec.pipe.cap_draws == 1);
+    free(p);
+    /* pN names the process-wide pass number */
+    setenv("LAGFX_ARM64_DUMP_PASS", "p2", 1);
+    fresh_dir(); cap_env(NULL, NULL, "1024");
+    p = two_execs();
+    assert(p->diag2.exec.pipe.cap_draws == 2);
+    free(p);
+    unsetenv("LAGFX_ARM64_DUMP_PASS"); unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
+    cap_env_off();
+    puts("PASS: named pass (LAGFX_ARM64_DUMP_PASS): own draw + byte budget past the exhausted ordinary window, vertex blob / pre / post written, id prediction, pN form");
+}
+
+static void test_reshist_with_capture(void) {
+    char path[128]; snprintf(path, sizeof path, "/tmp/agentA/rhc-%d.txt", (int)getpid());
+    unlink(path);
+    setenv("LAGFX_RES_HISTORY", path, 1);
+    fresh_dir(); cap_env(NULL, NULL, NULL);          /* fresh_dir resets the capture state and the history */
+    lagfx_protocol_t *p = two_execs();
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->natts == 2);
+    const uint64_t gen = c->atts[0].gen;              /* the mirror object's generation as the capture index records it */
+    char want[2][200];
+    snprintf(want[0], sizeof want[0], "task=1 ref=%u gen=%llu vkfmt=44 16x16 exec=1 pass=1 first=no_create idx=0 of=2 captured=1 named=0\n", REF_TEX, (unsigned long long)gen);
+    snprintf(want[1], sizeof want[1], "task=1 ref=%u gen=%llu vkfmt=44 16x16 exec=2 pass=2 idx=0 of=2 captured=1 named=0\n", REF_TEX, (unsigned long long)gen);
+    const char *t = slurp(path);
+    const char *a = strstr(t, " att "), *b = a ? strstr(a + 1, want[1]) : NULL;
+    assert(a && strstr(a, want[0]) && b);
+    assert(strstr(t, "att_load task=1") && strstr(t, "slot=0 load=2 clear=0,1,0,1\n") && strstr(t, "slot=0 load=1 clear=0,1,0,1\n"));
+    lagfx_cap_free(c); free(p);
+    unsetenv("LAGFX_RES_HISTORY"); cap_env_off(); unlink(path);
+    puts("PASS: resource history wired into the capture: att / att_load events carry exec, pass, gen, format, size, load action");
+}
+
 int main(void) {
     test_rstat();
+    test_margin_probe();
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
     assert(g_dev);
@@ -624,6 +798,10 @@ int main(void) {
         test_capture_filters_and_caps();
         test_capture_skipped_draw();
         test_capture_loader_unknown();
+        test_reshist();
+        test_census_st_surr();
+        test_named_pass();
+        test_reshist_with_capture();
         if (g_vs) vkDestroyShaderModule(g_dev->vk->device, g_vs, NULL);
         if (g_fs) vkDestroyShaderModule(g_dev->vk->device, g_fs, NULL);
     } else {

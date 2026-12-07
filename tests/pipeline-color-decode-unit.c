@@ -221,11 +221,38 @@ static void check_mutations(void) {
     lagfx_a64_decode_color_att(t, sizeof t, &n); assert(n.found && n.mask == 0xf);
 }
 
+/* Slot pixelFormat gating (characterization, NOT a fix). Dump scan of all 73 /tmp/ex1/dump/pso_*.bin (S26 run 20261207-191424-997): slot 0 formats {70,80,115}, slot 1 {115}, slot 2 {55}; no value
+ * outside the known set in any slot (the 6 files without a record are 36-byte tag-0x3 objects, not render descriptors). is_pixfmt gates only slot 0 (the chunk anchor); slots >= 1 are taken as
+ * written, and slot pixfmts of slots >= 1 are never consumed by pipeline_for (the formats come from the bound textures). Both directions, one variable (the pixelFormat value) each. */
+static void check_slot_pixfmt_gate(void) {
+    lagfx_a64_blend_t n; uint8_t m[sizeof pso_6_13];
+    static const uint8_t k1[6] = { 0x01, 0x04, 0x73, 0, 0, 0 }, k2[6] = { 0x01, 0x04, 0x37, 0, 0, 0 }, k0[6] = { 0x01, 0x04, 0x50, 0, 0, 0 };
+    uint32_t o1 = 0, o2 = 0, o0 = 0;
+    for (uint32_t i = 100; i + 6u <= sizeof m; i++) { if (!o1 && !memcmp(pso_6_13 + i, k1, 6)) o1 = i + 2; if (!o2 && !memcmp(pso_6_13 + i, k2, 6)) o2 = i + 2; if (!o0 && !memcmp(pso_6_13 + i, k0, 6)) o0 = i + 2; }
+    assert(o0 && o1 && o2 && o0 < o1 && o1 < o2);
+    /* slot 1 / slot 2: an unknown value (999, 0x7fffffff) is still decoded; only the pixfmt changes, blend / mask of every slot stay */
+    const uint32_t vals[2] = { 999u, 0x7fffffffu };
+    for (int k = 0; k < 2; k++) {
+        memcpy(m, pso_6_13, sizeof m); memcpy(m + o1, &vals[k], 4);
+        lagfx_a64_decode_color_att(m, sizeof m, &n);
+        assert(n.found && n.n_att == 3 && n.slot[1].found && n.slot[1].pixfmt == vals[k] && n.slot[0].pixfmt == 80 && n.slot[2].pixfmt == 55 && n.slot[1].mask == 0 && n.slot[2].mask == 8 && n.slot[2].b.enabled_value == 1);
+        memcpy(m, pso_6_13, sizeof m); memcpy(m + o2, &vals[k], 4);
+        lagfx_a64_decode_color_att(m, sizeof m, &n);
+        assert(n.found && n.n_att == 3 && n.slot[2].pixfmt == vals[k] && n.slot[1].pixfmt == 115 && n.slot[2].mask == 8);
+    }
+    /* slot 0: the same unknown value makes the anchor fail: nothing found (the other direction) */
+    memcpy(m, pso_6_13, sizeof m); memcpy(m + o0, &vals[0], 4);
+    lagfx_a64_decode_color_att(m, sizeof m, &n); assert(!n.found);
+    /* control: a known value (70 = RGBA8Unorm) in slot 0 decodes */
+    { uint32_t v = 70; memcpy(m, pso_6_13, sizeof m); memcpy(m + o0, &v, 4); lagfx_a64_decode_color_att(m, sizeof m, &n); assert(n.found && n.slot[0].pixfmt == 70 && n.n_att == 3); }
+}
+
 int main(int argc, char **argv) {
     check_real();
     check_slots();
     check_synthetic();
     check_mutations();
+    check_slot_pixfmt_gate();
     unsigned same = 0, newly = 0, none = 0, gain1 = 0;
     for (int a = 1; a < argc; a++) {                               /* optional: compare against the legacy decoder on real dump files */
         FILE *f = fopen(argv[a], "rb"); if (!f) continue;
