@@ -3576,3 +3576,12 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-oracle-lavapipe.c') and vulk
   test('air2spv oracle: boundary operands vs CPU reference on lavapipe', air2spv_oracle_vk_test,
     workdir : meson.current_source_dir() / '..')
 endif
+
+# Colour-attachment descriptor decode (offset-table grammar): the six real PSO descriptors the strict decoder missed; legacy decoder embedded as a reference.
+pipeline_color_decode_test = executable('pipeline-color-decode-unit',
+  'pipeline-color-decode-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('pipeline colour attachment decode (unit)', pipeline_color_decode_test)

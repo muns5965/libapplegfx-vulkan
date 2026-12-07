@@ -32,19 +32,27 @@ uint64_t lagfx_a64_hash64(const void *data, size_t n) {
  * start of the NEXT attachment record (`03 00 04 <idx 1>`, `01 04 <fmt>`, optionally `09 04 <writeMask>`), which `len` ends inside of. A record is only
  * accepted when len/count/tokens agree, otherwise found stays false (partial decodes are not trusted). */
 static bool is_pixfmt(uint32_t f) { return f == 10u || f == 70u || f == 80u || f == 81u || f == 90u || f == 94u || f == 115u || f == 125u || f == 55u || f == 71u || f == 8u || f == 20u || f == 30u || f == 40u || f == 60u || f == 65u || f == 110u || f == 105u || f == 100u; }
-static void decode_color0(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o) {
+void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o);
+void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o) {
     memset(o, 0, sizeof *o);
     o->src_rgb = 1, o->dst_rgb = 0, o->op_rgb = 0, o->src_a = 1, o->dst_a = 0, o->op_a = 0, o->mask = 0xfu, o->mask1 = 0xfu;
     o->a1.src_rgb = 1, o->a1.src_a = 1;
     if (limit < 21u) return;
-    for (uint32_t i = limit - 21u;; i--) {   /* last chunk first; every read below is < i + 21 <= limit */
-        if (b[i] == 0x0cu && !b[i + 1] && !b[i + 2] && !b[i + 3] && b[i + 9] == 0x00u && b[i + 10] == 0x04u && !lagfx_le32(b + i + 11) &&
-            b[i + 15] == 0x01u && b[i + 16] == 0x04u && is_pixfmt(lagfx_le32(b + i + 17))) {
-            uint32_t len = lagfx_le32(b + i + 4), count = b[i + 8];
-            if (count >= 2u && len == 6u * count + 13u && (uint64_t)i + 8u + len <= limit) {
+    for (uint32_t i = limit - 21u;; i--) {   /* last chunk first; every read below is < i + 21 + 4*(n-1) <= limit */
+        /* chunk = `<offset table: n u32, first == 4n+4>` `<count u8 at i+4n>` `<attachment 0 tokens>`; n = number of colour attachments (1..4). For n >= 2 the second
+         * offset is where attachment 1 starts relative to i (== 4n + 5 + 6*count). Metal's default (no token) is blendingEnabled = false, writeMask = all. */
+        const uint32_t n = b[i] >= 8u && b[i] <= 20u && !(b[i] & 3u) ? (uint32_t)(b[i] - 4u) / 4u : 0u;
+        const uint32_t cb = i + 4u * n;                                                 /* count byte */
+        if (n && n <= 4u && !b[i + 1] && !b[i + 2] && !b[i + 3] && (uint64_t)cb + 13u <= limit &&
+            b[cb + 1] == 0x00u && b[cb + 2] == 0x04u && !lagfx_le32(b + cb + 3) &&
+            b[cb + 7] == 0x01u && b[cb + 8] == 0x04u && is_pixfmt(lagfx_le32(b + cb + 9))) {
+            uint32_t count = b[cb];
+            bool shape = count >= 2u && count <= 10u;
+            if (shape && n >= 2u) shape = lagfx_le32(b + i + 4) == 4u * n + 5u + 6u * count && (uint64_t)i + lagfx_le32(b + i + 4) <= limit;
+            if (shape) {
                 lagfx_a64_blend_t t = *o;
-                t.pixfmt = lagfx_le32(b + i + 17);
-                uint32_t at = i + 21u, prev = 1u, ntok = 2u;
+                t.pixfmt = lagfx_le32(b + cb + 9);
+                uint32_t at = cb + 13u, prev = 1u, ntok = 2u;
                 bool ok = true;
                 while (ntok < count) {
                     if (at + 6u > limit || b[at + 1] != 0x04u || b[at] <= prev || b[at] > 9u || lagfx_le32(b + at + 2u) > 0xffu) { ok = false; break; }
@@ -255,7 +263,7 @@ bool lagfx_a64_pdesc_decode(const uint8_t *blob, uint32_t n, bool (*is_fn)(void 
     for (uint32_t k = 0; k < nc; k++) if (hits[k] > bestn || (hits[k] == bestn && cand[k] > best)) best = cand[k], bestn = hits[k];
     out->stride = best;
     }
-    decode_color0(blob, limit, &out->color0);
+    lagfx_a64_decode_color_att(blob, limit, &out->color0);
     return true;
 }
 

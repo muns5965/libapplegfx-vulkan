@@ -58,6 +58,8 @@ typedef struct {
     uint8_t src_rgb, dst_rgb, op_rgb, src_a, dst_a, op_a, mask;   /* MTLBlendFactor / MTLBlendOperation / MTLColorWriteMask values (defaults: 1,0,0,1,0,0,0xf) */
 } lagfx_a64_blend_t;
 
+/* Colour-attachment descriptor decode (offset-table grammar, 1..4 attachments); found == false when no well-formed record exists. Exposed for tests. */
+void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o);
 static inline bool lagfx_a64_blend_on(const lagfx_a64_blend_t *b) { return b->enabled_token && b->enabled_value != 0u; }
 /* setBlendColor payload: four little-endian f32 (red, green, blue, alpha). A NaN component reads as 0 (Vulkan: undefined for NaN); values are passed as given (VkCmdSetBlendConstants takes any float; the clamp, if any, belongs to the blend equation). */
 static inline void lagfx_a64_blend_color_decode(const uint8_t *rec, float out[4]) {
