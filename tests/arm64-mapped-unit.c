@@ -1092,6 +1092,28 @@ int main(void) {
       unsetenv("LAGFX_PRESENT_IDLE_MS"); setenv("LAGFX_PRESENT_IDLE", "0", 1);
       unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK"); }
     printf("PASS: idle present: the last owed frame reaches the guest from the completion timer without a display command; kill switch; timer kept alive while owed\n");
+    /* (3e) MAPPING-ID REUSE (AnyOS comparison, ledger 337): the guest drops the task that owned mapping MAP_OK and later reuses the SAME id with the SAME shape for a
+     * surface holding other bytes. The old mirror image (GPU-only BLUE, never written back) must not survive: the registry entry leaves with its last object, the new
+     * object gets a fresh image seeded from the guest pages (0x5a...), not from the old GPU content. */
+    { const uint32_t res[1][2] = { { REF_M1, 2 } };
+      surf_fill(SENT);
+      run_exec(p, 351, REF_M1, 2, blue, false, res, 1, true);                 /* GPU-only BLUE (flag 2: the guest pages are not told) */
+      assert(lagfx_a64_res_display_note(p, MAP_OK) & LAGFX_A64_DSP_GPU);
+      uint8_t *old = malloc(SW * SH * 4u); uint32_t w, h;
+      assert(lagfx_a64_res_readback(p, 1, REF_M1, old, SW * SH * 4u, &w, &h)); { uint32_t c; memcpy(&c, old + (40u * SW + 32u) * 4u, 4); assert(c == BLUE); }
+      lagfx_a64_res_drop_task(p, 1); lagfx_a64_res_test_flush(p);
+      assert(lagfx_a64_res_display_note(p, MAP_OK) == 0);                      /* no surface under that id any more (all of its objects are gone) */
+      uint64_t cr = CNT(p).mapped_created, up = CNT(p).mapped_uploaded;
+      memset(surf_page(0), 0x5a, 2u << 14); memset(surf_page(1), 0x5a, 1u << 14);   /* the "new" surface under the reused id */
+      { const uint32_t r2[1][2] = { { REF_M1, 0 } };
+        run_exec(p, 352, REF_M1, 1, green, false, r2, 1, true); }               /* Load pass: shows what the image holds */
+      assert(CNT(p).mapped_created == cr + 1 && CNT(p).mapped_uploaded == up + 1);   /* a NEW surface, seeded from the guest pages */
+      assert(lagfx_a64_res_readback(p, 1, REF_M1, old, SW * SH * 4u, &w, &h));
+      { uint32_t c; memcpy(&c, old + (40u * SW + 32u) * 4u, 4); assert(c == 0x5a5a5a5au && c != BLUE);
+        memcpy(&c, old, 4); assert(c == 0x5a5a5a5au); }
+      free(old); }
+    printf("PASS: mapping id reused after its task was dropped: no stale GPU image, new image seeded from the guest pages\n");
+
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
     lagfx_arm64_cq_shutdown(p, 0);
