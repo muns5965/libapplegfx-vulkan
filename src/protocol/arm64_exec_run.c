@@ -1562,7 +1562,7 @@ static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) 
     if (vkCreateShaderModule(r->vk->device, &ci, NULL, &mod) != VK_SUCCESS) { CNT(p).spec_build_failed++; return 0; }
     pp->fv[slot].fm = mod, pp->fv[slot].rc = 1;
     CNT(p).spec_built++;
-    LAGFX_WARN("g7-spec-fs: pipeline_ref=%u uses the pre-built specialized fragment module %s (config matched byte for byte) because its original pipeline could not be built", pp->ref, e->name);
+    LAGFX_WARN("g7-spec-fs: pipeline_ref=%u uses the pre-built specialized fragment module %s (its masked config bytes matched) because the original pipeline could not be built", pp->ref, e->name);
     return slot + 1u;
 }
 
@@ -1721,7 +1721,7 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
     uint32_t cap_load[4] = {0}; double cap_clear[4][4]; memset(cap_clear, 0, sizeof cap_clear);
     uint32_t cap_refs[LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS + 1u], ncap_refs = 0;
     if (r->cap) { for (uint32_t k = 0; k < d.color_attachment_count && k < LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS; k++) cap_refs[ncap_refs++] = d.colors[k].texture_ref; cap_refs[ncap_refs++] = d.depth_texture_ref; }
-    const bool capw = r->cap && lagfx_a64_cap_pass_wanted_sel(r->cap, cap_refs, ncap_refs);
+    const bool capw = r->cap && lagfx_a64_cap_pass_wanted_focus(r->cap, cap_refs, ncap_refs, d.color_attachment_count && look.c[0] ? look.c[0]->width : 0u, d.color_attachment_count && look.c[0] ? look.c[0]->height : 0u);
     lagfx_a64_exec_trace("pass", "colour_attachments=%u first_ref=%u depth_ref=%u captured=%d", d.color_attachment_count, d.color_attachment_count ? d.colors[0].texture_ref : 0u, d.depth_texture_ref, capw ? 1 : 0);
     if (capw) {   /* capture: contents BEFORE the pass, copied while the attachments are still in GENERAL (nothing is recorded otherwise) */
         for (uint32_t k = 0; k < d.color_attachment_count && k < LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS; k++)

@@ -46,6 +46,8 @@ lagfx_a64_cap_t *lagfx_a64_cap_begin(lagfx_protocol_t *p, lagfx_a64_rexec_t *x, 
 bool lagfx_a64_cap_pass_wanted(lagfx_a64_cap_t *cap);
 /* As lagfx_a64_cap_pass_wanted plus the selective-capture filters (LAGFX_ARM64_DUMP_DATA_SWAPS / _PASSES / _REFS); refs = the pass's colour / depth attachment texture refs. */
 bool lagfx_a64_cap_pass_wanted_sel(lagfx_a64_cap_t *cap, const uint32_t *refs, uint32_t nrefs);
+/* + focus render target (LAGFX_ARM64_DUMP_FOCUS, default 800x600): a pass whose first colour attachment is w0 x h0 is taken from its own budget. */
+bool lagfx_a64_cap_pass_wanted_focus(lagfx_a64_cap_t *cap, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0);
 void lagfx_a64_cap_pre(lagfx_a64_cap_t *cap, lagfx_a64_obj_t *o);                           /* snapshot (tight) of a candidate colour attachment BEFORE the pass */
 void lagfx_a64_cap_pass_open(lagfx_a64_cap_t *cap, const lagfx_a64_cap_pass_in_t *pi, const lagfx_a64_cap_att_in_t *atts, uint32_t natt);
 void lagfx_a64_cap_pass_close(lagfx_a64_cap_t *cap);                                       /* after the pass ended and its attachments are back in GENERAL */

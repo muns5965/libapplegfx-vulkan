@@ -501,6 +501,19 @@ static void test_capture_filters_and_caps(void) {
     p = two_execs();
     assert(p->diag2.exec.pipe.cap_bytes > 1024 && p->diag2.exec.pipe.cap_bytes <= 1024 + 1048576);
     free(p); unsetenv("LAGFX_ARM64_DUMP_SMALL_RESERVE");
+    /* focus render target: with the ordinary draw cap at 1 only one draw is kept; a pass whose first attachment is the focus size is recorded from its own budget (both draws), and its blobs
+     * do not need the total cap (here 1024 bytes) */
+    fresh_dir(); cap_env(NULL, NULL, "1024"); setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    p = two_execs();
+    assert(p->diag2.exec.pipe.cap_draws == 1);
+    free(p);
+    fresh_dir(); cap_env(NULL, NULL, "1024"); setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "16x16", 1);
+    p = two_execs();
+    assert(p->diag2.exec.pipe.cap_draws == 2 && p->diag2.exec.pipe.cap_bytes > 1024);
+    c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->ndraws == 2);
+    lagfx_cap_free(c); free(p);
+    unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
     {   /* the window summary says WHY and that it was only a per-blob skip: metadata kept flowing, nothing lost, run id present */
         char path[300], txt[262144]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
         FILE *f = fopen(path, "r"); assert(f);
