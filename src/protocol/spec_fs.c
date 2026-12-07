@@ -17,6 +17,10 @@ bool lagfx_specfs_pair_known(uint64_t vs_hash, uint64_t fs_hash) {
 }
 unsigned lagfx_specfs_match(const uint8_t cfg[LAGFX_SPECFS_CFG_BYTES]) {
     for (unsigned i = 1; i <= lagfx_specfs_n(); i++)
-        if (!memcmp(lagfx_specfs_entry(i)->cfg, cfg, LAGFX_SPECFS_CFG_BYTES)) return i;
+    {
+        const lagfx_specfs_t *e = lagfx_specfs_entry(i); bool any = false, same = true;
+        for (unsigned b = 0; b < LAGFX_SPECFS_CFG_BYTES; b++) { if (e->mask[b]) any = true; if ((uint8_t)((e->cfg[b] ^ cfg[b]) & e->mask[b])) { same = false; break; } }
+        if (any && same) return i;
+    }
     return 0u;
 }

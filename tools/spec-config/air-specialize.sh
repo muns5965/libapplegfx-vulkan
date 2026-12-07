@@ -10,7 +10,7 @@ VS=${1:?vs.bc}; FS=${2:?fs.bc}; HEX=${3:?hex}; PRE=${4:?out-prefix}; OUTBC=$PRE.
 TR=${AIR_PAIR_TRANSLATE:-$(dirname "$0")/../../builddir/examples/air-pair-translate}
 D=$(dirname "$0"); W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 llvm-dis-18 "$FS" -o "$W/a.ll"
-python3 -I "$D/air-fold-config.py" "$W/a.ll" "$W/b.ll" "$HEX"
+python3 -I "$D/air-fold-config.py" "$W/a.ll" "$W/b.ll" "$HEX" "$PRE.mask.hex"
 sed -i 's/^target triple = "air64[^"]*"/target triple = "x86_64-unknown-linux-gnu"/' "$W/b.ll"   # opt-18 rejects air64
 P='function(instcombine,sccp,simplifycfg,dce)'
 cp "$W/b.ll" "$W/c.ll"

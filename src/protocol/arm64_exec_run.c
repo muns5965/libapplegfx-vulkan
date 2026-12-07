@@ -83,7 +83,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #define A64_MAX_FB    32u
 #define A64_MAX_FSAMP 16u
 #define A64_PIPE_CACHE 8u
-#define A64_FS_VARIANTS 8u
+#define A64_FS_VARIANTS 15u   /* variant index 1..15 lives in key bits 4..7 of the uint8_t cache key */
 #define A64_GATHER_MAX (8ull << 20)
 /* Gather limits per exec. A64_GATHER_CACHE bounds the number of private copies (each is one of the exec's MAX_TMP=64 scratch slots, which blit tail staging also
  * uses: 32 leaves 32 for those). A64_GATHER_BUDGET bounds their total bytes: 64 MiB = the worst case the old limits allowed (8 copies x A64_GATHER_MAX 8 MiB), so
@@ -1523,6 +1523,18 @@ static int unnorm_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, uin
  * Only reached when the draw's ORIGINAL VkPipeline could not be built. The specialized module is one more fragment-shader variant of the pipeline object (same slot table and
  * cache key bits as the unnormalized-sampler variants), so the original's cached failure does not hide it, and a failure of the variant is cached on its own key.
  * Returns 1 + slot, 0 = not applicable (counted by cause). Buffer0 is taken ONLY from the host mirror that the descriptor binds (host_valid, not GPU dirty): no guest-page fallback. */
+/* One line per DISTINCT (pipeline, 52-byte config) of a draw the specialized path was asked about (independent of the g7-draw-cfg capture budgets, which a repeating matched config can use up):
+ * result=matched / nomatch. These are exactly the configs a new table entry would have to cover. Process-wide, bounded (128 distinct), overflow counted. */
+static void spec_cfg_note(const a64_pipe_t *pp, const uint8_t cfg[LAGFX_SPECFS_CFG_BYTES], bool matched) {
+    static struct { uint32_t pso; uint8_t cfg[LAGFX_SPECFS_CFG_BYTES]; } seen[128]; static unsigned n, over;
+    for (unsigned i = 0; i < n; i++) if (seen[i].pso == pp->ref && !memcmp(seen[i].cfg, cfg, LAGFX_SPECFS_CFG_BYTES)) return;
+    if (n == 128u) { if (!over++) LAGFX_WARN("g7-spec-cfg: more than 128 distinct (pipeline, config) pairs; further ones are not listed"); return; }
+    seen[n].pso = pp->ref, memcpy(seen[n].cfg, cfg, LAGFX_SPECFS_CFG_BYTES), n++;
+    char hex[2u * LAGFX_SPECFS_CFG_BYTES + 1u];
+    for (unsigned i = 0; i < LAGFX_SPECFS_CFG_BYTES; i++) snprintf(hex + 2u * i, 3, "%02x", cfg[i]);
+    LAGFX_WARN("g7-spec-cfg: pso=%u cfg=%s result=%s", pp->ref, hex, matched ? "matched" : "nomatch");
+}
+
 static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) {
     if (!lagfx_specfs_enabled() || !lagfx_specfs_n()) return 0;
     if (!lagfx_specfs_pair_known(pp->src.vs_hash, pp->src.fs_hash)) { if (pp->src.fs_name[0] && strstr(pp->src.fs_name, "A2Xghfc")) CNT(p).spec_pair_miss++; return 0; }   /* counted only for the uber fragment function itself (another VS / another build of it) */
@@ -1534,10 +1546,12 @@ static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) 
     if (!c0 || !o || off > o->length || LAGFX_SPECFS_CFG_BYTES > o->length - off) { CNT(p).spec_cfg_unread++; return 0; }
     if (!o->map || !o->host_valid || o->gpu_dirty) { CNT(p).spec_cfg_dirty++; return 0; }   /* not the bytes the GPU will read, or the GPU wrote the buffer: never specialize on a guess */
     memcpy(cfg, o->map + off, sizeof cfg);
-    const unsigned m = lagfx_specfs_match(cfg);
-    if (!m) { CNT(p).spec_cfg_nomatch++; return 0; }
+    const unsigned me = lagfx_specfs_match(cfg);
+    spec_cfg_note(pp, cfg, me != 0);
+    if (!me) { CNT(p).spec_cfg_nomatch++; return 0; }
+    const unsigned m = lagfx_specfs_entry(me)->canon;   /* the slot is keyed by the module (entries with identical SPIR-V share it) */
     for (uint32_t i = 0; i < pp->nfv; i++) if (pp->fv[i].spec == m) return pp->fv[i].rc < 0 ? 0u : i + 1u;
-    if (pp->nfv >= 7u) { CNT(p).spec_build_failed++; return 0; }   /* the pipeline key holds a 3-bit variant index (1..7 = slot + 1) */
+    if (pp->nfv >= A64_FS_VARIANTS) { CNT(p).spec_build_failed++; return 0; }   /* the pipeline key holds a 4-bit variant index (1..15 = slot + 1) */
     const lagfx_specfs_t *e = lagfx_specfs_entry(m);
     const uint32_t slot = pp->nfv++;
     pp->fv[slot].vmask = pp->fv[slot].fmask = pp->fv[slot].swmask = 0, pp->fv[slot].ms = 0, pp->fv[slot].spec = (uint8_t)m, pp->fv[slot].rc = -1, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;

@@ -715,13 +715,14 @@ static void test_exec_skip_uber(void) {
 
 /* spec_fs fallback (src/protocol/spec_fs.h): the ORIGINAL pipeline is forced to fail (test hook); a pre-built module (here: the test's half-red fragment shader) is used only when the pair hashes
  * and the 52 bytes of fragment buffer 0 match its entry exactly. Different config / other pair / switch off / unreadable buffer keep the skipped-draw path. */
+static void spec_ent(lagfx_specfs_t *e, const char *nm, const uint8_t *cfg, unsigned idx1) { memset(e, 0, sizeof *e); e->name = nm; memcpy(e->cfg, cfg, 52); memset(e->mask, 0xff, 52); e->canon = idx1; e->spv = k_fs_half_spv; e->spv_bytes = sizeof k_fs_half_spv; }
 static void test_exec_spec_fs(void) {
     static const double blue[4] = { 0, 0, 1, 1 };
     static uint8_t cfg_a[52], cfg_b[52];
     for (int i = 0; i < 52; i++) cfg_a[i] = (uint8_t)(i * 7 + 3), cfg_b[i] = cfg_a[i];
     cfg_b[37] ^= 0x01;   /* one bit differs: no match */
     static lagfx_specfs_t tab[1];
-    tab[0].name = "unit"; memcpy(tab[0].cfg, cfg_a, 52); tab[0].spv = k_fs_half_spv; tab[0].spv_bytes = sizeof k_fs_half_spv;
+    spec_ent(&tab[0], "unit", cfg_a, 1);
     lagfx_specfs_test_override(tab, 1, 0x1111, 0x2222);
     lagfx_specfs_test_fail_original = 1;
     for (int mode = 0; mode < 7; mode++) {   /* 6: the pipeline binds buffer 0 writable, so after the first draw the buffer is GPU dirty: the second draw must NOT be specialized; 0 match; 1 other config; 2 other fragment hash; 3 LAGFX_SPEC_FS=0; 4 match, run twice on one pipeline object (slot reused); 5 buffer 0 unbound */
@@ -796,8 +797,8 @@ static void test_exec_spec_fs_pso(void) {
     uint8_t A[52], B[52], C[52];
     for (int i = 0; i < 52; i++) A[i] = (uint8_t)(i * 7 + 3), B[i] = (uint8_t)(i * 5 + 1), C[i] = (uint8_t)(i * 11 + 9);
     static lagfx_specfs_t tab2[2];
-    tab2[0].name = "unitA"; memcpy(tab2[0].cfg, A, 52); tab2[0].spv = k_fs_half_spv; tab2[0].spv_bytes = sizeof k_fs_half_spv;
-    tab2[1].name = "unitB"; memcpy(tab2[1].cfg, B, 52); tab2[1].spv = k_fs_half_spv; tab2[1].spv_bytes = sizeof k_fs_half_spv;
+    spec_ent(&tab2[0], "unitA", A, 1);
+    spec_ent(&tab2[1], "unitB", B, 2);
     unsetenv("LAGFX_SPEC_FS"); unsetenv("LAGFX_SKIP_UBER");
     const uint64_t z[8] = { 0 };
 
@@ -816,11 +817,18 @@ static void test_exec_spec_fs_pso(void) {
       spec_scenario(tab2, 2, 0x9999, 1, 1, (const uint8_t (*)[52])s1, z, 1);
       assert(g_sR.draws == 0 && g_sR.spec_pair_miss == 1 && g_sR.spec_built == 0); }
 
-    /* slot saturation: 8 distinct configs on one pipeline, 7 slots (3-bit key): the 8th keeps the failure, counted */
-    { static lagfx_specfs_t tab8[8]; uint8_t s8[8][52]; char nm[8][8];
-      for (int i = 0; i < 8; i++) { memcpy(s8[i], A, 52); s8[i][0] = (uint8_t)(0x40 + i); snprintf(nm[i], sizeof nm[i], "u%d", i); tab8[i].name = nm[i]; memcpy(tab8[i].cfg, s8[i], 52); tab8[i].spv = k_fs_half_spv; tab8[i].spv_bytes = sizeof k_fs_half_spv; }
-      spec_scenario(tab8, 8, 0x1111, 1, 1, (const uint8_t (*)[52])s8, z, 8);
-      assert(g_sR.draws == 7 && g_sR.spec_built == 7 && g_sR.spec_build_failed == 1 && g_sR.draws_skipped == 1); }
+    /* slot saturation: 16 distinct configs / modules on one pipeline, 15 slots (4-bit key): the 16th keeps the failure, counted */
+    { static lagfx_specfs_t tabn[16]; uint8_t sn[16][52]; char nm[16][8];
+      for (int i = 0; i < 16; i++) { memcpy(sn[i], A, 52); sn[i][0] = (uint8_t)(0x40 + i); snprintf(nm[i], sizeof nm[i], "u%d", i); spec_ent(&tabn[i], nm[i], sn[i], (unsigned)i + 1u); }
+      spec_scenario(tabn, 16, 0x1111, 1, 1, (const uint8_t (*)[52])sn, z, 16);
+      assert(g_sR.draws == 15 && g_sR.spec_built == 15 && g_sR.spec_build_failed == 1 && g_sR.draws_skipped == 1); }
+
+    /* masks: bytes outside the mask do not matter (same module, same slot), a differing masked byte does; two entries with one module share one slot */
+    { static lagfx_specfs_t tm[2]; spec_ent(&tm[0], "m0", A, 1); memset(tm[0].mask + 48, 0, 4);   /* bytes 48..51 were not folded */
+      spec_ent(&tm[1], "m1", B, 1);   /* another config, canon = the first entry's module */
+      uint8_t s5[5][52]; memcpy(s5[0], A, 52); memcpy(s5[1], A, 52); s5[1][50] ^= 0x5a; memcpy(s5[2], A, 52); s5[2][10] ^= 0x01; memcpy(s5[3], B, 52); memcpy(s5[4], A, 52); s5[4][48] ^= 0xff;
+      spec_scenario(tm, 2, 0x1111, 1, 1, (const uint8_t (*)[52])s5, (const uint64_t[5]){ 0, 0, 0, 0, 0 }, 5);
+      assert(g_sR.draws == 4 && g_sR.spec_draws == 4 && g_sR.spec_built == 1 && g_sR.spec_cfg_nomatch == 1 && g_sR.draws_skipped == 1); }
 
     /* buffer range: offset so that fewer than 52 bytes remain, exactly at the end, and one that would wrap a 64-bit sum */
     { uint8_t s3[3][52]; memcpy(s3[0], A, 52); memcpy(s3[1], A, 52); memcpy(s3[2], A, 52);
@@ -834,7 +842,7 @@ static void test_exec_spec_fs_pso(void) {
       spec_scenario(tab2, 2, 0x1111, 0, 3, (const uint8_t (*)[52])s1, z, 1);
       assert(g_sR.uber_skip_draws == 1 && g_sR.draws == 0 && g_sR.spec_built == 0 && g_sR.spec_draws == 0); }
     unsetenv("LAGFX_SKIP_UBER");
-    puts("PASS: spec_fs on one pipeline object: A->B->C->A reuses slots, original success never specializes, other VS / 8th slot / bad buffer range / LAGFX_SKIP_UBER keep the failure");
+    puts("PASS: spec_fs on one pipeline object: A->B->C->A reuses slots, unmasked bytes ignored / masked byte decides / one module = one slot, original success never specializes, other VS / 16th slot / bad buffer range / LAGFX_SKIP_UBER keep the failure");
 }
 
 static void test_exec_fetch(void) {

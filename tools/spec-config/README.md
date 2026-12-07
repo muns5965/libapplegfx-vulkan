@@ -21,3 +21,6 @@ air-translate / air-pair-translate only) keeps such an argument as a `{ u32[] }`
 (`contract binding N kind K metal_index M`): original vs specialized differ only in two constexpr samplers (matched by binding, metal_index -1) and the input
 attachment binding numbers (matched by InputAttachmentIndex). Pixel equivalence: `spv-pixel-equiv <bundle> vs.spv fs.spv vs.spv <spec fs> --cfg0 <hex> --allow-subset`.
 NOT product wiring: nothing in the resolver selects a specialized module yet.
+
+## Match mask (cff0666 successor)
+`air-fold-config.py` writes `<prefix>.mask.hex`: the 52-byte mask of Buffer0 bytes whose loads were replaced by constants. A specialized module is valid for every config that agrees with the captured one on the masked bytes (every other byte is still loaded from the buffer at run time). In the A2Xghfc module bytes 49..51 are never folded (S26 logs show them as 00 00 00 / 00 80 3f / 00 02 00 with identical modules; spv-pixel-equiv 60/60 identical). `gen-spec-fs-data.py <out.c> <vs> <fs> name=cfg:mask:fs.spv ...` stores cfg+mask and shares one SPIR-V array between entries with identical modules (`canon`).
