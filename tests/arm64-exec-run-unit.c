@@ -409,7 +409,7 @@ static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, 
         }
         out->desc.layout = g_spec_pl, out->dsl = g_spec_dsl;
         out->n_bind = 1, out->bind[0].binding = 16, out->bind[0].kind = LAGFX_A64_BIND_BUFFER, out->bind[0].stage = 1, out->bind[0].metal_index = 0, out->bind[0].writable = g_spec_writable;
-        out->vs_hash = 0x1111; out->fs_hash = g_spec == 2 ? 0x3333 : 0x2222; snprintf(out->fs_name, sizeof out->fs_name, "A2Xghfc");
+        out->vs_hash = 0x1111; out->fs_hash = g_spec == 2 ? 0x3333 : 0x2222; if (g_spec == 3) out->desc.air_vs_hash32 = 0xb3ff20dfu, out->desc.air_fs_hash32 = 0xa08c83bfu; snprintf(out->fs_name, sizeof out->fs_name, "A2Xghfc");
     }
     if (g_uber && ref == REF_PIPE) out->desc.air_vs_hash32 = 0xb3ff20dfu, out->desc.air_fs_hash32 = 0xa08c83bfu;
     out->release = rel;
@@ -763,6 +763,78 @@ static void test_exec_spec_fs(void) {
     }
     lagfx_specfs_test_fail_original = 0; lagfx_specfs_test_override(NULL, 0, 0, 0); unsetenv("LAGFX_SPEC_FS");
     puts("PASS: spec_fs fallback runs only after the original pipeline failed and only for an exact pair + 52-byte config match (other config / other pair / off / unbound keep the skipped draw; slot reused)");
+}
+
+
+/* spec_fs on ONE pipeline object across several execs, and the refusal paths. seq[i] = the 52 bytes written at guest offset off[i] of buffer 0 before exec i (a draw each). */
+static __typeof__(((lagfx_protocol_t *)0)->diag2.exec.run) g_sR;
+static void spec_scenario(const lagfx_specfs_t *tab, unsigned ntab, uint64_t tab_vs, int fail_orig, int gspec, const uint8_t (*seq)[52], const uint64_t *off, int n) {
+    static const double blue[4] = { 0, 0, 1, 1 };
+    lagfx_specfs_test_override(tab, ntab, tab_vs, 0x2222);
+    lagfx_specfs_test_fail_original = fail_orig;
+    setenv("LAGFX_ARM64_EXEC", "1", 1);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    lagfx_task_entry_t *t = def_task(p, 1);
+    (void)t;
+    build_objects();
+    put_buffer_object(REF_CFG, 0x240, 0x4000, VPN_CFG);
+    lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    g_spec = gspec; g_res_cfg = 1;
+    for (int i = 0; i < n; i++) {
+        if (off[i] + 52u <= 0x4000u && off[i] < 0x4000u) va_write(((uint64_t)VPN_CFG << 14) + off[i], seq[i], 52);
+        cb_reset(); cb_pass(REF_TEX, 2, blue); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0);
+        cb_fbuf(REF_CFG, off[i]);
+        cb_draw(0, 3);
+        exec(p, 1, cb_finish(), true);
+    }
+    g_spec = 0; g_res_cfg = 0;
+    g_sR = p->diag2.exec.run;
+    lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
+    lagfx_specfs_test_fail_original = 0; lagfx_specfs_test_override(NULL, 0, 0, 0);
+}
+static void test_exec_spec_fs_pso(void) {
+    uint8_t A[52], B[52], C[52];
+    for (int i = 0; i < 52; i++) A[i] = (uint8_t)(i * 7 + 3), B[i] = (uint8_t)(i * 5 + 1), C[i] = (uint8_t)(i * 11 + 9);
+    static lagfx_specfs_t tab2[2];
+    tab2[0].name = "unitA"; memcpy(tab2[0].cfg, A, 52); tab2[0].spv = k_fs_half_spv; tab2[0].spv_bytes = sizeof k_fs_half_spv;
+    tab2[1].name = "unitB"; memcpy(tab2[1].cfg, B, 52); tab2[1].spv = k_fs_half_spv; tab2[1].spv_bytes = sizeof k_fs_half_spv;
+    unsetenv("LAGFX_SPEC_FS"); unsetenv("LAGFX_SKIP_UBER");
+    const uint64_t z[8] = { 0 };
+
+    /* the same pipeline object: A -> B -> C (no entry) -> A: two modules built once each, C keeps the failure, A comes back from its slot */
+    { const uint8_t seq[4][52] = { { 0 } }; uint8_t s4[4][52]; memcpy(s4[0], A, 52); memcpy(s4[1], B, 52); memcpy(s4[2], C, 52); memcpy(s4[3], A, 52); (void)seq;
+      spec_scenario(tab2, 2, 0x1111, 1, 1, (const uint8_t (*)[52])s4, z, 4);
+      assert(g_sR.draws == 3 && g_sR.spec_draws == 3 && g_sR.spec_built == 2 && g_sR.spec_cfg_nomatch == 1 && g_sR.draws_skipped == 1 && g_sR.spec_build_failed == 0); }
+
+    /* the original pipeline builds: the specialized path is never looked at */
+    { uint8_t s1[1][52]; memcpy(s1[0], A, 52);
+      spec_scenario(tab2, 2, 0x1111, 0, 1, (const uint8_t (*)[52])s1, z, 1);
+      assert(g_sR.draws == 1 && g_sR.spec_draws == 0 && g_sR.spec_built == 0 && g_sR.spec_cfg_nomatch == 0 && g_sR.spec_cfg_unread == 0 && g_sR.spec_cfg_dirty == 0); }
+
+    /* another vertex hash: the pair is not known */
+    { uint8_t s1[1][52]; memcpy(s1[0], A, 52);
+      spec_scenario(tab2, 2, 0x9999, 1, 1, (const uint8_t (*)[52])s1, z, 1);
+      assert(g_sR.draws == 0 && g_sR.spec_pair_miss == 1 && g_sR.spec_built == 0); }
+
+    /* slot saturation: 8 distinct configs on one pipeline, 7 slots (3-bit key): the 8th keeps the failure, counted */
+    { static lagfx_specfs_t tab8[8]; uint8_t s8[8][52]; char nm[8][8];
+      for (int i = 0; i < 8; i++) { memcpy(s8[i], A, 52); s8[i][0] = (uint8_t)(0x40 + i); snprintf(nm[i], sizeof nm[i], "u%d", i); tab8[i].name = nm[i]; memcpy(tab8[i].cfg, s8[i], 52); tab8[i].spv = k_fs_half_spv; tab8[i].spv_bytes = sizeof k_fs_half_spv; }
+      spec_scenario(tab8, 8, 0x1111, 1, 1, (const uint8_t (*)[52])s8, z, 8);
+      assert(g_sR.draws == 7 && g_sR.spec_built == 7 && g_sR.spec_build_failed == 1 && g_sR.draws_skipped == 1); }
+
+    /* buffer range: offset so that fewer than 52 bytes remain, exactly at the end, and one that would wrap a 64-bit sum */
+    { uint8_t s3[3][52]; memcpy(s3[0], A, 52); memcpy(s3[1], A, 52); memcpy(s3[2], A, 52);
+      const uint64_t o3[3] = { 0x4000u - 16u, 0x4000u, 0xFFFFFFFFFFFFFFF0ull };
+      spec_scenario(tab2, 2, 0x1111, 1, 1, (const uint8_t (*)[52])s3, o3, 3);
+      assert(g_sR.draws == 0 && g_sR.spec_built == 0 && g_sR.spec_draws == 0 && g_sR.spec_cfg_unread == 3);   /* the three offsets are refused without reading (the diagnostic capture of the same buffer is overflow-safe too: this test crashed it before) */ }
+
+    /* LAGFX_SKIP_UBER=1 on the uber pair: an explicit skip is never answered with a replacement module */
+    setenv("LAGFX_SKIP_UBER", "1", 1);
+    { uint8_t s1[1][52]; memcpy(s1[0], A, 52);
+      spec_scenario(tab2, 2, 0x1111, 0, 3, (const uint8_t (*)[52])s1, z, 1);
+      assert(g_sR.uber_skip_draws == 1 && g_sR.draws == 0 && g_sR.spec_built == 0 && g_sR.spec_draws == 0); }
+    unsetenv("LAGFX_SKIP_UBER");
+    puts("PASS: spec_fs on one pipeline object: A->B->C->A reuses slots, original success never specializes, other VS / 8th slot / bad buffer range / LAGFX_SKIP_UBER keep the failure");
 }
 
 static void test_exec_fetch(void) {
@@ -1119,7 +1191,7 @@ int main(void) {
         test_exec_fail_cache();
         test_exec_fail_bundle_built_desc();
         test_exec_skip_uber();
-        test_exec_spec_fs();
+        test_exec_spec_fs(); test_exec_spec_fs_pso();
         test_exec_fetch();
         test_exec_depth_stencil();
         test_exec_depth_unsupported();

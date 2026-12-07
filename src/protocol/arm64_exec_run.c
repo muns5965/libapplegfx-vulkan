@@ -111,7 +111,7 @@ typedef struct { objhdr_t h; lagfx_a64_dss_t d; } a64_dss_t;   /* a decoded dept
 typedef struct {
     objhdr_t h;
     lagfx_a64_pipeline_src_t src;
-    struct { VkPipeline pl; VkFormat fmt[4]; VkFormat dfmt[2]; uint8_t topo, samples, fmask; uint64_t lkey; uint64_t qd; } cache[A64_PIPE_CACHE];   /* qd: learned quarantine, lagfx_pipeline_desc_hash of the descriptor pl was built from (0 = the feature was off then) */   /* topo: topology | (1 + variant index) << 4 for an unnormalized-sampler shader variant */   /* one VkPipeline per (colour formats of slots 0..3, depth / stencil attachment formats, topology, descriptor binding table key), owned by THIS object only */
+    struct { VkPipeline pl; VkFormat fmt[4]; VkFormat dfmt[2]; uint8_t topo, samples, fmask, why; uint64_t lkey; uint64_t qd; } cache[A64_PIPE_CACHE];   /* qd: learned quarantine, lagfx_pipeline_desc_hash of the descriptor pl was built from (0 = the feature was off then) */   /* topo: topology | (1 + variant index) << 4 for an unnormalized-sampler shader variant */   /* one VkPipeline per (colour formats of slots 0..3, depth / stencil attachment formats, topology, descriptor binding table key), owned by THIS object only */
     uint32_t ncache;
     /* Shader variants for draws that bind an unnormalized-coordinates sampler (spv_unnorm.c): keyed by the set of unnormalized sampler slots of the vertex / fragment table. rc 0 = the shader never
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
@@ -202,6 +202,7 @@ typedef struct {
     /* in-run pipeline quarantine (arm64_pipeline.h lagfx_psus_*): sx = pipelines this exec drew with, susp = suspects after an exec whose fence never signalled. device-lost summary. */
     lagfx_psus_set_t sx, susp; bool psus_on; uint64_t last_pso_ref;
     uint64_t lost_refused, lost_first_exec, lost_first_pso; bool lost_seen;
+    uint8_t pf_refuse;   /* why the last pipeline_for returned no pipeline: 0 = the Vulkan build itself failed (or a cached build failure), else PF_* (a policy / device state that a replacement shader must not override) */
     uint32_t leaked_pipes;   /* pipeline objects deliberately not freed at teardown (leak_pipes), for the one log line */
 } a64_run_t;
 
@@ -823,9 +824,10 @@ static bool is_uber_pair(const a64_pipe_t *pp) {
 static bool skip_uber_on(void) { const char *e = getenv("LAGFX_SKIP_UBER"); return e && e[0] == '1' && !e[1]; }
 
 /* pl == VK_NULL_HANDLE records a failed build (looked up like a hit, returns NULL). */
+enum { PF_NONE = 0, PF_UBER_SKIP, PF_QUARANTINE, PF_DEVICE_LOST, PF_SHAPE, PF_DEADLINE };   /* a_run_t.pf_refuse: only PF_NONE (a real vkCreateGraphicsPipelines failure) may be answered with a specialized module */
 static void cache_put(a64_pipe_t *pp, const VkFormat fmts[4], const VkFormat dfm[2], uint32_t topo, VkPipeline pl, a64_run_t *r) {
     if (pp->ncache == A64_PIPE_CACHE) { defer(r, 1, NULL, pp->cache[0].pl); memmove(&pp->cache[0], &pp->cache[1], (A64_PIPE_CACHE - 1u) * sizeof pp->cache[0]); pp->ncache--; }
-    pp->cache[pp->ncache].pl = pl, memcpy(pp->cache[pp->ncache].fmt, fmts, 4 * sizeof(VkFormat)), memcpy(pp->cache[pp->ncache].dfmt, dfm, 2 * sizeof(VkFormat)), pp->cache[pp->ncache].topo = (uint8_t)topo, pp->cache[pp->ncache].samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u), pp->cache[pp->ncache].fmask = (uint8_t)run_fetch_mask(r), pp->cache[pp->ncache].lkey = pp->src.layout_key, pp->cache[pp->ncache].qd = 0;
+    pp->cache[pp->ncache].pl = pl, memcpy(pp->cache[pp->ncache].fmt, fmts, 4 * sizeof(VkFormat)), memcpy(pp->cache[pp->ncache].dfmt, dfm, 2 * sizeof(VkFormat)), pp->cache[pp->ncache].topo = (uint8_t)topo, pp->cache[pp->ncache].samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u), pp->cache[pp->ncache].fmask = (uint8_t)run_fetch_mask(r), pp->cache[pp->ncache].lkey = pp->src.layout_key, pp->cache[pp->ncache].qd = 0, pp->cache[pp->ncache].why = r->pf_refuse;
     pp->ncache++;
 }
 
@@ -877,7 +879,9 @@ static void blend_for_formats(a64_run_t *r, lagfx_protocol_t *p, lagfx_pipeline_
 /* The VkPipeline for (pass colour format, topology): built lazily, cached on the pipeline object (which is per generation). */
 static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, const VkFormat fmts[4], uint32_t nslots, uint32_t topo, bool *pending) {
     const VkFormat dfm[2] = { r->ds_dfmt, r->ds_sfmt };
+    r->pf_refuse = PF_NONE;
     if (skip_uber_on() && is_uber_pair(pp)) {
+        r->pf_refuse = PF_UBER_SKIP;
         CNT(p).uber_skip_draws++;
         if (!pp->uber_skipped) { pp->uber_skipped = 1; CNT(p).uber_skip_pipes++; LAGFX_WARN("g7-uber-skip: LAGFX_SKIP_UBER=1 (TEMPORARY compatibility option, not a fix): pipe_ref=%u (Uber pair VfxXgh/A2Xghfc) is not built; its draws are skipped", pp->ref); }
         return VK_NULL_HANDLE;
@@ -885,7 +889,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     if (lagfx_specfs_test_fail_original && !(topo >> 4)) return VK_NULL_HANDLE;   /* unit-test hook: the original build is unavailable */
     const uint32_t key = topo; topo &= 15u;   /* bits 4..6 of the key: 1 + index of the unnormalized-sampler shader variant of the pipeline (0 = the shaders as resolved) */
     for (uint32_t i = 0; i < pp->ncache; i++)
-        if (!memcmp(pp->cache[i].fmt, fmts, 4 * sizeof(VkFormat)) && !memcmp(pp->cache[i].dfmt, dfm, sizeof dfm) && pp->cache[i].topo == key && pp->cache[i].samples == (r->ms.samples > 1u ? r->ms.samples : 1u) && pp->cache[i].fmask == run_fetch_mask(r) && pp->cache[i].lkey == pp->src.layout_key) { pp->q_cur = pp->cache[i].qd; return pp->cache[i].pl; }
+        if (!memcmp(pp->cache[i].fmt, fmts, 4 * sizeof(VkFormat)) && !memcmp(pp->cache[i].dfmt, dfm, sizeof dfm) && pp->cache[i].topo == key && pp->cache[i].samples == (r->ms.samples > 1u ? r->ms.samples : 1u) && pp->cache[i].fmask == run_fetch_mask(r) && pp->cache[i].lkey == pp->src.layout_key) { pp->q_cur = pp->cache[i].qd; r->pf_refuse = pp->cache[i].why; return pp->cache[i].pl; }
     pp->q_cur = 0;
     /* The identity of this VkPipeline variant inside the object: the cache key above (also the async table's key). */
     struct { uint32_t ref; VkFormat fmts[4], dfm[2]; uint32_t key, samples, fmask; uint64_t lkey; } k;
@@ -893,7 +897,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     k.ref = pp->ref, memcpy(k.fmts, fmts, sizeof k.fmts), memcpy(k.dfm, dfm, sizeof k.dfm), k.key = key, k.samples = r->ms.samples > 1u ? r->ms.samples : 1u, k.fmask = run_fetch_mask(r), k.lkey = pp->src.layout_key;
     const lagfx_quar_mode_t qmode = r->quar ? lagfx_quar_env_mode() : LAGFX_QUAR_OFF;   /* learned quarantine (LAGFX_QUARANTINE_FILE; OFF = nothing below runs) */
     const uint64_t qkh = qmode ? lagfx_pipeline_spv_hash(&k, sizeof k) : 0;
-    if (qmode) { CNT(p).quar_mode = (uint64_t)qmode; if (quar_skip_known(p, pp, qmode, qkh)) return VK_NULL_HANDLE; }   /* the same no_pipeline path as the Uber skip above */
+    if (qmode) { CNT(p).quar_mode = (uint64_t)qmode; if (quar_skip_known(p, pp, qmode, qkh)) { r->pf_refuse = PF_QUARANTINE; return VK_NULL_HANDLE; } }   /* the same no_pipeline path as the Uber skip above */
     lagfx_pipeline_desc_t d = pp->src.desc;
     if (key >> 4) {
         const uint32_t vi = (key >> 4) - 1u;
@@ -931,6 +935,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         if (lagfx_msaa_inject->sample_shading) {
             if (!r->vk->have_sample_rate_shading) {   /* exact: refused and cached as a failed build, never built without per-sample shading */
                 p->diag2.exec.msaa.sample_shading_refused++;
+                r->pf_refuse = PF_SHAPE;
                 cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r);
                 return VK_NULL_HANDLE;
             }
@@ -939,6 +944,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     }
     if (lagfx_vk_device_lost(r->vk)) {   /* the device is latched lost: a new compile can only cost another 20-34 s (Turnip) and its pipeline could never run. Not cached (nothing was learnt about this pipeline); the exec ends FAILED at submit */
         CNT(p).pipe_lost_skipped++;
+        r->pf_refuse = PF_DEVICE_LOST;
         return VK_NULL_HANDLE;
     }
     if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) {   /* a VkRenderPass device: the pipeline is built against the pass render_begin will start (render_encoder.c begin_legacy), or not at all */
@@ -946,8 +952,8 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         if (lagfx_pipeline_render_desc_why(&d, &rd, &why)) { rd.fetch_mask = lagfx_legacy_fetch_mask(&rd) & run_fetch_mask(r);
             { uint32_t need = 0; for (uint32_t bi = 0; bi < pp->src.n_bind; bi++) if (pp->src.bind[bi].kind == LAGFX_A64_BIND_INPUT && pp->src.bind[bi].metal_index >= 0 && pp->src.bind[bi].metal_index < 4) need |= 1u << pp->src.bind[bi].metal_index;
               if (need & ~rd.fetch_mask) {   /* the shader reads an input attachment of a slot that is not a fetch slot of this pass (no INPUT_ATTACHMENT usage / MSAA): the pipeline would be invalid against that render pass (VUID-VkGraphicsPipelineCreateInfo-renderPass-06038) */
-                  p->diag2.exec.pipe.desc_unbound++, p->diag2.exec.pipe.desc_unbound_why[1]++; cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r); return VK_NULL_HANDLE; } } lrp = lagfx_vk_render_pass_compat(r->vk, &rd); if (lrp == VK_NULL_HANDLE) why = LAGFX_LR_PASS; }
-        if (lrp == VK_NULL_HANDLE) { p->diag2.exec.pipe.legacy_shape_refused++, p->diag2.exec.pipe.legacy_pipe_why[why]++; cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r); return VK_NULL_HANDLE; }
+                  p->diag2.exec.pipe.desc_unbound++, p->diag2.exec.pipe.desc_unbound_why[1]++; r->pf_refuse = PF_SHAPE; cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r); return VK_NULL_HANDLE; } } lrp = lagfx_vk_render_pass_compat(r->vk, &rd); if (lrp == VK_NULL_HANDLE) why = LAGFX_LR_PASS; }
+        if (lrp == VK_NULL_HANDLE) { p->diag2.exec.pipe.legacy_shape_refused++, p->diag2.exec.pipe.legacy_pipe_why[why]++; r->pf_refuse = PF_SHAPE; cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r); return VK_NULL_HANDLE; }
         d.render_pass = (uint64_t)(uintptr_t)lrp;
     }
     uint64_t qd = 0;
@@ -957,7 +963,12 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         ix.lkey = pp->src.layout_key;
         if ((key >> 4) && (key >> 4) - 1u < pp->nfv) { const uint32_t vi = (key >> 4) - 1u; ix.has_var = 1u, ix.vmask = pp->fv[vi].vmask, ix.fmask = pp->fv[vi].fmask, ix.swmask = pp->fv[vi].swmask, ix.ms = pp->fv[vi].ms; }
         d.ident_extra = lagfx_pipeline_spv_hash(&ix, sizeof ix);
-        if (quar_skip(r, p, pp, &d, qmode, qkh, &qd)) return VK_NULL_HANDLE;
+        if ((key >> 4) && (key >> 4) - 1u < pp->nfv && pp->fv[(key >> 4) - 1u].spec) {   /* a pre-built specialized module: its identity is its table entry and its SPIR-V content, not the (all-zero) unnormalized-sampler masks; ident_extra of every other variant is unchanged */
+            const lagfx_specfs_t *se = lagfx_specfs_entry(pp->fv[(key >> 4) - 1u].spec);
+            struct { uint64_t base, spv; uint32_t spec, bytes; } sx2 = { d.ident_extra, se ? lagfx_pipeline_spv_hash(se->spv, se->spv_bytes) : 0, pp->fv[(key >> 4) - 1u].spec, se ? (uint32_t)se->spv_bytes : 0 };
+            d.ident_extra = lagfx_pipeline_spv_hash(&sx2, sizeof sx2);
+        }
+        if (quar_skip(r, p, pp, &d, qmode, qkh, &qd)) { r->pf_refuse = PF_QUARANTINE; return VK_NULL_HANDLE; }
     }
     VkPipeline pl = VK_NULL_HANDLE;
     const uint64_t hold_t0 = lagfx_hold_now_ns();
@@ -979,6 +990,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
             CNT(p).pipe_deadline_failed++;
             p->diag2.exec.pipe.pipe_build_failed++;
             LAGFX_ERR("g7-pipe-deadline: pipeline_ref=%u has no finished build after the deferral bound: the command FAILS (no synchronous compile, nothing blocks); the failure is cached for this pipeline", pp->ref);
+            r->pf_refuse = PF_DEADLINE;
             cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r);
             return VK_NULL_HANDLE;
         }
@@ -1519,7 +1531,7 @@ static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) 
     for (uint32_t i = 0; i < pp->src.n_bind; i++) { const lagfx_a64_bind_t *b = &pp->src.bind[i]; if (b->kind == LAGFX_A64_BIND_BUFFER && b->stage == 1u && b->binding == 16u && b->metal_index == 0) c0 = true; }
     const lagfx_a64_obj_t *o = A64_MAX_FB > 0 ? r->fb[0].b : NULL; const uint64_t off = r->fb[0].off;
     uint8_t cfg[LAGFX_SPECFS_CFG_BYTES];
-    if (!c0 || !o || off + LAGFX_SPECFS_CFG_BYTES > o->length) { CNT(p).spec_cfg_unread++; return 0; }
+    if (!c0 || !o || off > o->length || LAGFX_SPECFS_CFG_BYTES > o->length - off) { CNT(p).spec_cfg_unread++; return 0; }
     if (!o->map || !o->host_valid || o->gpu_dirty) { CNT(p).spec_cfg_dirty++; return 0; }   /* not the bytes the GPU will read, or the GPU wrote the buffer: never specialize on a guess */
     memcpy(cfg, o->map + off, sizeof cfg);
     const unsigned m = lagfx_specfs_match(cfg);
@@ -1577,7 +1589,7 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     bool pend = false;
     VkPipeline vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | alt, &pend);
     if (!vp && pend) { CNT(p).draws_skipped++; return false; }   /* still compiling: this exec is thrown away at its end and re-run (counted there) */
-    if (!vp && !pend && alt == 0u) {   /* the original pipeline is unavailable (built and failed, or a cached failure): try the pre-built specialized fragment module for this draw's exact config */
+    if (!vp && !pend && alt == 0u && r->pf_refuse == PF_NONE) {   /* the original pipeline's Vulkan build failed (or a cached build failure; NOT uber-skip / quarantine / device lost / shape refusal / deadline): try the pre-built specialized fragment module for this draw's exact config */
         const uint32_t sv = spec_variant(r, p, r->pipe);
         if (sv) {
             bool spend = false;
@@ -2193,7 +2205,7 @@ static void dd_cfg_capture(a64_run_t *r, lagfx_protocol_t *p, const lagfx_draw_e
         const lagfx_a64_obj_t *o = slot[i] < A64_MAX_FB ? r->fb[slot[i]].b : NULL; uint64_t off = slot[i] < A64_MAX_FB ? r->fb[slot[i]].off : 0;
         ok[i] = false, st[i] = "unbound", src[i] = "-";
         if (!o) continue;
-        if (off + want[i] > o->length) { st[i] = "range"; continue; }
+        if (off > o->length || want[i] > o->length - off) { st[i] = "range"; continue; }   /* overflow-safe: a guest-chosen offset near 2^64 must not wrap */
         if (o->map && o->host_valid && !o->gpu_dirty) { memcpy(bytes[i], o->map + off, want[i]), ok[i] = true, st[i] = "ok", src[i] = "mirror"; }
         else if (o->has_pages && r->task && lagfx_arm64_task_read(p, r->task, (o->vpage << 14) + off, bytes[i], want[i])) ok[i] = true, st[i] = "ok", src[i] = "guest";
         else st[i] = "unreadable";
