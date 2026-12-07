@@ -109,3 +109,17 @@ In-source TODOs typically point at items tracked in
 `../mos/paravirt-re/library/MASTER-RE-TODO.md` or one of the
 opcode-table TSVs. Leave them alone unless you're closing the
 referenced item.
+
+## Verification rules (test design)
+
+- **Derive test conditions from real device dumps first.** Before writing a graphics/PSO test, read the real
+  `pipefail_*/state` dumps (run `tools/pso-inventory/pso-inventory.py OUT.csv <export dirs>`) and take colour
+  formats, per-attachment blend and writeMask, sample count, rasterisation-order flag, FS function and
+  specialisation config from them. PSO IDs differ between runs/devices: key on those conditions, never on an ID.
+  A test whose conditions were not taken from a dump is labelled "not PSO-verified" in `mos`/Henge `pso-test-coverage.csv`.
+- State every result's scope: source / host (lavapipe) / CI / APK / device. Host equivalence is not Adreno correctness.
+- Record commit and APK hash, device and driver, real code path vs own test path, input origin, and that the expected value
+  is computed independently of the code under test (mutation check shows the test can fail).
+- Report executed vs planned test counts and every skip reason; give before/after for a fix.
+- Single-variable changes (format, mask, blend, sampler, FB fetch, swizzle, uniform offset, load op): test both directions.
+- Licence origin: never read or copy GPL/LGPL/unknown-licence implementation sources; docs/README/release notes only.
