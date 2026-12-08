@@ -526,8 +526,8 @@ size_t lagfx_a64_res_mirror_line(lagfx_protocol_t *p, char *buf, size_t cap) {
     if (!m || !buf || !cap) return 0;
     uint64_t rg[4];
     lagfx_a64_remap_guard_stats(rg);
-    int n = snprintf(buf, cap, "g7-res-mirror: execs=%llu uploads=%llu unlisted_rereads=%llu unlisted_reread_mib=%.1f upload_mib=%.1f upload_ms_total=%.1f upload_ms_max=%.2f remap_guard_hashes=%llu remap_guard_hash_mib=%.1f remap_guard_blocked=%llu remap_guard_hash_failed=%llu",
-                     (unsigned long long)m->st.execs, (unsigned long long)m->st.uploads, (unsigned long long)m->st.unlisted_rereads, (double)m->st.unlisted_reread_bytes / 1048576.0, (double)m->st.upload_bytes / 1048576.0, (double)m->st.upload_ns / 1e6, (double)m->st.upload_max_ns / 1e6,
+    int n = snprintf(buf, cap, "g7-res-mirror: execs=%llu uploads=%llu unlisted_rereads=%llu unlisted_reread_mib=%.1f upload_mib=%.1f upload_ms_total=%.1f upload_ms_max=%.2f pages_skipped=%llu pages_copied=%llu life_hash_calls=%llu remap_guard_hashes=%llu remap_guard_hash_mib=%.1f remap_guard_blocked=%llu remap_guard_hash_failed=%llu",
+                     (unsigned long long)m->st.execs, (unsigned long long)m->st.uploads, (unsigned long long)m->st.unlisted_rereads, (double)m->st.unlisted_reread_bytes / 1048576.0, (double)m->st.upload_bytes / 1048576.0, (double)m->st.upload_ns / 1e6, (double)m->st.upload_max_ns / 1e6, (unsigned long long)m->st.upload_pages_skipped, (unsigned long long)m->st.upload_pages_copied, (unsigned long long)m->st.life_hash_calls,
                      (unsigned long long)rg[0], (double)rg[1] / 1048576.0, (unsigned long long)rg[2], (unsigned long long)rg[3]);
     return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
 }
@@ -599,21 +599,46 @@ static void dead_flush(mgr2_t *m, struct lagfx_vk_state *vk) {
 static bool is_tex3d(const lagfx_a64_obj_t *o) { return o->img_type == VK_IMAGE_TYPE_3D; }
 static uint32_t lvl_dim(uint32_t v, uint32_t l) { v >>= l; return v ? v : 1u; }
 
+/* The FNV hash of the first 4 KiB is a LAGFX_RES_LIFE / reshist diagnostic: only compute it when one of them is on (it is ~4096 dependent multiplies per upload AND per download otherwise). */
 static uint64_t life_hash4k(const uint8_t *d) { uint64_t h = 1469598103934665603ull; for (int i = 0; d && i < 4096; i++) h = (h ^ d[i]) * 1099511628211ull; return h; }   /* LAGFX_RES_LIFE: FNV-1a of the first 4 KiB */
+static bool life_hash_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("LAGFX_RES_LIFE"); v = (e && e[0] == '1') || lagfx_a64_reshist_on() ? 1 : 0; }
+    return v == 1;
+}
 /* guest pages <-> guest copy (16 KiB at a time; an unmapped page reads as zero and is not written back) */
 static uint64_t up_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+/* LAGFX_BUF_DIFF=1 switches the page-diff re-read of buffers ON (default OFF until a device run shows it pays: on the lavapipe host it saves mirror writes and wgen moves but not time, see the host harness numbers). */
+static bool buf_diff_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("LAGFX_BUF_DIFF"); v = (e && e[0] == '1' && !e[1]) ? 1 : 0; } return v == 1; }
 static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
     if (!o->has_pages) return;
     const uint64_t t0 = up_now_ns();
-    for (uint64_t off = 0; off < o->length; off += 0x4000u) {
-        uint8_t *d = o->map + off;
-        if (!lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, d, 0x4000u)) memset(d, 0, 0x4000u), m->st.unmapped_pages++;
+    /* A buffer whose mirror already holds a read of the guest's pages (life.up_n > 0) is re-read page by page into a 16 KiB bounce, compared with the mirror and copied only where it
+     * differs: the mirror ends up byte-identical to a full copy of the same read (the bounce IS the read), but unchanged pages cost no write into the mirror and, when nothing changed at all,
+     * the write generation (wgen: linear-texture freshness, the gather cache) does not move. First read, textures (the image copy is recorded anyway) and LAGFX_BUF_DIFF unset take the full copy. */
+    const bool diff = o->kind == LAGFX_A64_BUFFER && o->life.up_n > 0 && buf_diff_on();
+    uint64_t changed = 0;
+    if (diff) {
+        uint8_t tmp[0x4000];
+        for (uint64_t off = 0; off < o->length; off += 0x4000u) {
+            uint8_t *d = o->map + off;
+            if (!lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, tmp, 0x4000u)) memset(tmp, 0, 0x4000u), m->st.unmapped_pages++;
+            if (memcmp(tmp, d, 0x4000u) != 0) { memcpy(d, tmp, 0x4000u); changed++; m->st.upload_pages_copied++; } else m->st.upload_pages_skipped++;
+        }
+    } else {
+        for (uint64_t off = 0; off < o->length; off += 0x4000u) {
+            uint8_t *d = o->map + off;
+            if (!lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, d, 0x4000u)) memset(d, 0, 0x4000u), m->st.unmapped_pages++;
+            m->st.upload_pages_copied++;
+        }
+        changed = 1;
     }
     { const uint64_t dt = up_now_ns() - t0; m->st.upload_ns += dt, m->st.upload_bytes += o->length; if (dt > m->st.upload_max_ns) m->st.upload_max_ns = dt; }   /* cost of every guest->mirror copy (all callers) */
-    o->wgen++;
+    if (changed) o->wgen++;
     o->rd_epoch = m->epoch, o->gpu_dirty = false;
     m->st.uploads++;
-    o->life.up_n++, o->life.up_hash = life_hash4k(o->map);
+    o->life.up_n++;
+    if (life_hash_on()) { o->life.up_hash = life_hash4k(o->map); m->st.life_hash_calls++; }
     RH_EV("upload", o, "bytes=%llu hash4k=%016llx", (unsigned long long)o->length, (unsigned long long)o->life.up_hash);
 }
 
@@ -631,7 +656,8 @@ static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entr
         if (lagfx_wba_audit(wa) && o->length) wc.content = o->map, wc.nrows = (uint32_t)((o->length + 0x3fffu) >> 14), wc.row_bytes = 0x4000u;
         lagfx_wba_copy(wa, &wc);
     }
-    o->life.dn_n++, o->life.dn_hash = life_hash4k(o->map);
+    o->life.dn_n++;
+    if (life_hash_on()) o->life.dn_hash = life_hash4k(o->map), m->st.life_hash_calls++;
     RH_EV("download", o, "bytes=%llu hash4k=%016llx", (unsigned long long)o->length, (unsigned long long)o->life.dn_hash);
 }
 

@@ -309,18 +309,7 @@ uint32_t doorbell_handle_read(void *protocol_state, uint64_t offset) {
      * See state.h's pending_displays_bitmask doc-block for the
      * cross-thread contract. */
     if (offset == 0x1014u) {
-        uint32_t mask = p
-            ? atomic_exchange_explicit(&p->pending_displays_bitmask,
-                                       0u, memory_order_acquire)
-            : 0u;
-        if (p) {
-            atomic_fetch_add_explicit(&p->db_reads, 1u, memory_order_relaxed);
-            if (mask) {
-                atomic_fetch_add_explicit(&p->db_nonzero, 1u, memory_order_relaxed);
-                for (int b = 0; b < 4; b++)
-                    if (mask & (1u << b)) atomic_fetch_add_explicit(&p->db_bit[b], 1u, memory_order_relaxed);
-            }
-        }
+        uint32_t mask = lagfx_proto_take_display_bits(p);
         LAGFX_TRACE("doorbell: read off=0x1014 display_bitmask → 0x%x (cleared)", mask);
         return mask;
     }

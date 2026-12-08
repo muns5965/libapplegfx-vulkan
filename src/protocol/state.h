@@ -849,4 +849,18 @@ extern void lagfx_protocol_raise_completion_irq(lagfx_protocol_t *p);
 /* Back-compat wrapper — completes slot 0 with given stamp value (defined in stamp.c). */
 extern void lagfx_protocol_complete_stamp(lagfx_protocol_t *p, uint32_t stamp);
 
+
+/* 0x1014 read semantics (doorbell.c and lagfx_device_take_display_bits share it): acquire exchange-and-clear + diagnostics counters. Lock-free. */
+static inline uint32_t lagfx_proto_take_display_bits(lagfx_protocol_t *p) {
+    uint32_t mask = p ? atomic_exchange_explicit(&p->pending_displays_bitmask, 0u, memory_order_acquire) : 0u;
+    if (p) {
+        atomic_fetch_add_explicit(&p->db_reads, 1u, memory_order_relaxed);
+        if (mask) {
+            atomic_fetch_add_explicit(&p->db_nonzero, 1u, memory_order_relaxed);
+            for (int b = 0; b < 4; b++)
+                if (mask & (1u << b)) atomic_fetch_add_explicit(&p->db_bit[b], 1u, memory_order_relaxed);
+        }
+    }
+    return mask;
+}
 #endif /* LAGFX_PROTOCOL_STATE_H */

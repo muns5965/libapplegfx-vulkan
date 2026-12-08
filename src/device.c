@@ -607,6 +607,11 @@ void lagfx_device_signal_display(lagfx_device_t *device, uint32_t bits) {
         if (bits & (1u << b)) atomic_fetch_add_explicit(&p->sig_bit[b], 1u, memory_order_relaxed);
 }
 
+uint32_t lagfx_device_take_display_bits(lagfx_device_t *device) {
+    if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
+    return lagfx_proto_take_display_bits((lagfx_protocol_t *)device->protocol_state);
+}
+
 size_t lagfx_device_pending_completions(lagfx_device_t *device) {
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
     lagfx_protocol_t *p = (lagfx_protocol_t *)device->protocol_state;

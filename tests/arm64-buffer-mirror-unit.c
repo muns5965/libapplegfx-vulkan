@@ -29,6 +29,8 @@
 #define VPN_C      14u
 #define REF_A 2u
 #define REF_B 3u
+#define REF_D 4u
+#define VPN_D 20u
 
 static uint8_t *g_mem;
 static lagfx_device_t *g_dev;
@@ -146,6 +148,54 @@ static void test_e_gpu_dirty_kept(lagfx_protocol_t *p) {
     finish(x);
     puts("PASS: (e) a GPU-written buffer is not overwritten by older guest bytes in a later exec");
 }
+/* (f) page-diff re-read (LAGFX_BUF_DIFF=1 enables it; unset is the control: every page copied, wgen moves): an unchanged unlisted buffer costs no mirror write and does not move wgen; one changed page copies exactly that page;
+ * A -> B -> A is followed; a GPU-written (gpu_dirty) buffer keeps the GPU's bytes. */
+static void test_f_page_diff(lagfx_protocol_t *p) {
+    const char *e = getenv("LAGFX_BUF_DIFF"); const bool diff = e && e[0] == '1' && !e[1];
+    put_buf(REF_D, 0x260, 0x10000, VPN_D, 18);
+    fill_guest(VPN_D, 4, 0x31);
+    lagfx_a64_rexec_t *x = begin(p, NULL, 0);
+    lagfx_a64_obj_t *o = lagfx_a64_res_object(x, REF_D);
+    assert(o && o->length == 0x10000 && all_eq(o->map, 0x10000, 0x31));
+    uint64_t w0 = o->wgen; finish(x);
+    const lagfx_a64_stats_t *st = lagfx_a64_res_stats(p);
+    uint64_t sk0 = st->upload_pages_skipped, cp0 = st->upload_pages_copied;
+    x = begin(p, NULL, 0); o = lagfx_a64_res_object(x, REF_D);   /* the guest did not touch it */
+    assert(all_eq(o->map, 0x10000, 0x31)); finish(x);
+    bool same_wgen = o->wgen == w0;
+    printf("%s: (f1) unchanged re-read: wgen %s, pages skipped %llu copied %llu (diff %s)\n", (diff ? (same_wgen && st->upload_pages_skipped - sk0 == 4 && st->upload_pages_copied == cp0) : (!same_wgen && st->upload_pages_skipped == sk0)) ? "PASS" : "FAIL",
+           same_wgen ? "unchanged" : "moved", (unsigned long long)(st->upload_pages_skipped - sk0), (unsigned long long)(st->upload_pages_copied - cp0), diff ? "on" : "off");
+    if (diff) assert(same_wgen && st->upload_pages_skipped - sk0 == 4 && st->upload_pages_copied == cp0); else assert(!same_wgen);
+    /* (f2) one page of four changes */
+    w0 = o->wgen; sk0 = st->upload_pages_skipped; cp0 = st->upload_pages_copied;
+    fill_guest(VPN_D + 2, 1, 0x32);
+    x = begin(p, NULL, 0); o = lagfx_a64_res_object(x, REF_D);
+    assert(all_eq(o->map, 0x8000, 0x31) && all_eq(o->map + 0x8000, 0x4000, 0x32) && all_eq(o->map + 0xc000, 0x4000, 0x31)); finish(x);
+    assert(o->wgen > w0);
+    if (diff) assert(st->upload_pages_copied - cp0 == 1 && st->upload_pages_skipped - sk0 == 3);
+    puts("PASS: (f2) one changed page: only it is copied, the others stay, wgen moved");
+    /* (f3) A -> B -> A on the same page */
+    fill_guest(VPN_D + 2, 1, 0x31);
+    x = begin(p, NULL, 0); o = lagfx_a64_res_object(x, REF_D); assert(all_eq(o->map, 0x10000, 0x31)); finish(x);
+    fill_guest(VPN_D + 2, 1, 0x32);
+    x = begin(p, NULL, 0); o = lagfx_a64_res_object(x, REF_D); assert(all_eq(o->map + 0x8000, 0x4000, 0x32)); finish(x);
+    puts("PASS: (f3) a page that goes 0x32 -> 0x31 -> 0x32 is followed each time");
+    /* (f4) the GPU wrote the buffer (gpu_dirty): the guest pages are older, the GPU's bytes stay and the skipped re-read does not touch wgen */
+    x = begin(p, NULL, 0); o = lagfx_a64_res_object(x, REF_D);
+    memset(o->map + 0x4000, 0x99, 0x4000); lagfx_a64_res_buf_written(x, o); uint64_t wd = o->wgen; finish(x);
+    x = begin(p, NULL, 0); o = lagfx_a64_res_object(x, REF_D);
+    assert(all_eq(o->map + 0x4000, 0x4000, 0x99) && o->wgen == wd); finish(x);
+    puts("PASS: (f4) GPU-written page kept, wgen not touched by the skipped re-read");
+    /* (f5) listed: begin() re-reads it (guest rewrite page 1), the GPU's page stays overwritten by the guest exactly as a full copy would */
+    uint32_t l[1] = { REF_D };
+    fill_guest(VPN_D + 1, 1, 0x35);
+    x = begin(p, l, 1); o = lagfx_a64_res_object(x, REF_D);
+    bool full_copy_equal = all_eq(o->map + 0x4000, 0x4000, 0x35) && all_eq(o->map, 0x4000, 0x31) && all_eq(o->map + 0x8000, 0x4000, 0x32);
+    finish(x);
+    assert(full_copy_equal);
+    puts("PASS: (f5) a listed buffer is byte-identical to a full copy of the guest pages");
+}
+
 /* (c) re-created objects */
 static void test_c_recreated(lagfx_protocol_t *p) {
     uint32_t l[1] = { REF_A };
@@ -182,12 +232,12 @@ int main(void) {
     if (!g_dev->vk || !g_dev->vk->initialized) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
     setenv("LAGFX_ARM64_EXEC", "1", 1);
     const char *which = getenv("MIRROR_TEST");   /* optional: run only one group in a fresh protocol */
-    for (int g = 0; g < 5; g++) {
+    for (int g = 0; g < 6; g++) {
         if (which && atoi(which) != g) continue;
         lagfx_protocol_t *p = mk(); def_task(p, 1);
         put_buf(REF_A, 0x200, 0x4000, VPN_A, 16);
         put_buf(REF_B, 0x220, 0x4000, VPN_B, 16);
-        switch (g) { case 0: test_a_unlisted(p); break; case 1: test_b_listed(p); break; case 2: test_d_cpu_before_exec(p); break; case 3: test_e_gpu_dirty_kept(p); break; default: test_c_recreated(p); }
+        switch (g) { case 0: test_a_unlisted(p); break; case 1: test_b_listed(p); break; case 2: test_d_cpu_before_exec(p); break; case 3: test_e_gpu_dirty_kept(p); break; case 5: test_f_page_diff(p); break; default: test_c_recreated(p); }
     }
     lagfx_device_free(g_dev); free(g_mem);
     return 0;

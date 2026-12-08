@@ -366,6 +366,10 @@ LAGFX_EXPORT size_t lagfx_device_pending_completions(lagfx_device_t *device);
  * interrupt (it also writes the shared page's pending word itself and raises the interrupt, which this does not do). Thread-safe: an atomic OR with release
  * ordering, paired with the doorbell read's exchange-and-clear. */
 LAGFX_EXPORT void lagfx_device_signal_display(lagfx_device_t *device, uint32_t bits);
+/* The guest's read of MMIO +0x1014 WITHOUT any shell lock: one atomic exchange-and-clear (acquire) of the display cause bits plus relaxed counters; the same result and counters as
+ * lagfx_mmio_read(device, 0x1014), but it does not run the periodic statistics (which read state a drain changes), so a shell may call it while another thread is inside the library. */
+#define LAGFX_HAVE_TAKE_DISPLAY_BITS 1
+LAGFX_EXPORT uint32_t lagfx_device_take_display_bits(lagfx_device_t *device);
 /* Cheap, timer-callable: prints the periodic (10 s) GPU statistics line even while the guest is idle and makes no MMIO accesses. */
 LAGFX_EXPORT void lagfx_device_diag_tick(lagfx_device_t *device);
 /* Prints the cumulative g7-gpu-final statistics now (idempotent apart from the extra print; no teardown). For a host whose exit path never frees the device. */
