@@ -3897,3 +3897,37 @@ if fs.is_file(meson.current_source_dir() / 'arm64-buffer-mirror-unit.c') and vul
   )
   test('arm64 buffer mirror freshness across execs (unit, lavapipe)', bufmirror_test, timeout : 120)
 endif
+
+# Draw accounting ledger: deferred-then-rerun-ok vs finally-lost draws per pipeline key with reason (pure unit, no GPU).
+if fs.is_file(meson.current_source_dir() / 'pipe-draw-acct-unit.c')
+  pipe_draw_acct_test = executable('pipe-draw-acct-unit',
+    'pipe-draw-acct-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('draw accounting ledger - deferred re-run ok versus lost per pipeline key (unit)', pipe_draw_acct_test)
+endif
+
+# A2Xghfc -13 host report: SPIR-V construct walker, spirv-val, state combinations and the -13 matrix on the real module (lavapipe). Not a device result.
+if fs.is_file(meson.current_source_dir() / 'pipe-a2x-state-lavapipe.c') and vulkan_dep.found()
+  pipe_a2x_state_test = executable('pipe-a2x-state-lavapipe',
+    'pipe-a2x-state-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DSRCDIR="' + meson.project_source_root() + '"', '-D_GNU_SOURCE'],
+    build_by_default : true,
+  )
+  test('A2Xghfc -13 host report - constructs, spirv-val, state combinations, matrix (lavapipe)', pipe_a2x_state_test, timeout : 600)
+endif
+
+# Persistent pipeline cache: driver blob header == physical-device identity, one wrong header field at a time is rejected before the driver, host cannot measure a compile-time gain (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'pipe-cache-header-lavapipe.c') and vulkan_dep.found()
+  pipe_cache_header_test = executable('pipe-cache-header-lavapipe',
+    'pipe-cache-header-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('pipeline cache blob header identity edge cases (lavapipe)', pipe_cache_header_test, timeout : 120)
+endif
