@@ -3463,6 +3463,17 @@ if fs.is_file(meson.current_source_dir() / 'viewport-default-unit.c') and vulkan
   test('viewport / scissor defaults (unset = whole render target, explicit empty differs)', viewport_default_test, timeout : 30)
 endif
 
+# Offset / partial / oversize / empty viewport + scissor of the metal region: pixels vs a Metal-definition expectation (host lavapipe).
+if fs.is_file(meson.current_source_dir() / 'viewport-scissor-pixels-lavapipe.c') and vulkan_dep.found()
+  viewport_scissor_pixels_test = executable('viewport-scissor-pixels-lavapipe',
+    'viewport-scissor-pixels-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('offset/partial/oversize/empty viewport + scissor pixels vs Metal-definition expectation (lavapipe)', viewport_scissor_pixels_test, timeout : 60)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulkan_dep.found()
   auto_legacy_select_test = executable('auto-legacy-select-unit', 'auto-legacy-select-unit.c',
     include_directories : [include_dir, internal_include_dir],
