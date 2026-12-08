@@ -3839,3 +3839,14 @@ if fs.is_file(meson.current_source_dir() / 'staging-memtype-unit.c')
   test('staging memory type prefers HOST_CACHED (unit)', staging_memtype_test)
   test('staging memory type MUTATION 1 must fail', staging_memtype_test, env : ['LAGFX_TEST_MUTATION=1'], should_fail : true)
 endif
+
+# ARM64 buffer mirror freshness: listed / unlisted guest buffers rewritten between execs, re-created objects, CPU write right before an exec (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'arm64-buffer-mirror-unit.c') and vulkan_dep.found()
+  bufmirror_test = executable('arm64-buffer-mirror-unit',
+    'arm64-buffer-mirror-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('arm64 buffer mirror freshness across execs (unit, lavapipe)', bufmirror_test, timeout : 120)
+endif

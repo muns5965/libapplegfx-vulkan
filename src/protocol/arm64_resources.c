@@ -1524,6 +1524,11 @@ lagfx_a64_obj_t *lagfx_a64_res_object(lagfx_a64_rexec_t *x, uint32_t ref) {
         }
         if (ok) o_set_hv(o, true);   /* a surface that could not be read stays 'not valid': the next use tries again */
         if (o->linear) lin_pull_x(x, o);
+    } else if (o && o->kind == LAGFX_A64_BUFFER && o->has_pages && !o->guest_stale && !o->gpu_dirty && o->rd_epoch != x->m->epoch) {
+        /* Shared-mapping emulation for a buffer the resource list did not name: begin() re-reads only listed buffers, so an unlisted one was frozen at its first use.
+         * Re-read it once per exec (rd_epoch), unless the GPU wrote it since its last read (gpu_dirty: the GPU's bytes are newer) or the guest copy is stale. */
+        guest_upload(x->p, x->m, x->t, o);
+        o->host_valid = true;
     }
     return o;
 }
