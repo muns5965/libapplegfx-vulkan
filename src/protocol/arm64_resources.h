@@ -68,6 +68,7 @@ typedef struct {
     uint64_t linear_made, linear_unsupported, linear_resync;   /* type 8/9 linear textures mirrored (device image only) / that could not be */
     uint64_t obj_slots, obj_table_full;   /* object table size in slots (holes of released objects are reused) / creations refused because all 4096 slots were live */
     uint64_t limbo_parked, limbo_reclaimed, limbo_leaked; uint32_t limbo_live;   /* objects kept whole because their framebuffers could not be proven idle: parked / later freed / leaked (shutdown or OOM) */
+    uint64_t payload_repoints;          /* buffers whose payload vpage changed under an unchanged table entry (re-pointed in place) */
     uint64_t created, destroyed, deferred_frees;   /* mirror objects built / destroyed; frees parked until the in-flight fence signalled */
     uint64_t blit_rej_why[16];   /* rejected blit commands by reason (BW_*: other short obj_a obj_b kind box pitch fit lin overlap format ms scratch range) */
     uint64_t blit_unsup_tag[32], blit_rej_tag[32];   /* tags 300..331: commands not executed because no payload layout / lowering exists (unsupported) or because validation refused them (rejected) */
@@ -97,6 +98,7 @@ struct lagfx_a64_obj {
     bool     linear; uint32_t lin_buf; uint64_t lin_off, lin_row;   /* type 8/9 over buffer ref lin_buf: bytes at lin_off, row pitch lin_row (see lin_xfer) */
     uint64_t wgen;                      /* buffer: bumped at every write the mirror knows of (guest upload, blit / fill / texture->buffer copy, linear push, shader-writable bind, tile kernel) */
     uint64_t gw_epoch;                  /* buffer: exec epoch in which a GPU write to it was last RECORDED; while the exec is still recording, that write has not run yet, so the host mapping does not hold it (see lagfx_a64_res_gpu_pending) */
+    uint64_t hdr_epoch;                 /* buffer: exec epoch of the last re-check of the payload header {len, vpage} under an unchanged table entry */
     uint64_t rd_epoch; bool gpu_dirty;  /* buffer: exec epoch of the last read from the guest's pages; written by the GPU (blit / push / shader / tile) since that read */
     VkImageView view3;                  /* sampled VK_IMAGE_VIEW_TYPE_3D view of a 3D texture (all mip levels); lazily made */
     VkImageView mview, aview;           /* sampled views of the whole mip chain: mview = 2D (layer 0), aview = 2D_ARRAY (all layers); lazily made, only for textures with mips > 1 / array shaders */
@@ -335,5 +337,7 @@ uint32_t lagfx_a64_res_sync_to_guest(lagfx_protocol_t *p, uint32_t task, const u
 void lagfx_a64_res_test_flush(lagfx_protocol_t *p);   /* test hook: the flush a finished exec performs (frees parked dead objects, retries limbo) */
 const lagfx_a64_stats_t *lagfx_a64_res_stats(lagfx_protocol_t *p);   /* never NULL */
 void lagfx_a64_res_destroy(lagfx_protocol_t *p);                     /* safe on NULL / nothing allocated */
+size_t lagfx_a64_res_mirror_line(lagfx_protocol_t *p, char *buf, size_t cap);   /* the shutdown stats line "g7-res-mirror: ..." incl. the process-wide remap_guard_* counters; 0 = no mirror */
+void lagfx_a64_remap_guard_stats(uint64_t out[4]);   /* process-wide remap catch-up guard counters: hashes, bytes hashed, blocked (guest wrote the new pages: old image not written), hash failures */
 
 #endif

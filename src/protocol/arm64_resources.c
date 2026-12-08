@@ -514,10 +514,27 @@ static void limbo_retry(mgr2_t *m, struct lagfx_vk_state *vk) {
     m->st.limbo_parked = m->limbo_parked; m->st.limbo_reclaimed = m->limbo_reclaimed; m->st.limbo_leaked = m->limbo_leaked; m->st.limbo_live = m->nlimbo;
 }
 static bool pending_wait(struct lagfx_vk_state *vk, mgr2_t *m);
+/* The shutdown stats line of the resource mirror ("g7-res-mirror: ..."), also callable by tests. Fields after the mirror's own: remap_guard_* = the remap catch-up guard (ms_pages_hash / ms_pend_untouched, see "remap catch-up guard"),
+ * PROCESS-WIDE totals (one counter set for every protocol / VM of the process, not reset per protocol):
+ *   remap_guard_hashes       page hashes taken (first sightings + confirming sightings of a re-mapped display surface)
+ *   remap_guard_hash_mib     MiB of guest pixel bytes those hashes read (the guard's only cost, a remap event only)
+ *   remap_guard_blocked      confirming sightings where the new pages no longer held the first-sighting bytes: the guest had written them, the old GPU image was NOT written over them (the guard "fired")
+ *   remap_guard_hash_failed  hashes that could not read the pages (the surface is then not made pending / is treated as guest-written)
+ * Returns the length (0: no mirror). */
+size_t lagfx_a64_res_mirror_line(lagfx_protocol_t *p, char *buf, size_t cap) {
+    mgr2_t *m = p ? p->a64_res : NULL;
+    if (!m || !buf || !cap) return 0;
+    uint64_t rg[4];
+    lagfx_a64_remap_guard_stats(rg);
+    int n = snprintf(buf, cap, "g7-res-mirror: execs=%llu uploads=%llu unlisted_rereads=%llu unlisted_reread_mib=%.1f upload_mib=%.1f upload_ms_total=%.1f upload_ms_max=%.2f remap_guard_hashes=%llu remap_guard_hash_mib=%.1f remap_guard_blocked=%llu remap_guard_hash_failed=%llu",
+                     (unsigned long long)m->st.execs, (unsigned long long)m->st.uploads, (unsigned long long)m->st.unlisted_rereads, (double)m->st.unlisted_reread_bytes / 1048576.0, (double)m->st.upload_bytes / 1048576.0, (double)m->st.upload_ns / 1e6, (double)m->st.upload_max_ns / 1e6,
+                     (unsigned long long)rg[0], (double)rg[1] / 1048576.0, (unsigned long long)rg[2], (unsigned long long)rg[3]);
+    return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+}
 void lagfx_a64_res_destroy(lagfx_protocol_t *p) {
     if (!p || !p->a64_res) return;
     mgr2_t *m = p->a64_res;
-    LAGFX_LOG("g7-res-mirror: execs=%llu uploads=%llu unlisted_rereads=%llu unlisted_reread_mib=%.1f upload_mib=%.1f upload_ms_total=%.1f upload_ms_max=%.2f", (unsigned long long)m->st.execs, (unsigned long long)m->st.uploads, (unsigned long long)m->st.unlisted_rereads, (double)m->st.unlisted_reread_bytes / 1048576.0, (double)m->st.upload_bytes / 1048576.0, (double)m->st.upload_ns / 1e6, (double)m->st.upload_max_ns / 1e6);
+    { char ml[512]; if (lagfx_a64_res_mirror_line(p, ml, sizeof ml) > 0) LAGFX_LOG("%s", ml); }
     struct lagfx_vk_state *vk = vk_of(p);
     bool busy = m->pending != NULL || m->sw_fence != VK_NULL_HANDLE;
     const bool hung = hung_busy(m);   /* a timed-out one-shot: its objects may still be in use */
@@ -1153,10 +1170,36 @@ static void ms_wb_verify(lagfx_protocol_t *p, msurf_t *ms, const lagfx_guest_sur
  * zero-copy (devices/pvg_metal.m makeMappedTexture), where a CPU write needs no announcement). So the first sighting records a hash of the new pages' bytes and the confirming one writes the GPU image
  * there only if the pages still hold exactly those bytes. Changed = the guest wrote them: the guest wins (the surface is re-read by the next use like a flag-1 surface, nothing is written).
  * Cost: one read + hash of the surface per sighting, only on a remap event (never on the normal path); counted. Not covered: pixels the guest wrote BEFORE the first sighting (indistinguishable from content
- * that was always there). */
+ * that was always there).
+ *
+ * ---- The two residual windows: what the shell interface offers to close them (analysis only; NOTHING below is implemented, no behaviour depends on it) -------------------------------------------------------
+ * "flag 1" = bit 0 of the per-resource flags of an exec ({u32 ref, u32 flags}, see the flag rules in arm64_resources.h): "the guest wrote it". It sets host_valid = false / guest_stale = false, so the next ms_pull re-reads the WHOLE
+ * surface from the guest pages. It is an announcement by the guest driver, per exec and per resource, without any page / row information, and it is not guaranteed (Apple maps display surfaces zero-copy, a CPU write needs none).
+ *   Window 1 (pixels written into the new pages after the remap but BEFORE the first sighting, no flag 1): the first hash is taken from content the guest already changed, so it is the baseline of the later comparison.
+ *   Window 2 (check-then-write): ms_pend_untouched() hashes the pages, then ms_finish_down() writes the whole image through lagfx_guest_surface_xfer(to_guest); a guest write between the end of the confirming hash and the last row
+ *   written is overwritten (tests/remap-guest-write-unit.c: injection points b1 < i <= w, count them in its OBS lines). Its length is the write-back of one surface (rows x row_bytes through shell.write_memory), not a fixed time.
+ * Facilities that EXIST toward the guest's memory (include/libapplegfx-vulkan.h, src/memory/task.c, grep for mprotect / dirty / generation / uffd): lagfx_shell_callbacks_t.read_memory / write_memory = one-shot DMA copies by guest-physical
+ * address (no compare-and-swap, no version, no lock against a running vCPU); create_task / map_memory / unmap_memory = the task VA aliases of guest RAM (src/memory/task.c: memfd + mmap / mremap; its only mprotect applies the
+ * requested protection to the HOST alias: a vCPU writes through the guest's own mapping and is not trapped by it); raise_interrupt. lagfx_device_ext_t: display_command (the shell sees the Display ops 1 set-page / 2 ack / 8 swap
+ * with the raw command, i.e. it knows the instant of a remap) and get_surface_desc (descriptor snapshot: page list, alloc, first offset, row; the library compares them for identity at every finish: ms->id_*, ms_list_hash).
+ * NOT present anywhere: a page generation counter of the guest, a dirty / write log, write protection of guest pages, a "pages written since" query. The generation counters in this file (m->epoch, ms->down_gen, up_epoch, o->wgen)
+ * number the HOST's own copies; they say nothing about guest writes (docs/writeback-dirty-region.md section 3: "there is no guest write notification for the pages' contents").
+ * What could close them WITHOUT stopping the vCPUs (all need work outside the library's current surface; the first needs none):
+ *   (1) window 2, library only: verify-then-write per band instead of per surface. Keep one hash per band (e.g. 64 KiB) from the first sighting, and per band re-read + compare + write immediately, so the check and the write are
+ *       one band's latency apart (microseconds to a millisecond) instead of a whole surface's. It does not make the check atomic, it shrinks the window by about rows / band-rows; cost: one more read of the surface at the confirming sighting
+ *       (already paid once for the hash) and a bands table. Residual: a write inside one band's check -> write gap.
+ *   (2) windows 1 and 2, needs a NEW optional ext callback (appended after reserved_ext semantics: struct_size-gated, default NULL = today's behaviour) backed by the hypervisor's dirty tracking, e.g. QEMU's per-RAMBlock dirty bitmap
+ *       (DIRTY_MEMORY_VGA client, the one display devices use; fed by KVM / HVF dirty logging, which write-protects stage-2 pages and flushes TLBs, without a stop-the-world): `page_dirty_test_and_clear(opaque, gpa, len)`. The shell already receives
+ *       op 1 (set-page) through display_command: it (or the library on the first sighting) clears the bits of the new page list at that instant; the library tests them at the first sighting (dirty = the guest wrote after the remap
+ *       -> guest wins: closes window 1) and again right after the write-back (dirty = the guest wrote during the copy -> counted; the write cannot be undone but the loss becomes visible, and the surface can be re-read at once).
+ *       Dirty logging has a cost on the vCPUs (write faults on first write per page per sync period) and is per RAMBlock / memslot in the shell: a decision for the shell's owner, and it must exist on the platform (KVM, HVF; not on a TCG-less path).
+ *   (3) NOT possible from the library side alone: write-protecting the guest's pages (a host mprotect of the task alias does not trap the guest), or an atomic compare-and-write over guest RAM.
+ * Device data that would show whether any of this matters: the new remap_guard_* fields of the shutdown line g7-res-mirror (blocked > 0 proves the guest writes into new pages without flag 1; hash_failed > 0 = unreadable pages), plus the
+ * count of mapped_remapped (g7-gpu-run); window 1 and 2 hits themselves are invisible by construction without (2). */
 int lagfx_a64_test_remap_guard_off;   /* tests only (never from env / protocol input): 1 = the guard is off (the behaviour of commit 40aa699), for the before / after comparison of tests/cursor-afterimage-unit.c */
 static uint64_t g_rg_hashes, g_rg_hash_bytes, g_rg_blocked, g_rg_hash_failed;
-void lagfx_a64_test_remap_guard_stats(uint64_t out[4]) { out[0] = g_rg_hashes, out[1] = g_rg_hash_bytes, out[2] = g_rg_blocked, out[3] = g_rg_hash_failed; }
+void lagfx_a64_remap_guard_stats(uint64_t out[4]) { out[0] = g_rg_hashes, out[1] = g_rg_hash_bytes, out[2] = g_rg_blocked, out[3] = g_rg_hash_failed; }   /* hashes, bytes hashed, blocked, hash failures: printed in the shutdown line g7-res-mirror (lagfx_a64_res_mirror_line) */
+void lagfx_a64_test_remap_guard_stats(uint64_t out[4]) { lagfx_a64_remap_guard_stats(out); }
 /* FNV-style hash of the surface's pixel bytes (tight rows, absent pages read as zero) in bands of at most ~1 MiB; false if a band cannot be read. */
 static bool ms_pages_hash(lagfx_protocol_t *p, const msurf_t *ms, const lagfx_guest_surface_t *gs, uint64_t *out) {
     const lagfx_shell_callbacks_t *sh = ms_shell(p);
@@ -1555,7 +1598,25 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
         if (m->objs[i] && m->objs[i]->task == t->id && m->objs[i]->ref == ref) { slot = i; break; }
     if (slot < m->n) {
         lagfx_a64_obj_t *o = m->objs[slot];
-        if (!memcmp(o->entry, e, 12)) return o;
+        if (!memcmp(o->entry, e, 12)) {
+            /* PAYLOAD-ONLY change: the 12-byte table entry names the payload ADDRESS, not its content. A guest that re-points a buffer by rewriting {u64 len, u32 vpage} in place
+             * (same entry bytes) was never noticed: the mirror kept reading the old pages (a stale matrix / vertex data for as long as the entry stayed the same), or never read at all
+             * when the buffer was created with vpage 0. Re-read the 16-byte header once per exec (hdr_epoch): a new vpage re-points the object and forces a re-read of the new pages;
+             * a new rounded length cannot be done in place (the Vulkan buffer has the old size) and replaces the object like a changed entry. len 0 / unreadable header: keep as is. */
+            const unsigned ty = o->entry[0] & 0xffu;
+            if (o->kind != LAGFX_A64_BUFFER || (ty != 1u && ty != 19u) || o->hdr_epoch == m->epoch) return o;
+            o->hdr_epoch = m->epoch;
+            uint8_t h[16];
+            if (!lagfx_arm64_task_read(p, t, (uint64_t)e[2] << 32 | e[1], h, 16)) return o;
+            const uint64_t len = lagfx_le64(h), rl = (len + 0x3fffu) & ~0x3fffull;
+            const uint32_t vp = lagfx_le32(h + 8);
+            if (!len || len > LAGFX_A64_MAX_OBJ_BYTES) return o;
+            if (rl == o->length) {
+                if (vp != (uint32_t)o->vpage) o->vpage = vp, o->has_pages = vp != 0, o->host_valid = false, o->gpu_dirty = false, o->guest_stale = false, m->st.payload_repoints++;
+                return o;
+            }
+            if (!allow_replace) return o;
+        }
         if (!allow_replace) { m->st.bad_object++; return NULL; }   /* commands may already refer to it in this exec */
         OT(m).obj_rel_replaced++;
         obj_release(m, vk, o);   /* deferred while an exec records / is in flight */

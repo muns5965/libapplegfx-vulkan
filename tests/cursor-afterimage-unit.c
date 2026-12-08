@@ -42,11 +42,19 @@ static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len
     if (g_geom && id == MAP_OK) { uint64_t w = 32, h = 40, alloc = (uint64_t)SROW * 40u; memcpy(out + 0x18, &alloc, 8); memcpy(out + 0x20, &w, 8); memcpy(out + 0x28, &h, 8); }
     return true;
 }
+/* Shared-harness hooks (tests/remap-guest-write-unit.c, tests/vk-leak-unit.c include this file): CAI_READ_CB / CAI_WRITE_CB replace the shell memory callbacks (default rd / wr), CAI_NO_MAIN drops main().
+ * (This replaces a sed-generated copy of the file in tests/meson.build.) */
+#ifndef CAI_READ_CB
+#define CAI_READ_CB rd
+#endif
+#ifndef CAI_WRITE_CB
+#define CAI_WRITE_CB wr
+#endif
 static lagfx_device_t *make_device(void) {
     lagfx_device_descriptor_t d; memset(&d, 0, sizeof d);
     d.shell.opaque = (void *)0xfeedu;
     d.shell.create_task = cb_create_task; d.shell.destroy_task = cb_destroy_task; d.shell.map_memory = cb_map; d.shell.unmap_memory = cb_unmap;
-    d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq;
+    d.shell.read_memory = CAI_READ_CB; d.shell.write_memory = CAI_WRITE_CB; d.shell.raise_interrupt = irq;
     static lagfx_device_ext_t ext = LAGFX_DEVICE_EXT_INIT; ext.get_surface_desc = get_desc;
     d.thread_count = 2;
     char *err = NULL;
@@ -97,7 +105,8 @@ static cx_t *cx_new(int wbd, int wbmode, int nsurf, uint64_t seed) {
     for (int s = 0; s < nsurf; s++) guest_img(s, &c->mdl[s]);   /* the guest's bytes before the host touched anything */
     return c;
 }
-static void cx_free(cx_t *c) { end_run(c->p); free(c); }
+/* the product tears a protocol down with lagfx_protocol_free -> lagfx_a64_exec_free (pipelines, descriptor pool, tile / compose state, then the resource mirror); end_run() of wb-dirty-unit.c only destroys the mirror and leaked ~370 pipelines per cursor-afterimage run (tests/vk-leak-unit.c) */
+static void cx_free(cx_t *c) { lagfx_a64_exec_free(c->p); free(c->p); free(c); }
 
 /* window-pixel -> NDC through the viewport (y flipped when the product maps NDC +1 to the top row) */
 static float ndcx(const double *vp, int px) { return (float)(((double)px - vp[0]) / vp[2] * 2.0 - 1.0); }
@@ -794,6 +803,7 @@ static void s9_all(void) {
     printf("PASS: S9 negative controls (guest flag 1 preserved, flag 1 after the first sighting, flag 1 after the catch-up, page list changes again before the write, id reused for another geometry, destroyed + idle present, idle repeats, render while pending, guest writes without flag 1), flag4 / immediate / swap x WB_DIRTY 0/1/2 (%u runs)\n", runs);
 }
 
+#ifndef CAI_NO_MAIN
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     g_mem = calloc(1, MEM_SIZE);
@@ -848,3 +858,4 @@ int main(void) {
     lagfx_device_free(g_dev); free(g_mem);
     return 0;
 }
+#endif /* CAI_NO_MAIN */

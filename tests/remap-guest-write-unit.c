@@ -22,8 +22,12 @@
 #include <stdlib.h>
 static bool e2_rd(void *o, uint64_t gpa, uint64_t len, void *dst);
 static bool e2_wr(void *o, uint64_t gpa, uint64_t len, const void *src);
-/* cursor-afterimage-unit.c, generated copy with its main() renamed and the shell memory callbacks routed through e2_rd / e2_wr (tests/meson.build) */
-#include "cursor-afterimage-body.inc"
+#include "vk-count-shim.h"   /* Vulkan object create / destroy counters (interposition): the sweep must not leak objects, see the end of main() */
+/* cursor-afterimage-unit.c as the harness: its main() is dropped (CAI_NO_MAIN) and its shell memory callbacks are routed through e2_rd / e2_wr */
+#define CAI_NO_MAIN
+#define CAI_READ_CB e2_rd
+#define CAI_WRITE_CB e2_wr
+#include "cursor-afterimage-unit.c"
 
 #define E2_MAX 512
 typedef struct { char k; int h; } e2_ev_t;
@@ -75,6 +79,17 @@ static e2_res_t e2_run(int wbd, int wbm, e2_sc_t sc, int target, bool off) {
         frame_nr(c, 5); int n = pay_until(c, set, 4);
         assert(n >= 0 && n <= 3 && pat_bad(set, g_e2.seed, 1u << 5) == 0 && quad_not_red(set, 5) == 0);
     }
+    {   /* the shutdown stats line carries the guard counters (process-wide): the values equal the accessor's, and a run in which the guard fired shows blocked >= this run's count */
+        char ln[640], want[96]; uint64_t o[4];
+        lagfx_a64_remap_guard_stats(o);
+        assert(lagfx_a64_res_mirror_line(c->p, ln, sizeof ln) > 0 && !strncmp(ln, "g7-res-mirror: execs=", 21));
+        snprintf(want, sizeof want, " remap_guard_hashes=%llu ", (unsigned long long)o[0]); assert(strstr(ln, want));
+        snprintf(want, sizeof want, " remap_guard_blocked=%llu ", (unsigned long long)o[2]); assert(strstr(ln, want));
+        snprintf(want, sizeof want, " remap_guard_hash_failed=%llu", (unsigned long long)o[3]); assert(strstr(ln, want) && strstr(ln, " remap_guard_hash_mib="));
+        assert(o[2] >= r.blocked && (r.blocked == 0 || o[2] > 0));
+        char tiny[40]; const size_t tn = lagfx_a64_res_mirror_line(c->p, tiny, sizeof tiny); assert(tn == sizeof tiny - 1 && tiny[tn] == 0);   /* truncation is bounded and terminated */
+        assert(lagfx_a64_res_mirror_line(NULL, ln, sizeof ln) == 0);
+    }
     s9_done(c);
     return r;
 }
@@ -97,7 +112,7 @@ static void e2_case(int wbd, int wbm, e2_sc_t sc) {
     unsigned intact = 0, hole_pre = 0, hole_toctou = 0, blockedn = 0;
     unsigned pts = 0;
     for (int i = 0; i < w.n; i++) {
-        /* every boundary (+-3 events), every page-list read, and every 16th event in between (each run leaks Vulkan objects: ~10 MB; the per-row reads / writes inside a hash / write are alike) */
+        /* every boundary (+-3 events), every page-list read, and every 16th event in between (each run creates and destroys a protocol with lavapipe pipelines: seconds per run; the per-row reads / writes inside a hash / write are alike) */
         if (!(i <= w.a0 + 3 || abs(i - w.b1) <= 3 || i >= w.w - 3 || ref.log[i].k == 'L' || i % 16 == 0)) continue;
         pts++;
         e2_res_t r = e2_run(wbd, wbm, sc, i, false);
@@ -129,6 +144,7 @@ int main(int argc, char **argv) {
     unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
     g_dev = make_device();
     assert(g_dev);
+    int64_t vk_base[VKC_N]; vkc_snapshot(vk_base);   /* what the device itself holds (cursor pipeline, ...) */
     if (!g_dev->vk || !g_dev->vk->initialized) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
     setenv("LAGFX_ARM64_EXEC", "1", 1);
     calibrate(0);
@@ -139,6 +155,9 @@ int main(int argc, char **argv) {
     printf("PASS: remap-guest-write-unit (%u cases: SWAP / IDLE / RENDER / ABC x flag4 / immediate / swap x WB_DIRTY 0/1/2; every shell-visible injection point checked against the guard's window; guard-off control)\n", runs);
     printf("INFO: validation messages: %llu\n", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
+    /* every run created its own protocol (exec pipelines, descriptor pool, mirror images / buffers) and tore it down: nothing may be left except the 2 shader modules the harness resolver caches in statics */
+    { int64_t now[VKC_N]; vkc_snapshot(now); vkc_report("remap-guest-write-unit end (live above the device baseline)", vk_base);
+      for (int i = 0; i < VKC_N; i++) { const int64_t d = now[i] - vk_base[i]; if (i == VKC_ShaderModule) assert(d >= 0 && d <= 2); else if (d) printf("FAIL: %lld %s object(s) leaked by the %u runs\n", (long long)d, vkc_name[i], runs); assert(i == VKC_ShaderModule || d == 0); } }
     unsetenv("LAGFX_WB_DIRTY"); unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK");
     lagfx_device_free(g_dev); free(g_mem);
     return 0;

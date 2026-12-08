@@ -1742,6 +1742,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-vertex-index-unit.c') and vulk
   test('arm64 vertex fetch / index handling vs CPU model (unit, lavapipe)', vi_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# P0 coordinate repro (guest matrix buffer -> mirror -> real ViewportToNDC AIR -> lavapipe pixels; late / in-place payload changes).
+if fs.is_file(meson.current_source_dir() / 'coord-late-uniform-unit.c') and vulkan_dep.found()
+  coord_late_test = executable('coord-late-uniform-unit',
+    'coord-late-uniform-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('coord: guest matrix late / in-place payload change -> final pixels (unit, lavapipe)', coord_late_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif
+
 if fs.is_file(meson.current_source_dir() / 'arm64-exec-blit-unit.c') and vulkan_dep.found()
   eb_test = executable('arm64-exec-blit-unit',
     'arm64-exec-blit-unit.c',
@@ -1808,22 +1820,27 @@ if fs.is_file(meson.current_source_dir() / 'cursor-afterimage-unit.c') and vulka
 endif
 
 # Re-mapped display surface: the guest's own pixels in the new pages are never overwritten by the old host image (guard pend_hash / ms_pend_untouched), swept over every shell-visible timing + guard-off control (lavapipe).
-# The harness is cursor-afterimage-unit.c itself (not modified): a generated copy with main() renamed and the shell memory callbacks routed through the injection hooks of remap-guest-write-unit.c.
-sed_prog = find_program('sed', required : false)
-if sed_prog.found() and fs.is_file(meson.current_source_dir() / 'remap-guest-write-unit.c') and fs.is_file(meson.current_source_dir() / 'cursor-afterimage-unit.c') and vulkan_dep.found()
-  cai_body = custom_target('cursor-afterimage-body',
-    input : 'cursor-afterimage-unit.c',
-    output : 'cursor-afterimage-body.inc',
-    command : [sed_prog, '-e', 's/^int main(void) {/int cai_main_unused(void) {/', '-e', 's|d.shell.read_memory = rd; d.shell.write_memory = wr;|d.shell.read_memory = e2_rd; d.shell.write_memory = e2_wr;|','@INPUT@'],
-    capture : true,
-  )
+# The harness is cursor-afterimage-unit.c itself, #included with CAI_NO_MAIN and the shell memory callbacks routed through the injection hooks of remap-guest-write-unit.c (no generated sed copy).
+# The test also counts Vulkan object create / destroy through tests/vk-count-shim.h and asserts that nothing outlives the runs.
+if fs.is_file(meson.current_source_dir() / 'remap-guest-write-unit.c') and fs.is_file(meson.current_source_dir() / 'cursor-afterimage-unit.c') and vulkan_dep.found()
   rgw_test = executable('remap-guest-write-unit',
-    ['remap-guest-write-unit.c', cai_body],
+    'remap-guest-write-unit.c',
     include_directories : [include_dir, internal_include_dir, include_directories('.')],
-    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads'), dependency('dl', required : false)],
     build_by_default : true,
   )
   test('remap guest write: old host image never overwrites guest pixels in the new pages (lavapipe, validation)', rgw_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 600)
+endif
+
+# Repeated create-run-destroy of a device + protocol (the cursor-afterimage harness): Vulkan objects and RSS must not grow per iteration; negative control = the pre-fix harness teardown (mirror only) MUST leak.
+if fs.is_file(meson.current_source_dir() / 'vk-leak-unit.c') and vulkan_dep.found()
+  vkleak_test = executable('vk-leak-unit',
+    'vk-leak-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('.')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads'), dependency('dl', required : false)],
+    build_by_default : true,
+  )
+  test('vk object / RSS growth per create-run-destroy loop is bounded + negative control (lavapipe)', vkleak_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
 
 # F-2 independent GPU readback (LAGFX_WB_VERIFY / LAGFX_GPU_READBACK): pure compare tests + lavapipe integration with validation and negative controls.
