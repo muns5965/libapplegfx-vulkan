@@ -245,7 +245,9 @@ static bool make_buf(struct lagfx_vk_state *vk, VkDeviceSize size, VkBufferUsage
     if (vkCreateBuffer(vk->device, &bi, NULL, b) != VK_SUCCESS) { *b = VK_NULL_HANDLE; return false; }
     VkMemoryRequirements rq;
     vkGetBufferMemoryRequirements(vk->device, *b, &rq);
-    uint32_t mt = mem_type(vk, rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkPhysicalDeviceMemoryProperties pmp;
+    vkGetPhysicalDeviceMemoryProperties(vk->phys_device, &pmp);
+    uint32_t mt = lagfx_vk_pick_staging_type(&pmp, rq.memoryTypeBits);   /* CACHED preferred: the capture / write-back path READS this memory on the CPU */
     lagfx_vk_devinfo_note_staging(vk->phys_device, mt, rq.memoryTypeBits, size, (uint32_t)usage);   /* diagnostic only: logs the chosen type once per distinct index */
     VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = rq.size, .memoryTypeIndex = mt };
     void *mp = NULL;

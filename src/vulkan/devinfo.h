@@ -40,6 +40,9 @@ size_t lagfx_vk_devinfo_log_once_ex(VkPhysicalDevice pd, const lagfx_vkdev_enabl
 
 /* Read-only record of a host-visible buffer allocation (make_buf in src/protocol/arm64_resources.c): logs `g7-vkdev: staging ...` the first time each distinct memoryTypeIndex is chosen
  * (at most 4 distinct lines per process). Never changes the allocation; pass the index the caller already selected. */
+/* Memory type for a host-visible staging buffer the CPU READS (capture / write-back): HOST_VISIBLE|HOST_COHERENT|HOST_CACHED first (CPU reads of uncached, write-combined memory are
+ * orders of magnitude slower), then HOST_VISIBLE|HOST_COHERENT, else UINT32_MAX. LAGFX_STAGING_NOCACHED=1 skips the cached preference (A/B only). Pure: takes the properties. */
+uint32_t lagfx_vk_pick_staging_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t memory_type_bits);
 void lagfx_vk_devinfo_note_staging(VkPhysicalDevice pd, uint32_t chosen_type, uint32_t memory_type_bits, uint64_t size, uint32_t usage);
 
 /* Produces every line through `emit` (no logging, no global state); returns the number of lines. */

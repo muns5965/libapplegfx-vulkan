@@ -484,6 +484,17 @@ size_t lagfx_vk_devinfo_log_once_ex(VkPhysicalDevice pd, const lagfx_vkdev_enabl
 }
 size_t lagfx_vk_devinfo_log_once(VkPhysicalDevice pd) { return lagfx_vk_devinfo_log_once_ex(pd, NULL); }
 
+uint32_t lagfx_vk_pick_staging_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits) {
+    const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const char *nc = getenv("LAGFX_STAGING_NOCACHED");
+    if (!(nc && strcmp(nc, "1") == 0))
+        for (uint32_t i = 0; i < mp->memoryTypeCount; i++)
+            if ((bits & (1u << i)) && (mp->memoryTypes[i].propertyFlags & (hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) == (hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) return i;
+    for (uint32_t i = 0; i < mp->memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (mp->memoryTypes[i].propertyFlags & hv) == hv) return i;
+    return UINT32_MAX;
+}
+
 void lagfx_vk_devinfo_note_staging(VkPhysicalDevice pd, uint32_t chosen, uint32_t bits, uint64_t size, uint32_t usage) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static uint32_t seen[4], nseen;

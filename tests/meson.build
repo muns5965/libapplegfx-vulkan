@@ -3827,3 +3827,15 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-gep-chain-lavapipe.c') and v
       env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, workdir : meson.current_source_dir() / '..')
   endforeach
 endif
+
+# Staging-buffer memory type: HOST_CACHED preferred (property tables copied from the real system-driver and Turnip logs). Mutation 1 (old first-match rule) MUST fail.
+if fs.is_file(meson.current_source_dir() / 'staging-memtype-unit.c')
+  staging_memtype_test = executable('staging-memtype-unit',
+    'staging-memtype-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep] + (vulkan_dep.found() ? [vulkan_dep] : []),
+    build_by_default : true,
+  )
+  test('staging memory type prefers HOST_CACHED (unit)', staging_memtype_test)
+  test('staging memory type MUTATION 1 must fail', staging_memtype_test, env : ['LAGFX_TEST_MUTATION=1'], should_fail : true)
+endif
