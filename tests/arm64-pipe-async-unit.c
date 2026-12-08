@@ -63,6 +63,7 @@ static void test_defer_and_rerun(void) {
     draw_exec(p, 1 /* Load */, (double[4]){0, 0, 0, 0}, 2 /* two draws, same pipeline key */);
     assert(now_ms() - t0 < 300);                                       /* the 600 ms compile did NOT stall the doorbell path */
     assert(R->exec_deferred_pipe == 1 && R->submits == 0);             /* nothing was submitted */
+    assert(R->draws_deferred_pend >= 1 && R->draws_deferred_pend == R->draws_skipped && R->no_pipeline == 0);   /* deferred-for-rerun draws are counted apart from real drops */
     assert((p->a64_pipe_wait_mask & CH1) && (p->a64_held_chan_mask & CH1));
     assert(p->total_cmds_seen == seen0);                               /* the command was not consumed: it stays in the ring, no stamp */
     assert(lagfx_a64_exec_pipe_inflight(p) == 1);                      /* one build for the two draws */

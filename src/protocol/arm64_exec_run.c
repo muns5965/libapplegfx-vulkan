@@ -617,10 +617,11 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
         const char *e = getenv("LAGFX_PIPE_JOIN_MS");
         lagfx_pipe_async_t *pa = r->pa; r->pa = NULL;
         { lagfx_pa_stats_t st; lagfx_pipe_async_stats(pa, &st);
-          LAGFX_WARN("g7-pipe-async-stats: requested=%llu dedup=%llu ok=%llu fail=%llu consumed=%llu dropped=%llu refused=%llu slow(>=1s)=%llu max_build_ms=%llu lost_builds=%llu skipped_lost=%llu destroy_parked=%llu destroy_retired=%llu deadline_failed=%llu",
+          LAGFX_WARN("g7-pipe-async-stats: requested=%llu dedup=%llu ok=%llu fail=%llu consumed=%llu dropped=%llu refused=%llu slow(>=1s)=%llu max_build_ms=%llu lost_builds=%llu skipped_lost=%llu destroy_parked=%llu destroy_retired=%llu deadline_failed=%llu draws_skipped=%llu of_which_deferred_for_rerun=%llu execs_deferred=%llu execs_conflict_deferred=%llu execs_redriven=%llu no_pipeline=%llu",
                      (unsigned long long)st.requested, (unsigned long long)st.dedup_hits, (unsigned long long)st.built_ok, (unsigned long long)st.built_fail, (unsigned long long)st.consumed, (unsigned long long)st.dropped,
                      (unsigned long long)st.refused, (unsigned long long)st.slow_builds, (unsigned long long)(st.max_build_ns / 1000000ull), (unsigned long long)st.lost_builds, (unsigned long long)st.skipped_lost,
-                     (unsigned long long)CNT(p).pipe_destroy_parked, (unsigned long long)CNT(p).pipe_destroy_retired, (unsigned long long)CNT(p).pipe_deadline_failed); }
+                     (unsigned long long)CNT(p).pipe_destroy_parked, (unsigned long long)CNT(p).pipe_destroy_retired, (unsigned long long)CNT(p).pipe_deadline_failed,
+                     (unsigned long long)CNT(p).draws_skipped, (unsigned long long)CNT(p).draws_deferred_pend, (unsigned long long)CNT(p).exec_deferred_pipe, (unsigned long long)CNT(p).exec_conflict_deferred, (unsigned long long)CNT(p).exec_redriven_pipe, (unsigned long long)CNT(p).no_pipeline); }
         lagfx_pipe_async_set_vk(pa, NULL);
         lagfx_pipe_async_set_lost_cb(pa, NULL, NULL);   /* r->quar is freed below; a worker that outlives the join must not reach it */
         if (!lagfx_pipe_async_free(pa, e && *e ? (uint32_t)strtoul(e, NULL, 10) : 40000u)) {   /* a driver call cannot be cancelled: the detached worker keeps using the VkDevice, so the device must outlive it */
@@ -1616,13 +1617,13 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     }
     bool pend = false;
     VkPipeline vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | alt, &pend);
-    if (!vp && pend) { CNT(p).draws_skipped++; return false; }   /* still compiling: this exec is thrown away at its end and re-run (counted there) */
+    if (!vp && pend) { CNT(p).draws_skipped++; CNT(p).draws_deferred_pend++; return false; }   /* draws_deferred_pend: the part of draws_skipped that is NOT a loss (the exec is re-run) */   /* still compiling: this exec is thrown away at its end and re-run (counted there) */
     if (!vp && !pend && alt == 0u && r->pf_refuse == PF_NONE) {   /* the original pipeline's Vulkan build failed (or a cached build failure; NOT uber-skip / quarantine / device lost / shape refusal / deadline): try the pre-built specialized fragment module for this draw's exact config */
         const uint32_t sv = spec_variant(r, p, r->pipe);
         if (sv) {
             bool spend = false;
             vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | (sv << 4), &spend);
-            if (!vp && spend) { CNT(p).draws_skipped++; return false; }
+            if (!vp && spend) { CNT(p).draws_skipped++; CNT(p).draws_deferred_pend++; return false; }
             if (vp) CNT(p).spec_draws++; else if (r->pipe->fv[sv - 1u].rc > 0) CNT(p).spec_build_failed++;
         }
     }
