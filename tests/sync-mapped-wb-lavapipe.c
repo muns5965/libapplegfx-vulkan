@@ -448,6 +448,29 @@ static void test_d3(lagfx_protocol_t *p) {
     lagfx_a64_obj_t *o5 = lagfx_a64_res_lookup(p, 1, REF_VB); assert(o5);
     bool survived = (o5->gen == g4 && o5->length == len4);
     printf("OBSERVED D3(d): identical entry + changed payload (len 0x8000 -> 0xC000) without 0x25: gen %s, length 0x%llx -> %s\n", survived ? "unchanged" : "changed", (unsigned long long)len4, survived ? "old state survives" : "rebuilt");
+    /* (c2) the REAL 0x25 decode path (channel_compute_dispatcher: payload {task, ref} after arg_count_8b*8 bytes, ring -> drain -> lagfx_a64_res_forget), not the helper called directly.
+     * Same recycled-ref shape as (c): payload content changes, the 12-byte entry stays, the guest sends 0x25 first. Expected values are constants chosen here (0x4000 / 0x8000 bytes). */
+    {
+        uint64_t forget0 = p->diag2.exec.pipe.obj_rel_forget;
+        put_vb_payload(0x4000, VPN_VB);                                   /* back to one page; the table entry is untouched (identical 12 bytes) */
+        uint32_t other[2] = { 1, REF_VB + 1 };                            /* negative control: 0x25 for ANOTHER ref must not touch this mirror */
+        uint32_t st_other = ++g_stampn;
+        submit(p, 0x25, st_other, other, 2);
+        lagfx_a64_obj_t *n0 = lagfx_a64_res_lookup(p, 1, REF_VB);
+        chk(cell(1) == st_other && n0 == o5 && n0->length == len4 && p->diag2.exec.pipe.obj_rel_forget == forget0, "(c2-neg) 0x25 of another ref: stamp completes, mirror untouched", (uint32_t)n0->length, (uint32_t)len4);
+        uint32_t fw[2] = { 1, REF_VB };
+        uint32_t st_f = ++g_stampn;
+        submit(p, 0x25, st_f, fw, 2);
+        chk(cell(1) == st_f && p->diag2.exec.pipe.obj_rel_forget == forget0 + 1, "(c2) 0x25 through the ring: stamp completes, forget counted once", (uint32_t)p->diag2.exec.pipe.obj_rel_forget, (uint32_t)(forget0 + 1));
+        use_vb(p);
+        lagfx_a64_obj_t *n1 = lagfx_a64_res_lookup(p, 1, REF_VB); assert(n1);
+        chk(n1->length == 0x4000 && n1->gen > g4, "(c2) after the real 0x25 the identical entry is rebuilt from the NEW payload (length 0x4000, new gen)", (uint32_t)n1->length, 0x4000);
+        /* and WITHOUT the 0x25 the same payload change is not seen (the contrast that makes 0x25 load-bearing): characterisation of the current key (12 entry bytes) */
+        put_vb_payload(0x8000, VPN_VB); use_vb(p);
+        lagfx_a64_obj_t *n2 = lagfx_a64_res_lookup(p, 1, REF_VB); assert(n2);
+        chk(n2 == n1 && n2->length == 0x4000, "(c2-contrast) same change without 0x25: old state kept (CHAR; real S26 run: forget_0x25=235, replaced=0)", (uint32_t)n2->length, 0x4000);
+        submit(p, 0x25, ++g_stampn, fw, 2);                               /* leave the mirror clean for later cases */
+    }
     /* mutation of the oracle: judge (a) with a wrong expectation (identical entry expected to create a new object) */
     int f0 = g_fail; bool m = chk(g2 > g1, "MUTANT (a)-expects-new-gen", (uint32_t)g2, (uint32_t)g1); g_fail = f0; assert(!m);
     printf("PASS: D3 (a) identical entry = idempotent refresh, (b) changed entry replaces + gen grows, (c) 0x25 + same entry rebuilds from new payload; oracle mutant detected\n");

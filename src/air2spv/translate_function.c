@@ -952,6 +952,17 @@ static uint32_t fragment_return_air_type(xlate_ctx_t *c) {
     return LAGFX_AIR_TYPE_NONE;
 }
 
+/* Colour attachment a fragment output writes: the "air.render_target:<n>" key of its entry-point output node (Metal `[[color(n)]]`), else the member
+ * position. A function that returns only `[[color(1)]]` has ONE output but must write Location 1, not Location 0. */
+static uint32_t fragment_output_location(const xlate_ctx_t *c, uint32_t k) {
+    lagfx_stage_keys_t keys;
+    if (lagfx_air_stage_keys(c->m, true, &keys) && k < keys.n && !strncmp(keys.key[k], "air.render_target:", 18u)) {
+        int v = atoi(keys.key[k] + 18);
+        if (v >= 0 && v < 8) return (uint32_t)v;
+    }
+    return k;
+}
+
 /* Number of fragment colour outputs (render targets). A struct return is one
  * Location-N Output per member (YCbCr plane_y/plane_uv); anything else is a
  * single output. */
@@ -3008,7 +3019,7 @@ static void emit_prologue(xlate_ctx_t *c) {
         }
         /* OpDecorate %color_k Location k — render target k. */
         for (uint32_t k = 0; k < c->num_color_outputs; k++) {
-            uint32_t ops[] = { c->id_color_vars[k], LAGFX_SPV_DECORATION_LOCATION, k };
+            uint32_t ops[] = { c->id_color_vars[k], LAGFX_SPV_DECORATION_LOCATION, fragment_output_location(c, k) };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, ops, 3);
         }
         /* OpDecorate each texture/sampler/buffer resource DescriptorSet 0 + a Binding from the allocator, in argument order (matches the air.texture(n)/sampler(n)

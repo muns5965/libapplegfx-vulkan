@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — ARM64 pipeline-state resolver. See arm64_pipeline.h.
  */
 #include "vulkan/render_pass.h"
+#include "vulkan/pixfmt.h"
 #include "arm64_pipeline.h"
 #include "arm64_objects.h"
 #include "arm64_exec_decode.h"
@@ -31,7 +32,14 @@ uint64_t lagfx_a64_hash64(const void *data, size_t n) {
  * (index + format + the non-default properties); the real dump (36 descriptors) always satisfies len == 6 * count + 13: the count byte, the tokens, and the
  * start of the NEXT attachment record (`03 00 04 <idx 1>`, `01 04 <fmt>`, optionally `09 04 <writeMask>`), which `len` ends inside of. A record is only
  * accepted when len/count/tokens agree, otherwise found stays false (partial decodes are not trusted). */
+/* Byte-pattern scan anchor (descriptors whose root cannot be parsed): the value is checked against this short list because the scan can also land on the vertex ATTRIBUTE section, which has the same
+ * grammar (location 0 + `01 04 <MTLVertexFormat>`); a wide pixel-format table would accept a vertex format (31 Float4 is also MTLPixelFormat RG8Unorm_sRGB) there. */
 static bool is_pixfmt(uint32_t f) { return f == 10u || f == 70u || f == 80u || f == 81u || f == 90u || f == 94u || f == 115u || f == 125u || f == 55u || f == 71u || f == 8u || f == 20u || f == 30u || f == 40u || f == 60u || f == 65u || f == 110u || f == 105u || f == 100u; }
+/* Structural path (root tag 8 names the colour section, so the vertex section cannot be mistaken for it): attachment 0's pixelFormat must be a colour-renderable MTLPixelFormat of the complete table
+ * (vulkan/pixfmt.c colour + packed 16-bit rows). The scan list above rejected RGBA8Uint, R16Float, R32Uint, RG11B10Float, RGB10A2Uint, A8Unorm, ...: with the anchor the WHOLE record (blend, write masks, slots 1..3)
+ * was lost and the pipeline fell back to the fixed premultiplied source-over with every channel written. Depth / stencil, compressed, YUV, unsupported rows and values outside the enum stay rejected. */
+static bool is_colour_pixfmt(uint32_t f) { const lagfx_pixfmt_info_t *i = lagfx_pixfmt_find(f); return i && (i->cls == LAGFX_PIXCLS_COLOR || i->cls == LAGFX_PIXCLS_PACKED16); }
+static bool entry_fields(const uint8_t *b, uint32_t n, uint32_t at, uint32_t tags_max, uint32_t *val, uint8_t *have, uint32_t *end);
 void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o);
 
 static void blend_defaults(lagfx_a64_att_blend_t *a) { memset(a, 0, sizeof *a); a->src_rgb = 1, a->src_a = 1; }
@@ -69,39 +77,57 @@ static bool parse_att_slot(const uint8_t *b, uint32_t limit, uint32_t pos, uint3
     return true;
 }
 
+/* One candidate chunk at offset table position i: `<offset table: n u32, first == 4n+4>` then n attachment records (parse_att_slot) starting at the count byte at i+4n; n = number of colour attachments (1..4).
+ * Each later offset advances by 1 + 6*count of the previous record (== the record sequence). Metal's default (no token) is blendingEnabled = false, writeMask = all. Every read is bounds-checked against limit.
+ * want_n != 0: the section's own count word must equal it (structural path). On success *o is the decoded record. */
+static bool color_chunk_at(const uint8_t *b, uint32_t limit, uint32_t i, bool table_fmt, uint32_t want_n, lagfx_a64_blend_t *o) {
+    if ((uint64_t)i + 4u > limit) return false;
+    const uint32_t n = b[i] >= 8u && b[i] <= 20u && !(b[i] & 3u) ? (uint32_t)(b[i] - 4u) / 4u : 0u;
+    const uint32_t cb = i + 4u * n;
+    if (want_n && n != want_n) return false;
+    if (!(n && n <= 4u && !b[i + 1] && !b[i + 2] && !b[i + 3] && (uint64_t)cb + 13u <= limit &&
+          b[cb + 1] == 0x00u && b[cb + 2] == 0x04u && !lagfx_le32(b + cb + 3) && b[cb + 7] == 0x01u && b[cb + 8] == 0x04u &&
+          (table_fmt ? is_colour_pixfmt(lagfx_le32(b + cb + 9)) : is_pixfmt(lagfx_le32(b + cb + 9))))) return false;
+    lagfx_a64_blend_t t = *o;
+    uint32_t pos = cb, nxt = 0, off0 = lagfx_le32(b + i);
+    for (uint32_t k = 0; k < n; k++) {
+        lagfx_a64_slot_t sl;
+        if (!parse_att_slot(b, limit, pos, k, &sl, &nxt)) return false;   /* every announced attachment must be well-formed: a partial record is not trusted */
+        if (k >= 1u && lagfx_le32(b + i + 4u * k) != off0 + (pos - cb)) return false;   /* the offset table must agree with the record sequence */
+        t.slot[k] = sl; t.n_att = (uint8_t)(k + 1u);
+        pos = nxt;
+    }
+    if (!t.slot[0].found) return false;
+    const lagfx_a64_slot_t *s0 = &t.slot[0];
+    t.found = true; t.pixfmt = s0->pixfmt; t.mask = s0->mask;
+    t.enabled_token = s0->b.enabled_token, t.enabled_value = s0->b.enabled_value, t.any_blend_token = s0->b.any_blend_token;
+    t.src_rgb = s0->b.src_rgb, t.dst_rgb = s0->b.dst_rgb, t.op_rgb = s0->b.op_rgb, t.src_a = s0->b.src_a, t.dst_a = s0->b.dst_a, t.op_a = s0->b.op_a;
+    if (t.slot[1].found) t.found1 = true, t.pixfmt1 = t.slot[1].pixfmt, t.a1 = t.slot[1].b, t.mask1 = t.slot[1].mask;   /* legacy view of slot 1 */
+    *o = t;
+    return true;
+}
+
 void lagfx_a64_decode_color_att(const uint8_t *b, uint32_t limit, lagfx_a64_blend_t *o) {
     memset(o, 0, sizeof *o);
     o->src_rgb = 1, o->dst_rgb = 0, o->op_rgb = 0, o->src_a = 1, o->dst_a = 0, o->op_a = 0, o->mask = 0xfu, o->mask1 = 0xfu;
     o->a1.src_rgb = 1, o->a1.src_a = 1;
     for (uint32_t k = 0; k < 4u; k++) blend_defaults(&o->slot[k].b), o->slot[k].mask = 0xfu;
     if (limit < 21u) return;
-    for (uint32_t i = limit - 21u;; i--) {   /* last chunk first; every read below is bounds-checked against limit */
-        /* chunk = `<offset table: n u32, first == 4n+4>` then n attachment records (parse_att_slot) starting at the count byte at i+4n; n = number of colour attachments (1..4).
-         * Each later offset advances by 1 + 6*count of the previous record (== the record sequence). Metal's default (no token) is blendingEnabled = false, writeMask = all. */
-        const uint32_t n = b[i] >= 8u && b[i] <= 20u && !(b[i] & 3u) ? (uint32_t)(b[i] - 4u) / 4u : 0u;
-        const uint32_t cb = i + 4u * n;
-        if (n && n <= 4u && !b[i + 1] && !b[i + 2] && !b[i + 3] && (uint64_t)cb + 13u <= limit &&
-            b[cb + 1] == 0x00u && b[cb + 2] == 0x04u && !lagfx_le32(b + cb + 3) && b[cb + 7] == 0x01u && b[cb + 8] == 0x04u && is_pixfmt(lagfx_le32(b + cb + 9))) {
-            lagfx_a64_blend_t t = *o;
-            uint32_t pos = cb, nxt = 0, off0 = lagfx_le32(b + i);
-            bool ok = true;
-            for (uint32_t k = 0; k < n && ok; k++) {
-                lagfx_a64_slot_t sl;
-                if (!parse_att_slot(b, limit, pos, k, &sl, &nxt)) { ok = false; break; }   /* every announced attachment must be well-formed: a partial record is not trusted */
-                if (k >= 1u && lagfx_le32(b + i + 4u * k) != off0 + (pos - cb)) { ok = false; break; }   /* the offset table must agree with the record sequence */
-                t.slot[k] = sl; t.n_att = (uint8_t)(k + 1u);
-                pos = nxt;
-            }
-            if (ok && t.slot[0].found) {
-                const lagfx_a64_slot_t *s0 = &t.slot[0];
-                t.found = true; t.pixfmt = s0->pixfmt; t.mask = s0->mask;
-                t.enabled_token = s0->b.enabled_token, t.enabled_value = s0->b.enabled_value, t.any_blend_token = s0->b.any_blend_token;
-                t.src_rgb = s0->b.src_rgb, t.dst_rgb = s0->b.dst_rgb, t.op_rgb = s0->b.op_rgb, t.src_a = s0->b.src_a, t.dst_a = s0->b.dst_a, t.op_a = s0->b.op_a;
-                if (t.slot[1].found) t.found1 = true, t.pixfmt1 = t.slot[1].pixfmt, t.a1 = t.slot[1].b, t.mask1 = t.slot[1].mask;   /* legacy view of slot 1 */
-                *o = t;
+    {   /* a serialized render pipeline descriptor (tag 0xe; the root entry names both stage functions, tags 1 and 2): root tag 8 = offset, from the header end, of the colour-attachment section
+         * (`u32 n, u32 rel[n]`, entries). When that offset leads to a well-formed section header (n 1..4, rel[0] == 4n+4) the verdict is FINAL: a record that does not parse (e.g. a pixel format that is
+         * not a colour format) is NOT replaced by a scan, which could land on the vertex attribute section (same grammar, `01 04 <MTLVertexFormat>`). Anything else (no tag 8, or a tag 8 that is not
+         * an offset, as in hand-made descriptors) keeps the byte-pattern scan below. All 64 real descriptors (runs 20261126-230109 / -231501 / 20261208-080244-526): root tags {0,1,2,3,8}, tag 8 = offset. */
+        uint32_t rv[16]; uint8_t rh[16];
+        if (lagfx_le32(b) == 0xeu && entry_fields(b, limit, 16u, 16u, rv, rh, NULL) && rh[1] && rh[2] && rh[8] && (uint64_t)16u + rv[8] + 8u <= limit) {
+            const uint32_t sec = 16u + rv[8], n = lagfx_le32(b + sec);
+            if (n >= 1u && n <= 4u && lagfx_le32(b + sec + 4u) == 4u * n + 4u) {
+                color_chunk_at(b, limit, sec + 4u, true, n, o);
                 return;
             }
         }
+    }
+    for (uint32_t i = limit - 21u;; i--) {   /* last chunk first */
+        if (color_chunk_at(b, limit, i, false, 0u, o)) return;
         if (!i) break;
     }
 }

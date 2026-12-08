@@ -975,7 +975,11 @@ static uint64_t pr_key(const lagfx_pipeline_desc_t *d) {
                         d->raster_order_access, d->topology_plus1, (uint64_t)d->no_color | ((uint64_t)d->dyn_state << 8) | ((uint64_t)d->independent_blend << 16),
                         lagfx_pdesc_vtxmask(d) ^ ((uint64_t)(d->vtx_fmt_valid != 0u) << 63) };   /* the per-device vertex format mask selects the vertex module variant (USCALED fallback) */
     uint64_t k = h * 1099511628211ull ^ f;
-    return lagfx_pipeline_spv_hash(st, sizeof st) ^ (k * 0x9e3779b97f4a7c15ull);
+    /* Everything else that selects the VkPipeline: blend factors / ops / write masks (slot_blend too), rasterization samples, alpha-to-coverage, sample shading, blend-constant dynamics, the vertex
+     * layout (attributes, stride, input classes), entry points, the descriptor binding table (ident_extra), legacy-pass vs dynamic rendering. lagfx_pipeline_desc_hash is the same value-based identity the
+     * learned quarantine uses (no pointer, no handle). Without it a pipeline whose ORIGINAL modules build was sent to the rung another pipeline of the same shaders / formats needed (possibly an APPROXIMATE
+     * one), and the retry cache stored one answer for pipelines that differ in blend, mask, sample count or vertex layout. */
+    return lagfx_pipeline_spv_hash(st, sizeof st) ^ (k * 0x9e3779b97f4a7c15ull) ^ (lagfx_pipeline_desc_hash(d) * 0xc2b2ae3d27d4eb4full);
 }
 static uint64_t pr_pair_hash(const uint32_t *vs, size_t vn, const uint32_t *fs, size_t fn, bool roaa_drop) {
     return lagfx_pipeline_spv_hash(vs, vn * 4u) * 31u ^ lagfx_pipeline_spv_hash(fs, fn * 4u) ^ (roaa_drop ? 0x5bd1e995u : 0);

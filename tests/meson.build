@@ -1576,6 +1576,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-completion-unit.c')
   test('arm64 deferred stamp completion (unit)', ac_test)
 endif
 
+# Stamp completion contract (D1 policy: normal / duplicate / out-of-order / wrap / RMW interleave, completion queue: delayed, failed, DEVICE_LOST, parallel; D4: execution lock vs poll). Host unit test.
+if fs.is_file(meson.current_source_dir() / 'stamp-policy-unit.c')
+  sp_test = executable('stamp-policy-unit',
+    'stamp-policy-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('stamp completion contract (unit)', sp_test)
+endif
+
 # Hold ledger: time spent inside the library per call site (counters, slow-call lines + cap, 10 s summary window, formatter, overhead).
 if fs.is_file(meson.current_source_dir() / 'arm64-hold-unit.c')
   hold_test = executable('arm64-hold-unit',
@@ -3364,6 +3375,17 @@ if fs.is_file(meson.current_source_dir() / 'pipe-retry-unit.c') and vulkan_dep.f
   test('pipeline -13 retry ladder: order, cache, DEVICE_LOST stop, bounds (lavapipe, injected -13)', pipe_retry_test, timeout : 120)
 endif
 
+# Retry-ladder cache key (pr_key) separates every desc field that changes the VkPipeline (host lavapipe, injected -13).
+if fs.is_file(meson.current_source_dir() / 'pipe-retry-key-lavapipe.c') and vulkan_dep.found()
+  pipe_retry_key_test = executable('pipe-retry-key-lavapipe',
+    'pipe-retry-key-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('pipeline retry cache key: blend / mask / samples / A2C / vertex layout (lavapipe, injected -13)', pipe_retry_key_test, timeout : 120)
+endif
+
 # Metal colour load action -> Vulkan load op (and the DontCare->Load A/B switch).
 if fs.is_file(meson.current_source_dir() / 'color-load-op-unit.c') and vulkan_dep.found()
   color_load_op_test = executable('color-load-op-unit',
@@ -3394,6 +3416,18 @@ if fs.is_file(meson.current_source_dir() / 'mrt-unwritten-output-lavapipe.c') an
     build_by_default : true,
   )
   test('two colour attachments: a fragment shader writing only Location 0 leaves attachment 1 untouched (legacy + dynamic rendering, lavapipe)', mrt_test, timeout : 120)
+endif
+
+# A fragment function returning [[color(N)]] must write colour attachment N (translated output Location == the AIR "air.render_target" index); S26 pipe 127 / passes 48 + 53. Skips (77) without a device.
+if fs.is_file(meson.current_source_dir() / 'air2spv-fragment-output-rt-index-lavapipe.c') and vulkan_dep.found()
+  rt_idx_test = executable('air2spv-fragment-output-rt-index-lavapipe',
+    'air2spv-fragment-output-rt-index-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('fragment [[color(N)]] output writes attachment N, translated Location == render_target index (lavapipe)', rt_idx_test, timeout : 120)
 endif
 
 foreach t : ['attachment-preserve-lavapipe', 'mixed-format-mrt-lavapipe']
@@ -3529,6 +3563,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-sync-lavapipe.c') and 
   test('arm64 compute / render / compute ordering inside one exec (lavapipe, CPU reference)', compute_sync_a64_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT'], timeout : 120)   # synchronization validation: hazards between the recorded compute / render commands fail the test (lavapipe itself cannot show them)
 endif
 
+# Render -> Compute -> Render -> guest write-back in ONE exec, and stamp-after-write-back order (lavapipe, CPU reference; not Adreno).
+if fs.is_file(meson.current_source_dir() / 'sync-r2c2r-lavapipe.c') and vulkan_dep.found()
+  r2c2r_test = executable('sync-r2c2r-lavapipe',
+    'sync-r2c2r-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('render -> compute -> render -> write-back, stamp order (lavapipe, CPU reference)', r2c2r_test, env : ['LAGFX_VK_VALIDATION=1', 'VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT'], timeout : 120)
+endif
+
 # UChar4 -> float vertex input on a device without R8G8B8A8_USCALED: UINT attribute + vertex SPIR-V rewrite (OpConvertUToF), native vs fallback vs CPU reference on lavapipe.
 if fs.is_file(meson.current_source_dir() / 'vtx-uscaled-fallback-lavapipe.c') and vulkan_dep.found()
   vtx_uscaled_fb_test = executable('vtx-uscaled-fallback-lavapipe',
@@ -3598,6 +3643,15 @@ pipeline_color_decode_test = executable('pipeline-color-decode-unit',
 )
 test('pipeline colour attachment decode (unit)', pipeline_color_decode_test)
 
+# Colour-attachment anchor accepts every colour-renderable MTLPixelFormat (real S26 descriptors, one-variable format sweep).
+arm64_color_att_formats_test = executable('arm64-color-att-formats-unit',
+  'arm64-color-att-formats-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('arm64 colour attachment anchor: all colour pixel formats (unit)', arm64_color_att_formats_test)
+
 # Per-attachment write mask + blend, real draw: the S26 PSO 6_13 condition (RT0 BGRA8 mask 0, RT1 RGBA16F mask 0, RT2 R32F mask R + ONE/ONE blend) and a 4-attachment variant, pre-fix variants as mutation check.
 if fs.is_file(meson.current_source_dir() / 'pipeline-mrt-blend-lavapipe.c') and vulkan_dep.found()
   pipeline_mrt_blend_test = executable('pipeline-mrt-blend-lavapipe',
@@ -3647,4 +3701,24 @@ if fs.is_file(meson.current_source_dir() / 'air-ref-pixels-spec-lavapipe.c') and
     build_by_default : true,
   )
   test('product-table specialised A2Xghfc d5/d6/d8 vs independent CPU reference (RGBA16F x2, PSO38 shape, lavapipe)', arpsf_test, timeout : 120)
+endif
+
+# Independent CPU reference for the PRODUCT-table modules u3 / u1 / u8 / u4 / d32 (companion of the d5/d6/d8 test above), lavapipe only. The should_fail rows are test-sensitivity
+# mutations of the REFERENCE (each must make the comparison FAIL; MUT_NO_SAT only shows in RGBA16F because UNORM8 clamps by itself).
+if fs.is_file(meson.current_source_dir() / 'air-ref-pixels-spec2-lavapipe.c') and vulkan_dep.found()
+  arps2_srcs = ['air-ref-pixels-spec2-lavapipe.c', '../src/protocol/spec_fs.c', '../src/protocol/spec_fs_data.c']
+  arps2_inc = [include_dir, internal_include_dir, include_directories('../src')]
+  arps2_dep = [vulkan_dep, cc.find_library('m', required : false)]
+  test('product-table specialised A2Xghfc u3/u1/u8/u4/d32 vs independent CPU reference (BGRA8+RGBA16F, lavapipe)',
+    executable('air-ref-pixels-spec2-lavapipe', arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, build_by_default : true), timeout : 120)
+  test('product-table specialised A2Xghfc u3/u1/u8/u4/d32 vs independent CPU reference (RGBA16F x2, PSO38 shape, lavapipe)',
+    executable('air-ref-pixels-spec2-rgba16f-lavapipe', arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-DRT0_FLOAT'], build_by_default : true), timeout : 120)
+  foreach mut : ['MUT_IGNORE_PREVIOUS', 'MUT_U1_NOSPLAT', 'MUT_U8_NOCLAMP', 'MUT_U3_NOVCOL', 'MUT_U4_SWAP', 'MUT_U4_NOFW', 'MUT_D32_NOSQ', 'MUT_D32_NOSWZ']
+    test('mutation ' + mut + ': u3/u1/u8/u4/d32 reference must FAIL (BGRA8, lavapipe)',
+      executable('air-ref-pixels-spec2-' + mut.to_lower(), arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-D' + mut], build_by_default : true),
+      should_fail : true, timeout : 120)
+  endforeach
+  test('mutation MUT_NO_SAT: u3/u1/u8/u4/d32 reference must FAIL (RGBA16F x2, lavapipe)',
+    executable('air-ref-pixels-spec2-mut_no_sat', arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-DRT0_FLOAT', '-DMUT_NO_SAT'], build_by_default : true),
+    should_fail : true, timeout : 120)
 endif
