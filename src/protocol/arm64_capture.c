@@ -412,6 +412,9 @@ static uint64_t small_max(void) { return env_u64("LAGFX_ARM64_DUMP_SMALL_MAX", 4
 static uint64_t small_reserve(void) { const char *t = getenv("LAGFX_ARM64_DUMP_DATA_MAX_TOTAL"), *r = getenv("LAGFX_ARM64_DUMP_SMALL_RESERVE"); return env_u64("LAGFX_ARM64_DUMP_SMALL_RESERVE", (t && t[0] && !(r && r[0])) ? 0 : (48ull << 20)); }
 static uint64_t max_total(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_TOTAL", 128ull << 20); }
 static uint64_t max_exec(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", 64ull << 20); }
+/* Per-exec key-buffer reserve (default 0 = off, old behaviour): once an exec has spent max_exec on large textures, buffers (vertex/index/uniform data, each <= LAGFX_ARM64_DUMP_SMALL_MAX) are still
+ * admitted up to this many extra bytes per exec. Textures never use it. The total cap (with its small reserve) still applies in put_blob. */
+static uint64_t key_reserve(void) { return env_u64("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", 0); }
 /* Focus render target: passes whose first colour attachment is exactly WxH (default 800x600 = the S26 installer window backing; LAGFX_ARM64_DUMP_FOCUS=WxH, 0 = off). Their pre/post images, bound
  * resources and draws are recorded from a separate budget: first FOCUS_PASSES passes, FOCUS_DRAWS draws, FOCUS_BYTES blob bytes, blobs <= 16 MiB, per-exec +64 MiB. */
 static bool focus_size(uint32_t *w, uint32_t *h) { const char *e = getenv("LAGFX_ARM64_DUMP_FOCUS"); if (!e) e = "800x600"; unsigned a = 0, b = 0; if (e[0] == '0' && !e[1]) return false; if (sscanf(e, "%ux%u", &a, &b) != 2 || !a || !b) return false; *w = a, *h = b; return true; }
@@ -536,6 +539,7 @@ typedef struct { uint64_t hash; uint32_t *w; size_t bytes; } cspv_t;
 struct lagfx_a64_cap {
     lagfx_protocol_t *p; lagfx_a64_rexec_t *x; uint32_t task, exec, seq;
     uint64_t mem;
+    uint64_t key_mem;   /* bytes admitted through the per-exec key-buffer reserve (beyond max_exec) */
     csnap_t *snaps; uint32_t nsnaps, capsnaps;
     cpass_t *passes; uint32_t npasses, cappasses; bool pass_open;
     cdraw_t *draws; uint32_t ndraws, capdraws;
@@ -840,7 +844,9 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     s->done = true;
     const bool fx = s->focus && want <= focus_blob_max() && c->mem + want <= max_exec() + (64ull << 20);
     const bool nx = s->named && C.named_snap + want <= named_bytes_max();   /* named pass: its own memory budget (counted when the copy is recorded; deduped blobs cost less on disk) */
-    if (!want || (c->mem + want > max_exec() && !fx && !nx)) {
+    const bool kx = s->mode == M_BUF && want <= small_max() && c->key_mem + want <= key_reserve();
+    const bool over = c->mem + want > max_exec();
+    if (!want || (over && !fx && !nx && !kx)) {
         R_SKIP(c->p);
         if (want) { C.drop_exec++; set_stop(STOP_EXEC_CAP); }
         return;
@@ -850,6 +856,7 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     if (!ok) { R_FAIL(c->p); return; }
     if (s->s.bytes < s->s.full) C.drop_obj++;   /* truncated by max_obj */
     c->mem += s->s.bytes;
+    if (over && !fx && !nx && kx) c->key_mem += s->s.bytes;
     if (s->named) C.named_snap += s->s.bytes;
     s->ok = true;
     c->p->diag2.exec.pipe.cap_snaps++;

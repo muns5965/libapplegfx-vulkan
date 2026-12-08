@@ -531,6 +531,62 @@ static void test_capture_filters_and_caps(void) {
     puts("PASS: capture: draw-number / pipeline filters and the hard byte cap (counted in cap_skipped_*)");
 }
 
+/* per-exec key-buffer reserve (LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE): once max_exec is spent, vertex/index buffers still get a bounded per-exec extra; textures never do; off by default */
+static bool kr_vb_stored(lagfx_cap_t *c, const lagfx_cap_draw_t *d, const float *want8) {
+    const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, d->vtx_buf);
+    if (!vb || !vb->blob) return false;
+    size_t n; uint8_t *b = lagfx_cap_read_blob(c, vb->blob, &n);
+    bool ok = b && n == 0x4000 && !memcmp(b, want8, 8 * sizeof(float)); free(b);
+    return ok;
+}
+static bool kr_any_tex_blob(lagfx_cap_t *c) {
+    for (size_t i = 0; i < c->natts; i++) {
+        const lagfx_cap_img_t *a = lagfx_cap_find_img(c, c->atts[i].pre), *b = lagfx_cap_find_img(c, c->atts[i].post);
+        if ((a && a->blob) || (b && b->blob)) return true;
+    }
+    return false;
+}
+static void test_capture_exec_key_reserve(void) {
+    const float v[8] = { -0.9f, -0.9f, 0.9f, -0.9f, 0.0f, 0.9f, 0.0f, 0.0f };
+    lagfx_protocol_t *p; lagfx_cap_t *c;
+    /* 1. reserve off (default): the exec budget (1 byte) drops everything, as before */
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    p = two_execs();
+    c = lagfx_cap_load(g_dir, NULL); assert(c && c->ndraws == 2 && !kr_vb_stored(c, &c->draws[0], v) && !kr_any_tex_blob(c));
+    lagfx_cap_free(c); free(p);
+    /* 2. reserve 32 KiB per exec: the vertex buffer (16 KiB) is stored in both execs, the attachments (textures) are not */
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "32768", 1);
+    p = two_execs();
+    c = lagfx_cap_load(g_dir, NULL); assert(c && c->ndraws == 2);
+    assert(kr_vb_stored(c, &c->draws[0], v) && kr_vb_stored(c, &c->draws[1], v));   /* second exec: the counter was reset per exec */
+    assert(!kr_any_tex_blob(c));
+    lagfx_cap_free(c); free(p);
+    /* 3. the reserve is bounded: 16 KiB covers one 16 KiB buffer per exec, so exec 2's index buffer (second buffer) is lost while its vertex buffer is kept */
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "16384", 1);
+    p = two_execs();
+    c = lagfx_cap_load(g_dir, NULL); assert(c && c->ndraws == 2);
+    assert(kr_vb_stored(c, &c->draws[0], v) && kr_vb_stored(c, &c->draws[1], v));
+    { const lagfx_cap_buf_t *ib = lagfx_cap_find_buf(c, c->draws[1].index_buf); assert(!ib || !ib->blob); }
+    lagfx_cap_free(c); free(p);
+    /* 4. a buffer larger than the reserve, or larger than SMALL_MAX, is not admitted */
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "4096", 1);
+    p = two_execs(); c = lagfx_cap_load(g_dir, NULL); assert(c && !kr_vb_stored(c, &c->draws[0], v) && !kr_vb_stored(c, &c->draws[1], v)); lagfx_cap_free(c); free(p);
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "1048576", 1); setenv("LAGFX_ARM64_DUMP_SMALL_MAX", "4096", 1);
+    p = two_execs(); c = lagfx_cap_load(g_dir, NULL); assert(c && !kr_vb_stored(c, &c->draws[0], v) && !kr_vb_stored(c, &c->draws[1], v)); lagfx_cap_free(c); free(p);
+    unsetenv("LAGFX_ARM64_DUMP_SMALL_MAX");
+    /* 5. the total cap still applies to reserve-admitted buffers */
+    fresh_dir(); cap_env(NULL, NULL, "1024"); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "1048576", 1);
+    p = two_execs(); assert(p->diag2.exec.pipe.cap_bytes <= 1024); free(p);
+    /* 6. focus render target keeps working with the reserve on (its own budget, textures included) */
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "16x16", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "32768", 1);
+    p = two_execs();
+    c = lagfx_cap_load(g_dir, NULL); assert(c && c->ndraws == 2 && kr_any_tex_blob(c) && kr_vb_stored(c, &c->draws[0], v));
+    lagfx_cap_free(c); free(p);
+    unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC"); unsetenv("LAGFX_ARM64_DUMP_FOCUS"); unsetenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE");
+    cap_env_off();
+    puts("PASS: capture: per-exec key-buffer reserve (off by default, bounded, per-exec reset, buffers only, total cap, focus)");
+}
+
 static void test_capture_skipped_draw(void) {
     fresh_dir(); cap_env(NULL, "1", NULL);
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
@@ -1222,6 +1278,7 @@ int main(void) {
         test_capture_off_by_default();
         test_capture_basic();
         test_capture_filters_and_caps();
+        test_capture_exec_key_reserve();
         test_capture_skipped_draw();
         test_capture_loader_unknown();
         test_reshist();
