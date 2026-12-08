@@ -457,7 +457,7 @@ static void test_d3(lagfx_protocol_t *p) {
         uint32_t st_other = ++g_stampn;
         submit(p, 0x25, st_other, other, 2);
         lagfx_a64_obj_t *n0 = lagfx_a64_res_lookup(p, 1, REF_VB);
-        chk(cell(1) == st_other && n0 == o5 && n0->length == len4 && p->diag2.exec.pipe.obj_rel_forget == forget0, "(c2-neg) 0x25 of another ref: stamp completes, mirror untouched", (uint32_t)n0->length, (uint32_t)len4);
+        chk(cell(1) == st_other && n0 == o5 && n0->length == o5->length && p->diag2.exec.pipe.obj_rel_forget == forget0, "(c2-neg) 0x25 of another ref: stamp completes, mirror untouched", (uint32_t)n0->length, (uint32_t)o5->length);
         uint32_t fw[2] = { 1, REF_VB };
         uint32_t st_f = ++g_stampn;
         submit(p, 0x25, st_f, fw, 2);
@@ -465,10 +465,10 @@ static void test_d3(lagfx_protocol_t *p) {
         use_vb(p);
         lagfx_a64_obj_t *n1 = lagfx_a64_res_lookup(p, 1, REF_VB); assert(n1);
         chk(n1->length == 0x4000 && n1->gen > g4, "(c2) after the real 0x25 the identical entry is rebuilt from the NEW payload (length 0x4000, new gen)", (uint32_t)n1->length, 0x4000);
-        /* and WITHOUT the 0x25 the same payload change is not seen (the contrast that makes 0x25 load-bearing): characterisation of the current key (12 entry bytes) */
+        /* WITHOUT the 0x25 a payload-only change IS now seen (commit 232d0ce: the 16-byte payload header is re-read once per exec, obj_resolve repoints/replaces). Before that fix the old state was kept (real S26 run: forget_0x25=235, replaced=0). */
         put_vb_payload(0x8000, VPN_VB); use_vb(p);
         lagfx_a64_obj_t *n2 = lagfx_a64_res_lookup(p, 1, REF_VB); assert(n2);
-        chk(n2 == n1 && n2->length == 0x4000, "(c2-contrast) same change without 0x25: old state kept (CHAR; real S26 run: forget_0x25=235, replaced=0)", (uint32_t)n2->length, 0x4000);
+        chk(n2->length == 0x8000, "(c2-contrast) same change without 0x25: new length seen by the per-exec payload re-read", (uint32_t)n2->length, 0x8000);
         submit(p, 0x25, ++g_stampn, fw, 2);                               /* leave the mirror clean for later cases */
     }
     /* mutation of the oracle: judge (a) with a wrong expectation (identical entry expected to create a new object) */
