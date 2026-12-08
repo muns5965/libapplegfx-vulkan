@@ -1807,6 +1807,25 @@ if fs.is_file(meson.current_source_dir() / 'cursor-afterimage-unit.c') and vulka
   test('cursor afterimage: display-surface cursor frames, load/store/scissor, DontCare, rotation (lavapipe, validation)', cai_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
 
+# Re-mapped display surface: the guest's own pixels in the new pages are never overwritten by the old host image (guard pend_hash / ms_pend_untouched), swept over every shell-visible timing + guard-off control (lavapipe).
+# The harness is cursor-afterimage-unit.c itself (not modified): a generated copy with main() renamed and the shell memory callbacks routed through the injection hooks of remap-guest-write-unit.c.
+sed_prog = find_program('sed', required : false)
+if sed_prog.found() and fs.is_file(meson.current_source_dir() / 'remap-guest-write-unit.c') and fs.is_file(meson.current_source_dir() / 'cursor-afterimage-unit.c') and vulkan_dep.found()
+  cai_body = custom_target('cursor-afterimage-body',
+    input : 'cursor-afterimage-unit.c',
+    output : 'cursor-afterimage-body.inc',
+    command : [sed_prog, '-e', 's/^int main(void) {/int cai_main_unused(void) {/', '-e', 's|d.shell.read_memory = rd; d.shell.write_memory = wr;|d.shell.read_memory = e2_rd; d.shell.write_memory = e2_wr;|','@INPUT@'],
+    capture : true,
+  )
+  rgw_test = executable('remap-guest-write-unit',
+    ['remap-guest-write-unit.c', cai_body],
+    include_directories : [include_dir, internal_include_dir, include_directories('.')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('remap guest write: old host image never overwrites guest pixels in the new pages (lavapipe, validation)', rgw_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 600)
+endif
+
 # F-2 independent GPU readback (LAGFX_WB_VERIFY / LAGFX_GPU_READBACK): pure compare tests + lavapipe integration with validation and negative controls.
 if fs.is_file(meson.current_source_dir() / 'gpu-readback-unit.c') and vulkan_dep.found()
   rb_test = executable('gpu-readback-unit',
