@@ -1159,7 +1159,7 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
          * copy a full one). Before, the flag-4 / immediate paths (they ignore the -1) kept the OLD identity and dropped EVERY later write-back of that surface until the guest flagged it guest-written. */
         const uint64_t gi = gs_ident(&gs, ms_list_hash(p, &gs));
         if (ms->id_pend && ms->id_pend == gi) { ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_pend = 0; }
-        else { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); ms->id_pend = gi; return -1; }
+        else { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); if (!ms->id_pend) ms->wb_retries = 0; /* a remap is not a failed transfer: a surface whose retries were used up by an earlier failure can still be caught up (ms_remap_scan) */ ms->id_pend = gi; return -1; }
     } else ms->id_pend = 0;   /* the descriptor names the pages the mirror was taken from again (or never changed) */
     if (ms->vchk && ms->shadow) {   /* LAGFX_WB_DIRTY=2: the rows outside the projected band must still hold the bytes they held before this copy (the image did not change there) */
         const size_t rb = (size_t)ms->w * ms->bpp;
@@ -2263,13 +2263,36 @@ uint32_t lagfx_a64_res_sync_to_guest(lagfx_protocol_t *p, uint32_t task, const u
 
 /* The swap copy's fence signalled: pay the surfaces it carried. Only a surface actually written leaves the debt (swap_flushed); a re-mapped one is dropped
  * (swap_dropped); an unreadable one stays owed (swap_failed) for the next display command. */
+/* A surface whose write-back was dropped once because the guest re-mapped it (ms_finish_down: id_pend) and that nothing owes any more: the GPU image is still the newer one. */
+static bool ms_remap_cand(const msurf_t *ms) { return ms->id_pend && ms->id_set && ms->host_valid && !ms->owed && !ms->down_pending && ms->wb_retries < WB_RETRY_MAX; }
+/* Without a further render / GPU completion no finish would ever look at such a surface again, and the new pages would stay stale until the next frame. Each display command / idle present
+ * looks at the descriptor of every candidate: the SAME new mapping again = owe the surface (the finish then adopts it and writes the whole image); the original pages again = healed by nothing
+ * (id_pend dropped, the next render writes them); another mapping = it becomes the pending one (A->B->C never adopts B); unreadable = counted. Every look but the adopting one counts in wb_retries, so
+ * a descriptor that keeps changing or never comes back is given up after WB_RETRY_MAX looks. */
+static void ms_remap_scan(lagfx_protocol_t *p, mgr2_t *m) {
+    for (uint32_t i = 0; i < m->nms; i++) {
+        msurf_t *ms = m->ms[i];
+        if (!ms || !ms_remap_cand(ms) || ms->plane == MS_PLANE_RGB541) continue;
+        lagfx_guest_surface_t gs;
+        if (!ms_desc(p, ms->mapping, ms->plane, &gs)) { if (++ms->wb_retries >= WB_RETRY_MAX) ms->id_pend = 0, ms->wb_retries = 0; continue; }
+        if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { ms->id_pend = 0; continue; }
+        const uint64_t gi = gs_ident(&gs, ms_list_hash(p, &gs));
+        if (gi == ms->id_pend) { ms_mark_all(ms, WBD_REMAP); ms->owed = true; }
+        else if (gs.page_list_gpa == ms->id_pl && gs.alloc == ms->id_alloc && gs.first_offset == ms->id_first && gs.npages == ms->id_np && gs.row_bytes == ms->id_row && (!ms->id_hash || ms_list_hash(p, &gs) == ms->id_hash)) ms->id_pend = 0;
+        else { ms->id_pend = gi; if (++ms->wb_retries >= WB_RETRY_MAX) ms->id_pend = 0, ms->wb_retries = 0; }
+    }
+}
 static void swap_done(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *vk) {
     for (uint32_t i = 0; i < m->sw_n; i++) {
         msurf_t *ms = m->sw_sel[i];
         uint64_t sk = MRUN(p).mapped_pages_skipped;
         int r = ms_finish_down(p, ms, m->sw_gen);
         if (r > 0) { ms->owed = false, MRUN(p).swap_flushed++; if (MRUN(p).mapped_pages_skipped != sk) MRUN(p).swap_partial++; }   /* absent guest pages cannot be written now; counted, not retried */
-        else if (r < 0) ms->owed = false, ms->host_valid = false, ms->guest_stale = false, ms->id_set = false, MRUN(p).swap_dropped++;   /* the pixels belong to a mapping that is gone: the image is not a copy of anything */
+        else if (r < 0) {   /* the pixels belong to a mapping that is gone */
+            ms->owed = false, MRUN(p).swap_dropped++;
+            if (!ms_remap_cand(ms)) ms->host_valid = false, ms->guest_stale = false, ms->id_set = false;   /* the image is not a copy of anything */
+            /* else: a re-mapped surface whose first frame was dropped (ms_finish_down id_pend): the GPU image stays the newer one; ms_remap_scan (next display command / idle present) pays it to the new pages once the same mapping is seen again */
+        }
         else MRUN(p).swap_failed++;
     }
     vkDestroyFence(vk->device, m->sw_fence, NULL);
@@ -2293,6 +2316,7 @@ static lagfx_a64_status_t swap_poll(lagfx_protocol_t *p, mgr2_t *m, uint32_t wai
 static uint32_t display_swap_impl(lagfx_protocol_t *p, bool idle, uint32_t wait_ms) {
     mgr2_t *m = p ? p->a64_res : NULL;
     if (!m) return 0;
+    ms_remap_scan(p, m);
     if (!mapped_wb_on_swap()) { bool any = false; for (uint32_t i = 0; i < m->nms && !any; i++) any = m->ms[i] && m->ms[i]->owed; if (!any) return 0; }   /* immediate mode owes nothing unless a write-back failed: then this pays the retry */
     if (!idle) MRUN(p).swap_events++;
     struct lagfx_vk_state *vk = vk_of(p);
@@ -2359,7 +2383,7 @@ bool lagfx_a64_res_owed_or_parked(lagfx_protocol_t *p) {
     mgr2_t *m = p ? p->a64_res : NULL;
     if (!m) return false;
     if (m->sw_fence) return true;
-    for (uint32_t i = 0; i < m->nms; i++) if (m->ms[i] && m->ms[i]->owed) return true;
+    for (uint32_t i = 0; i < m->nms; i++) if (m->ms[i] && (m->ms[i]->owed || ms_remap_cand(m->ms[i]))) return true;
     return false;
 }
 
