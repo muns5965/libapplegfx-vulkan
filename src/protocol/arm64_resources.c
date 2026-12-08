@@ -516,6 +516,7 @@ static bool pending_wait(struct lagfx_vk_state *vk, mgr2_t *m);
 void lagfx_a64_res_destroy(lagfx_protocol_t *p) {
     if (!p || !p->a64_res) return;
     mgr2_t *m = p->a64_res;
+    LAGFX_LOG("g7-res-mirror: execs=%llu uploads=%llu unlisted_rereads=%llu unlisted_reread_mib=%.1f", (unsigned long long)m->st.execs, (unsigned long long)m->st.uploads, (unsigned long long)m->st.unlisted_rereads, (double)m->st.unlisted_reread_bytes / 1048576.0);
     struct lagfx_vk_state *vk = vk_of(p);
     bool busy = m->pending != NULL || m->sw_fence != VK_NULL_HANDLE;
     const bool hung = hung_busy(m);   /* a timed-out one-shot: its objects may still be in use */
@@ -1545,6 +1546,7 @@ lagfx_a64_obj_t *lagfx_a64_res_object(lagfx_a64_rexec_t *x, uint32_t ref) {
          * Re-read it once per exec (rd_epoch), unless the GPU wrote it since its last read (gpu_dirty: the GPU's bytes are newer) or the guest copy is stale. */
         guest_upload(x->p, x->m, x->t, o);
         o->host_valid = true;
+        x->m->st.unlisted_rereads++, x->m->st.unlisted_reread_bytes += o->length;   /* cost of the per-exec re-read: measured, not assumed */
     }
     return o;
 }

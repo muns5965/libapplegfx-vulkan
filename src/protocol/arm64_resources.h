@@ -61,7 +61,7 @@
 #define LAGFX_A64_MAX_OBJ_BYTES (256ull << 20)
 
 typedef struct {
-    uint64_t execs, res, uploads, downloads, stale_skips, cw_added, cw_dropped, unmapped_pages, bad_object;
+    uint64_t unlisted_rereads, unlisted_reread_bytes, execs, res, uploads, downloads, stale_skips, cw_added, cw_dropped, unmapped_pages, bad_object;
     uint64_t sync_cmds, sync_objs, sync_skipped, inv_cmds, inv_objs, inv_missing, hint_cmds, res_cmd_bad;   /* ops 0x35/0x3e, 0x34, 0x3f */
     uint64_t gpu_timeout, gpu_fail, busy_skipped, aborted;   /* gpu_timeout: bounded wait ran out (pending, not failed); gpu_fail: a Vulkan call failed or the device was lost; busy_skipped: begin refused while the previous exec was still pending */
     uint64_t blit_seen, blit_done, blit_rejected, blit_noop, blit_unsupported;   /* per command */
