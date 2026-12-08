@@ -661,6 +661,10 @@ static _Atomic int g_narrow_i64_global;
 static _Thread_local bool t_narrow64;          /* narrowing active for the current translation */
 static _Thread_local bool t_narrow_used;       /* at least one i64 was narrowed */
 static _Thread_local bool t_narrow_unsafe;     /* genuine 64-bit data seen while narrowing: module refused */
+/* GEP addresses that could NOT be expressed (index dropped / chain too long for ops[16]): the access would hit the wrong element. Default: the module is refused (like an unimplemented atomic);
+ * LAGFX_ALLOW_GEP_ADDR_LOSS=1 restores the old behaviour (translate with the wrong address, loud log). */
+static _Thread_local struct { uint32_t n; char first[96]; } t_gep_lost;
+static void gep_addr_lost(const char *why) { if (!t_gep_lost.n) snprintf(t_gep_lost.first, sizeof t_gep_lost.first, "%s", why); t_gep_lost.n++; }
 static _Thread_local char t_narrow_reason[64]; /* first reason */
 static void narrow_unsafe(const char *why) { if (!t_narrow_unsafe) snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why); t_narrow_unsafe = true; }
 void lagfx_air2spv_restore_narrow_refusal(const char *why) { snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why ? why : ""); t_narrow_unsafe = why && why[0]; }
@@ -8458,15 +8462,16 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
     if (fold) {
         uint32_t idx0_id = resolve_relative((uint32_t)inst->ops[3], next_val_id);
         uint32_t k_spv = resolve_value_spv(c, idx0_id);
-        bool k_unresolved = (k_spv == 0u);   /* an unresolved offset is NOT folded as 0: the fold is refused and logged below */
+        bool k_unresolved = (k_spv == 0u) || lagfx_air2spv_test_gep_chain_mode == 4;   /* mode 4 (test seam): every fold behaves as if its offset were unresolved */   /* an unresolved offset is NOT folded as 0: the fold is refused and logged below */
         if (k_unresolved) k_spv = emit_const_uint32(c, 0u);
         int32_t kl = 0;
         if (resolve_value_lit_i32(c, idx0_id, &kl) && kl >= 0) k_spv = emit_const_uint32(c, (uint32_t)kl);
         gep_ix_t kx = gep_ix_make(c, idx0_id, k_spv), sum;
-        bool too_long = (brec->n + 3u > 16u);   /* the rebuilt chain (root + n indices + runtime-array / component slots) must fit ops[16]: never truncate it */
+        bool too_long = (brec->n + (rtarr_elem ? 1u : 0u) + (comp_idx >= 0 ? 1u : 0u) + (idx_end > 1u ? idx_end - 1u : 0u) > 13u);   /* the rebuilt chain (root + n indices + runtime-array / component slots) must fit ops[16]: never truncate it */
         bool sum_ok = k_unresolved || too_long ? false : (lagfx_air2spv_test_gep_chain_mode == 2) ? (sum = kx, true) : gep_ix_add(c, &brec->ix[brec->n - 1u], &kx, &sum);
         if (sum_ok && lagfx_air2spv_test_gep_chain_mode == 3) { gep_ix_t one = { emit_const_uint32(c, 1u), emit_type_int_w(c, 32u, 0u), 32u, true, 1 }, s2; if (gep_ix_add(c, &sum, &one, &s2)) sum = s2; }
         if (!sum_ok) {
+            gep_addr_lost(k_unresolved ? "offset value unresolved" : too_long ? "address chain too long for ops[16]" : "constant element offset out of range");
             LAGFX_WARN("gep: first index cannot be expressed (%s) -- dropped (result addresses the base): MISTRANSLATED ADDRESS",
                        k_unresolved ? "offset value unresolved" : too_long ? "address chain too long for ops[16]" : "constant element offset out of range");
             bind_value_spv(c, result_value_id, ptr_spv);
@@ -8486,17 +8491,20 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
         gep_ix_t z = { ops[op_count - 1u], emit_type_int_w(c, 32u, 0u), 32u, true, 0 };
         nrec.ix[nrec.n++] = z;
     }
-    if (comp_idx >= 0) {
+    if (comp_idx >= 0 && op_count >= 16u) gep_addr_lost("component index does not fit ops[16]");
+    else if (comp_idx >= 0) {
         ops[op_count++] = emit_const_uint32(c, (uint32_t)comp_idx);
         gep_ix_t z = { ops[op_count - 1u], emit_type_int_w(c, 32u, 0u), 32u, true, comp_idx };
         if (nrec.n < 13u) nrec.ix[nrec.n++] = z; else rec_ok = false;
     }
-    for (uint32_t i = fold ? 1u : first_idx; i < idx_end && op_count < 16u; i++) {
+    uint32_t i = fold ? 1u : first_idx;
+    for (; i < idx_end && op_count < 16u; i++) {
         uint32_t idx_rel = (uint32_t)inst->ops[3u + i];
         uint32_t idx_id  = resolve_relative(idx_rel, next_val_id);
         uint32_t idx_spv = resolve_value_spv(c, idx_id);
         if (!idx_spv) {
-            /* Unresolvable index — substitute uint 0. */
+            /* Unresolvable index — substitute uint 0 (counted: the address may be wrong). */
+            gep_addr_lost("index value unresolved (substituted by 0)");
             idx_spv = emit_const_uint32(c, 0u);
         }
         {   /* A literal index becomes a real OpConstant: struct member indices MUST be an OpConstant, and the module constant for LLVM's i32 0 is an OpConstantNull,
@@ -8507,6 +8515,7 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
         ops[op_count++] = idx_spv;
         if (nrec.n < 13u) nrec.ix[nrec.n++] = gep_ix_make(c, idx_id, idx_spv); else rec_ok = false;
     }
+    if (i < idx_end) gep_addr_lost("index list does not fit ops[16]");
     nrec.elem_ty = pointee;
     nrec.ptr_arith = ptr_arith || (brec && brec->ptr_arith);
     nrec.last_arr = (last_kind == 1) && nrec.n >= 1u;
@@ -13323,7 +13332,7 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     *out_size_bytes = 0u;
 
     xlate_ctx_t c = {0};
-    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; nr_reset();
+    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; t_gep_lost.n = 0; t_gep_lost.first[0] = 0; nr_reset();
     t_unsup_simd.n = 0; t_unsup_simd.first[0] = 0;
     t_unsup_tg.n = 0; t_unsup_tg.first[0] = 0;
     t_unsup_atomic.n = 0; t_unsup_atomic.first[0] = 0; t_unsup_atomic.first_reason = 0;
@@ -13426,6 +13435,12 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
         LAGFX_WARN("air2spv: module not translated: 64-bit data (%s) cannot be narrowed to 32 bits on a device without shaderInt64", t_narrow_reason);
         st = LAGFX_ERR_PROTOCOL;
         goto fail;
+    }
+    if (t_gep_lost.n) {   /* a GEP whose address could not be expressed would load / store at the WRONG element: refused by default (LAGFX_ALLOW_GEP_ADDR_LOSS=1 translates anyway) */
+        const char *al = getenv("LAGFX_ALLOW_GEP_ADDR_LOSS");
+        bool allow = al && al[0] && al[0] != '0';
+        LAGFX_WARN("air2spv: %u GEP address(es) not expressible (first: %s)%s", t_gep_lost.n, t_gep_lost.first, allow ? " -- LAGFX_ALLOW_GEP_ADDR_LOSS: translated with a WRONG address" : ": module not translated");
+        if (!allow) { st = LAGFX_ERR_PROTOCOL; goto fail; }
     }
     if (t_unsup_atomic.n) {   /* an atomic that was not translated is never dropped (its result would be an undefined value and its store lost): the module is not built */
         __atomic_add_fetch(&g_atomic_tot.modules, 1u, __ATOMIC_RELAXED);

@@ -103,6 +103,20 @@ static int real(void) {
 int main(int argc, char **argv) {
     const char *mu = getenv("LAGFX_TEST_MUTATION"); if (mu) lagfx_air2spv_test_gep_chain_mode = atoi(mu);
     if (argc > 1 && !strcmp(argv[1], "real")) return real();
+    {   /* an address that cannot be expressed must REFUSE the module (default) and only translate (wrong address, loud) under LAGFX_ALLOW_GEP_ADDR_LOSS=1 */
+        int save = lagfx_air2spv_test_gep_chain_mode; lagfx_air2spv_test_gep_chain_mode = 4;
+        size_t an = 0; uint8_t *air = slurp("gep_chain_gg.air.bc", &an); lagfx_air_module_t *m = NULL; uint8_t *spv = NULL; size_t sn = 0;
+        CHECK(air && lagfx_air_module_open(air, an, &m) == LAGFX_OK && m, "refusal fixture open");
+        unsetenv("LAGFX_ALLOW_GEP_ADDR_LOSS");
+        int rc = lagfx_air2spv_translate_module(m, &spv, &sn); free(spv); spv = NULL;
+        CHECK(rc != LAGFX_OK, "a GEP whose address cannot be expressed did not refuse the module (rc=%d)", rc);
+        setenv("LAGFX_ALLOW_GEP_ADDR_LOSS", "1", 1);
+        rc = lagfx_air2spv_translate_module(m, &spv, &sn); free(spv);
+        CHECK(rc == LAGFX_OK, "LAGFX_ALLOW_GEP_ADDR_LOSS=1 must translate anyway (rc=%d)", rc);
+        unsetenv("LAGFX_ALLOW_GEP_ADDR_LOSS");
+        if (m) lagfx_air_module_free(m); free(air); lagfx_air2spv_test_gep_chain_mode = save;
+        if (!g_fail) printf("PASS refusal of an inexpressible GEP address (default) / allow override\n");
+    }
     one("gep_chain_gg.air.bc", 0, 4, 4, 1, 0);        /* out[4t+k], k=0..3: 4 stores */
     one("gep_chain_rw.air.bc", 8, 8, 16, 1, 0);       /* 8 loads off in, 8 stores off out */
     one("gep_chain_half.air.bc", 8, 8, 16, 1, 1);
