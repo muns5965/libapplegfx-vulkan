@@ -516,7 +516,7 @@ static bool pending_wait(struct lagfx_vk_state *vk, mgr2_t *m);
 void lagfx_a64_res_destroy(lagfx_protocol_t *p) {
     if (!p || !p->a64_res) return;
     mgr2_t *m = p->a64_res;
-    LAGFX_LOG("g7-res-mirror: execs=%llu uploads=%llu unlisted_rereads=%llu unlisted_reread_mib=%.1f", (unsigned long long)m->st.execs, (unsigned long long)m->st.uploads, (unsigned long long)m->st.unlisted_rereads, (double)m->st.unlisted_reread_bytes / 1048576.0);
+    LAGFX_LOG("g7-res-mirror: execs=%llu uploads=%llu unlisted_rereads=%llu unlisted_reread_mib=%.1f upload_mib=%.1f upload_ms_total=%.1f upload_ms_max=%.2f", (unsigned long long)m->st.execs, (unsigned long long)m->st.uploads, (unsigned long long)m->st.unlisted_rereads, (double)m->st.unlisted_reread_bytes / 1048576.0, (double)m->st.upload_bytes / 1048576.0, (double)m->st.upload_ns / 1e6, (double)m->st.upload_max_ns / 1e6);
     struct lagfx_vk_state *vk = vk_of(p);
     bool busy = m->pending != NULL || m->sw_fence != VK_NULL_HANDLE;
     const bool hung = hung_busy(m);   /* a timed-out one-shot: its objects may still be in use */
@@ -583,12 +583,15 @@ static uint32_t lvl_dim(uint32_t v, uint32_t l) { v >>= l; return v ? v : 1u; }
 
 static uint64_t life_hash4k(const uint8_t *d) { uint64_t h = 1469598103934665603ull; for (int i = 0; d && i < 4096; i++) h = (h ^ d[i]) * 1099511628211ull; return h; }   /* LAGFX_RES_LIFE: FNV-1a of the first 4 KiB */
 /* guest pages <-> guest copy (16 KiB at a time; an unmapped page reads as zero and is not written back) */
+static uint64_t up_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
     if (!o->has_pages) return;
+    const uint64_t t0 = up_now_ns();
     for (uint64_t off = 0; off < o->length; off += 0x4000u) {
         uint8_t *d = o->map + off;
         if (!lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, d, 0x4000u)) memset(d, 0, 0x4000u), m->st.unmapped_pages++;
     }
+    { const uint64_t dt = up_now_ns() - t0; m->st.upload_ns += dt, m->st.upload_bytes += o->length; if (dt > m->st.upload_max_ns) m->st.upload_max_ns = dt; }   /* cost of every guest->mirror copy (all callers) */
     o->wgen++;
     o->rd_epoch = m->epoch, o->gpu_dirty = false;
     m->st.uploads++;
