@@ -1,0 +1,133 @@
+lagfx-pipefail-bundle 1
+result -13
+translator 0.1.0 (git 7141f502f287)
+origin arm64 pso task=2 ref=45
+vs_entry main
+fs_entry main
+vs_fn VfxXgh
+fs_fn A2Xghfc
+vs_hash 32379a23d866b2cc
+fs_hash c2ebe44761ab1eb9
+vs_bytes 8020
+fs_bytes 276936
+desc.color_format 97
+desc.depth_format 0
+desc.vtx_in_loc 0 0 0 0 0 0 0 0
+desc.vtx_in_comp 0 0 0 0 0 0 0 0
+desc.vtx_in_class 0 0 0 0 0 0 0 0
+desc.n_vtx_inputs 0
+desc.vtx_in_src_known 0 0 0 0 0 0 0 0
+desc.vtx_in_src_unfed 0 0 0 0 0 0 0 0
+desc.vtx_in_src_off 0 0 0 0 0 0 0 0
+desc.vtx_in_buf_known 0 0 0 0 0 0 0 0
+desc.vtx_in_buf 0 0 0 0 0 0 0 0
+desc.pso_attr_buf 0 0 0 0 0 0 0 0
+desc.pso_attr_buf_known 0
+desc.vtx_stride 0
+desc.pso_attr_fmt 0 0 0 0 0 0 0 0
+desc.pso_attr_off 0 0 0 0 0 0 0 0
+desc.n_pso_attrs 0
+desc.pso_attrs_serialized 0
+desc.topology_plus1 4
+desc.caps_enabled 18872479
+desc.vtx_fmt_mask 4294967295
+desc.vtx_fmt_mask_hi 2147483647
+desc.vtx_fmt_valid 1
+desc.blend_set 1
+desc.blend_enable 0
+desc.blend_const_dyn 0
+desc.blend_src_rgb 1
+desc.blend_dst_rgb 0
+desc.blend_op_rgb 0
+desc.blend_src_a 1
+desc.blend_dst_a 0
+desc.blend_op_a 0
+desc.color_write_mask 15
+desc.n_color 2
+desc.independent_blend 1
+desc.masks_valid 1
+desc.raster_order_access 1
+desc.raster_samples 1
+desc.alpha_to_coverage 0
+desc.sample_shading 0
+desc.min_sample_shading_permille 0
+desc.color_formats 97 97 0 0
+desc.color_write_masks 15 15 15 15
+desc.ds_depth_format 0
+desc.ds_stencil_format 0
+desc.dyn_state 1
+desc.no_color 0
+desc.slot_blend 0 0 0 0 0 0 0 0 0
+desc.slot_blend 1 1 0 1 0 0 1 0 0
+desc.slot_blend 2 0 0 0 0 0 0 0 0
+desc.slot_blend 3 0 0 0 0 0 0 0 0
+layout.sets 1
+layout.binding 0 7 1 1
+layout.binding 1 7 1 1
+layout.binding 2 7 1 1
+layout.binding 3 7 1 1
+layout.binding 4 7 1 1
+layout.binding 16 7 1 16
+layout.binding 17 7 1 16
+layout.binding 18 7 1 16
+layout.binding 19 7 1 16
+layout.binding 20 7 1 16
+layout.binding 21 7 1 16
+layout.binding 22 7 1 16
+layout.binding 23 2 1 16
+layout.binding 24 2 1 16
+layout.binding 25 2 1 16
+layout.binding 26 2 1 16
+layout.binding 27 2 1 16
+layout.binding 28 2 1 16
+layout.binding 29 2 1 16
+layout.binding 30 7 1 16
+layout.binding 31 2 1 16
+layout.binding 32 2 1 16
+layout.binding 33 2 1 16
+layout.binding 34 2 1 16
+layout.binding 35 2 1 16
+layout.binding 36 0 1 16
+layout.binding 37 0 1 16
+layout.binding 38 0 1 16
+layout.binding 39 0 1 16
+layout.binding 40 0 1 16
+layout.binding 41 10 1 16
+layout.binding 42 10 1 16
+layout.key ba96f6cf2f5c98f4
+# layout source: derived from the SPIR-V by lagfx_layout_derive (shared binding table); no push constant ranges are ever declared by lagfx_build_pipeline_layout_from_spv
+spec_constants 0
+dev.name Adreno (TM) 840
+dev.driver_version 2150932499
+dev.api_version 4210983
+dev.vendor_id 20803
+dev.device_id 1141180977
+dev.driver_name Qualcomm Technologies Inc. Adreno Vulkan Driver
+dev.driver_info Driver Build: 089d643e2a, Icecd8f0534, 1782882597
+Date: 07/01/26
+Compiler Version: E031.50.19.27
+Driver Branch: 
+
+dev.extensions VK_KHR_dynamic_rendering,VK_EXT_shader_atomic_float,VK_KHR_dynamic_rendering_local_read,VK_EXT_rasterization_order_attachment_access
+dev.features shaderInt64=1 shaderInt16=1 independentBlend=1 depthBiasClamp=1 samplerAnisotropy=1 shaderStorageImageWriteWithoutFormat=1 fragmentStoresAndAtomics=1 vertexPipelineStoresAndAtomics=1 shaderInt8=1 shaderFloat16=1 storageBuffer8BitAccess=1 uniformAndStorageBuffer8BitAccess=0 storagePushConstant8=0 storageBuffer16BitAccess=1 uniformAndStorageBuffer16BitAccess=0 storagePushConstant16=0 storageInputOutput16=0 variablePointers=1 variablePointersStorageBuffer=1 timelineSemaphore=1 descriptorIndexing=1 bufferDeviceAddress=1 dynamicRendering=1 synchronization2=1 subgroupSizeControl=1 dynamicRenderingLocalRead=1 rasterizationOrderColorAttachmentAccess=1
+dev.caps_enabled 18872479
+env.LAGFX_VTX_STRIDE (unset)
+env.LAGFX_DISABLE_YFLIP (unset)
+env.LAGFX_DISABLE_M2_SRCOVER (unset)
+env.LAGFX_VK_CAPS_OFF (unset)
+env.LAGFX_VK_NO_LOCAL_READ (unset)
+env.LAGFX_VK_NO_RASTER_ORDER (unset)
+# topology 3 primitiveRestart 0
+# rendering viewMask=0 colorAttachments=2 depthFormat=0 stencilFormat=0
+# color_format[0] 97
+# color_format[1] 97
+# blend flags=0x1 logicOpEnable=0 attachments=2
+# blend_att[0] enable=0 color=1/0/0 alpha=1/0/0 writeMask=0xf
+# blend_att[1] enable=0 color=1/0/0 alpha=1/0/0 writeMask=0xf
+# raster polygon=0 cull=0 front=0 depthClamp=0 discard=0 depthBias=1 lineWidth=1
+# multisample samples=1 sampleShading=0
+# depth_stencil(static) depthTest=0 depthWrite=0 compare=0 stencilTest=0 (dynamic when listed below)
+# viewport(static,ignored: dynamic) x=0 y=1080 w=1920 h=-1080
+# dynamic_states 0 1 1000267000 1000267001 3
+# stage 1 module=handle entry=main specialization=none
+# stage 16 module=handle entry=main specialization=none

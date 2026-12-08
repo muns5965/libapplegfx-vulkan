@@ -49,6 +49,7 @@
  */
 
 #include "instance.h"
+#include "a2x_variant_probe.h"
 #include "devinfo.h"
 #include "vtx_caps.h"
 #include "pipeline_matrix.h"
@@ -1189,6 +1190,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
 
     LAGFX_STAGE("vk_init:done");
     *out = s;
+    lagfx_a2x_probe_hook();   /* LAGFX_A2X_VARIANT_PROBE (default unset): diagnostic compile probe on its OWN device, returns at once when unset */
     return LAGFX_OK;
 }
 

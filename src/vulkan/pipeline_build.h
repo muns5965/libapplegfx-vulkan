@@ -235,6 +235,7 @@ extern int32_t (*lagfx_pipe_retry_test_rung_vr)(const char *rung_id, unsigned ru
 
 /* VkResult of the calling thread's last vkCreateGraphicsPipelines inside lagfx_pipeline_build() (lagfx_pipeline_build itself only returns LAGFX_ERR_BACKEND). */
 int32_t lagfx_pipeline_build_last_result(void);
+int64_t lagfx_pipeline_build_last_vk_us(void);   /* wall time of this thread's last vkCreateGraphicsPipelines inside lagfx_pipeline_build(), microseconds; -1 = none reached (reset it to -1 before a call) */
 
 /* FNV-1a 64 (historical offset basis 1469598103934665603, see pipeline_build.c) of a byte range = the "hash=" of the "pipeline-build-fail:" device log line (compare it with examples/dump-pairhash on a dump). */
 uint64_t lagfx_pipeline_spv_hash(const void *data, size_t n);

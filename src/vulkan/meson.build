@@ -23,6 +23,7 @@ lagfx_sources += files(
   'pipeline_cache.c',
   'pipeline_bundle.c',
   'pipeline_repro.c',
+  'a2x_variant_probe.c',
   'repro_draw.c',
   'repro_replay.c',
   'spv_variants.c',

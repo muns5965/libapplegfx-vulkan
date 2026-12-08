@@ -673,6 +673,65 @@ typedef struct {
 LAGFX_EXPORT lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipeline_repro_opts_t *opts, lagfx_pipeline_repro_result_t *result, char **report);
 LAGFX_EXPORT void lagfx_pipeline_repro_free_report(char *report);
 
+/* === A2Xghfc variant COMPILE probe ================================
+ *
+ * Diagnostic, isolated, compile-only: builds the original A2Xghfc fragment module and its prepared variants (tests/fixtures/a2xghfc-variants) as graphics pipelines through
+ * lagfx_pipeline_build() on a Vulkan device the call creates itself, one pipeline per module folder of `variants_dir` (each: state, vs.spv, fs.spv) and per PSO condition: when the folder
+ * has COND_* bundle folders (real failure bundles: state + vs.spv + fs.spv) every module is built once under each condition, using THAT bundle's own `state`; without them the module's own `state` is the condition, and records VkResult, vkCreateGraphicsPipelines wall time, peak-RSS growth, pipeline-cache use and the driver identity per row. A last row, the
+ * negative control (a copy of the first module cut before its OpEntryPoint), must FAIL. It draws nothing and compares nothing: BUILT means "the driver compiled it", never "same output".
+ * Nothing it creates outlives the call; it never touches a lagfx_device_t and never applies a variant to real rendering. The same function runs once at the first device init
+ * when the environment has LAGFX_A2X_VARIANT_PROBE=1 (or "only": the process then ends right after the probe) and LAGFX_A2X_VARIANT_PROBE_DIR=<variants_dir>; unset = nothing happens.
+ * The report lines ("a2x-probe: ...", "a2x-probe-row:" tab-separated) are also written to the library log at warn level.
+ */
+#define LAGFX_A2X_PROBE_ROWS 96u
+#define LAGFX_A2X_PROBE_NO_CONTROL 0x1u   /* skip the negative control (the report then says it was skipped) */
+#define LAGFX_A2X_PROBE_ISOLATE    0x2u   /* every row in a forked child with its OWN Vulkan instance and a wall-clock timeout (the caller's process never calls the driver). Ignored in a LAGFX_NO_PROCESS build (the Henge runner): rows then run in-process, protected by the journal + watchdog + crash handler (a hang / crash ends the process, the journal records the row, a rerun resumes after it). */
+
+/* Optional SPIR-V validator, called per row BEFORE the driver call on <variant folder>/fs.spv; recorded separately from pipeline creation. Returns 0 = not available / not run, 1 = valid, 2 = invalid (msg: one short line). */
+typedef int (*lagfx_a2x_validate_fn)(const char *spv_path, char *msg, size_t msg_cap, void *user);
+
+typedef struct {
+    uint32_t struct_size;   /* sizeof(lagfx_a2x_probe_opts_t); smaller / 0 = defaults */
+    uint32_t flags;         /* LAGFX_A2X_PROBE_* */
+    const char *prefix;     /* only module folders whose name starts with this; NULL = all. Folders named COND_* are PSO conditions, never modules */
+    uint32_t timeout_ms;    /* per row (isolated child, or the in-process watchdog); 0 = 120000 */
+    const char *journal;    /* append-only progress file: START <row> is written and fsync'd BEFORE the driver call, END <row> <result> after; rows with an END are not repeated on a rerun, a START without END is reported INTERRUPTED and not repeated. NULL = no journal */
+    const char *journal_key;   /* identity of the run the journal belongs to (e.g. "turnip-a8xx"); a journal with another key is discarded */
+    lagfx_a2x_validate_fn validate; void *validate_user;
+} lagfx_a2x_probe_opts_t;
+
+typedef struct {
+    char     id[96];                 /* "<module folder>@<PSO condition>" (condition = RT<fmt>_<fmt>... from the state's colour formats); "NEGCTRL_truncated_no_entrypoint" for the control */
+    char     module[64], condition[32];
+    uint32_t is_control, skipped, resumed;   /* skipped = same module and same state as an earlier row (not built again); resumed = taken from the journal of an earlier run */
+    int32_t  stage;                  /* 0 built | 1 layout / shader module creation failed | 2 vkCreateGraphicsPipelines failed | 3 failed before the driver call (NOT a driver result) | 4 bundle unreadable | 5 TIMEOUT | 6 CRASH (signal) | 7 INTERRUPTED (an earlier process died inside this row) | 8 isolated child exited with an error */
+    int32_t  signal_no, child_exit;
+    int32_t  val_status;             /* SPIR-V validation of this module, independent of the pipeline: 0 not run / no validator, 1 valid, 2 invalid */
+    int32_t  module_result;          /* VkResult of vkCreateShaderModule (INT32_MIN = not reached) */
+    int32_t  vk_result;              /* VkResult of vkCreateGraphicsPipelines (INT32_MIN = not reached) */
+    int64_t  vk_us, total_us;        /* wall time of vkCreateGraphicsPipelines alone (-1 = not reached) / of the whole lagfx_pipeline_build call */
+    int64_t  rss_before_kb, rss_after_kb, rss_peak_delta_kb;   /* resident set of the building process; peak sampled about every millisecond; -1 = unavailable */
+    uint32_t cache_used;             /* a VkPipelineCache was passed to vkCreateGraphicsPipelines (only with LAGFX_PIPELINE_CACHE) */
+    uint64_t fs_hash;                /* lagfx_pipeline_spv_hash of the fragment module (FNV-1a 64) */
+    uint32_t fs_bytes, caps_needed, caps_missing;
+    int32_t  color_formats[4]; uint32_t n_color, raster_order, samples;   /* the PSO condition the row was built with (from the state) */
+} lagfx_a2x_probe_row_t;
+
+typedef struct {
+    uint32_t n_rows, n_built, n_failed, n_skipped;   /* the control is counted in n_rows only; n_failed includes timeouts, crashes and interrupted rows */
+    uint32_t n_timeout, n_crash, n_interrupted, n_resumed, n_val_invalid;
+    uint32_t control_ran, control_failed;            /* control_failed = 1 is the EXPECTED outcome */
+    char     device_name[256], driver_name[256], driver_info[256];
+    uint32_t vendor_id, device_id, driver_version, api_version;
+    int32_t  driver_id;              /* VkDriverId */
+    lagfx_a2x_probe_row_t rows[LAGFX_A2X_PROBE_ROWS];
+} lagfx_a2x_probe_result_t;
+
+/* LAGFX_OK = the probe ran (outcomes are in *result and the report); LAGFX_ERR_NOT_FOUND (folder unreadable / empty, or a build without Vulkan), LAGFX_ERR_VULKAN_INIT (no row could be built because no device could be created), LAGFX_ERR_INVALID_ARG.
+ * `opts`, `result` and `report` may be NULL; a returned report is released with lagfx_a2x_variant_probe_free_report(). */
+LAGFX_EXPORT lagfx_status_t lagfx_a2x_variant_probe(const char *variants_dir, const lagfx_a2x_probe_opts_t *opts, lagfx_a2x_probe_result_t *result, char **report);
+LAGFX_EXPORT void lagfx_a2x_variant_probe_free_report(char *report);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

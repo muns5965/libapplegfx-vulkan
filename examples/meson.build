@@ -186,3 +186,24 @@ if vulkan_dep.found()
     build_by_default : true,
   )
 endif
+
+# a2x-variant-compile — compile-only probe of the A2Xghfc fragment shader + its prepared variants (lagfx_a2x_variant_probe; per row VkResult / vkCreateGraphicsPipelines time / peak RSS / cache / driver; negative control). No draw, no output comparison.
+a2x_variant_compile_exe = executable('a2x-variant-compile',
+  'a2x-variant-compile.c',
+  include_directories : [include_dir, internal_include_dir],
+  dependencies : libapplegfx_vulkan_dep,
+  build_by_default : true,
+)
+
+# a2x-variant-probe-unit — host (lavapipe) test of the probe path: 15 fixture modules built, negative control + broken-folder rows FAIL, options, the example binary, the LAGFX_A2X_VARIANT_PROBE hook in child processes. COMPILE-ONLY, not a device result.
+if get_option('tests') and vulkan_dep.found()
+  a2x_variant_probe_test = executable('a2x-variant-probe-unit',
+    '../tests/a2x-variant-probe-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.project_source_root() + '"', '-D_GNU_SOURCE'],
+    build_by_default : true,
+  )
+  test('a2x variant compile probe (unit, host Vulkan, compile-only)', a2x_variant_probe_test,
+    args : [meson.project_source_root() / 'tests' / 'fixtures' / 'a2xghfc-variants', a2x_variant_compile_exe], timeout : 600)
+endif

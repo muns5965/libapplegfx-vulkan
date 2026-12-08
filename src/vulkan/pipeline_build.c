@@ -225,6 +225,8 @@ static void describe_state(char *buf, size_t cap, const VkGraphicsPipelineCreate
 
 static _Thread_local int32_t g_last_vr;   /* VkResult of this thread's last vkCreateGraphicsPipelines in lagfx_pipeline_build() (the repro reads it) */
 int32_t lagfx_pipeline_build_last_result(void) { return g_last_vr; }
+static _Thread_local int64_t g_last_vk_us = -1;   /* wall time (us) of this thread's last vkCreateGraphicsPipelines in lagfx_pipeline_build(); -1 = none reached it (the A2Xghfc variant probe reads it) */
+int64_t lagfx_pipeline_build_last_vk_us(void) { return g_last_vk_us; }
 static _Thread_local int g_quiet;
 void lagfx_pipeline_build_quiet(int on) { g_quiet = on; }
 
@@ -773,6 +775,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
     {   /* the driver's own compile time, separate from everything else in the build (shader modules are made by the caller; the retry variants come later): a multi-second one names the SPIR-V by size and hash */
         struct timespec t_vk1; clock_gettime(CLOCK_MONOTONIC, &t_vk1);
         const long long ms = (long long)(t_vk1.tv_sec - t_vk0.tv_sec) * 1000ll + (t_vk1.tv_nsec - t_vk0.tv_nsec) / 1000000ll;
+        g_last_vk_us = (int64_t)(t_vk1.tv_sec - t_vk0.tv_sec) * 1000000ll + (int64_t)(t_vk1.tv_nsec - t_vk0.tv_nsec) / 1000ll;
         if (vr == VK_SUCCESS) lagfx_pcache_note_build(device, (uint64_t)ms);   /* a long compile is on disk before anything can lose the device */
         if (ms >= 1000ll) {
             uint64_t hv = 1469598103934665603ull, hf = 1469598103934665603ull;
