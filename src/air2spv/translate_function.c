@@ -239,6 +239,11 @@ typedef struct {
      * heuristic in gep_base_storage_class can't see through them (VfxXgb:
      * StorageBuffer base, Function-class result → spirv-val reject). */
     uint8_t                  *value_storage;
+    /* GEP address-chain records (see gep_rec_t): per value id, index+1 into gep_recs (0 = none). Lazily allocated by emit_inst_gep, freed per function. */
+    uint32_t                 *value_gep_rec;
+    struct gep_rec           *gep_recs;
+    uint32_t                  n_gep_recs, cap_gep_recs;
+
     /* Side-table: int32 literal reverse lookup for SHUFFLEVEC mask resolution. */
     int32_t                  *value_id_to_lit_i32;
     bool                     *value_id_lit_i32_valid;
@@ -8202,6 +8207,85 @@ static uint32_t buffer_arg_runtimearray_elem(xlate_ctx_t *c, uint32_t ptr_value_
     return buffer_arg_nonstruct_pointee(c, pointee);
 }
 
+/* Address chain of a GEP result (OpAccessChain / OpPtrAccessChain from `root` through `ix[0..n)`), kept so that a LATER GEP whose base is this result keeps its first
+ * index: LLVM's first GEP index is pointer arithmetic in units of the source element type, which SPIR-V (Logical addressing) can only express by changing the LAST
+ * array index of the chain. `last_arr` = the last chain index selects an element of an array / runtime array whose element type is `elem_ty` (AIR); only then can an
+ * `gep elem_ty, result, k` be folded (new chain: same root, last index += k). */
+typedef struct gep_ix { uint32_t spv, ty, w; bool lit; int64_t litv; } gep_ix_t;
+typedef struct gep_rec {
+    uint32_t result;      /* SPIR-V id the GEP result is bound to (validity check) */
+    uint32_t root;        /* chain base (SPIR-V id) */
+    uint32_t n;           /* chain indices */
+    gep_ix_t ix[13];
+    uint32_t elem_ty;     /* AIR type of the pointee of the result */
+    bool     ptr_arith;   /* root chain is an OpPtrAccessChain (index 0 = Element) */
+    bool     last_arr;
+} gep_rec_t;
+
+static const gep_rec_t *gep_rec_find(const xlate_ctx_t *c, uint32_t value_id, uint32_t spv) {
+    if (!c->value_gep_rec || value_id >= c->value_id_capacity || !c->value_gep_rec[value_id]) return NULL;
+    const gep_rec_t *r = &c->gep_recs[c->value_gep_rec[value_id] - 1u];
+    return r->result == spv ? r : NULL;
+}
+
+static void gep_rec_store(xlate_ctx_t *c, uint32_t value_id, const gep_rec_t *r) {
+    if (value_id >= c->value_id_capacity) return;
+    if (!c->value_gep_rec) { c->value_gep_rec = (uint32_t *)calloc(c->value_id_capacity, sizeof(uint32_t)); if (!c->value_gep_rec) return; }
+    if (c->n_gep_recs == c->cap_gep_recs) {
+        uint32_t nc = c->cap_gep_recs ? c->cap_gep_recs * 2u : 64u;
+        gep_rec_t *g = (gep_rec_t *)realloc(c->gep_recs, (size_t)nc * sizeof(gep_rec_t));
+        if (!g) return;
+        c->gep_recs = g; c->cap_gep_recs = nc;
+    }
+    c->gep_recs[c->n_gep_recs] = *r;
+    c->value_gep_rec[value_id] = ++c->n_gep_recs;
+}
+
+/* Index info for a chain operand: a non-negative constant is tracked by value (it was emitted as a u32 OpConstant); anything else by the SPIR-V integer type of its AIR type. */
+static gep_ix_t gep_ix_make(xlate_ctx_t *c, uint32_t idx_id, uint32_t spv) {
+    gep_ix_t x = { spv, 0u, 32u, false, 0 };
+    int32_t lit = 0;
+    if (resolve_value_lit_i32(c, idx_id, &lit) && lit >= 0) {
+        x.ty = emit_type_int_w(c, 32u, 0u); x.lit = true; x.litv = lit;
+        return x;
+    }
+    uint32_t bits = air_int_bits(c, value_air_type_idx(c, idx_id));
+    if (!bits) bits = 32u;
+    x.ty = emit_type_int_w(c, bits, 0u); x.w = narrow_w(bits);
+    return x;
+}
+
+/* a + b as one chain index (both non-negative literals fold to a constant; otherwise one OpIAdd in the dynamic operand's integer type). false = not expressible. */
+static bool gep_ix_add(xlate_ctx_t *c, const gep_ix_t *a, const gep_ix_t *b, gep_ix_t *out) {
+    if (a->lit && b->lit) {
+        int64_t v = a->litv + b->litv;
+        if (v < 0 || v > INT32_MAX) return false;
+        *out = (gep_ix_t){ emit_const_uint32(c, (uint32_t)v), emit_type_int_w(c, 32u, 0u), 32u, true, v };
+        return true;
+    }
+    const gep_ix_t *t = a->lit ? b : a;   /* the type donor */
+    uint32_t opd[2]; const gep_ix_t *in[2] = { a, b };
+    for (int k = 0; k < 2; k++) {
+        const gep_ix_t *x = in[k];
+        if (x->lit) {
+            uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+            emit_int_const_bits(c, t->ty, id, t->w, (uint64_t)x->litv);
+            opd[k] = id;
+        } else if (x->ty != t->ty) {
+            uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+            uint32_t o[] = { t->ty, id, x->spv };
+            lagfx_spv_builder_emit_op(c->b, x->w != t->w ? LAGFX_SPV_OP_SCONVERT : LAGFX_SPV_OP_BITCAST, o, 3);
+            opd[k] = id;
+        } else opd[k] = x->spv;
+    }
+    *out = (gep_ix_t){ cs_op2(c, LAGFX_SPV_OP_IADD, t->ty, opd[0], opd[1]), t->ty, t->w, false, 0 };
+    return true;
+}
+
+/* TEST SEAM (tests/air2spv-gep-chain-*.c, mutation checks; 0 = production): 1 = GEP-of-GEP folding OFF (the old behaviour: the first index of a GEP on a GEP result is dropped), 2 = the folded
+ * offset replaces the base's last index instead of being added to it, 3 = the folded offset is one too large. Every mode must make the gep-chain tests FAIL. */
+int lagfx_air2spv_test_gep_chain_mode;
+
 static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
                            const lagfx_air_inst_t *inst,
                            uint32_t result_value_id, uint32_t next_val_id) {
@@ -8272,6 +8356,32 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
     /* A threadgroup argument is a Workgroup T[N] variable: the LLVM GEP's FIRST index is the element index (kept), applied by an ordinary OpAccessChain on the array. */
     bool tg_base = false;
     if (ptr_id >= c->arg_id_base && ptr_id < c->arg_id_base + c->num_args && ptr_id - c->arg_id_base < LAGFX_MAX_VERTEX_ARGS && c->arg_tg[ptr_id - c->arg_id_base]) { tg_base = true; first_idx = 0u; }
+
+    /* LLVM's first index is pointer arithmetic over the base. For a base that is itself a GEP result (an interior pointer, `gep float, %gep, k`) it must not be
+     * dropped: fold it into the recorded chain's last array index (see gep_rec_t). A constant-0 first index keeps the plain descent below. */
+    const gep_rec_t *brec = (first_idx == 1u && lagfx_air2spv_test_gep_chain_mode != 1) ? gep_rec_find(c, ptr_id, ptr_spv) : NULL;
+    bool fold = false;
+    int32_t comp_idx = -1;   /* `gep scalar, %vecptr, lit k`: lane k of the pointed-to vector */
+    if (first_idx == 1u) {
+        int32_t lit0 = 0;
+        uint32_t idx0_id = resolve_relative((uint32_t)inst->ops[3], next_val_id);
+        bool lit0_ok = resolve_value_lit_i32(c, idx0_id, &lit0);
+        if (!(lit0_ok && lit0 == 0)) {
+            uint32_t nt0 = 0; const lagfx_air_type_t *ts0 = lagfx_air_module_types(c->m, &nt0);
+            if (brec && brec->last_arr && brec->n >= 1u && source_ty < nt0 &&
+                (brec->elem_ty == source_ty || emit_air_type(c, brec->elem_ty) == emit_air_type(c, source_ty))) {
+                fold = true;
+            } else if (brec && lit0_ok && lit0 > 0 && brec->elem_ty < nt0 && ts0[brec->elem_ty].kind == LAGFX_AIR_TYPE_VECTOR &&
+                       ts0[brec->elem_ty].num_op >= 2u && (uint32_t)lit0 < ts0[brec->elem_ty].op[0] && ts0[brec->elem_ty].op[1] == source_ty && n_idx_total == 1u) {
+                comp_idx = lit0;
+            } else {
+                LAGFX_WARN("gep: first index of a GEP on a %s base is not a constant 0 and cannot be expressed -- dropped (result addresses the base)",
+                           brec ? "recorded GEP-result (non-array last index)" : "base without an address-chain record");
+            }
+        }
+    }
+    int last_kind = (rtarr_elem || ptr_arith || tg_base || fold) ? 1 : 0;   /* 1 array element index, 2 vector lane, 3 struct member */
+
     /* Walk the AIR type chain to deduce the result pointer's pointee
      * type. For a runtime-array buffer base, start at the element type and
      * walk through ALL indices; otherwise start at source_ty and skip the
@@ -8291,10 +8401,11 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
         if (pointee >= n_types) break;
         const lagfx_air_type_t *t = &ts[pointee];
         switch (t->kind) {
-            case LAGFX_AIR_TYPE_ARRAY:  if (t->num_op >= 2u) pointee = t->op[1]; break;
-            case LAGFX_AIR_TYPE_VECTOR: if (t->num_op >= 2u) pointee = t->op[1]; break;
+            case LAGFX_AIR_TYPE_ARRAY:  last_kind = 1; if (t->num_op >= 2u) pointee = t->op[1]; break;
+            case LAGFX_AIR_TYPE_VECTOR: last_kind = 2; if (t->num_op >= 2u) pointee = t->op[1]; break;
             case LAGFX_AIR_TYPE_STRUCT_ANON:
             case LAGFX_AIR_TYPE_STRUCT_NAMED: {
+                last_kind = 3;
                 {   /* `... struct.metal::_atomic, ..., i32 0`: the wrapper is modelled as its field, so the member index is not emitted and the element type is the field type */
                     uint32_t wf = air_atomic_wrapper_field(c, pointee);
                     int32_t wl = -1;
@@ -8334,10 +8445,49 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
     ops[1] = result_id;
     ops[2] = ptr_spv;
     uint32_t op_count = 3u;
+    /* nix = the full chain from `root` (what a later GEP on this result folds into); ops = what THIS instruction emits after its base. */
+    gep_rec_t nrec; memset(&nrec, 0, sizeof nrec);
+    bool rec_ok = true;
+    nrec.root = ptr_spv;
+    if (brec) {   /* chain of the base + this GEP's own indices (plain descent), or the base chain with its last index folded */
+        nrec.root = brec->root; nrec.ptr_arith = brec->ptr_arith;
+        nrec.n = fold ? brec->n - 1u : brec->n;
+        memcpy(nrec.ix, brec->ix, (size_t)nrec.n * sizeof(gep_ix_t));
+    }
+    if (fold) {
+        uint32_t idx0_id = resolve_relative((uint32_t)inst->ops[3], next_val_id);
+        uint32_t k_spv = resolve_value_spv(c, idx0_id);
+        if (!k_spv) k_spv = emit_const_uint32(c, 0u);
+        int32_t kl = 0;
+        if (resolve_value_lit_i32(c, idx0_id, &kl) && kl >= 0) k_spv = emit_const_uint32(c, (uint32_t)kl);
+        gep_ix_t kx = gep_ix_make(c, idx0_id, k_spv), sum;
+        bool sum_ok = (lagfx_air2spv_test_gep_chain_mode == 2) ? (sum = kx, true) : gep_ix_add(c, &brec->ix[brec->n - 1u], &kx, &sum);
+        if (sum_ok && lagfx_air2spv_test_gep_chain_mode == 3) { gep_ix_t one = { emit_const_uint32(c, 1u), emit_type_int_w(c, 32u, 0u), 32u, true, 1 }, s2; if (gep_ix_add(c, &sum, &one, &s2)) sum = s2; }
+        if (!sum_ok) {
+            LAGFX_WARN("gep: constant element offset out of range -- dropped (result addresses the base)");
+            bind_value_spv(c, result_value_id, ptr_spv);
+            set_result_air_type(c, result_value_id, pointee);
+            set_value_storage(c, result_value_id, storage);
+            set_value_spv_type(c, result_value_id, get_value_spv_type(c, ptr_id));
+            return;
+        }
+        ops[2] = brec->root;   /* a fresh chain from the root: the sum replaces the last array index */
+        for (uint32_t j = 0; j + 1u < brec->n && op_count < 16u; j++) ops[op_count++] = brec->ix[j].spv;
+        ops[op_count++] = sum.spv;
+        nrec.ix[nrec.n++] = sum;
+    }
     /* Runtime-array buffer: index into the Block's member 0 first. */
-    if (rtarr_elem && op_count < 16u)
+    if (rtarr_elem && op_count < 16u) {
         ops[op_count++] = emit_const_uint32(c, 0u);
-    for (uint32_t i = first_idx; i < idx_end && op_count < 16u; i++) {
+        gep_ix_t z = { ops[op_count - 1u], emit_type_int_w(c, 32u, 0u), 32u, true, 0 };
+        nrec.ix[nrec.n++] = z;
+    }
+    if (comp_idx >= 0) {
+        ops[op_count++] = emit_const_uint32(c, (uint32_t)comp_idx);
+        gep_ix_t z = { ops[op_count - 1u], emit_type_int_w(c, 32u, 0u), 32u, true, comp_idx };
+        if (nrec.n < 13u) nrec.ix[nrec.n++] = z; else rec_ok = false;
+    }
+    for (uint32_t i = fold ? 1u : first_idx; i < idx_end && op_count < 16u; i++) {
         uint32_t idx_rel = (uint32_t)inst->ops[3u + i];
         uint32_t idx_id  = resolve_relative(idx_rel, next_val_id);
         uint32_t idx_spv = resolve_value_spv(c, idx_id);
@@ -8351,7 +8501,11 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
             if (resolve_value_lit_i32(c, idx_id, &lit) && lit >= 0) idx_spv = emit_const_uint32(c, (uint32_t)lit);
         }
         ops[op_count++] = idx_spv;
+        if (nrec.n < 13u) nrec.ix[nrec.n++] = gep_ix_make(c, idx_id, idx_spv); else rec_ok = false;
     }
+    nrec.elem_ty = pointee;
+    nrec.ptr_arith = ptr_arith || (brec && brec->ptr_arith);
+    nrec.last_arr = (last_kind == 1) && nrec.n >= 1u;
 
     /* If the GEP produced no index operands, SPIR-V OpAccessChain isn't
      * needed — just alias the base. */
@@ -8360,11 +8514,12 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
         set_result_air_type(c, result_value_id, pointee);
         set_value_storage(c, result_value_id, storage);
         set_value_spv_type(c, result_value_id, get_value_spv_type(c, ptr_id));
+        if (brec) { gep_rec_t ar = *brec; ar.elem_ty = pointee; gep_rec_store(c, result_value_id, &ar); }
         return;
     }
 
     lagfx_spv_builder_emit_op(c->b,
-        ptr_arith ? LAGFX_SPV_OP_PTR_ACCESS_CHAIN : LAGFX_SPV_OP_ACCESS_CHAIN,
+        (ptr_arith || (fold && nrec.ptr_arith)) ? LAGFX_SPV_OP_PTR_ACCESS_CHAIN : LAGFX_SPV_OP_ACCESS_CHAIN,
         ops, op_count);
     bind_value_spv(c, result_value_id, result_id);
     set_result_air_type(c, result_value_id, pointee);
@@ -8372,6 +8527,7 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
     /* Track the result's POINTER type — helper-call DATABUF args match
      * param types by ID against exactly this. */
     set_value_spv_type(c, result_value_id, result_ptr);
+    if (rec_ok) { nrec.result = result_id; gep_rec_store(c, result_value_id, &nrec); }
 }
 
 static void emit_inst_store(xlate_ctx_t *c, const lagfx_air_inst_t *inst,
@@ -12027,6 +12183,8 @@ static void xlate_ctx_free_fn(xlate_ctx_t *c) {
     free(c->value_id_to_lit_i32);
     free(c->value_id_lit_i32_valid);
     free(c->value_storage);
+    free(c->value_gep_rec); c->value_gep_rec = NULL;
+    free(c->gep_recs); c->gep_recs = NULL; c->n_gep_recs = c->cap_gep_recs = 0u;
     free(c->arg_alias);
     free(c->value_view);
     free(c->value_spv_type);

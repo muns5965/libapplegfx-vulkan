@@ -3774,3 +3774,35 @@ if fs.is_file(meson.current_source_dir() / 'air-ref-pixels-spec2-lavapipe.c') an
     executable('air-ref-pixels-spec2-mut_no_sat', arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-DRT0_FLOAT', '-DMUT_NO_SAT'], build_by_default : true),
     should_fail : true, timeout : 120)
 endif
+
+# GEP-of-GEP chains (the first index of a GEP on a GEP result was dropped): SPIR-V level (fixtures: fixtures/gen-gep-chain-fixtures.py) + lavapipe execution. Mutations 1..3 MUST fail.
+if fs.is_file(meson.current_source_dir() / 'air2spv-gep-chain-unit.c')
+  air2spv_gep_chain_test = executable('air2spv-gep-chain-unit',
+    'air2spv-gep-chain-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv gep chains (unit)', air2spv_gep_chain_test, workdir : meson.current_source_dir() / '..')
+  test('air2spv gep chains: REAL A2Xghfc (needs env LAGFX_UBER_AIR, else SKIP)', air2spv_gep_chain_test, args : ['real'], workdir : meson.current_source_dir() / '..')
+  foreach mut : ['1']
+    test('air2spv gep chains (unit) MUTATION ' + mut + ' must fail', air2spv_gep_chain_test,
+      env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, workdir : meson.current_source_dir() / '..')
+  endforeach
+endif
+
+if fs.is_file(meson.current_source_dir() / 'air2spv-gep-chain-lavapipe.c') and vulkan_dep.found()
+  air2spv_gep_chain_vk_test = executable('air2spv-gep-chain-lavapipe',
+    'air2spv-gep-chain-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv gep chains on lavapipe', air2spv_gep_chain_vk_test, workdir : meson.current_source_dir() / '..')
+  foreach mut : ['1', '2', '3']
+    test('air2spv gep chains on lavapipe MUTATION ' + mut + ' must fail', air2spv_gep_chain_vk_test,
+      env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, workdir : meson.current_source_dir() / '..')
+  endforeach
+endif
