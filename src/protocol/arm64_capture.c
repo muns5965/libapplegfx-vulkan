@@ -329,6 +329,7 @@ static struct {
     /* capture-window diagnostics (index.txt `cap_window*`, log `g7-capture-window`) */
     _Atomic int stop;           /* STOP_*, set at first occurrence (CAS: both the record and the write side set it) */
     _Atomic uint32_t drop_total, drop_exec, drop_obj;   /* blobs skipped: max_total / max_exec / truncated by max_obj */
+    _Atomic uint32_t key_blobs; _Atomic uint64_t key_bytes;   /* buffers admitted only through LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE (count / bytes), summed over all execs */
     bool win;                   /* a draw was written */
     uint32_t start_n, start_pass, start_exec, end_n, end_pass, end_exec;
     _Atomic uint32_t exec_begun, exec_done, exec_failed, exec_dropped, last_begin_exec;   /* exec_dropped: async queue refused / could not copy: its capture is lost, counted */
@@ -856,7 +857,7 @@ static void snap_take(lagfx_a64_cap_t *c, csnap_t *s, uint64_t off) {
     if (!ok) { R_FAIL(c->p); return; }
     if (s->s.bytes < s->s.full) C.drop_obj++;   /* truncated by max_obj */
     c->mem += s->s.bytes;
-    if (over && !fx && !nx && kx) c->key_mem += s->s.bytes;
+    if (over && !fx && !nx && kx) { c->key_mem += s->s.bytes; C.key_blobs++; C.key_bytes += s->s.bytes; }
     if (s->named) C.named_snap += s->s.bytes;
     s->ok = true;
     c->p->diag2.exec.pipe.cap_snaps++;
@@ -1071,8 +1072,8 @@ static void write_all(lagfx_a64_cap_t *c) {
         iline("cap_run id=%s", run_id());
         uint64_t rlo, rhi;
         bool rng = draw_range(&rlo, &rhi);
-        iline("cap_window_cfg max_obj=%llu max_total=%llu max_exec=%llu max_draws=%llu draw_range=%s draw_lo=%llu draw_hi=%llu", (unsigned long long)max_obj(), (unsigned long long)max_total(),
-              (unsigned long long)max_exec(), (unsigned long long)max_draws(), rng ? "set" : "none", (unsigned long long)rlo, rng && rhi != UINT64_MAX ? (unsigned long long)rhi : 0ull);
+        iline("cap_window_cfg max_obj=%llu max_total=%llu max_exec=%llu max_draws=%llu draw_range=%s draw_lo=%llu draw_hi=%llu key_reserve=%llu", (unsigned long long)max_obj(), (unsigned long long)max_total(),
+              (unsigned long long)max_exec(), (unsigned long long)max_draws(), rng ? "set" : "none", (unsigned long long)rlo, rng && rhi != UINT64_MAX ? (unsigned long long)rhi : 0ull, (unsigned long long)key_reserve());
         {
             uint64_t slo, shi, plo, phi;
             bool sw = env_range("LAGFX_ARM64_DUMP_DATA_SWAPS", &slo, &shi), ps = env_range("LAGFX_ARM64_DUMP_DATA_PASSES", &plo, &phi);
@@ -1175,11 +1176,11 @@ static void emit_window(lagfx_a64_cap_t *c) {
     uint32_t dropped = C.drop_total + C.drop_exec + C.drop_obj;
     iline("cap_window capture_start_draw=%u capture_start_pass=%u capture_end_draw=%u capture_end_pass=%u capture_start_exec=%u capture_end_exec=%u capture_bytes=%llu capture_stop_reason=%s capture_stop_scope=%s run_id=%s "
           "execs_begun=%u execs_done=%u execs_failed=%u execs_in_flight=%u execs_dropped=%u last_begin_exec=%u draws_recorded=%u draws_written=%u draws_lost=%u "
-          "dropped_blobs=%u dropped_total=%u dropped_exec=%u dropped_obj=%u skipped_resources=%llu failed_resources=%llu",
+          "dropped_blobs=%u dropped_total=%u dropped_exec=%u dropped_obj=%u skipped_resources=%llu failed_resources=%llu key_reserve_blobs=%u key_reserve_bytes=%llu",
           C.start_n, C.start_pass, C.end_n, C.end_pass, C.start_exec, C.end_exec, (unsigned long long)C.total, why, stop_scope(C.stop), run_id(),
           C.exec_begun, C.exec_done, C.exec_failed, C.exec_begun - C.exec_done - C.exec_failed - C.exec_dropped, C.exec_dropped, C.last_begin_exec, C.recorded, C.written_draws, C.recorded - C.written_draws,
           dropped, C.drop_total, C.drop_exec, C.drop_obj,
-          (unsigned long long)sk_cap, (unsigned long long)sk_fail);
+          (unsigned long long)sk_cap, (unsigned long long)sk_fail, (unsigned)C.key_blobs, (unsigned long long)C.key_bytes);
     uint64_t rlo, rhi;
     bool rng = draw_range(&rlo, &rhi);
     CAP_LOG("g7-capture-window: run_id=%s scope=%s execs[begun=%u done=%u failed=%u in_flight=%u dropped=%u last_begin=%u] draws[recorded=%u written=%u lost=%u] start_draw=%u start_pass=%u end_draw=%u end_pass=%u start_exec=%u end_exec=%u bytes=%llu stop_reason=%s dropped_blobs=%u (total=%u exec=%u obj=%u) skipped_resources=%llu failed_resources=%llu "

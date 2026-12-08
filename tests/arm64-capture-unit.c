@@ -546,6 +546,15 @@ static bool kr_any_tex_blob(lagfx_cap_t *c) {
     }
     return false;
 }
+static long long kr_idx(const char *key) {   /* value of "key=N" on the cap_window line of index.txt, -1 if absent */
+    static char txt[262144]; char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    FILE *f = fopen(path, "r"); if (!f) return -1;
+    size_t n = fread(txt, 1, sizeof txt - 1, f); txt[n] = 0; fclose(f);
+    const char *w = NULL, *q = txt; while ((q = strstr(q, "cap_window capture_start_draw=")) != NULL) w = q++;   /* the summary is rewritten after every exec: take the last */
+    if (!w) return -1;
+    const char *k = strstr(w, key); if (!k) return -1;
+    return atoll(k + strlen(key));
+}
 static void test_capture_exec_key_reserve(void) {
     const float v[8] = { -0.9f, -0.9f, 0.9f, -0.9f, 0.0f, 0.9f, 0.0f, 0.0f };
     lagfx_protocol_t *p; lagfx_cap_t *c;
@@ -561,6 +570,7 @@ static void test_capture_exec_key_reserve(void) {
     assert(kr_vb_stored(c, &c->draws[0], v) && kr_vb_stored(c, &c->draws[1], v));   /* second exec: the counter was reset per exec */
     assert(!kr_any_tex_blob(c));
     lagfx_cap_free(c); free(p);
+    assert(kr_idx("key_reserve_blobs=") >= 2 && kr_idx("key_reserve_bytes=") >= 2 * 0x4000);   /* the log says how much the reserve carried */
     /* 3. the reserve is bounded: 16 KiB covers one 16 KiB buffer per exec, so exec 2's index buffer (second buffer) is lost while its vertex buffer is kept */
     fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "16384", 1);
     p = two_execs();
@@ -568,6 +578,7 @@ static void test_capture_exec_key_reserve(void) {
     assert(kr_vb_stored(c, &c->draws[0], v) && kr_vb_stored(c, &c->draws[1], v));
     { const lagfx_cap_buf_t *ib = lagfx_cap_find_buf(c, c->draws[1].index_buf); assert(!ib || !ib->blob); }
     lagfx_cap_free(c); free(p);
+    assert(kr_idx("key_reserve_blobs=") == 2 && kr_idx("key_reserve_bytes=") == 2 * 0x4000);   /* exactly one 16 KiB buffer per exec: bounded and counted once */
     /* 4. a buffer larger than the reserve, or larger than SMALL_MAX, is not admitted */
     fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "4096", 1);
     p = two_execs(); c = lagfx_cap_load(g_dir, NULL); assert(c && !kr_vb_stored(c, &c->draws[0], v) && !kr_vb_stored(c, &c->draws[1], v)); lagfx_cap_free(c); free(p);
@@ -582,7 +593,17 @@ static void test_capture_exec_key_reserve(void) {
     p = two_execs();
     c = lagfx_cap_load(g_dir, NULL); assert(c && c->ndraws == 2 && kr_any_tex_blob(c) && kr_vb_stored(c, &c->draws[0], v));
     lagfx_cap_free(c); free(p);
-    unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC"); unsetenv("LAGFX_ARM64_DUMP_FOCUS"); unsetenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE");
+    /* 7. a named pass (own budget) together with the reserve: the named snapshots are not charged to the reserve (no double count), the reserve never exceeds reserve x execs */
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", "32768", 1); setenv("LAGFX_ARM64_DUMP_PASS", "1", 1);
+    p = two_execs();
+    c = lagfx_cap_load(g_dir, NULL); assert(c && kr_vb_stored(c, &c->draws[0], v));
+    assert(kr_idx("key_reserve_bytes=") >= 0 && kr_idx("key_reserve_bytes=") <= 2 * 32768);
+    lagfx_cap_free(c); free(p); unsetenv("LAGFX_ARM64_DUMP_PASS");
+    /* 8. reserve off: the counters read 0 (default path unchanged) */
+    unsetenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE");
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    p = two_execs(); assert(kr_idx("key_reserve_blobs=") == 0 && kr_idx("key_reserve_bytes=") == 0); free(p);
+    unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_EXEC");; unsetenv("LAGFX_ARM64_DUMP_FOCUS"); unsetenv("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE");
     cap_env_off();
     puts("PASS: capture: per-exec key-buffer reserve (off by default, bounded, per-exec reset, buffers only, total cap, focus)");
 }
