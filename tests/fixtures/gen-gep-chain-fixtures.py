@@ -178,6 +178,45 @@ entry:
 }
 ''' + meta('k', [('buf', 0, 'air.read', 2, 4, 4, 'float', 'in'), ('buf', 1, 'air.read_write', 1, 4, 4, 'float', 'out'), ('tid',)])
 
+# lost: the base of the second GEP is a select of two pointers (no address-chain record) and the first index is not 0: the index cannot be expressed. The module must be REFUSED.
+fx['gep_chain_lost'] = HDR + '''define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %t = zext i32 %tid to i64
+  %b1 = getelementptr inbounds float, ptr addrspace(1) %out, i64 %t
+  %b2 = getelementptr inbounds float, ptr addrspace(1) %out, i64 0
+  %c = icmp eq i32 %tid, 0
+  %sel = select i1 %c, ptr addrspace(1) %b1, ptr addrspace(1) %b2
+  %q = getelementptr inbounds float, ptr addrspace(1) %sel, i64 3
+  store float 1.0, ptr addrspace(1) %q
+  ret void
+}
+''' + meta('k', [('buf', 0, 'air.read_write', 1, 4, 4, 'float', 'out'), ('tid',)])
+
+# mixw: GEP-of-GEP where the first offset is an i32 and the folded offset an i64 (sext of an i16) (dynamic + dynamic, different widths): out[(t*4) + k], k = 0..3 from a SEXT i16.
+fx['gep_chain_mixw'] = HDR + '''define void @k(ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %b = mul i32 %tid, 4
+  %base = getelementptr inbounds float, ptr addrspace(1) %out, i32 %b
+  %k0 = trunc i32 %tid to i16
+  %k1 = add i16 %k0, 1
+  %k2 = add i16 %k0, 2
+  %k3 = add i16 %k0, 3
+  %e0 = sext i16 %k0 to i64
+  %e1 = sext i16 %k1 to i64
+  %e2 = sext i16 %k2 to i64
+  %e3 = sext i16 %k3 to i64
+  %q0 = getelementptr inbounds float, ptr addrspace(1) %base, i64 %e0
+  store float 1.0, ptr addrspace(1) %q0
+  %q1 = getelementptr inbounds float, ptr addrspace(1) %base, i64 %e1
+  store float 2.0, ptr addrspace(1) %q1
+  %q2 = getelementptr inbounds float, ptr addrspace(1) %base, i64 %e2
+  store float 3.0, ptr addrspace(1) %q2
+  %q3 = getelementptr inbounds float, ptr addrspace(1) %base, i64 %e3
+  store float 4.0, ptr addrspace(1) %q3
+  ret void
+}
+''' + meta('k', [('buf', 0, 'air.read_write', 1, 4, 4, 'float', 'out'), ('tid',)])
+
 outdir = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
 llas = 'llvm-as-18' if subprocess.call('command -v llvm-as-18 >/dev/null', shell=True) == 0 else 'llvm-as'
 TYPED = { 'gep_chain_helper': ['2=6'] }   # the helper's `constant float *` parameter must be a TYPED pointer (addrspace 2 -> type id 6 = float; python3 -I air_gep_int_typedptr.py x.bc /dev/null --list) for the translator to register it

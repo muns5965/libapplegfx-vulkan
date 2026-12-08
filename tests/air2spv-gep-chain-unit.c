@@ -115,9 +115,36 @@ int main(int argc, char **argv) {
         CHECK(rc == LAGFX_OK, "LAGFX_ALLOW_GEP_ADDR_LOSS=1 must translate anyway (rc=%d)", rc);
         unsetenv("LAGFX_ALLOW_GEP_ADDR_LOSS");
         if (m) lagfx_air_module_free(m); free(air); lagfx_air2spv_test_gep_chain_mode = save;
+        /* a REAL inexpressible shape (no seam): first index != 0 on a select-of-pointers base (no address-chain record) */
+        air = slurp("gep_chain_lost.air.bc", &an); m = NULL; spv = NULL;
+        CHECK(air && lagfx_air_module_open(air, an, &m) == LAGFX_OK && m, "lost fixture open");
+        unsetenv("LAGFX_ALLOW_GEP_ADDR_LOSS");
+        rc = lagfx_air2spv_translate_module(m, &spv, &sn); free(spv); spv = NULL;
+        CHECK(rc != LAGFX_OK, "gep_chain_lost: a GEP with a non-zero first index on an unrecorded base was translated (rc=%d)", rc);
+        setenv("LAGFX_ALLOW_GEP_ADDR_LOSS", "true", 1);   /* only exactly "1" overrides */
+        rc = lagfx_air2spv_translate_module(m, &spv, &sn); free(spv); spv = NULL;
+        CHECK(rc != LAGFX_OK, "LAGFX_ALLOW_GEP_ADDR_LOSS=true must NOT override (rc=%d)", rc);
+        setenv("LAGFX_ALLOW_GEP_ADDR_LOSS", "1", 1);
+        rc = lagfx_air2spv_translate_module(m, &spv, &sn); free(spv);
+        CHECK(rc == LAGFX_OK, "gep_chain_lost with LAGFX_ALLOW_GEP_ADDR_LOSS=1 must translate (rc=%d)", rc);
+        unsetenv("LAGFX_ALLOW_GEP_ADDR_LOSS");
+        if (m) lagfx_air_module_free(m); free(air);
         if (!g_fail) printf("PASS refusal of an inexpressible GEP address (default) / allow override\n");
     }
-    one("gep_chain_gg.air.bc", 0, 4, 4, 1, 0);        /* out[4t+k], k=0..3: 4 stores */
+    one("gep_chain_gg.air.bc", 0, 4, 4, 1, 0);
+    {   /* i32 + i64 dynamic indices: the sum must be a 64-bit OpIAdd (the wider operand is the type donor), never a truncation to 32 bits */
+        uint8_t *spv; size_t sn; lagfx_air_module_t *m;
+        if (translate("gep_chain_mixw.air.bc", &spv, &sn, &m)) g_fail = 1;
+        else {
+            const uint32_t *w = (const uint32_t *)(const void *)spv; size_t n = sn / 4; uint32_t u64 = 0; size_t add64 = 0;
+            for (size_t i = 5; i < n; i += w[i] >> 16) if ((w[i] & 0xffffu) == 21 && w[i + 2] == 64u) u64 = w[i + 1];
+            for (size_t i = 5; i < n; i += w[i] >> 16) if ((w[i] & 0xffffu) == 128 && u64 && w[i + 1] == u64) add64++;
+            CHECK(add64 >= 4, "gep_chain_mixw: %zu 64-bit OpIAdd (want >= 4: the i32 + i64 folds)", add64);
+            CHECK(validate("gep_chain_mixw.air.bc", w, n) == 0, "gep_chain_mixw: spirv-val rejects");
+            if (add64 >= 4) printf("PASS gep_chain_mixw: %zu 64-bit index sums\n", add64);
+            free(spv); lagfx_air_module_free(m);
+        }
+    }        /* out[4t+k], k=0..3: 4 stores */
     one("gep_chain_rw.air.bc", 8, 8, 16, 1, 0);       /* 8 loads off in, 8 stores off out */
     one("gep_chain_half.air.bc", 8, 8, 16, 1, 1);
     one("gep_chain_u8.air.bc", 8, 8, 16, 1, 0);

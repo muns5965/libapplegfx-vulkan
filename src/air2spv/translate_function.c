@@ -8380,6 +8380,7 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
                        ts0[brec->elem_ty].num_op >= 2u && (uint32_t)lit0 < ts0[brec->elem_ty].op[0] && ts0[brec->elem_ty].op[1] == source_ty && n_idx_total == 1u) {
                 comp_idx = lit0;
             } else {
+                gep_addr_lost(brec ? "first index on a recorded GEP result with a non-array last index" : "first index on a base without an address-chain record");
                 LAGFX_WARN("gep: first index of a GEP on a %s base is not a constant 0 and cannot be expressed -- dropped (result addresses the base)",
                            brec ? "recorded GEP-result (non-array last index)" : "base without an address-chain record");
             }
@@ -13438,7 +13439,7 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     }
     if (t_gep_lost.n) {   /* a GEP whose address could not be expressed would load / store at the WRONG element: refused by default (LAGFX_ALLOW_GEP_ADDR_LOSS=1 translates anyway) */
         const char *al = getenv("LAGFX_ALLOW_GEP_ADDR_LOSS");
-        bool allow = al && al[0] && al[0] != '0';
+        bool allow = al && strcmp(al, "1") == 0;   /* exactly "1": a diagnostic switch that gives up address correctness is never enabled by "true" / "yes" / "2" */
         LAGFX_WARN("air2spv: %u GEP address(es) not expressible (first: %s)%s", t_gep_lost.n, t_gep_lost.first, allow ? " -- LAGFX_ALLOW_GEP_ADDR_LOSS: translated with a WRONG address" : ": module not translated");
         if (!allow) { st = LAGFX_ERR_PROTOCOL; goto fail; }
     }
