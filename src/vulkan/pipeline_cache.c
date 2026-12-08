@@ -14,7 +14,8 @@
 #define PC_MAGIC "LAGFXPC1"
 #define PC_MAX_BYTES (256u * 1024u * 1024u)
 
-static struct { pthread_mutex_t mu; VkDevice dev; VkPipelineCache cache; bool tried; int last_load; uint32_t saves; } g = { .mu = PTHREAD_MUTEX_INITIALIZER };
+static struct { pthread_mutex_t mu; VkDevice dev; VkPipelineCache cache; bool tried; int last_load; uint32_t saves;
+                VkDevice id_dev; bool have_id; uint32_t id_vendor, id_device; uint8_t id_uuid[VK_UUID_SIZE]; uint32_t id_rejects; } g = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static uint64_t fnv1a(const uint8_t *p, size_t n) {
     uint64_t h = 1469598103934665603ull;
@@ -34,8 +35,10 @@ static uint8_t *load_payload(const char *path, size_t *n, bool *rejected) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
+    memset(&st, 0, sizeof st);   /* a failed fstat leaves it undefined: read st_size only after it succeeded */
     uint8_t *file = NULL, *out = NULL;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 24 || (uint64_t)st.st_size > (uint64_t)PC_MAX_BYTES + 24u) { *rejected = st.st_size != 0; goto done; }
+    if (fstat(fd, &st) != 0) { *rejected = true; goto done; }
+    if (!S_ISREG(st.st_mode) || st.st_size < 24 || (uint64_t)st.st_size > (uint64_t)PC_MAX_BYTES + 24u) { *rejected = st.st_size != 0; goto done; }
     file = malloc((size_t)st.st_size);
     if (!file) goto done;
     size_t off = 0;
@@ -49,6 +52,26 @@ done:
     return out;
 }
 
+/* The driver blob's own header (VkPipelineCacheHeaderVersionOne: u32 headerSize, u32 headerVersion, u32 vendorID, u32 deviceID, u8 pipelineCacheUUID[16], little endian) against the
+ * identity registered for this device. true = acceptable (also when no identity was registered: the driver's own check stays the only one, as before). A blob of another GPU / driver
+ * build is not handed to the driver at all: some drivers do not validate it. */
+static bool blob_matches_identity(VkDevice device, const uint8_t *b, size_t n) {
+    if (!g.have_id || g.id_dev != device) return true;
+    if (n < 16u + VK_UUID_SIZE) return false;
+    const uint32_t hs = (uint32_t)get64(b) & 0xffffffffu, hv = (uint32_t)(get64(b) >> 32), ven = (uint32_t)get64(b + 8) & 0xffffffffu, dev = (uint32_t)(get64(b + 8) >> 32);
+    return hs >= 16u + VK_UUID_SIZE && hs <= n && hv == 1u && ven == g.id_vendor && dev == g.id_device && memcmp(b + 16, g.id_uuid, VK_UUID_SIZE) == 0;
+}
+
+void lagfx_pcache_set_identity(VkDevice device, uint32_t vendor_id, uint32_t device_id, const uint8_t uuid[VK_UUID_SIZE]) {
+    if (device == VK_NULL_HANDLE || !uuid) return;
+    pthread_mutex_lock(&g.mu);
+    g.id_dev = device, g.have_id = true, g.id_vendor = vendor_id, g.id_device = device_id;
+    memcpy(g.id_uuid, uuid, VK_UUID_SIZE);
+    pthread_mutex_unlock(&g.mu);
+}
+
+uint32_t lagfx_pcache_test_identity_rejects(void) { return g.id_rejects; }
+
 VkPipelineCache lagfx_pcache_for(VkDevice device) {
     const char *path = cache_path();
     if (!path || device == VK_NULL_HANDLE) return VK_NULL_HANDLE;
@@ -57,6 +80,10 @@ VkPipelineCache lagfx_pcache_for(VkDevice device) {
     g.tried = true, g.dev = device;
     size_t n = 0; bool rejected = false;
     uint8_t *data = load_payload(path, &n, &rejected);
+    if (data && !blob_matches_identity(device, data, n)) {   /* intact file, but written by another GPU / driver build: do not give it to this driver */
+        LAGFX_WARN("g7-pcache: %s holds a cache of another GPU / driver build (vendor/device/pipelineCacheUUID differ from this device): ignored, starting empty; it is replaced at the next save", path);
+        free(data); data = NULL; n = 0; rejected = true; g.id_rejects++;
+    }
     VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = data ? n : 0, .pInitialData = data };
     VkResult vr = vkCreatePipelineCache(device, &ci, NULL, &g.cache);
     if (vr != VK_SUCCESS && data) {   /* the driver refused the blob (header mismatch is normally ignored, but do not depend on it): start empty */
@@ -111,10 +138,11 @@ void lagfx_pcache_release(VkDevice device) {
         if (g.cache != VK_NULL_HANDLE) { save_locked(device); vkDestroyPipelineCache(device, g.cache, NULL); }
         g.cache = VK_NULL_HANDLE, g.dev = VK_NULL_HANDLE, g.tried = false;
     }
+    if (g.id_dev == device) g.have_id = false, g.id_dev = VK_NULL_HANDLE;
     pthread_mutex_unlock(&g.mu);
 }
 
 int lagfx_pcache_test_last_load(void) { return g.last_load; }
 uint32_t lagfx_pcache_test_saves(void) { return g.saves; }
-void lagfx_pcache_test_reset(void) { pthread_mutex_lock(&g.mu); g.cache = VK_NULL_HANDLE, g.dev = VK_NULL_HANDLE, g.tried = false, g.last_load = 0, g.saves = 0; pthread_mutex_unlock(&g.mu); }
+void lagfx_pcache_test_reset(void) { pthread_mutex_lock(&g.mu); g.cache = VK_NULL_HANDLE, g.dev = VK_NULL_HANDLE, g.tried = false, g.last_load = 0, g.saves = 0, g.have_id = false, g.id_dev = VK_NULL_HANDLE, g.id_rejects = 0; pthread_mutex_unlock(&g.mu); }
 #endif

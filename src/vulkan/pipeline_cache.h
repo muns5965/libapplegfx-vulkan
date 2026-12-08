@@ -31,9 +31,13 @@ VkPipelineCache lagfx_pcache_for(VkDevice device);
 void lagfx_pcache_note_build(VkDevice device, uint64_t build_ms);
 /* Saves and destroys the cache of `device` (before vkDestroyDevice). No-op when there is none. */
 void lagfx_pcache_release(VkDevice device);
+/* Registers the identity of `device` (VkPhysicalDeviceProperties vendorID / deviceID / pipelineCacheUUID). With it, a file whose driver blob header names another GPU or driver build is
+ * not given to vkCreatePipelineCache (counted, the cache starts empty and the file is replaced at the next save). Without it nothing changes: the driver's own validation is the only one. */
+void lagfx_pcache_set_identity(VkDevice device, uint32_t vendor_id, uint32_t device_id, const uint8_t uuid[VK_UUID_SIZE]);
 /* Test hooks: what the last load found (0 none, 1 loaded + accepted by the driver, 2 rejected: bad magic / length / checksum) and the number of saves so far. */
 int lagfx_pcache_test_last_load(void);
 uint32_t lagfx_pcache_test_saves(void);
+uint32_t lagfx_pcache_test_identity_rejects(void);
 /* Test hook: forget the process-wide state without touching Vulkan (the device was destroyed by the test). */
 void lagfx_pcache_test_reset(void);
 

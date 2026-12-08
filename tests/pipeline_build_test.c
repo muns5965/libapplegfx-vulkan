@@ -686,6 +686,25 @@ static int test_pipeline_cache(void) {
     ASSERT_GOTO(build_one(&e, &f) == 0, "build after a rejected file");
     lagfx_pcache_release(e.dev);
     ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE && lagfx_pcache_test_last_load() == 1, "the rejected file was rewritten valid at release");
+    lagfx_pcache_release(e.dev);
+    {   /* identity registered: the file written by THIS device is accepted; the same file with another pipelineCacheUUID (another driver build) is not handed to the driver */
+        VkPhysicalDeviceProperties pr; memset(&pr, 0, sizeof pr);
+        uint8_t uu[VK_UUID_SIZE];
+        { FILE *fp = fopen(path, "rb"); ASSERT_GOTO(fp && fseek(fp, 24 + 16, SEEK_SET) == 0 && fread(uu, 1, VK_UUID_SIZE, fp) == VK_UUID_SIZE, "read the blob's UUID"); fclose(fp); }
+        uint8_t hdr[16];
+        { FILE *fp = fopen(path, "rb"); ASSERT_GOTO(fp && fseek(fp, 24, SEEK_SET) == 0 && fread(hdr, 1, 16, fp) == 16, "read the blob header"); fclose(fp); }
+        const uint32_t ven = (uint32_t)hdr[8] | (uint32_t)hdr[9] << 8 | (uint32_t)hdr[10] << 16 | (uint32_t)hdr[11] << 24, dv = (uint32_t)hdr[12] | (uint32_t)hdr[13] << 8 | (uint32_t)hdr[14] << 16 | (uint32_t)hdr[15] << 24;
+        lagfx_pcache_set_identity(e.dev, ven, dv, uu);
+        ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE && lagfx_pcache_test_last_load() == 1 && lagfx_pcache_test_identity_rejects() == 0, "matching identity: file accepted");
+        lagfx_pcache_release(e.dev);
+        uint8_t other[VK_UUID_SIZE]; memcpy(other, uu, sizeof other); other[0] ^= 0xff;
+        lagfx_pcache_set_identity(e.dev, ven, dv, other);
+        ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE && lagfx_pcache_test_last_load() == 2 && lagfx_pcache_test_identity_rejects() == 1, "other pipelineCacheUUID: file ignored, empty cache");
+        ASSERT_GOTO(build_one(&e, &f) == 0, "build after an identity mismatch");
+        lagfx_pcache_release(e.dev);
+        lagfx_pcache_set_identity(e.dev, ven + 1u, dv, uu);
+        ASSERT_GOTO(lagfx_pcache_for(e.dev) != VK_NULL_HANDLE && lagfx_pcache_test_last_load() == 2 && lagfx_pcache_test_identity_rejects() == 2, "other vendorID: file ignored");
+    }
     rc = 0;
 out:
     lagfx_pcache_release(e.dev);

@@ -972,6 +972,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
         free(s);
         return LAGFX_ERR_VULKAN_INIT;
     }
+    lagfx_pcache_set_identity(s->device, s->phys_props.vendorID, s->phys_props.deviceID, s->phys_props.pipelineCacheUUID);   /* LAGFX_PIPELINE_CACHE: a file of another GPU / driver build is not handed to this driver */
 
     s->caps_enabled = caps_en, s->caps_missing = LAGFX_VK_CAP_ALL & ~caps_en;
     lagfx_pipeline_matrix_set_device(s->have_local_read, s->have_raster_order, s->phys_props.limits.maxColorAttachments, s->phys_props.limits.maxPerStageDescriptorInputAttachments);   /* only read by the opt-in LAGFX_PIPELINE_MATRIX diagnostics */
