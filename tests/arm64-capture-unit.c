@@ -608,6 +608,26 @@ static void test_capture_exec_key_reserve(void) {
     puts("PASS: capture: per-exec key-buffer reserve (off by default, bounded, per-exec reset, buffers only, total cap, focus)");
 }
 
+/* viewport state does not leak from one pass to the next (P0 static-analysis candidate: "dynamic state kept across a layer re-creation"): exec 1 records an explicit half-size viewport, exec 2 records none -> its draw has no viewport of
+ * its own and the pixels cover the whole target (Metal default), not the old half */
+static void test_capture_viewport_not_carried(void) {
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects();
+    lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W / 2, RT_H / 2); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3);
+    exec(p, 1, cb_finish(), true);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3);   /* no viewport command */
+    exec(p, 1, cb_finish(), true);
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->ndraws == 2);
+    assert(c->draws[0].vp[2] == (float)(RT_W / 2) && c->draws[0].vp[3] == (float)(RT_H / 2));
+    assert(c->draws[1].vp[2] == 0.0f && c->draws[1].vp[3] == 0.0f);   /* recorded as "not set", nothing inherited */
+    lagfx_cap_free(c); free(p);
+    cap_env_off();
+    puts("PASS: capture: a pass without a viewport command does not inherit the previous pass's viewport");
+}
+
 static void test_capture_skipped_draw(void) {
     fresh_dir(); cap_env(NULL, "1", NULL);
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
@@ -1300,6 +1320,7 @@ int main(void) {
         test_capture_basic();
         test_capture_filters_and_caps();
         test_capture_exec_key_reserve();
+        test_capture_viewport_not_carried();
         test_capture_skipped_draw();
         test_capture_loader_unknown();
         test_reshist();

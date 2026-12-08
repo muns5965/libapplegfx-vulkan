@@ -27,5 +27,17 @@ int main(void) {
     memset(&g, 0, sizeof g); g.metal = true; g.m_sc_set = true; g.m_sc[2] = 5000; g.m_sc[3] = 5000;
     CHECK(lagfx_vk_region_to_vk(&g, 1920, 1080, true, &vp, &sc) == LAGFX_VP_OK);
     CHECK(sc.extent.width == 1920 && sc.extent.height == 1080);
+    /* layer placement (the P0 symptom is a (480,270) offset of a layer inside 1920x1080): an explicit offset viewport is converted exactly as recorded, nothing is rescaled or re-centred, and a pass
+     * on a DIFFERENT target size with no viewport of its own gets that target's full default (no state from the previous size) */
+    memset(&g, 0, sizeof g); g.metal = true; g.m_vp_set = true; g.m_vp[0] = 480; g.m_vp[1] = 270; g.m_vp[2] = 960; g.m_vp[3] = 540;
+    CHECK(lagfx_vk_region_to_vk(&g, 1920, 1080, true, &vp, &sc) == LAGFX_VP_OK);
+    CHECK(vp.x == 480.0f && vp.y == 810.0f && vp.width == 960.0f && vp.height == -540.0f);
+    CHECK(sc.offset.x == 0 && sc.offset.y == 0 && sc.extent.width == 1920 && sc.extent.height == 1080);
+    memset(&g, 0, sizeof g); g.metal = true;
+    CHECK(lagfx_vk_region_to_vk(&g, 800, 600, true, &vp, &sc) == LAGFX_VP_OK);
+    CHECK(vp.x == 0 && vp.y == 600.0f && vp.width == 800.0f && vp.height == -600.0f && sc.extent.width == 800 && sc.extent.height == 600);
+    memset(&g, 0, sizeof g); g.metal = true; g.m_vp_set = true; g.m_vp[2] = 1600; g.m_vp[3] = 1200;   /* a 2x-sized viewport on an 800x600 target: kept as recorded, scissor clamps to the target */
+    CHECK(lagfx_vk_region_to_vk(&g, 800, 600, true, &vp, &sc) == LAGFX_VP_OK);
+    CHECK(vp.width == 1600.0f && vp.height == -1200.0f && sc.extent.width == 800 && sc.extent.height == 600);
     printf("ok\n"); return 0;
 }
