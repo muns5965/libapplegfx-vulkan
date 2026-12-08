@@ -667,7 +667,7 @@ static void test_margin_probe(void) {
     {   /* integer overflow: (h-1)*pitch + w*8 would wrap to 0x18 for h=3, pitch=0x8000000000000008 */
         uint16_t one[4] = { 0, 0, 0, 0 };
         assert(!lagfx_a64_cap_margin_probe(1, 3, one, 0x8000000000000008ull, 64, NULL, &m));
-        assert(!lagfx_a64_cap_margin_probe(1, 0x80000001u, one, 0x20000000ull * 8u, 64, NULL, &m));
+        assert(!lagfx_a64_cap_margin_probe(1, 0x80000001u, one, 0x200000000ull, 64, NULL, &m));   /* (h-1)*pitch = 2^31 * 2^33 = 2^64 wraps to 0, + w*8 = 8 <= 64: the old multiplication form accepted this */
     }
     {   /* the review's table: cases the old (A==0 && R>0) rule missed. half: 0x3c00=1, 0x4000=2, 0x2e66~0.1, 0x1000=2^-12 (alpha tiny), 0x7e00 NaN, 0x7c00 inf */
         uint16_t t5[5][4] = { { 0x3c00, 0, 0, 0x1000 }, { 0x3c00, 0x2e66, 0x2e66, 0x3c00 }, { 0x7e00, 0, 0, 0 }, { 0x4000, 0, 0, 0 }, { 0x7c00, 0, 0, 0 } };
@@ -693,12 +693,13 @@ static void test_reshist_reserve(void) {
     assert(strstr(sum, "reshist_keys=385 ") && strstr(sum, "reshist_dropped_keys=217 "));
     const char *t = slurp(path);
     assert(strstr(t, "ref=21 gen=136 vkfmt=97 800x600") && !strstr(t, "ref=22 gen=1 "));
-    /* byte budget: exhaust the ordinary 60000 bytes first, then a watched key must still log (extra budget), an ordinary one must not, the extra bytes are counted, and rh_sum of the watched key is written */
+    /* byte budget: exhaust the ordinary 3000 byte budget first, then a watched key must still log (extra budget), an ordinary one must not, the extra bytes are counted, and rh_sum of the watched key is written */
     unlink(path); setenv("LAGFX_RES_HISTORY", path, 1); setenv("LAGFX_RES_HISTORY_WATCH_SIG", "97:800x600", 1); setenv("LAGFX_RES_HISTORY_MAX", "3000", 1); setenv("LAGFX_RES_HISTORY_WATCH_EXTRA", "2000", 1); setenv("LAGFX_RES_HISTORY_PER_KEY", "2", 1);
     lagfx_a64_reshist_reset();
     for (uint32_t i = 0; i < 60; i++) lagfx_a64_reshist("create", 1, 3000 + i, 1, 44, 8, 8, NULL);   /* ordinary lines until the 3000 byte cap is hit */
     lagfx_a64_reshist_summary(sum, sizeof sum);
     assert(strstr(sum, "reshist_dropped_cap=") && !strstr(sum, "reshist_dropped_cap=0 ") && strstr(sum, "reshist_watched_extra_bytes=0 "));   /* ordinary budget really exhausted, extra untouched */
+    const long drop0 = strtol(strstr(sum, "reshist_dropped_cap=") + strlen("reshist_dropped_cap="), NULL, 10);
     struct stat st0; assert(stat(path, &st0) == 0); const long before = (long)st0.st_size;
     lagfx_a64_reshist("create", 1, 21, 5, 97, 800, 600, "watched_after_cap");
     for (int i = 0; i < 6; i++) lagfx_a64_reshist("sample", 1, 21, 5, 97, 800, 600, "n=%d", i);       /* watched: exempt from the per-key limit of 2, all 6 logged from the extra budget */
@@ -718,7 +719,11 @@ static void test_reshist_reserve(void) {
     struct stat st2; assert(stat(path, &st2) == 0 && (long)st2.st_size <= 3000 + 2000 + 65536 + 200);   /* extra budget 2000 (+64 KiB reserved for summaries only) */
     assert(strstr(t, "rh_sum task=1 ref=21 gen=5 vkfmt=97 800x600"));   /* events beyond the extra budget were dropped, and the summary that explains them is in the file */
     lagfx_a64_reshist_summary(sum, sizeof sum);
-    assert(strstr(sum, "reshist_dropped_cap=") && !strstr(sum, "reshist_dropped_cap=0 ") && !strstr(sum, "reshist_dropped_cap=1 "));   /* more drops than the first: watched drops after the extra budget are counted */
+    {   /* the ordinary key's drop (1) is already counted before this phase: watched drops after the extra budget must raise the count further */
+        const char *dc = strstr(sum, "reshist_dropped_cap="); assert(dc);
+        const long drop1 = strtol(dc + strlen("reshist_dropped_cap="), NULL, 10);
+        assert(drop1 > drop0 + 1);
+    }
     unsetenv("LAGFX_RES_HISTORY_WATCH_EXTRA"); unsetenv("LAGFX_RES_HISTORY_PER_KEY");
     unsetenv("LAGFX_RES_HISTORY_WATCH_SIG"); unsetenv("LAGFX_RES_HISTORY_MAX"); unsetenv("LAGFX_RES_HISTORY");
     lagfx_a64_reshist_reset(); unlink(path);

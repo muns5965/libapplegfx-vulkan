@@ -1,0 +1,18 @@
+id	class	sha256_16	bytes	instr	id_bound	spirv_val	dup_of	passes	spv_version
+V00_original	orig	c411fcb09253678e	276936	15745	16354	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	none	00010400
+V01_ssa1	ssa	0c905d9cb1ddb76f	268632	13702	17916	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	spv-ssa mode 1	00010400
+V02_ssa2	ssa	0c905d9cb1ddb76f	268632	13702	17916	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	V01_ssa1	spv-ssa mode 2	00010400
+V03_ssa4	ssa	a2127726e23bfc6d	268628	13701	17918	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	spv-ssa mode 4	00010400
+V04_dynconst	dyn	c92df58607590d42	276936	15745	16354	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	reduce row DYN-C	00010400
+V05_ssa_dynconst	ssa+dyn	71578aab28440f39	268632	13702	17916	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	spv-ssa 1 then DYN-C	00010400
+V06_compactids	opt	8ac9760173f3bbc8	276936	15745	12128	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	compact-ids	00010400
+V07_dce	opt	c411fcb09253678e	276936	15745	16354	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	V00_original	eliminate-dead-code-aggressive	00010400
+V08_A_ssa_dce_cfg_compact	opt	d08307caf1539488	319468	16508	12893	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	local-single-block,local-single-store,local-multi-store(SSA),dce-aggressive,cfg-cleanup,compact-ids	00010400
+V09_C_extended	opt	132ca46aab3b9b2d	286472	15265	11650	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	A + dead-inserts,insert-extract,ccp,redundancy-elimination,remove-duplicates	00010400
+V10_Os	inline	f7590ce7be7681d0	870780	46518	1693296	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	spirv-opt -Os (includes inlining)	00010400
+V11_O	inline	ed40aa22b46a7534	878624	46915	1693278	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	spirv-opt -O (includes inlining)	00010400
+V12_dg13_orig	dg13	11c11adaa94bffa2	277532	15774	16383	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=OK 	-	downgrade13 of fs	00010300
+V13_dg13_ssa1	dg13	2dbde919c4937fa0	269228	13731	17945	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=OK 	-	downgrade13 of ssa1	00010300
+V14_dg13_dynconst	dg13	261469c2ecae63d1	277532	15774	16383	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=OK 	-	downgrade13 of c2ebe44761ab1eb9.DYN-C.fs	00010300
+V15_Os_compact	inline	7065b7eda5037b4c	870780	46518	34963	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	-Os then compact-ids	00010400
+V16_O_compact	inline	ba407d2c6b454838	878624	46915	35344	vulkan1.2=OK vulkan1.1spv1.4=OK vulkan1.1=NO 	-	-O then compact-ids	00010400
