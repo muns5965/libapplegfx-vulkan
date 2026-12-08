@@ -1796,6 +1796,17 @@ if fs.is_file(meson.current_source_dir() / 'wb-audit-unit.c') and vulkan_dep.fou
   test('wb audit table + dirty-row invariants per writer kind (lavapipe, validation)', wba_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
 
+# Cursor afterimage regression: per-swap cursor (blit + render passes) on single / triple-buffered mapped display surfaces, load/store/scissor combos, DontCare modes, BGRA8 / RGBA16F, remap / generation change (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'cursor-afterimage-unit.c') and vulkan_dep.found()
+  cai_test = executable('cursor-afterimage-unit',
+    'cursor-afterimage-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('cursor afterimage: display-surface cursor frames, load/store/scissor, DontCare, rotation (lavapipe, validation)', cai_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 # F-2 independent GPU readback (LAGFX_WB_VERIFY / LAGFX_GPU_READBACK): pure compare tests + lavapipe integration with validation and negative controls.
 if fs.is_file(meson.current_source_dir() / 'gpu-readback-unit.c') and vulkan_dep.found()
   rb_test = executable('gpu-readback-unit',

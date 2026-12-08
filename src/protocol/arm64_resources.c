@@ -144,6 +144,7 @@ typedef struct lagfx_a64_msurf {
     VkImage img; VkDeviceMemory img_mem;
     VkBuffer stage; VkDeviceMemory stage_mem; uint8_t *stage_map;
     bool host_valid, guest_stale, down_pending, owed, id_set;
+    uint64_t id_pend;   /* identity of a re-mapped descriptor whose write-back was dropped once (0 none): seen again by the next finish = adopted (ms_finish_down) */
     uint8_t wb_retries;   /* consecutive failed write-backs of this surface (re-owed each time, up to WB_RETRY_MAX); reset by a successful one */
     uint64_t refused_gen;   /* exec generation in which a pass targeting this surface was refused (render_begin failed) */
     uint64_t up_epoch, down_epoch, down_gen;   /* down_gen: the exec / sync / swap copy that recorded the pending image -> staging copy (0 = none) */
@@ -1031,7 +1032,7 @@ static bool ms_pull(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t 
     VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { ms->w, ms->h, 1 } };
     lagfx_translate_blit_cmd_buffer_image(cb, ms->stage, ms->img, &r, true);
     ms->up_epoch = m->epoch;
-    ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_set = true;
+    ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_set = true, ms->id_pend = 0;
     ms->owed = false;   /* the guest's newer pixels replace whatever the GPU owed */
     ms_baseline(ms);    /* staging, image and guest agree on every row now */
     ms->wcause = 1u << LAGFX_PERF_WBC_UPLOAD_RT;   /* write-back audit: whatever the GPU did before is superseded by the guest's bytes; a later writer of this exec adds its own bit */
@@ -1044,6 +1045,11 @@ static uint64_t ms_ident(const msurf_t *ms) {
     return ms->id_pl * 0x9e3779b97f4a7c15ull ^ ms->id_alloc * 0xc2b2ae3d27d4eb4full ^ ms->id_hash ^ ((uint64_t)ms->id_first << 32 | ms->id_np) ^ ms->id_row << 17;
 }
 
+/* the identity formula of ms_ident for a descriptor (the page-list hash is passed in) */
+static uint64_t gs_ident(const lagfx_guest_surface_t *gs, uint64_t hash) {
+    return gs->page_list_gpa * 0x9e3779b97f4a7c15ull ^ gs->alloc * 0xc2b2ae3d27d4eb4full ^ hash ^ ((uint64_t)gs->first_offset << 32 | gs->npages) ^ gs->row_bytes << 17;
+}
+
 #define WB_RETRY_MAX 8u
 /* A write-back of this surface failed (descriptor unreadable, transfer failed, sync copy not done): the GPU image is still the newer one, so the surface is owed again
  * in EVERY mode and the next display command pays it (lagfx_a64_res_display_swap). Bounded so a surface the guest never maps again cannot cost a copy per display command forever. */
@@ -1054,6 +1060,9 @@ static void ms_owe(lagfx_protocol_t *p, msurf_t *ms) {
     ms->wb_retries++, ms->owed = true; 
     MRUN(p).wb_retry_owed++;
 }
+
+/* The guest re-created the surface with another geometry / format under the same mapping id: this mirror surface is no longer a copy of anything (same as swap_done's drop). */
+static void ms_drop_mapping(msurf_t *ms) { ms->owed = false, ms->host_valid = false, ms->guest_stale = false, ms->id_set = false; }
 
 /* image -> staging buffer (recorded); only a surface that holds meaningful pixels (host_valid). Once per epoch.
  * LAGFX_WB_DIRTY=1: only the rows recorded GPU work may have written since the last successful write-back (msurf_t.dy0..dy1) are copied, a full copy when nothing is known (dall) or the list
@@ -1141,9 +1150,16 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     ms->down_pending = false;
     lagfx_guest_surface_t gs;
     if (lagfx_a64_test_hook == 4 ? (lagfx_a64_test_hook = 0, true) : !ms_desc(p, ms->mapping, ms->plane, &gs)) { ms_owe(p, ms); MRUN(p).wb_finish_desc_unreadable_owed++; return 0; }   /* descriptor unreadable: counted and owed again in every mode (ms_owe); the next display command retries, up to WB_RETRY_MAX consecutive failures */
-    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 2); ms_mark_all(ms, WBD_REMAP); return -1; }
+    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 2); ms_mark_all(ms, WBD_REMAP); ms_drop_mapping(ms); return -1; }
     if (ms->id_set && (gs.page_list_gpa != ms->id_pl || gs.alloc != ms->id_alloc || gs.first_offset != ms->id_first || gs.npages != ms->id_np || gs.row_bytes != ms->id_row ||
-                      (ms->id_hash && ms_list_hash(p, &gs) != ms->id_hash))) { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); return -1; }
+                      (ms->id_hash && ms_list_hash(p, &gs) != ms->id_hash))) {
+        /* the guest re-mapped the surface since the pixels were taken. THIS write-back is dropped (the pixels may belong to a mapping that is gone). If the SAME new mapping is seen by the next finish too
+         * (the guest did not go back to the old pages and did not flag the surface as guest-written), it is the surface's mapping now: adopt it and write the whole image there (WBD_REMAP below makes the
+         * copy a full one). Before, the flag-4 / immediate paths (they ignore the -1) kept the OLD identity and dropped EVERY later write-back of that surface until the guest flagged it guest-written. */
+        const uint64_t gi = gs_ident(&gs, ms_list_hash(p, &gs));
+        if (ms->id_pend && ms->id_pend == gi) { ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_pend = 0; }
+        else { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); ms->id_pend = gi; return -1; }
+    } else ms->id_pend = 0;   /* the descriptor names the pages the mirror was taken from again (or never changed) */
     if (ms->vchk && ms->shadow) {   /* LAGFX_WB_DIRTY=2: the rows outside the projected band must still hold the bytes they held before this copy (the image did not change there) */
         const size_t rb = (size_t)ms->w * ms->bpp;
         for (uint32_t y = 0; y < ms->h; y++) {

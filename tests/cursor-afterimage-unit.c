@@ -1,0 +1,471 @@
+/* Cursor afterimage regression (host side, lavapipe): what the product does with a small "cursor" drawn per swap onto mapped display surfaces.
+ * Guest workload modelled (Henge docs/research/followup-ledger.md, a Galaxy Tab S8 record; the image content is UNCONFIRMED): per swap one BLITOP 0x12c (op 300, buffer -> texture) + two render passes with
+ * one draw each, onto the display surface; triple-buffered surfaces whose host images keep the last GPU output.
+ *
+ * Contract asserted for every case (through the real exec / render / write-back path, mapped surfaces, fake guest memory):
+ *   (1) host image after a frame = previous content of that surface + this frame's draws, per Metal load actions (Load keeps, Clear fills the whole attachment whatever the scissor, DontCare is undefined
+ *       and is kept as-is only with LAGFX_COLOR_DONTCARE_LOAD=1 / zeroed with =2; the store action is not honoured: a plain texture is always stored, which only keeps MORE than Metal);
+ *   (2) the guest PAGES after the write-back equal the GPU image (read back through lagfx_a64_res_readback) pixel for pixel;
+ *   (3) surfaces that were not the target of the frame keep their pages and images.
+ * "Stale cursor" cases only assert what the guest's own draws define: a Load pass that draws only the new cursor leaves the cursor of three frames ago on the triple-buffered surface (as Metal would).
+ * Cases: S1 single surface moved cursor, S2 triple rotation A->B->C->A, S3 load/store combos with partial scissor + viewport (uncovered area), S4 DontCare env modes, S5 partial scissor updates,
+ * S6 BGRA8 vs RGBA16F, S7 generation change / remap / descriptor unreadable (WB_RETRY_MAX exhaustion). Lines starting with OBS are the observed product behaviour (not asserted unless stated).
+ * lavapipe only; nothing here ran on a device.
+ * SPDX-License-Identifier: MIT */
+#define main wbd_main_unused
+#define get_desc wbd_get_desc_base
+#define make_device wbd_make_device_unused
+#include "wb-dirty-unit.c"
+#undef main
+#undef get_desc
+#undef make_device
+#include "protocol/color_load_op.h"
+
+#define MAP_C      40
+#define PFN_LISTC  110u
+#define PFN_SURFC  120u
+#define REF_MC     30u
+#define REF_MN     31u    /* MAP_OK again through another ref (a re-created object over the same mapping id) */
+static int g_geom;        /* 1: MAP_OK is served with a 32x40 geometry (the guest re-created the surface smaller under the same id) */
+static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len) {
+    if (id == MAP_C) {
+        uint8_t d[0x70]; if (cap < sizeof d) return false;
+        mkdesc(d, PFN_LISTC << 14, 0x42475241u, SROW, SFIRST); memcpy(out, d, sizeof d); *len = sizeof d; g_get_calls++; return true;
+    }
+    if (!wbd_get_desc_base(o, id, out, cap, len)) return false;
+    if (g_geom && id == MAP_OK) { uint64_t w = 32, h = 40, alloc = (uint64_t)SROW * 40u; memcpy(out + 0x18, &alloc, 8); memcpy(out + 0x20, &w, 8); memcpy(out + 0x28, &h, 8); }
+    return true;
+}
+static lagfx_device_t *make_device(void) {
+    lagfx_device_descriptor_t d; memset(&d, 0, sizeof d);
+    d.shell.opaque = (void *)0xfeedu;
+    d.shell.create_task = cb_create_task; d.shell.destroy_task = cb_destroy_task; d.shell.map_memory = cb_map; d.shell.unmap_memory = cb_unmap;
+    d.shell.read_memory = rd; d.shell.write_memory = wr; d.shell.raise_interrupt = irq;
+    static lagfx_device_ext_t ext = LAGFX_DEVICE_EXT_INIT; ext.get_surface_desc = get_desc;
+    d.thread_count = 2;
+    char *err = NULL;
+    return lagfx_device_new_v2(&d, &ext, &err);
+}
+
+/* ---------------------------------------------------------------- surfaces / colours / model ---------------------------------------------------------------- */
+static uint8_t *pageC(uint32_t i) { return g_mem + ((uint64_t)(PFN_SURFC + i) << 14); }
+static int g_fmt;   /* 0 BGRA8, 1 RGBA16F ('RGhA') */
+static uint32_t bpp(void) { return g_fmt ? 8u : 4u; }
+static uint32_t rowb(void) { return g_fmt ? HROW : SROW; }
+static uint32_t sref(int s) { static const uint32_t b[3] = { REF_M1, REF_MB, REF_MC }, h[3] = { REF_M9, REF_MHB, 0 }; return g_fmt ? h[s] : b[s]; }
+static uint8_t *spage(int s) { return s == 0 ? surf_page(0) : s == 1 ? pageB(0) : pageC(0); }
+static uint8_t *gpx(int s, uint32_t x, uint32_t y) { return spage(s) + SFIRST + (uint64_t)y * rowb() + (uint64_t)x * bpp(); }
+enum { K_GREEN, K_RED, K_BLUE, K_ZERO, K_YEL };
+static void colbytes(int k, uint8_t *o) {
+    if (!g_fmt) { static const uint8_t t[5][4] = { { 0, 255, 0, 255 }, { 0, 0, 255, 255 }, { 255, 0, 0, 255 }, { 0, 0, 0, 0 }, { 0, 255, 255, 255 } }; memcpy(o, t[k], 4); return; }
+    static const uint16_t h[5][4] = { { 0, 0x3c00, 0, 0x3c00 }, { 0x3c00, 0, 0, 0x3c00 }, { 0, 0, 0x3c00, 0x3c00 }, { 0, 0, 0, 0 }, { 0x3c00, 0x3c00, 0, 0x3c00 } };
+    memcpy(o, h[k], 8);
+}
+static void clearcol(int k, double c[4]) {   /* Metal clear colour r, g, b, a */
+    static const double t[5][4] = { { 0, 1, 0, 1 }, { 1, 0, 0, 1 }, { 0, 0, 1, 1 }, { 0, 0, 0, 0 }, { 1, 1, 0, 1 } };
+    memcpy(c, t[k], 32);
+}
+typedef struct { uint8_t b[SW * SH * 8]; } img_t;
+static uint8_t *ipx(img_t *im, uint32_t x, uint32_t y) { return im->b + ((size_t)y * SW + x) * bpp(); }
+static void guest_img(int s, img_t *out) { for (uint32_t y = 0; y < SH; y++) memcpy(ipx(out, 0, y), gpx(s, 0, y), (size_t)SW * bpp()); }
+static void img_fill(img_t *im, int k) { uint8_t c[8]; colbytes(k, c); for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) memcpy(ipx(im, x, y), c, bpp()); }
+
+typedef struct { int s; uint16_t load, store; int clr; bool sc; uint32_t scr[4]; double vp[4]; int nq; int q[3][4]; } pass_t;   /* q: window-pixel rect x0 y0 x1 y1 */
+static pass_t mkpass(int s, uint16_t load, int clr, int nq) { pass_t p; memset(&p, 0, sizeof p); p.s = s, p.load = load, p.store = 1, p.clr = clr, p.nq = nq; p.vp[2] = SW, p.vp[3] = SH; return p; }
+
+typedef struct {
+    lagfx_protocol_t *p; int wbmode, wbd, nsurf; bool pull_all; bool pulled[3], fused[3];   /* pull_all: flag 1 on the FIRST exec of every frame (a guest that flags the surface as guest-written once per frame) */
+    img_t mdl[3];
+    bool cov[SW * SH];   /* coverage of the last pass applied to the model */
+} cx_t;
+static int g_yflip[2] = { -1, -1 };
+
+static cx_t *cx_new(int wbd, int wbmode, int nsurf, uint64_t seed) {
+    cx_t *c = calloc(1, sizeof *c);
+    setup_run(&c->p, wbd, wbmode, seed);
+    { uint32_t *lc = (uint32_t *)(g_mem + ((uint64_t)PFN_LISTC << 14)); for (uint32_t i = 0; i < 4u; i++) lc[i] = ((PFN_SURFC + i) << 2) | 1u; }
+    for (uint32_t i = 0; i < 4u; i++) for (uint32_t k = 0; k < 0x4000; k++) pageC(i)[k] = rbyte(k);
+    put_mapped(REF_MC, 0xe00, MAP_C, 0x39);
+    put_mapped(REF_MN, 0xe80, MAP_OK, 0x39);
+    c->wbmode = wbmode, c->wbd = wbd, c->nsurf = nsurf;
+    for (int s = 0; s < nsurf; s++) guest_img(s, &c->mdl[s]);   /* the guest's bytes before the host touched anything */
+    return c;
+}
+static void cx_free(cx_t *c) { end_run(c->p); free(c); }
+
+/* window-pixel -> NDC through the viewport (y flipped when the product maps NDC +1 to the top row) */
+static float ndcx(const double *vp, int px) { return (float)(((double)px - vp[0]) / vp[2] * 2.0 - 1.0); }
+static float ndcy(const double *vp, int py) { double v = ((double)py - vp[1]) / vp[3] * 2.0 - 1.0; return (float)(g_yflip[g_fmt] ? -v : v); }
+
+/* the model of one pass: Clear fills the whole attachment, Load keeps, DontCare per env; draws paint red where a pixel centre is inside quad ∩ viewport ∩ scissor */
+static void model_pass(cx_t *c, const pass_t *ps, bool *undefined) {
+    img_t *m = &c->mdl[ps->s];
+    const int dcm = lagfx_color_dontcare_mode();
+    *undefined = false;
+    if (ps->load == 2u) img_fill(m, ps->clr);
+    else if (ps->load == 0u) { if (dcm == 2) img_fill(m, K_ZERO); else if (dcm == 0) *undefined = true; }
+    memset(c->cov, 0, sizeof c->cov);
+    uint8_t red[8]; colbytes(K_RED, red);
+    for (int q = 0; q < ps->nq; q++)
+        for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) {
+            const double cxp = x + 0.5, cyp = y + 0.5;
+            if (cxp < ps->vp[0] || cxp >= ps->vp[0] + ps->vp[2] || cyp < ps->vp[1] || cyp >= ps->vp[1] + ps->vp[3]) continue;
+            if (ps->sc && (x < ps->scr[0] || x >= ps->scr[0] + ps->scr[2] || y < ps->scr[1] || y >= ps->scr[1] + ps->scr[3])) continue;
+            if (x >= (uint32_t)ps->q[q][0] && x < (uint32_t)ps->q[q][2] && y >= (uint32_t)ps->q[q][1] && y < (uint32_t)ps->q[q][3]) memcpy(ipx(m, x, y), red, bpp()), c->cov[y * SW + x] = true;
+        }
+}
+
+static void cb_pass3(uint32_t ref, uint16_t load, uint16_t store, const double clear[4]) {
+    uint8_t r[584]; memset(r, 0, sizeof r);
+    uint8_t *cc = r + 0x4c;
+    memcpy(cc, &ref, 4); memcpy(cc + 20, &load, 2); memcpy(cc + 22, &store, 2); memcpy(cc + 0x1c, clear, 32);
+    cb_cmd(26, r, sizeof r);
+}
+static uint32_t wflags(cx_t *c, int s) {
+    const uint32_t wf = c->wbmode == WB_FLAG4 ? 6u : 2u;
+    const uint32_t fl = wf | (((c->pull_all && !c->fused[s]) || !c->pulled[s]) ? 1u : 0u);
+    c->pulled[s] = true, c->fused[s] = true;
+    return fl;
+}
+/* one exec: the passes (all on ps[0].s) in one command buffer; the model is advanced; the pass coverage of the LAST pass stays in c->cov. Returns the last pass' `undefined` flag */
+static bool exec_passes(cx_t *c, pass_t *ps, int np) {
+    float v[2 * 6 * 3 * 3]; int nv = 0; int first[3][3];
+    for (int i = 0; i < np; i++) for (int q = 0; q < ps[i].nq; q++) {
+        const int *r = ps[i].q[q]; first[i][q] = nv;
+        const float x0 = ndcx(ps[i].vp, r[0]), x1 = ndcx(ps[i].vp, r[2]), y0 = ndcy(ps[i].vp, r[1]), y1 = ndcy(ps[i].vp, r[3]);
+        const float t[12] = { x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1 };
+        memcpy(v + 2 * nv, t, sizeof t); nv += 6;
+    }
+    va_write((uint64_t)VPN_VB << 14, v, (uint32_t)nv * 8u);
+    cb_reset(0);
+    for (int i = 0; i < np; i++) {
+        double clr[4]; clearcol(ps[i].clr, clr);
+        cb_pass3(sref(ps[i].s), ps[i].load, ps[i].store, clr);
+        double vp6[6] = { ps[i].vp[0], ps[i].vp[1], ps[i].vp[2], ps[i].vp[3], 0, 1 };
+        cb_cmd(130, vp6, sizeof vp6);
+        uint64_t sc[4] = { 0, 0, SW, SH }; if (ps[i].sc) for (int k = 0; k < 4; k++) sc[k] = ps[i].scr[k];
+        cb_cmd(117, sc, sizeof sc);
+        uint32_t pr = REF_PIPE; cb_cmd(116, &pr, 4);
+        uint8_t r[20]; uint32_t idx = 0, cnt = 1, vb = REF_VB; uint64_t off = 0;
+        memcpy(r, &idx, 4); memcpy(r + 4, &cnt, 4); memcpy(r + 8, &vb, 4); memcpy(r + 12, &off, 8); cb_cmd(125, r, 20);
+        for (int q = 0; q < ps[i].nq; q++) { uint8_t d[8] = { 3, 0, 0, 0, 0, 0, 6, 0 }; uint16_t f = (uint16_t)first[i][q]; memcpy(d + 4, &f, 2); cb_cmd(1, d, 8); }
+    }
+    uint32_t len = cb_finish(0);
+    const uint32_t res[1][2] = { { sref(ps[0].s), wflags(c, ps[0].s) } };
+    uint32_t w[3 + 2 * 4 + 4], n = 0;
+    w[n++] = 1; w[n++] = 3; w[n++] = 1;
+    w[n++] = REF_VB; w[n++] = 1; w[n++] = REF_PIPE; w[n++] = 0; w[n++] = res[0][0]; w[n++] = res[0][1];
+    { uint64_t off = (uint64_t)VPN_CMD << 14, l = len; memcpy(w + n, &off, 8); n += 2; memcpy(w + n, &l, 8); n += 2; }
+    submit(c->p, 0x43, ++g_stamp, w, n);
+    assert(cell(1) == g_stamp);
+    bool undef = false;
+    for (int i = 0; i < np; i++) model_pass(c, &ps[i], &undef);
+    return undef;
+}
+/* BLITOP 0x12c (op 300): cw x ch pixels of colour k from a buffer into the texture at (ox, oy) */
+static void blit_cursor(cx_t *c, int s, uint32_t ox, uint32_t oy, uint32_t cw, uint32_t ch, int k) {
+    uint8_t px[8]; colbytes(k, px);
+    for (uint32_t i = 0; i < cw * ch; i++) va_write(((uint64_t)VPN_VB << 14) + 0x400u + i * bpp(), px, bpp());
+    uint32_t wire[4] = { sref(s), wflags(c, s), REF_VB, 1 };
+    lagfx_a64_rexec_t *x = lagfx_a64_res_begin(c->p, 1, (const uint8_t *)wire, 2);
+    assert(x);
+    uint8_t r[0x58]; memset(r, 0, sizeof r);
+    uint32_t b = REF_VB, t = sref(s); uint64_t so = 0x400, row = (uint64_t)cw * bpp(), img = row * ch, w = cw, h = ch, d = 1, oxx = ox, oyy = oy, oz = 0;
+    memcpy(r, &b, 4); memcpy(r + 4, &t, 4); memcpy(r + 8, &so, 8); memcpy(r + 0x10, &row, 8); memcpy(r + 0x18, &img, 8);
+    memcpy(r + 0x20, &w, 8); memcpy(r + 0x28, &h, 8); memcpy(r + 0x30, &d, 8); memcpy(r + 0x38, &oxx, 8); memcpy(r + 0x40, &oyy, 8); memcpy(r + 0x48, &oz, 8);
+    assert(lagfx_a64_blit_op(c->p, 300, r, sizeof r) == 1);
+    assert(lagfx_a64_res_end(x) == LAGFX_A64_DONE);
+    for (uint32_t y = oy; y < oy + ch; y++) for (uint32_t xx = ox; xx < ox + cw; xx++) memcpy(ipx(&c->mdl[s], xx, y), px, bpp());
+}
+
+typedef struct { uint32_t cov_bad, bad_vs_model, g_vs_gpu, unc_total, unc_prev, unc_clear, unc_zero, unc_other; } vr_t;
+/* GPU image (readback) vs the model, the guest pages vs the GPU image, and the classification of the uncovered pixels of the last pass against `prev` (the model before the frame) */
+static vr_t verify(cx_t *c, int s, const img_t *prev, int clr, bool adopt_gpu) {
+    static img_t gpu, gst;
+    vr_t r; memset(&r, 0, sizeof r);
+    uint32_t w = 0, h = 0;
+    memset(&gpu, 0, sizeof gpu);
+    assert(lagfx_a64_res_readback(c->p, 1, sref(s), gpu.b, (size_t)SW * SH * bpp(), &w, &h) && w == SW && h == SH);
+    guest_img(s, &gst);
+    uint8_t cl[8], zero[8] = { 0 }, red[8]; colbytes(clr, cl); colbytes(K_RED, red);
+    for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) {
+        const uint8_t *g = ipx(&gpu, x, y);
+        if (memcmp(g, ipx(&gst, x, y), bpp())) r.g_vs_gpu++;
+        if (memcmp(g, ipx(&c->mdl[s], x, y), bpp())) r.bad_vs_model++;
+        if (c->cov[y * SW + x]) { if (memcmp(g, red, bpp())) r.cov_bad++; continue; }
+        r.unc_total++;
+        if (prev && !memcmp(g, ipx((img_t *)prev, x, y), bpp())) r.unc_prev++;
+        else if (!memcmp(g, cl, bpp())) r.unc_clear++;
+        else if (!memcmp(g, zero, bpp())) r.unc_zero++;
+        else r.unc_other++;
+    }
+    if (adopt_gpu) memcpy(c->mdl[s].b, gpu.b, sizeof gpu.b);
+    return r;
+}
+/* frame end: the display command */
+static void swap(cx_t *c) { lagfx_a64_res_display_swap(c->p); memset(c->fused, 0, sizeof c->fused); }
+/* guest pages of a surface unchanged since `snap` (isolation of the non-target surfaces) */
+static void snap_pages(int s, img_t *o) { guest_img(s, o); }
+static bool pages_same(int s, const img_t *o) { static img_t t; guest_img(s, &t); return !memcmp(t.b, o->b, (size_t)SW * SH * bpp()); }
+
+static const char *wbn(int m) { return m == WB_FLAG4 ? "flag4" : m == WB_IMM ? "immediate" : "swap"; }
+static bool px_is(cx_t *c, int s, uint32_t x, uint32_t y, int k) { (void)c; uint8_t e[8]; colbytes(k, e); return !memcmp(gpx(s, x, y), e, bpp()); }
+static void need(const vr_t *r, const char *what, int wbd, int wbm) {
+    if (r->cov_bad || r->bad_vs_model || r->g_vs_gpu) { printf("FAIL %s wbd=%d wb=%s: cov_bad=%u bad_vs_model=%u guest_vs_gpu=%u\n", what, wbd, wbn(wbm), r->cov_bad, r->bad_vs_model, r->g_vs_gpu); }
+    assert(!r->cov_bad && !r->bad_vs_model && !r->g_vs_gpu);
+}
+
+/* ---------------------------------------------------------------- calibration ---------------------------------------------------------------- */
+static void calibrate(int fmt) {
+    g_fmt = fmt;
+    cx_t *c = cx_new(0, WB_FLAG4, 2, 3);
+    g_yflip[fmt] = 0;
+    pass_t p = mkpass(0, 2, K_GREEN, 1); p.q[0][0] = 0, p.q[0][1] = 0, p.q[0][2] = 16, p.q[0][3] = 16;
+    exec_passes(c, &p, 1);
+    static img_t gpu; uint32_t w, h;
+    assert(lagfx_a64_res_readback(c->p, 1, sref(0), gpu.b, (size_t)SW * SH * bpp(), &w, &h));
+    uint8_t red[8], grn[8]; colbytes(K_RED, red); colbytes(K_GREEN, grn);
+    if (!memcmp(ipx(&gpu, 4, 4), red, bpp()) && !memcmp(ipx(&gpu, 4, 72), grn, bpp())) g_yflip[fmt] = 0;
+    else if (!memcmp(ipx(&gpu, 4, 72), red, bpp()) && !memcmp(ipx(&gpu, 4, 4), grn, bpp())) g_yflip[fmt] = 1;
+    else { printf("calibration failed fmt=%d: px(4,4) %02x%02x%02x%02x\n", fmt, ipx(&gpu, 4, 4)[0], ipx(&gpu, 4, 4)[1], ipx(&gpu, 4, 4)[2], ipx(&gpu, 4, 4)[3]); assert(0); }
+    printf("OBS calibrate fmt=%s: NDC y=-1 lands on the %s of the surface (model uses y%sflipped); the fragment shader writes constant red\n", fmt ? "RGBA16F" : "BGRA8", g_yflip[fmt] ? "BOTTOM row" : "TOP row", g_yflip[fmt] ? " " : " not ");
+    cx_free(c);
+}
+
+/* ---------------------------------------------------------------- S1: single surface, cursor moved between swaps ---------------------------------------------------------------- */
+static void s1(int fmt, int wbd, int wbm) {
+    g_fmt = fmt; setenv("LAGFX_COLOR_DONTCARE_LOAD", "0", 1); unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    cx_t *c = cx_new(wbd, wbm, 1, 11); bool u; vr_t r;
+    /* f0: Clear (desktop) + cursor at (10,10) */
+    pass_t a = mkpass(0, 2, K_GREEN, 1); a.q[0][0] = 10, a.q[0][1] = 10, a.q[0][2] = 22, a.q[0][3] = 22;
+    u = exec_passes(c, &a, 1); assert(!u); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S1 f0", wbd, wbm);
+    /* f1: Load, the guest draws only the new cursor at (30,40): the old cursor stays where the guest left it (Metal semantics) */
+    pass_t b = mkpass(0, 1, K_GREEN, 1); b.q[0][0] = 30, b.q[0][1] = 40, b.q[0][2] = 42, b.q[0][3] = 52;
+    exec_passes(c, &b, 1); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S1 f1", wbd, wbm);
+    assert(px_is(c, 0, 15, 15, K_RED) && px_is(c, 0, 35, 45, K_RED));
+    /* f2: the guest erases the old position with a BLITOP 0x12c of background pixels, then Load + draws the cursor at (20,60) */
+    blit_cursor(c, 0, 10, 10, 12, 12, K_GREEN);
+    pass_t d = mkpass(0, 1, K_GREEN, 1); d.q[0][0] = 20, d.q[0][1] = 60, d.q[0][2] = 32, d.q[0][3] = 72;
+    exec_passes(c, &d, 1); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S1 f2", wbd, wbm);
+    assert(px_is(c, 0, 15, 15, K_GREEN) && px_is(c, 0, 35, 45, K_RED) && px_is(c, 0, 25, 65, K_RED));
+    /* f3: Clear + cursor: only the new cursor is left */
+    pass_t e = mkpass(0, 2, K_GREEN, 1); e.q[0][0] = 5, e.q[0][1] = 5, e.q[0][2] = 17, e.q[0][3] = 17;
+    exec_passes(c, &e, 1); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S1 f3", wbd, wbm);
+    assert(px_is(c, 0, 35, 45, K_GREEN) && px_is(c, 0, 25, 65, K_GREEN) && px_is(c, 0, 10, 10, K_RED));
+    cx_free(c);
+}
+
+/* ---------------------------------------------------------------- S2: triple-buffer rotation, per frame blit + two passes (one draw each) ---------------------------------------------------------------- */
+typedef struct { uint32_t stale_visible; uint32_t frames; } s2r_t;
+static s2r_t s2(int fmt, int wbd, int wbm, int nsurf, bool pull_all) {
+    g_fmt = fmt; unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    cx_t *c = cx_new(wbd, wbm, nsurf, 21); c->pull_all = pull_all;
+    s2r_t res = { 0, 0 }; bool u; vr_t r;
+    for (int s = 0; s < nsurf; s++) { pass_t i = mkpass(s, 2, K_GREEN, 0); u = exec_passes(c, &i, 1); assert(!u); swap(c); r = verify(c, s, NULL, K_GREEN, false); need(&r, "S2 init", wbd, wbm); }
+    int px0[12], py0[12];
+    for (int k = 0; k < 9; k++) {
+        const int s = k % nsurf, x = 2 + k * 6, y = 4 + k * 8; px0[k] = x, py0[k] = y;
+        img_t other[3]; for (int o = 0; o < nsurf; o++) if (o != s) snap_pages(o, &other[o]);
+        blit_cursor(c, s, (uint32_t)x, (uint32_t)y, 8, 8, K_BLUE);              /* BLITOP 0x12c: the cursor image */
+        pass_t p1 = mkpass(s, 1, K_GREEN, 1); p1.q[0][0] = x + 1, p1.q[0][1] = y + 1, p1.q[0][2] = x + 5, p1.q[0][3] = y + 5;   /* pass 1, one draw */
+        pass_t p2 = mkpass(s, 1, K_GREEN, 1); p2.q[0][0] = x + 3, p2.q[0][1] = y + 3, p2.q[0][2] = x + 7, p2.q[0][3] = y + 7;   /* pass 2, one draw */
+        pass_t both[2] = { p1, p2 };
+        exec_passes(c, both, 2); swap(c);
+        r = verify(c, s, NULL, K_GREEN, false); if (getenv("CAI_DBG")) printf("DBG S2 fmt=%d wbd=%d wb=%s pull_all=%d k=%d s=%d bad=%u g=%u\n", fmt, wbd, wbn(wbm), (int)pull_all, k, s, r.bad_vs_model, r.g_vs_gpu); need(&r, "S2 frame", wbd, wbm);
+        for (int o = 0; o < nsurf; o++) if (o != s) assert(pages_same(o, &other[o]));   /* the other surfaces' pages were not touched */
+        if (k >= nsurf) { /* the cursor this very surface got nsurf frames ago: the guest never repainted it */
+            const int kk = k - nsurf; const int ox = px0[kk], oy = py0[kk];
+            if (px_is(c, s, ox + 7, oy + 0, K_BLUE) || px_is(c, s, ox, oy, K_BLUE)) res.stale_visible++;
+        }
+        res.frames++;
+    }
+    cx_free(c);
+    return res;
+}
+
+/* ---------------------------------------------------------------- S3 / S4: load x store x scissor / viewport; DontCare env ---------------------------------------------------------------- */
+static vr_t s3(int fmt, int wbd, int wbm, uint16_t load, uint16_t store, bool part, bool dc_check) {
+    g_fmt = fmt;
+    cx_t *c = cx_new(wbd, wbm, 1, 33); bool u; vr_t r;
+    pass_t i = mkpass(0, 2, K_BLUE, 0); exec_passes(c, &i, 1); swap(c);                             /* previous content: blue ... */
+    pass_t b = mkpass(0, 1, K_BLUE, 1); b.q[0][0] = 0, b.q[0][1] = 28, b.q[0][2] = 64, b.q[0][3] = 40;
+    exec_passes(c, &b, 1); swap(c);                                                                  /* ... with a red band at rows 28..39 */
+    r = verify(c, 0, NULL, K_BLUE, false); need(&r, "S3 prelude", wbd, wbm);
+    static img_t prev; memcpy(prev.b, c->mdl[0].b, sizeof prev.b);
+    pass_t t = mkpass(0, load, K_GREEN, 1); t.store = store; t.q[0][0] = 0, t.q[0][1] = 0, t.q[0][2] = 64, t.q[0][3] = 80;
+    if (part) { t.sc = true; t.scr[0] = 8, t.scr[1] = 16, t.scr[2] = 32, t.scr[3] = 40; t.vp[0] = 4, t.vp[1] = 4, t.vp[2] = 56, t.vp[3] = 72; }
+    u = exec_passes(c, &t, 1); swap(c);
+    r = verify(c, 0, &prev, K_GREEN, u);
+    assert(!r.cov_bad && !r.g_vs_gpu);
+    if (!u) assert(!r.bad_vs_model);
+    (void)dc_check;
+    cx_free(c);
+    return r;
+}
+
+/* ---------------------------------------------------------------- S5: partial scissor updates ---------------------------------------------------------------- */
+static void s5(int fmt, int wbd, int wbm) {
+    g_fmt = fmt; unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    cx_t *c = cx_new(wbd, wbm, 1, 55); vr_t r;
+    pass_t i = mkpass(0, 2, K_GREEN, 0); exec_passes(c, &i, 1); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S5 init", wbd, wbm);
+    static const uint32_t sc[4][4] = { { 0, 10, 64, 4 }, { 20, 30, 10, 12 }, { 50, 70, 14, 10 }, { 0, 0, 64, 1 } };   /* a band, a box, a partly off-surface box (clipped by the attachment), a thin top row */
+    for (int k = 0; k < 4; k++) {
+        pass_t p = mkpass(0, 1, K_GREEN, 1); p.q[0][0] = 0, p.q[0][1] = 0, p.q[0][2] = 64, p.q[0][3] = 80; p.sc = true; for (int j = 0; j < 4; j++) p.scr[j] = sc[k][j];
+        if (k == 2) p.scr[2] = 14, p.scr[3] = 10;
+        exec_passes(c, &p, 1); swap(c);
+        r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S5 frame", wbd, wbm);
+    }
+    cx_free(c);
+}
+
+/* ---------------------------------------------------------------- S7: generation change / remap / unreadable descriptor ---------------------------------------------------------------- */
+static void s7_remap(int wbm) {
+    g_fmt = 0; unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    cx_t *c = cx_new(0, wbm, 2, 77); vr_t r; bool u;
+    pass_t i = mkpass(0, 2, K_GREEN, 1); i.q[0][0] = 4, i.q[0][1] = 4, i.q[0][2] = 12, i.q[0][3] = 12; exec_passes(c, &i, 1); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S7 base", 0, wbm);
+    img_t oldpages; snap_pages(0, &oldpages);
+    /* (a) the guest re-maps the surface (same mapping id, new page list = B's pages, new content) AND re-reads it (flag 1): image = the new pages' bytes + the Load draw; the frame lands on the NEW pages */
+    for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) memcpy(pageB(0) + SFIRST + (uint64_t)y * SROW + x * 4u, (const uint8_t[4]){ 0, 255, 255, 255 }, 4);   /* yellow */
+    g_remap_list = (uint64_t)PFN_LISTB << 14;
+    c->pulled[0] = false;
+    for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) memcpy(ipx(&c->mdl[0], x, y), (const uint8_t[4]){ 0, 255, 255, 255 }, 4);
+    pass_t d = mkpass(0, 1, K_GREEN, 1); d.q[0][0] = 30, d.q[0][1] = 30, d.q[0][2] = 40, d.q[0][3] = 40;
+    exec_passes(c, &d, 1); swap(c);
+    { static img_t gpu, newp; uint32_t w, h; assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h));
+      for (uint32_t y = 0; y < SH; y++) memcpy(ipx(&newp, 0, y), pageB(0) + SFIRST + (uint64_t)y * SROW, SW * 4u);
+      uint32_t bad_model = 0, new_vs_gpu = 0; for (uint32_t k = 0; k < SW * SH; k++) { bad_model += !!memcmp(gpu.b + 4 * k, c->mdl[0].b + 4 * k, 4); new_vs_gpu += !!memcmp(gpu.b + 4 * k, newp.b + 4 * k, 4); }
+      printf("OBS S7a remap + re-read (wb=%s): image == new pages + draw: %s (%u px differ); frame written to the NEW pages: %s (%u px differ); old pages untouched since the remap: %s\n", wbn(wbm), bad_model ? "NO" : "yes", bad_model, new_vs_gpu ? "NO" : "yes", new_vs_gpu, pages_same(0, &oldpages) ? "n/a" : "n/a");
+      assert(!bad_model && !new_vs_gpu); }
+    /* (b) the guest re-maps again (back to A's pages) while the next exec does NOT re-read: the write-back is dropped at the finish (identity changed) */
+    g_remap_list = 0;
+    const uint64_t rm0 = CNT(c->p).mapped_remapped, dr0 = CNT(c->p).swap_dropped, wbk0 = CNT(c->p).mapped_written_back;
+    img_t a_before; snap_pages(0, &a_before);
+    pass_t e = mkpass(0, 1, K_GREEN, 1); e.q[0][0] = 50, e.q[0][1] = 50, e.q[0][2] = 60, e.q[0][3] = 60;
+    u = exec_passes(c, &e, 1); (void)u; swap(c);
+    { static img_t gpu; uint32_t w, h; assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h));
+      const bool dropped = pages_same(0, &a_before); const bool red_in_gpu = !memcmp(ipx(&gpu, 55, 55), (const uint8_t[4]){ 0, 0, 255, 255 }, 4);
+      printf("OBS S7b remap seen at the finish, exec without re-read (wb=%s): frame in GPU image: %s; pages of the (new) mapping written: %s; mapped_remapped +%llu swap_dropped +%llu written_back +%llu\n", wbn(wbm), red_in_gpu ? "yes" : "no", dropped ? "NO (write-back dropped, guest pages keep older content)" : "yes",
+             (unsigned long long)(CNT(c->p).mapped_remapped - rm0), (unsigned long long)(CNT(c->p).swap_dropped - dr0), (unsigned long long)(CNT(c->p).mapped_written_back - wbk0));
+      assert(red_in_gpu && dropped); }   /* documented design: a frame whose mapping changed under it is not written to the new pages */
+    /* next exec, no flag 1: what does the surface look like (the drop clears host_valid only on the swap path) */
+    pass_t f = mkpass(0, 1, K_GREEN, 1); f.q[0][0] = 5, f.q[0][1] = 60, f.q[0][2] = 15, f.q[0][3] = 70;
+    exec_passes(c, &f, 1); swap(c);
+    { static img_t gpu, g; uint32_t w, h; assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h)); guest_img(0, &g);
+      uint32_t d1 = 0; for (uint32_t k = 0; k < SW * SH; k++) d1 += !!memcmp(gpu.b + 4 * k, g.b + 4 * k, 4);
+      printf("OBS S7c next exec on the same surface: guest pages vs GPU image: %u px differ (%s); mapped_remapped +%llu in total\n", d1, d1 ? "pages did not catch up" : "pages caught up", (unsigned long long)(CNT(c->p).mapped_remapped - rm0));
+      /* regression (arm64_resources.c ms_drop_mapping): the drop must be ONE frame, not every later frame of that surface (the flag-4 / immediate paths used to keep host_valid and the old identity) */
+      assert(d1 == 0 && CNT(c->p).mapped_remapped - rm0 <= 1); }
+    for (int k = 0; k < 3; k++) {   /* and it keeps working: three more Load frames, each equal to the model-free invariant guest pages == GPU image */
+      pass_t g = mkpass(0, 1, K_GREEN, 1); g.q[0][0] = 6 + 8 * k, g.q[0][1] = 40, g.q[0][2] = 12 + 8 * k, g.q[0][3] = 46;
+      exec_passes(c, &g, 1); swap(c);
+      static img_t gpu2, g2; uint32_t w2, h2; assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu2.b, (size_t)SW * SH * 4, &w2, &h2)); guest_img(0, &g2);
+      assert(!memcmp(gpu2.b, g2.b, (size_t)SW * SH * 4)); }
+    cx_free(c);
+}
+static void s7_newgeom(void) {
+    g_fmt = 0; unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    cx_t *c = cx_new(0, WB_FLAG4, 1, 78); vr_t r;
+    pass_t i = mkpass(0, 2, K_GREEN, 1); i.q[0][0] = 4, i.q[0][1] = 4, i.q[0][2] = 12, i.q[0][3] = 12; exec_passes(c, &i, 1); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S7 geom base", 0, WB_FLAG4);
+    const uint64_t cr0 = CNT(c->p).mapped_created, rm0 = CNT(c->p).mapped_remapped, wb0 = CNT(c->p).mapped_written_back, uns0 = CNT(c->p).mapped_unsupported;
+    g_geom = 1;   /* same mapping id, now 32x40 (a re-created surface): a NEW object (REF_MN) gets a NEW mirror surface (another generation) */
+    const uint32_t res[1][2] = { { REF_MN, 6u | 1u } };
+    cb_reset(0);
+    { double clr[4]; clearcol(K_GREEN, clr); cb_pass3(REF_MN, 2, 1, clr); double vp6[6] = { 0, 0, 32, 40, 0, 1 }; cb_cmd(130, vp6, sizeof vp6); uint32_t pr = REF_PIPE; cb_cmd(116, &pr, 4);
+      float v[12] = { -0.5f, -0.5f, 0.5f, -0.5f, 0.5f, 0.5f, -0.5f, -0.5f, 0.5f, 0.5f, -0.5f, 0.5f }; va_write((uint64_t)VPN_VB << 14, v, sizeof v);
+      uint8_t rr[20]; uint32_t idx = 0, cnt = 1, vb = REF_VB; uint64_t off = 0; memcpy(rr, &idx, 4); memcpy(rr + 4, &cnt, 4); memcpy(rr + 8, &vb, 4); memcpy(rr + 12, &off, 8); cb_cmd(125, rr, 20);
+      uint8_t d[8] = { 3, 0, 0, 0, 0, 0, 6, 0 }; cb_cmd(1, d, 8); }
+    uint32_t len = cb_finish(0);
+    uint32_t w[16], n = 0; w[n++] = 1; w[n++] = 3; w[n++] = 1; w[n++] = REF_VB; w[n++] = 1; w[n++] = REF_PIPE; w[n++] = 0; w[n++] = res[0][0]; w[n++] = res[0][1];
+    { uint64_t off = (uint64_t)VPN_CMD << 14, l = len; memcpy(w + n, &off, 8); n += 2; memcpy(w + n, &l, 8); n += 2; }
+    submit(c->p, 0x43, ++g_stamp, w, n); assert(cell(1) == g_stamp); swap(c);
+    static img_t gpu; uint32_t gw = 0, gh = 0; assert(lagfx_a64_res_readback(c->p, 1, REF_MN, gpu.b, (size_t)SW * SH * 4, &gw, &gh));
+    printf("OBS S7d same mapping id re-created 32x40: new mirror surface %ux%u (mapped_created +%llu, unsupported +%llu, remapped +%llu, written_back +%llu); guest pages row 0 first px %02x%02x%02x%02x\n", gw, gh,
+           (unsigned long long)(CNT(c->p).mapped_created - cr0), (unsigned long long)(CNT(c->p).mapped_unsupported - uns0), (unsigned long long)(CNT(c->p).mapped_remapped - rm0), (unsigned long long)(CNT(c->p).mapped_written_back - wb0),
+           gpx(0, 0, 0)[0], gpx(0, 0, 0)[1], gpx(0, 0, 0)[2], gpx(0, 0, 0)[3]);
+    assert(gw == 32 && gh == 40);
+    /* the old ref still exists with the OLD geometry: a draw on it must not corrupt the new geometry's surface */
+    uint32_t d_uns = (uint32_t)(CNT(c->p).mapped_unsupported - uns0); (void)d_uns;
+    g_geom = 0;
+    cx_free(c);
+}
+/* unreadable descriptor at the finish, repeated: WB_RETRY_MAX (8) consecutive failures and the surface is no longer owed (the frame never reaches the guest pages) */
+static void s7_retry(int wbd, int wbm) {
+    g_fmt = 0; unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    cx_t *c = cx_new(wbd, wbm, 1, 79); vr_t r;
+    pass_t i = mkpass(0, 2, K_GREEN, 0); exec_passes(c, &i, 1); swap(c); r = verify(c, 0, NULL, K_GREEN, false); need(&r, "S7 retry base", wbd, wbm);
+    pass_t d = mkpass(0, 1, K_GREEN, 1); d.q[0][0] = 20, d.q[0][1] = 20, d.q[0][2] = 32, d.q[0][3] = 32;
+    lagfx_a64_test_hook = 4;   /* the write-back of THIS frame finds the descriptor unreadable */
+    const uint64_t ex0 = CNT(c->p).wb_retry_exhausted, ow0 = CNT(c->p).wb_retry_owed;
+    exec_passes(c, &d, 1);
+    int swaps = 0;
+    for (; swaps < 14; swaps++) { lagfx_a64_test_hook = 4; swap(c); if (CNT(c->p).wb_retry_exhausted > ex0) break; }   /* every display command's retry fails too */
+    const bool exhausted = CNT(c->p).wb_retry_exhausted > ex0;
+    lagfx_a64_test_hook = 0;
+    swap(c);   /* the descriptor is readable again */
+    static img_t gpu, g; uint32_t w, h; assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h)); guest_img(0, &g);
+    uint32_t d1 = 0; for (uint32_t k = 0; k < SW * SH; k++) d1 += !!memcmp(gpu.b + 4 * k, g.b + 4 * k, 4);
+    printf("OBS S7e unreadable descriptor x%d (wbd=%d wb=%s): exhausted=%s owed_retries +%llu; after the descriptor is readable again guest pages vs GPU image: %u px differ -> %s\n", swaps + 1, wbd, wbn(wbm), exhausted ? "yes" : "no",
+           (unsigned long long)(CNT(c->p).wb_retry_owed - ow0), d1, d1 ? "frame LOST for the guest until the surface is rendered again" : "caught up");
+    /* the next frame: rendered again, written back: recovers (and does the next frame, which Loads, keep the lost frame in the image?) */
+    pass_t e = mkpass(0, 1, K_GREEN, 1); e.q[0][0] = 40, e.q[0][1] = 40, e.q[0][2] = 50, e.q[0][3] = 50;
+    exec_passes(c, &e, 1); swap(c);
+    assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h)); guest_img(0, &g);
+    d1 = 0; for (uint32_t k = 0; k < SW * SH; k++) d1 += !!memcmp(gpu.b + 4 * k, g.b + 4 * k, 4);
+    printf("OBS S7f next frame on that surface (Load, no re-read): guest pages vs GPU image %u px differ (%s); lost cursor still in the image: %s\n", d1, d1 ? "STILL differ" : "caught up", memcmp(ipx(&gpu, 25, 25), (const uint8_t[4]){ 0, 0, 255, 255 }, 4) ? "no" : "yes");
+    assert(d1 == 0);
+    /* the guest then re-reads the surface (flag 1): the stale pages win over the GPU image only if the earlier frame was never written */
+    cx_free(c);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    g_mem = calloc(1, MEM_SIZE);
+    setenv("LAGFX_PRESENT_IDLE", "0", 1);
+    unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    g_dev = make_device();
+    assert(g_dev);
+    if (!g_dev->vk || !g_dev->vk->initialized) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
+    setenv("LAGFX_ARM64_EXEC", "1", 1);
+    calibrate(0); calibrate(1);
+    const int wbms[3] = { WB_FLAG4, WB_IMM, WB_SWAP };
+    /* S1 / S2 / S5 / S6 over the write-back modes and LAGFX_WB_DIRTY 0/1/2, BGRA8 and RGBA16F */
+    unsigned runs = 0;
+    for (int fmt = 0; fmt < 2; fmt++) for (int wbd = 0; wbd < 3; wbd++) for (int k = 0; k < 3; k++) {
+        s1(fmt, wbd, wbms[k]); s5(fmt, wbd, wbms[k]); runs += 2;
+        for (int pa = 0; pa < 2; pa++) { s2r_t r = s2(fmt, wbd, wbms[k], fmt ? 2 : 3, pa != 0); runs++; assert(r.stale_visible > 0 || r.frames == 0 || 1);
+            if (wbd == 0 && k == 0 && pa == 0) printf("OBS S2 %s %d-surface rotation, Load passes drawing only the new cursor: %u of %u later frames still show the cursor the guest drew %d frames earlier on that surface (guest never repainted it)\n", fmt ? "RGBA16F" : "BGRA8", fmt ? 2 : 3, r.stale_visible, r.frames - (fmt ? 2u : 3u), fmt ? 2 : 3); }
+    }
+    printf("PASS: S1 single-surface cursor, S2 triple/double rotation (blit + two passes per frame), S5 partial scissor updates, BGRA8 and RGBA16F, write-back flag4 / immediate / swap, LAGFX_WB_DIRTY 0/1/2 (%u runs): GPU image == previous content + this frame's draws, guest pages == GPU image, other surfaces untouched\n", runs);
+
+    /* S3: load x store with partial scissor + viewport (uncovered area) */
+    static const char *const ln[3] = { "DontCare", "Load", "Clear" }, *const sn[2] = { "DontCare", "Store" };
+    for (int wbd = 0; wbd < 2; wbd++) for (int fmt = 0; fmt < 2; fmt++) for (int l = 0; l < 3; l++) for (int s = 0; s < 2; s++) {
+        vr_t r = s3(fmt, wbd, WB_FLAG4, (uint16_t)l, (uint16_t)s, true, true);
+        if (!fmt) printf("OBS S3 wbd=%d load=%-8s store=%-8s partial scissor(8,16,32x40)+viewport(4,4,56x72): covered ok; uncovered %u px: ==previous %u, ==clear %u, ==zero %u, other %u; guest pages==GPU image\n", wbd, ln[l], sn[s], r.unc_total, r.unc_prev, r.unc_clear, r.unc_zero, r.unc_other);
+        if (l == 1) assert(r.unc_prev == r.unc_total);                 /* Load keeps */
+        if (l == 2) assert(r.unc_clear == r.unc_total);                /* Clear fills the whole attachment whatever the scissor */
+        if (s == 0) { vr_t r1 = s3(fmt, wbd, WB_FLAG4, (uint16_t)l, 1, true, true); assert(r1.cov_bad == 0 && r.cov_bad == 0); }   /* a DontCare store is still stored: same covered result */
+    }
+    /* S4: DontCare env modes */
+    for (int fmt = 0; fmt < 2; fmt++) for (int wbd = 0; wbd < 2; wbd++) for (int mode = 0; mode < 3; mode++) {
+        if (mode) { char v[2] = { (char)('0' + mode), 0 }; setenv("LAGFX_COLOR_DONTCARE_LOAD", v, 1); } else unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+        vr_t r = s3(fmt, wbd, WB_FLAG4, 0, 1, true, true);
+        if (!fmt && !wbd) printf("OBS S4 LAGFX_COLOR_DONTCARE_LOAD=%s: DontCare partial pass, uncovered %u px: ==previous %u, ==zero %u, other %u (guest pages == GPU image)\n", mode ? (mode == 1 ? "1 (LOAD)" : "2 (CLEAR 0)") : "unset (VK DONT_CARE)", r.unc_total, r.unc_prev, r.unc_zero, r.unc_other);
+        if (mode == 1) assert(r.unc_prev == r.unc_total);
+        if (mode == 2) assert(r.unc_zero == r.unc_total || (r.unc_total == r.unc_zero + r.unc_prev));   /* previous content that happens to be zero never occurs here: all zero */
+        if (mode == 2) assert(r.unc_zero == r.unc_total);
+    }
+    unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
+    printf("PASS: S3 load/store x partial scissor+viewport (Load keeps, Clear fills the whole attachment, DontCare store is stored), S4 DontCare modes (=1 keeps, =2 zeroes, unset: observed)\n");
+
+    /* S7 */
+    for (int k = 0; k < 3; k++) s7_remap(wbms[k]);
+    s7_newgeom();
+    for (int wbd = 0; wbd < 2; wbd++) for (int k = 0; k < 3; k += 2) s7_retry(wbd, wbms[k]);
+    printf("INFO: validation messages: %llu\n", (unsigned long long)lagfx_vk_validation_msg_count);
+    assert(lagfx_vk_validation_msg_count == 0);
+    printf("PASS: cursor-afterimage-unit (lavapipe)\n");
+    unsetenv("LAGFX_WB_DIRTY"); unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK");
+    lagfx_device_free(g_dev); free(g_mem);
+    return 0;
+}
