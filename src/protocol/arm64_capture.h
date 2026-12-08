@@ -22,6 +22,17 @@
  * Everything lands in LAGFX_ARM64_DUMP_DIR next to the existing dump (index.txt is appended to; the existing `draw` / `obj` / `fn` / `pso` lines are untouched).
  * Counters: diag2.exec.pipe.cap_* (draws, passes, snapshots, bytes, truncated, skipped by cap / failed).
  *
+ * ASYNC WRITING (LAGFX_CAPTURE_ASYNC=1, default 0 = the writing happens in the exec finish hook under the exec lock, as before):
+ *   When an exec's fence signalled, the hook only (1) checks admission against a bounded queue, (2) copies everything the writer needs into memory the capture owns (snapshot bytes,
+ *   the used fields of the attachment / texture objects, SPIR-V), drops every pointer to executor objects, dups the dump directory / index file descriptors, and (3) queues the job.
+ *   One worker thread then hashes, computes the focus statistics, writes blobs / PNGs and the index lines, strictly in exec order (so cap_* ids are the same as in the synchronous
+ *   writer). Guest write-back, stamps and exec retirement do not wait for it.
+ *     LAGFX_CAPTURE_ASYNC_MAX_MB     bytes of snapshot data queued or being written (default 64: one default-sized exec; a phone has little RAM). Above it the capture of THAT exec is dropped.
+ *     LAGFX_CAPTURE_ASYNC_MAX_JOBS   queued jobs (default 8). Above it the capture of that exec is dropped.
+ *   A dropped exec is counted (index.txt cap_window `execs_dropped=`, log g7-capture-window `dropped=`, hold line capq[drop_*]), never blocks the VM and never grows memory.
+ *   A file write error only sets stop_reason=file_write_error and the counters, as in the synchronous writer. lagfx_a64_capture_flush() waits for the queue (bounded); it runs at process exit
+ *   and from lagfx_a64_capture_reset(). Index lines of a run are in exec order; a drop leaves a gap in the cap_pass ids' exec numbers (cap_window execs_dropped says how many).
+ *
  * ===== FORMAT =========================================================================================================================================
  * index.txt is line oriented text. A capture line starts with the token `cap_<kind>` followed by space separated `key=value` tokens (no spaces inside a value;
  * lists use ',' and ':'). Numbers are decimal unless the key says hex (hash, bits). Floats are printed with %.9g and are exact for float32. Unknown keys and
@@ -164,6 +175,7 @@ typedef struct lagfx_cap {
     lagfx_cap_draw_t *draws; size_t ndraws;
     lagfx_cap_bind_t *binds; size_t nbinds;
     uint64_t lines_unknown;                        /* cap_* lines of an unknown kind (ignored) */
+    bool ended, end_complete; char end_reason[24]; /* cap_end line of the run: ended=false means the run was never closed (killed process / crash): treat the data as possibly incomplete */
 } lagfx_cap_t;
 
 /* Parses <dir>/index.txt. The LAST cap_header of the file starts the run that is loaded (earlier runs of the same directory are skipped). NULL + *err (static string)
@@ -187,6 +199,35 @@ int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n);
 /* LAGFX_EXEC_TRACE=1|/path: one metadata line per event, bounded at 8 MiB; no-op when unset. */
 void lagfx_a64_exec_trace(const char *kind, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 uint64_t lagfx_a64_exec_trace_dropped(void);
-void lagfx_a64_capture_reset(void);     /* tests / a new run: forgets the counters and the header marker */
+void lagfx_a64_capture_reset(void);     /* tests / a new run: flushes the async queue first, then forgets the counters and the header marker */
+/* Waits until every queued capture job is written (timeout_ms bounded; 0 = do not wait) and merges the worker's counters into p. true = queue empty. Safe at any time; a no-op when async is off. */
+bool lagfx_a64_capture_flush(lagfx_protocol_t *p, uint32_t timeout_ms);   /* p: where the worker's counters are merged (may be NULL) */
+void lagfx_a64_capture_test_pause_worker(int on);     /* tests: 1 = the worker waits before starting a job (a queue that cannot drain) */
+void lagfx_a64_capture_test_poison_source(int on);    /* tests: 1 = after the hand-off copy the original staging bytes are overwritten with 0xDD */
+void lagfx_a64_capture_test_fail_writes(int n);   /* tests: the next n blob / png file writes fail with ENOSPC (a failing disk) */
+/* End of a VM run (lagfx_device_free): flushes the async queue with a bounded wait (LAGFX_CAPTURE_ASYNC_FLUSH_MS), discards and counts what is left, merges the counters into p, appends
+ * `cap_end reason=<stop|device_lost|...> complete=<0|1> ...` to the index (complete=1 only if nothing was dropped, discarded, failed or lost) and arms a fresh run: the next VM in this process
+ * gets its own cap_header and ids from 1, and no job of this run can still write. A run whose process dies without calling this has no cap_end line. No-op when no capture ran. */
+void lagfx_a64_capture_end_run(lagfx_protocol_t *p, const char *reason);
+bool lagfx_a64_capture_async_enabled(void);   /* LAGFX_CAPTURE_ASYNC == "1", read at every call */
+
+
+/* ---------------------------------------------------------------- bounded single-worker FIFO (no Vulkan; used by the async writer, unit-tested on its own) ---- */
+typedef struct lagfx_cq lagfx_cq_t;
+/* Runs on the worker thread, once per job, in submission order. discard=true: the queue is being torn down after its timeout; free the job without writing. */
+typedef void (*lagfx_cq_fn)(void *job, void *ctx, bool discard);
+typedef enum { LAGFX_CQ_OK = 0, LAGFX_CQ_E_BYTES, LAGFX_CQ_E_JOBS, LAGFX_CQ_E_STOPPED, LAGFX_CQ_E_EXEC } lagfx_cq_rc_t;   /* E_EXEC: one reservation larger than the per-job cap */
+typedef struct { uint64_t submitted, done, drop_bytes, drop_jobs, drop_stopped, drop_exec, discarded, bytes_now, jobs_now, bytes_max, jobs_max; } lagfx_cq_stats_t;   /* bytes_now / bytes_max count queued AND running jobs */
+/* max_bytes / max_jobs are hard limits (0 admits nothing: usable by tests). NULL if the thread cannot start. */
+lagfx_cq_t *lagfx_cq_new(uint64_t max_bytes, uint32_t max_jobs, lagfx_cq_fn run, void *ctx);
+void lagfx_cq_set_max_job_bytes(lagfx_cq_t *q, uint64_t max_job_bytes);   /* per-reservation cap (0 = none); a larger reservation is refused with E_EXEC and counted in drop_exec */
+/* Admission: reserves `bytes` and one job slot, or returns the reason it cannot (nothing reserved, counted as a drop). Then build the job and push it, or cancel. Never blocks. */
+lagfx_cq_rc_t lagfx_cq_reserve(lagfx_cq_t *q, uint64_t bytes);
+void lagfx_cq_push(lagfx_cq_t *q, void *job, uint64_t bytes);     /* consumes a reservation of the same `bytes` */
+void lagfx_cq_cancel(lagfx_cq_t *q, uint64_t bytes);               /* gives a reservation back (not counted as a drop) */
+bool lagfx_cq_flush(lagfx_cq_t *q, uint32_t timeout_ms);           /* true = nothing queued or running */
+/* Stops accepting, waits up to timeout_ms for the queue to drain, discards what is left (run(..., discard=true)), joins the worker, frees q. Returns the number discarded. */
+uint64_t lagfx_cq_free(lagfx_cq_t *q, uint32_t timeout_ms);
+void lagfx_cq_stats(lagfx_cq_t *q, lagfx_cq_stats_t *o);
 
 #endif

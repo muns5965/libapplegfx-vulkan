@@ -169,6 +169,9 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
             b->buf = (uint32_t)u(kv, n, "buf"), b->img = (uint32_t)u(kv, n, "img"), b->samp = (uint32_t)u(kv, n, "samp"), b->off = u(kv, n, "off"), b->range = u(kv, n, "range");
             str(kv, n, "kind", b->kind, sizeof b->kind), str(kv, n, "stage", b->stage, sizeof b->stage);
             if (c->ndraws && c->draws[c->ndraws - 1].n == b->draw) c->draws[c->ndraws - 1].nbind++;   /* binds follow their draw line */
+        } else if (!strcmp(kind, "cap_end")) {   /* the run was closed by lagfx_device_free (lagfx_a64_capture_end_run): no such line = the process died or was killed = incomplete */
+            c->ended = true, c->end_complete = u(kv, n, "complete") != 0;
+            str(kv, n, "reason", c->end_reason, sizeof c->end_reason);
         } else c->lines_unknown++;
     }
     free(line);

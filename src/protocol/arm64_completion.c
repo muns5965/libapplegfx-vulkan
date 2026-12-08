@@ -316,7 +316,12 @@ bool lagfx_a64_exec_trylock(lagfx_protocol_t *p) {
     if (atomic_compare_exchange_strong(&p->a64_exec_owner, &zero, me)) { p->a64_exec_depth = 1; return true; }
     return false;
 }
-void lagfx_a64_exec_lock(lagfx_protocol_t *p) { while (!lagfx_a64_exec_trylock(p)) { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); } }
+void lagfx_a64_exec_lock(lagfx_protocol_t *p) {
+    if (lagfx_a64_exec_trylock(p)) return;
+    const uint64_t lw_t0 = lagfx_hold_now_ns();   /* hold ledger: the spin is time a caller holding the shell's device lock waits for another thread's drain / poll */
+    while (!lagfx_a64_exec_trylock(p)) { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
+    lagfx_api_lock_wait_note(lw_t0);
+}
 void lagfx_a64_exec_unlock(lagfx_protocol_t *p) { if (p->a64_exec_depth && --p->a64_exec_depth == 0) atomic_store(&p->a64_exec_owner, 0); }
 
 size_t lagfx_arm64_poll_completions_ex(lagfx_protocol_t *p, uint32_t flags, uint32_t *held_out) {

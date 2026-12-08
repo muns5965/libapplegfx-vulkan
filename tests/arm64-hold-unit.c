@@ -84,7 +84,7 @@ int main(void) {
     memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
     a.ph[LAGFX_HOLD_DRAIN].n = 7, a.ph[LAGFX_HOLD_DRAIN].total_ns = 21 * MS, a.ph[LAGFX_HOLD_DRAIN].max_ns = 9 * MS;
     b.ph[LAGFX_HOLD_DRAIN].n = 2, b.ph[LAGFX_HOLD_DRAIN].total_ns = 6 * MS;
-    char line[1536];   /* the production buffer: the drain sub-phase block made the line longer than the old 768 */
+    char line[4096];   /* the production buffer (maybe_summary): the drain sub-phase block made the line longer than 768, the appended api / cap_hook / capq blocks longer than 1536 */
     int len = lagfx_hold_format(line, sizeof line, &a, &b, 10.0);
     assert(len > 0 && (size_t)len < sizeof line && strstr(line, "drain[n=5 ms=15.0 max=9.0 slow=0]") && strstr(line, "win=10.0s"));
     char tiny[16];

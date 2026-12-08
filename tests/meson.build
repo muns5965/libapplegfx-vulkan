@@ -1609,6 +1609,27 @@ if fs.is_file(meson.current_source_dir() / 'arm64-hold-sub-unit.c')
   test('arm64 hold ledger drain sub-phases (unit)', hold_sub_test)
 endif
 
+# Hold ledger attribution: every call accumulated, exclusive capture-hook sub-phases, entry-point outside-drain time, appended summary fields.
+if fs.is_file(meson.current_source_dir() / 'arm64-hold-attrib-unit.c')
+  hold_attrib_test = executable('arm64-hold-attrib-unit',
+    'arm64-hold-attrib-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 hold ledger attribution (unit)', hold_attrib_test)
+endif
+
+# Asynchronous capture writer: bounded single-worker FIFO (order, saturation drop + count, flush / stop, failure injection). Includes src/protocol/arm64_capq.inc directly.
+if fs.is_file(meson.current_source_dir() / 'arm64-capq-unit.c')
+  capq_test = executable('arm64-capq-unit',
+    'arm64-capq-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [dependency('threads')] + (vulkan_dep.found() ? [vulkan_dep] : []),
+    build_by_default : true,
+  )
+  test('arm64 async capture queue (unit)', capq_test, timeout : 120)
+endif
 
 # (F+D) fence-tracked completion + guest-surface writeback on lavapipe (16 KiB page surface, row stride).
 if fs.is_file(meson.current_source_dir() / 'arm64-surface-writeback-unit.c')

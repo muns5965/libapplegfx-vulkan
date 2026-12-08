@@ -2050,7 +2050,8 @@ static void exec_free(lagfx_a64_rexec_t *x) {
 }
 
 /* The GPU is done with x: bring flag-4 resources back to the guest and release x. */
-static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
+/* origin: LAGFX_FIN_EXEC_END (called from lagfx_a64_res_end right after the fence wait: this time is inside the exec_end / drain phases) or LAGFX_FIN_POLL (the pending-exec poll: it is not). */
+static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x, int origin) {
     const uint64_t hf_t0 = lagfx_hold_now_ns(), hf_b0 = MRUN(x->p).mapped_bytes_down + atomic_load_explicit(&g_dl_bytes, memory_order_relaxed);
     ((x->p)->diag2.exec.wba).in_exec_finish = 1;   /* write-back audit: copies made until the loop ends belong to this exec */
     const lagfx_task_entry_t *t = lagfx_protocol_find_task(x->p, x->t->id);   /* the task may have been torn down while the GPU worked: then there is nowhere to write */
@@ -2075,6 +2076,7 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
     lagfx_protocol_t *hp = x->p;
     const uint64_t hk0 = lagfx_hold_now_ns();
     exec_hook(x, true);   /* the GPU is done: capture snapshots are readable now */
+    const uint64_t hk1 = lagfx_hold_now_ns();
     lagfx_hold_note(LAGFX_HOLD_F_HOOK, hk0, 0);
     if (m->pending == x) m->pending = NULL;
     const uint64_t hr0 = lagfx_hold_now_ns();
@@ -2082,6 +2084,7 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x) {
     dead_flush(m, vk);   /* the fence signalled: objects replaced / dropped meanwhile can go now */
     lagfx_hold_note(LAGFX_HOLD_F_FREE, hr0, 0);
     (void)hp;
+    lagfx_hold_finish_origin(origin, hk1 >= hk0 ? hk1 - hk0 : 0, lagfx_hold_now_ns() - hf_t0);
     lagfx_hold_note(LAGFX_HOLD_X_FINISH, hf_t0, hf_wb);
     return LAGFX_A64_DONE;
 }
@@ -2141,7 +2144,7 @@ lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) {
     lagfx_hold_note(LAGFX_HOLD_X_WAIT, hw0, 0);
     if (lagfx_a64_test_hook == 5) lagfx_a64_test_hook = 0, r = LAGFX_VK_WAIT_FAILED;
     else if (lagfx_a64_test_hook == 7) lagfx_a64_test_hook = 10, r = LAGFX_VK_WAIT_TIMEOUT;   /* 10 = hold: the pending exec keeps reporting a timeout until the test resets the hook */
-    if (r == LAGFX_VK_WAIT_OK) return exec_finish(x);
+    if (r == LAGFX_VK_WAIT_OK) return exec_finish(x, LAGFX_FIN_EXEC_END);
     if (r == LAGFX_VK_WAIT_TIMEOUT) {   /* NOT finished, NOT failed: keep everything alive, the caller polls */
         m->st.gpu_timeout++;
         m->pending = x;
@@ -2182,7 +2185,7 @@ lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t wait_ms) {
     lagfx_vk_wait_result_t r = fence_wait(x->vk, x->fence, wait_ms);
     if (lagfx_a64_test_hook == 10) r = LAGFX_VK_WAIT_TIMEOUT;
     if (lagfx_a64_test_hook == 6) lagfx_a64_test_hook = 0, r = LAGFX_VK_WAIT_FAILED;
-    if (r == LAGFX_VK_WAIT_OK) return exec_finish(x);
+    if (r == LAGFX_VK_WAIT_OK) return exec_finish(x, LAGFX_FIN_POLL);
     if (r == LAGFX_VK_WAIT_TIMEOUT) return LAGFX_A64_PENDING;
     m->st.gpu_fail++;
     m->pending = NULL;

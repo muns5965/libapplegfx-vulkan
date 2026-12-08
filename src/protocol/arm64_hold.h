@@ -15,6 +15,11 @@
  *     the shell's 10 s watchdog windows. Idle = no lines.
  *   - the same line ends with drain_sub(exclusive, sum+other=drain)[decode sync record desc fb gmem log exec_end other] in ms: EXCLUSIVE self time of the work inside the
  *     outermost drain (see lagfx_sub_phase_t); other = drain - sum. The nested counters above (exec_end, resolve, ...) keep their meaning.
+ *   - APPENDED after drain_sub (old fields unchanged): slow_lines / slow_suppressed (cumulative: the g7-gpu-slow lines stop at 100, the counters above do NOT), then
+ *       api(...)   outermost library entry points seen from the shell (mmio_w, mmio_r, poll, lock_wait) with `outside_drain` = the entry's time minus the drains nested in it;
+ *       cap_hook(exclusive, sum=on_finish of the lock thread) / cap_worker(same phases on the capture worker thread);
+ *       capq[...]  asynchronous-capture queue counters (LAGFX_CAPTURE_ASYNC).
+ *   Every call of every phase is accumulated (n, total, max); the 20 ms threshold only decides which calls ALSO get a g7-gpu-slow line (capped at 100 lines).
  * Thread-safety: relaxed atomics; counters may be read while being updated (monotonic, each field individually consistent).
  * SPDX-License-Identifier: MIT
  */
@@ -56,8 +61,87 @@ typedef enum {
     LAGFX_SUB_COUNT
 } lagfx_sub_phase_t;
 
+/* ---- capture hook sub-phases (EXCLUSIVE, own ledger so lagfx_hold_phase_t / lagfx_sub_phase_t and the perf snapshot are untouched) --------------------------------
+ * Time spent inside the capture finish hook (arm64_capture.c on_finish), which runs inside f_hook, under the exec lock. A phase that runs inside another one pauses it
+ * (same stack rule as the drain sub-phases), so the phases never overlap: sum(all incl. self) = on_finish; f_hook - on_finish = the hook call glue in exec_finish.
+ * Two roles: 0 = the thread that runs the hook (holds the exec lock; this is what stalls the VM), 1 = the capture worker (LAGFX_CAPTURE_ASYNC=1; does NOT hold it). */
+typedef enum {
+    LAGFX_CAPSUB_SELF = 0,   /* on_finish itself: control flow, counters, index bookkeeping not listed below */
+    LAGFX_CAPSUB_COPY,       /* hand-off: immutable copy of the snapshots (bytes) and object fields; async only. In sync mode only the (tiny) object-field copy */
+    LAGFX_CAPSUB_HASH,       /* content hash (FNV) + dedup lookup of a blob or PNG */
+    LAGFX_CAPSUB_FOCUS,      /* focus_stat_emit: per-pixel FP16/BGRA8 statistics pass */
+    LAGFX_CAPSUB_BLOB_IO,    /* openat + write + close of a blob / png file (bytes = written) */
+    LAGFX_CAPSUB_PNG,        /* write_png conversion + stored-deflate + crc (its file write is BLOB_IO) */
+    LAGFX_CAPSUB_INDEX,      /* index.txt line formatting + write */
+    LAGFX_CAPSUB_LOG,        /* LAGFX_LOG / LAGFX_WARN lines emitted by the capture (cap-window, focus-stat, ...) */
+    LAGFX_CAPSUB_FREE,       /* cap_free */
+    LAGFX_CAPSUB_QUEUE,      /* async: admission check, fd dup, queue push + condvar signal */
+    LAGFX_CAPSUB_COUNT
+} lagfx_capsub_t;
+const char *lagfx_capsub_name(lagfx_capsub_t s);
+/* open/close bracket the hook on the calling thread; enter/leave nest inside it; no-ops while not open. role: 0 lock thread, 1 worker. */
+void lagfx_capsub_open(int role);
+void lagfx_capsub_close(void);
+void lagfx_capsub_enter(lagfx_capsub_t s);
+void lagfx_capsub_leave(void);
+void lagfx_capsub_bytes(lagfx_capsub_t s, uint64_t bytes);   /* payload moved by the running phase (COPY, BLOB_IO) */
+static inline void lagfx_capsub_guard_done_(int *u) { (void)u; lagfx_capsub_leave(); }
+#define LAGFX_CAPSUB_GUARD(s) lagfx_capsub_enter(s); int lagfx_capsub_g_ __attribute__((cleanup(lagfx_capsub_guard_done_), unused)) = 0
+#define LAGFX_CAPSUB_VOID(s, call) do { lagfx_capsub_enter(s); call; lagfx_capsub_leave(); } while (0)
+void lagfx_capsub_open_at(int role, uint64_t now_ns);
+void lagfx_capsub_close_at(uint64_t now_ns);
+void lagfx_capsub_enter_at(lagfx_capsub_t s, uint64_t now_ns);
+void lagfx_capsub_leave_at(uint64_t now_ns);
+
+/* ---- asynchronous capture queue counters (written by arm64_capture.c) ---- */
+typedef enum {
+    LAGFX_CAPQ_SUBMITTED = 0,  /* jobs accepted into the queue */
+    LAGFX_CAPQ_DONE,           /* jobs the worker finished (ok or not) */
+    LAGFX_CAPQ_DROP_BYTES,     /* execs whose capture was dropped: queued bytes would exceed the memory cap */
+    LAGFX_CAPQ_DROP_JOBS,      /* dropped: too many jobs queued */
+    LAGFX_CAPQ_DROP_OTHER,     /* dropped: worker not running / stopping / allocation failed */
+    LAGFX_CAPQ_FAIL,           /* jobs whose file writes failed (VM unaffected) */
+    LAGFX_CAPQ_BYTES_MAX,      /* high-water mark of queued payload bytes (max, not a sum) */
+    LAGFX_CAPQ_JOBS_MAX,       /* high-water mark of queued jobs (max) */
+    LAGFX_CAPQ_DROP_EXEC,      /* dropped: this ONE exec alone is larger than the per-exec cap (LAGFX_CAPTURE_ASYNC_MAX_EXEC_MB) */
+    LAGFX_CAPQ_COPIED,         /* bytes the hand-off really copied (sum; <= what admission reserved) */
+    LAGFX_CAPQ_ORPHAN_SKIPPED, /* snapshots (and bytes in ORPHAN_BYTES) not copied because no pass / draw refers to them */
+    LAGFX_CAPQ_ORPHAN_BYTES,
+    LAGFX_CAPQ_COUNT
+} lagfx_capq_ctr_t;
+const char *lagfx_capq_name(lagfx_capq_ctr_t c);
+void lagfx_capq_add(lagfx_capq_ctr_t c, uint64_t v);
+void lagfx_capq_max(lagfx_capq_ctr_t c, uint64_t v);
+
+/* ---- library entry points as the shell sees them (its device lock is held around each) ---------------------------------------------------------------------------
+ * api_enter/api_leave bracket ONE outermost public call (lagfx_mmio_write / lagfx_mmio_read / lagfx_device_poll_completions[_ex]) and lock_wait brackets the spin in
+ * lagfx_a64_exec_lock. Nested entries (a poll made inside an mmio write) are ignored. leave records total time and `outside_drain` = total minus the outermost drains that ran
+ * inside it (drains are charged to the drain phase; whatever is left is ring walking, channel 0 / display dispatchers, lock waits, logging, ...). */
+typedef enum { LAGFX_API_MMIO_W = 0, LAGFX_API_MMIO_R, LAGFX_API_POLL, LAGFX_API_LOCK_WAIT, LAGFX_API_COUNT } lagfx_api_t;
+const char *lagfx_api_name(lagfx_api_t a);
+uint64_t lagfx_api_enter(void);                       /* returns the start time; 0 = nested (ignored) */
+void lagfx_api_leave(lagfx_api_t a, uint64_t t0_ns);
+uint64_t lagfx_api_enter_at(uint64_t now_ns);
+void lagfx_api_leave_at(lagfx_api_t a, uint64_t t0_ns, uint64_t now_ns);
+/* A kind is WIRED when its call site exists in this build (registered at device creation). The summary prints name[unwired] for a kind that is not, so a missing hook can never be read as a measured 0. */
+void lagfx_api_register(lagfx_api_t a);
+void lagfx_api_lock_wait_note(uint64_t t0_ns);        /* time spent waiting for the exec lock (any depth): recorded in LOCK_WAIT, NOT subtracted anywhere */
+
+/* exec_finish runs from two places: right after the fence wait inside exec_end (origin EXEC_END: its time is inside the exec_end / drain phases) and from the pending-exec poll path
+ * (origin POLL: NOT inside exec_end; inside the poll phase / drain only when a drain polls). f_hook / x_finish / f_wb / f_free count both; this splits them so nothing is added twice. */
+enum { LAGFX_FIN_EXEC_END = 0, LAGFX_FIN_POLL = 1 };
+void lagfx_hold_finish_origin(int origin, uint64_t hook_ns, uint64_t total_ns);
+
 typedef struct { uint64_t n, total_ns, max_ns, slow_n, bytes; } lagfx_hold_cell_t;
-typedef struct { lagfx_hold_cell_t ph[LAGFX_HOLD_COUNT]; uint64_t sub_n[LAGFX_SUB_COUNT], sub_ns[LAGFX_SUB_COUNT]; uint64_t slow_lines, slow_suppressed, summaries; } lagfx_hold_stats_t;
+typedef struct {
+    lagfx_hold_cell_t ph[LAGFX_HOLD_COUNT]; uint64_t sub_n[LAGFX_SUB_COUNT], sub_ns[LAGFX_SUB_COUNT]; uint64_t slow_lines, slow_suppressed, summaries;
+    /* appended (see the header comment): */
+    uint64_t cap_n[2][LAGFX_CAPSUB_COUNT], cap_ns[2][LAGFX_CAPSUB_COUNT], cap_bytes[2][LAGFX_CAPSUB_COUNT];   /* [role][phase] */
+    uint64_t capq[LAGFX_CAPQ_COUNT];
+    uint64_t api_n[LAGFX_API_COUNT], api_ns[LAGFX_API_COUNT], api_max_ns[LAGFX_API_COUNT], api_outside_ns[LAGFX_API_COUNT];
+    uint64_t api_wired;                                      /* bit per lagfx_api_t */
+    uint64_t fin_n[2], fin_hook_ns[2], fin_ns[2];            /* exec_finish by origin (LAGFX_FIN_*): calls, f_hook time inside them, whole exec_finish time */
+} lagfx_hold_stats_t;
 
 const char *lagfx_sub_name(lagfx_sub_phase_t s);
 /* The outermost drain brackets its work with begin/end (begin right after the drain's own t0, end right before its lagfx_hold_note). */

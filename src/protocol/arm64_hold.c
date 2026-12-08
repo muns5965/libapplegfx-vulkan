@@ -19,6 +19,10 @@
 typedef struct { _Atomic uint64_t n, total_ns, max_ns, slow_n, bytes; } acell_t;
 static acell_t g_cell[LAGFX_HOLD_COUNT];
 static _Atomic uint64_t g_sub_n[LAGFX_SUB_COUNT], g_sub_ns[LAGFX_SUB_COUNT];
+static _Atomic uint64_t g_cap_n[2][LAGFX_CAPSUB_COUNT], g_cap_ns[2][LAGFX_CAPSUB_COUNT], g_cap_bytes[2][LAGFX_CAPSUB_COUNT];
+static _Atomic uint64_t g_capq[LAGFX_CAPQ_COUNT];
+static _Atomic uint64_t g_api_wired, g_fin_n[2], g_fin_hook[2], g_fin_ns[2];
+static _Atomic uint64_t g_api_n[LAGFX_API_COUNT], g_api_ns[LAGFX_API_COUNT], g_api_max[LAGFX_API_COUNT], g_api_out[LAGFX_API_COUNT];
 static _Atomic uint64_t g_slow_lines, g_slow_suppressed, g_summaries;
 static _Atomic uint64_t g_last_emit_ns;       /* 0 = no window open yet */
 static _Atomic int64_t  g_slow_ms = -1;       /* -1 = env not read yet */
@@ -63,6 +67,94 @@ void lagfx_sub_drain_end(void) { if (t_sub.active) lagfx_sub_drain_end_at(lagfx_
 void lagfx_sub_enter(lagfx_sub_phase_t s) { if (t_sub.active) lagfx_sub_enter_at(s, lagfx_hold_now_ns()); }
 void lagfx_sub_leave(void) { if (t_sub.active) lagfx_sub_leave_at(lagfx_hold_now_ns()); }
 
+/* ---- capture hook sub-phases ---- */
+const char *lagfx_capsub_name(lagfx_capsub_t s) {
+    static const char *const nm[LAGFX_CAPSUB_COUNT] = { "self", "copy", "hash", "focus", "blob_io", "png", "index", "log", "free", "queue" };
+    return (unsigned)s < LAGFX_CAPSUB_COUNT ? nm[s] : "?";
+}
+static _Thread_local struct { bool open; int role; unsigned top, over; uint8_t st[SUB_DEPTH]; uint64_t last; } t_cap;
+static lagfx_capsub_t cap_cur(void) { return t_cap.top ? (lagfx_capsub_t)t_cap.st[t_cap.top - 1] : LAGFX_CAPSUB_SELF; }
+static void cap_charge(uint64_t now_ns) {
+    if (now_ns >= t_cap.last) atomic_fetch_add_explicit(&g_cap_ns[t_cap.role][cap_cur()], now_ns - t_cap.last, memory_order_relaxed);
+    t_cap.last = now_ns;
+}
+void lagfx_capsub_open_at(int role, uint64_t now_ns) {
+    if (t_cap.open) return;   /* nested open (hook inside a hook): the outer one keeps the accounting */
+    t_cap.open = true; t_cap.role = role ? 1 : 0; t_cap.top = t_cap.over = 0; t_cap.last = now_ns;
+    atomic_fetch_add_explicit(&g_cap_n[t_cap.role][LAGFX_CAPSUB_SELF], 1, memory_order_relaxed);
+}
+void lagfx_capsub_close_at(uint64_t now_ns) { if (!t_cap.open) return; cap_charge(now_ns); t_cap.open = false; t_cap.top = t_cap.over = 0; }
+void lagfx_capsub_enter_at(lagfx_capsub_t s, uint64_t now_ns) {
+    if (!t_cap.open || (unsigned)s >= LAGFX_CAPSUB_COUNT) return;
+    if (t_cap.top == SUB_DEPTH) { t_cap.over++; return; }
+    cap_charge(now_ns);
+    t_cap.st[t_cap.top++] = (uint8_t)s;
+    atomic_fetch_add_explicit(&g_cap_n[t_cap.role][s], 1, memory_order_relaxed);
+}
+void lagfx_capsub_leave_at(uint64_t now_ns) {
+    if (!t_cap.open) return;
+    if (t_cap.over) { t_cap.over--; return; }
+    if (!t_cap.top) return;
+    cap_charge(now_ns);
+    t_cap.top--;
+}
+void lagfx_capsub_bytes(lagfx_capsub_t s, uint64_t bytes) { if (t_cap.open && (unsigned)s < LAGFX_CAPSUB_COUNT) atomic_fetch_add_explicit(&g_cap_bytes[t_cap.role][s], bytes, memory_order_relaxed); }
+
+/* ---- queue counters ---- */
+const char *lagfx_capq_name(lagfx_capq_ctr_t c) {
+    static const char *const nm[LAGFX_CAPQ_COUNT] = { "submitted", "done", "drop_bytes", "drop_jobs", "drop_other", "fail", "bytes_max", "jobs_max", "drop_exec", "copied", "orphan_skipped", "orphan_bytes" };
+    return (unsigned)c < LAGFX_CAPQ_COUNT ? nm[c] : "?";
+}
+void lagfx_capq_add(lagfx_capq_ctr_t c, uint64_t v) { if ((unsigned)c < LAGFX_CAPQ_COUNT) atomic_fetch_add_explicit(&g_capq[c], v, memory_order_relaxed); }
+void lagfx_capq_max(lagfx_capq_ctr_t c, uint64_t v) {
+    if ((unsigned)c >= LAGFX_CAPQ_COUNT) return;
+    uint64_t m = atomic_load_explicit(&g_capq[c], memory_order_relaxed);
+    while (v > m && !atomic_compare_exchange_weak_explicit(&g_capq[c], &m, v, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+/* ---- library entry points ---- */
+const char *lagfx_api_name(lagfx_api_t a) {
+    static const char *const nm[LAGFX_API_COUNT] = { "mmio_w", "mmio_r", "poll", "lock_wait" };
+    return (unsigned)a < LAGFX_API_COUNT ? nm[a] : "?";
+}
+static _Thread_local struct { unsigned depth; uint64_t drain_ns; } t_api;
+uint64_t lagfx_api_enter_at(uint64_t now_ns) {
+    if (t_api.depth++) return 0;
+    t_api.drain_ns = 0;
+    return now_ns ? now_ns : 1;
+}
+void lagfx_api_leave_at(lagfx_api_t a, uint64_t t0_ns, uint64_t now_ns) {
+    if (t_api.depth) t_api.depth--;
+    if (!t0_ns || (unsigned)a >= LAGFX_API_COUNT) return;
+    uint64_t dur = now_ns >= t0_ns ? now_ns - t0_ns : 0;
+    uint64_t in = t_api.drain_ns < dur ? t_api.drain_ns : dur;
+    t_api.drain_ns = 0;
+    atomic_fetch_add_explicit(&g_api_n[a], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_api_ns[a], dur, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_api_out[a], dur - in, memory_order_relaxed);
+    uint64_t m = atomic_load_explicit(&g_api_max[a], memory_order_relaxed);
+    while (dur > m && !atomic_compare_exchange_weak_explicit(&g_api_max[a], &m, dur, memory_order_relaxed, memory_order_relaxed)) {}
+}
+uint64_t lagfx_api_enter(void) { return lagfx_api_enter_at(lagfx_hold_now_ns()); }
+void lagfx_api_leave(lagfx_api_t a, uint64_t t0_ns) { lagfx_api_leave_at(a, t0_ns, lagfx_hold_now_ns()); }
+void lagfx_api_register(lagfx_api_t a) { if ((unsigned)a < LAGFX_API_COUNT) atomic_fetch_or_explicit(&g_api_wired, 1ull << a, memory_order_relaxed); }
+void lagfx_hold_finish_origin(int origin, uint64_t hook_ns, uint64_t total_ns) {
+    if (origin < 0 || origin > 1) return;
+    atomic_fetch_add_explicit(&g_fin_n[origin], 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_fin_hook[origin], hook_ns, memory_order_relaxed); atomic_fetch_add_explicit(&g_fin_ns[origin], total_ns, memory_order_relaxed);
+}
+void lagfx_api_lock_wait_note(uint64_t t0_ns) {
+    uint64_t now = lagfx_hold_now_ns(), dur = now >= t0_ns ? now - t0_ns : 0;
+    atomic_fetch_add_explicit(&g_api_n[LAGFX_API_LOCK_WAIT], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_api_ns[LAGFX_API_LOCK_WAIT], dur, memory_order_relaxed);
+    uint64_t m = atomic_load_explicit(&g_api_max[LAGFX_API_LOCK_WAIT], memory_order_relaxed);
+    while (dur > m && !atomic_compare_exchange_weak_explicit(&g_api_max[LAGFX_API_LOCK_WAIT], &m, dur, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+void lagfx_capsub_open(int role) { lagfx_capsub_open_at(role, lagfx_hold_now_ns()); }
+void lagfx_capsub_close(void) { if (t_cap.open) lagfx_capsub_close_at(lagfx_hold_now_ns()); }
+void lagfx_capsub_enter(lagfx_capsub_t s) { if (t_cap.open) lagfx_capsub_enter_at(s, lagfx_hold_now_ns()); }
+void lagfx_capsub_leave(void) { if (t_cap.open) lagfx_capsub_leave_at(lagfx_hold_now_ns()); }
+
 uint64_t lagfx_hold_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -96,6 +188,18 @@ void lagfx_hold_get(lagfx_hold_stats_t *out) {
         out->sub_n[i] = atomic_load_explicit(&g_sub_n[i], memory_order_relaxed);
         out->sub_ns[i] = atomic_load_explicit(&g_sub_ns[i], memory_order_relaxed);
     }
+    for (int r = 0; r < 2; r++) for (int i = 0; i < LAGFX_CAPSUB_COUNT; i++) {
+        out->cap_n[r][i] = atomic_load_explicit(&g_cap_n[r][i], memory_order_relaxed);
+        out->cap_ns[r][i] = atomic_load_explicit(&g_cap_ns[r][i], memory_order_relaxed);
+        out->cap_bytes[r][i] = atomic_load_explicit(&g_cap_bytes[r][i], memory_order_relaxed);
+    }
+    for (int i = 0; i < LAGFX_CAPQ_COUNT; i++) out->capq[i] = atomic_load_explicit(&g_capq[i], memory_order_relaxed);
+    for (int i = 0; i < LAGFX_API_COUNT; i++) {
+        out->api_n[i] = atomic_load_explicit(&g_api_n[i], memory_order_relaxed); out->api_ns[i] = atomic_load_explicit(&g_api_ns[i], memory_order_relaxed);
+        out->api_max_ns[i] = atomic_load_explicit(&g_api_max[i], memory_order_relaxed); out->api_outside_ns[i] = atomic_load_explicit(&g_api_out[i], memory_order_relaxed);
+    }
+    out->api_wired = atomic_load_explicit(&g_api_wired, memory_order_relaxed);
+    for (int i = 0; i < 2; i++) { out->fin_n[i] = atomic_load_explicit(&g_fin_n[i], memory_order_relaxed); out->fin_hook_ns[i] = atomic_load_explicit(&g_fin_hook[i], memory_order_relaxed); out->fin_ns[i] = atomic_load_explicit(&g_fin_ns[i], memory_order_relaxed); }
     out->slow_lines = atomic_load_explicit(&g_slow_lines, memory_order_relaxed);
     out->slow_suppressed = atomic_load_explicit(&g_slow_suppressed, memory_order_relaxed);
     out->summaries = atomic_load_explicit(&g_summaries, memory_order_relaxed);
@@ -107,6 +211,11 @@ void lagfx_hold_reset(void) {
         atomic_store(&g_cell[i].slow_n, 0); atomic_store(&g_cell[i].bytes, 0);
     }
     for (int i = 0; i < LAGFX_SUB_COUNT; i++) { atomic_store(&g_sub_n[i], 0); atomic_store(&g_sub_ns[i], 0); }
+    for (int r = 0; r < 2; r++) for (int i = 0; i < LAGFX_CAPSUB_COUNT; i++) { atomic_store(&g_cap_n[r][i], 0); atomic_store(&g_cap_ns[r][i], 0); atomic_store(&g_cap_bytes[r][i], 0); }
+    for (int i = 0; i < LAGFX_CAPQ_COUNT; i++) atomic_store(&g_capq[i], 0);
+    for (int i = 0; i < LAGFX_API_COUNT; i++) { atomic_store(&g_api_n[i], 0); atomic_store(&g_api_ns[i], 0); atomic_store(&g_api_max[i], 0); atomic_store(&g_api_out[i], 0); }
+    atomic_store(&g_api_wired, 0);
+    for (int i = 0; i < 2; i++) { atomic_store(&g_fin_n[i], 0); atomic_store(&g_fin_hook[i], 0); atomic_store(&g_fin_ns[i], 0); }
     atomic_store(&g_slow_lines, 0); atomic_store(&g_slow_suppressed, 0); atomic_store(&g_summaries, 0);
     atomic_store(&g_last_emit_ns, 0);
     atomic_store(&g_slow_ms, -1);
@@ -138,6 +247,43 @@ int lagfx_hold_format(char *buf, size_t cap, const lagfx_hold_stats_t *now, cons
         }
         if (len > 0 && (size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, " other=%.1f]", (double)(dr > sum ? dr - sum : 0) / 1e6);
     }
+    /* ---- appended fields (old ones above are unchanged) ---- */
+    if (len > 0 && (size_t)len < cap)   /* the g7-gpu-slow lines stop at HOLD_SLOW_LINES: say so, the counters above never stop */
+        len += snprintf(buf + len, cap - (size_t)len, " slow_lines=%llu slow_suppressed=%llu", (unsigned long long)now->slow_lines, (unsigned long long)now->slow_suppressed);
+    if (len > 0 && (size_t)len < cap) {
+        len += snprintf(buf + len, cap - (size_t)len, " api(outermost entry; outside_drain=entry-nested drains)[");
+        for (int i = 0; i < LAGFX_API_COUNT && len > 0 && (size_t)len < cap; i++) {
+            if (!(now->api_wired >> i & 1u)) { len += snprintf(buf + len, cap - (size_t)len, "%s%s[unwired]", i ? " " : "", lagfx_api_name((lagfx_api_t)i)); continue; }   /* no call site in this build: NOT a measured 0 */
+            len += snprintf(buf + len, cap - (size_t)len, "%s%s[n=%llu ms=%.1f max=%.1f outside_drain_ms=%.1f]", i ? " " : "", lagfx_api_name((lagfx_api_t)i), (unsigned long long)(now->api_n[i] - since->api_n[i]),
+                            (double)(now->api_ns[i] - since->api_ns[i]) / 1e6, (double)now->api_max_ns[i] / 1e6, (double)(now->api_outside_ns[i] - since->api_outside_ns[i]) / 1e6);
+        }
+        if (len > 0 && (size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "]");
+    }
+    if (len > 0 && (size_t)len < cap)   /* f_hook / x_finish counted by where exec_finish ran from: exec_end-origin calls are inside exec_end, poll-origin ones are not (sum = the f_hook / x_finish totals above) */
+        len += snprintf(buf + len, cap - (size_t)len, " finish_by_origin(exec_end: inside exec_end; poll: not)[exec_end[n=%llu f_hook_ms=%.1f finish_ms=%.1f] poll[n=%llu f_hook_ms=%.1f finish_ms=%.1f]]",
+                        (unsigned long long)(now->fin_n[0] - since->fin_n[0]), (double)(now->fin_hook_ns[0] - since->fin_hook_ns[0]) / 1e6, (double)(now->fin_ns[0] - since->fin_ns[0]) / 1e6,
+                        (unsigned long long)(now->fin_n[1] - since->fin_n[1]), (double)(now->fin_hook_ns[1] - since->fin_hook_ns[1]) / 1e6, (double)(now->fin_ns[1] - since->fin_ns[1]) / 1e6);
+    static const char *const role_name[2] = { "cap_hook(exclusive, sum=on_finish, lock thread)", "cap_worker(exclusive, sum=job, no exec lock)" };
+    for (int r = 0; r < 2; r++) {
+        if (len <= 0 || (size_t)len >= cap) break;
+        len += snprintf(buf + len, cap - (size_t)len, " %s[", role_name[r]);
+        for (int i = 0; i < LAGFX_CAPSUB_COUNT && len > 0 && (size_t)len < cap; i++) {
+            len += snprintf(buf + len, cap - (size_t)len, "%s%s=%.1f(n=%llu", i ? " " : "", lagfx_capsub_name((lagfx_capsub_t)i), (double)(now->cap_ns[r][i] - since->cap_ns[r][i]) / 1e6,
+                            (unsigned long long)(now->cap_n[r][i] - since->cap_n[r][i]));
+            if ((i == LAGFX_CAPSUB_COPY || i == LAGFX_CAPSUB_BLOB_IO) && len > 0 && (size_t)len < cap)
+                len += snprintf(buf + len, cap - (size_t)len, " mb=%.1f", (double)(now->cap_bytes[r][i] - since->cap_bytes[r][i]) / 1048576.0);
+            if (len > 0 && (size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, ")");
+        }
+        if (len > 0 && (size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "]");
+    }
+    if (len > 0 && (size_t)len < cap) {   /* queue counters: sums are per window, *_max are cumulative high-water marks */
+        len += snprintf(buf + len, cap - (size_t)len, " capq[");
+        for (int i = 0; i < LAGFX_CAPQ_COUNT && len > 0 && (size_t)len < cap; i++) {
+            const bool mx = i == LAGFX_CAPQ_BYTES_MAX || i == LAGFX_CAPQ_JOBS_MAX;
+            len += snprintf(buf + len, cap - (size_t)len, "%s%s=%llu", i ? " " : "", lagfx_capq_name((lagfx_capq_ctr_t)i), (unsigned long long)(mx ? now->capq[i] : now->capq[i] - since->capq[i]));
+        }
+        if (len > 0 && (size_t)len < cap) len += snprintf(buf + len, cap - (size_t)len, "]");
+    }
     return len;
 }
 
@@ -154,8 +300,10 @@ static void maybe_summary(uint64_t now_ns) {
     lagfx_hold_get(&cur);
     int any = 0;
     for (int i = 0; i < LAGFX_HOLD_COUNT; i++) any |= cur.ph[i].n != g_since.ph[i].n;
+    for (int i = 0; i < LAGFX_API_COUNT; i++) any |= cur.api_n[i] != g_since.api_n[i];
+    for (int i = 0; i < LAGFX_CAPQ_COUNT; i++) any |= cur.capq[i] != g_since.capq[i];
     if (any) {
-        char line[1536];
+        char line[4096];
         lagfx_hold_format(line, sizeof line, &cur, &g_since, (double)(now_ns - last) / 1e9);
         atomic_fetch_add_explicit(&g_summaries, 1, memory_order_relaxed);
         LAGFX_LOG("%s", line);
@@ -166,6 +314,7 @@ static void maybe_summary(uint64_t now_ns) {
 void lagfx_hold_note_dur(lagfx_hold_phase_t ph, uint64_t dur_ns, uint64_t bytes, uint64_t now_ns) {
     if ((unsigned)ph >= LAGFX_HOLD_COUNT) return;
     acell_t *c = &g_cell[ph];
+    if (ph == LAGFX_HOLD_DRAIN && t_api.depth) t_api.drain_ns += dur_ns;   /* api ledger: an outermost drain inside an entry point */
     atomic_fetch_add_explicit(&c->n, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&c->total_ns, dur_ns, memory_order_relaxed);
     if (bytes) atomic_fetch_add_explicit(&c->bytes, bytes, memory_order_relaxed);

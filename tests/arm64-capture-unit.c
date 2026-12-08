@@ -11,6 +11,7 @@
 #include "protocol/arm64_capture.h"
 #include "protocol/arm64_dump.h"
 #include "protocol/arm64_capture_rec.h"
+#include "protocol/arm64_hold.h"
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #ifdef LAGFX_HAVE_VULKAN
@@ -22,6 +23,8 @@
 #include "arm64-exec-ds-shaders.h"
 #endif
 #include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -858,6 +861,357 @@ static void test_reshist_with_capture(void) {
     puts("PASS: resource history wired into the capture: att / att_load events carry exec, pass, gen, format, size, load action");
 }
 
+
+/* ---- asynchronous writer (LAGFX_CAPTURE_ASYNC=1): equivalence with the synchronous writer, lifetime, saturation, failure injection, hold accounting.
+ * Scope: host only (lavapipe). The sync run of the same two execs is the independent expected value: the async output must equal it byte for byte. ---- */
+static char g_norm_s[262144], g_norm_a[262144];
+/* index.txt reduced to the cap_* lines of the run, without the run id (it differs per run). cap_window is cumulative and written after every exec: with the async writer the intermediate ones depend
+ * on how far the recorder ran ahead (execs_begun / in_flight), only the LAST one is the final state, and only that one is compared. */
+static void norm_index(char *out, size_t cap) {
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    FILE *f = fopen(path, "r"); size_t o = 0; out[0] = 0;
+    char l[8192], last_win[8192]; last_win[0] = 0;
+    while (f && fgets(l, sizeof l, f)) {
+        if (strncmp(l, "cap_", 4) || !strncmp(l, "cap_run", 7)) continue;
+        char *r = strstr(l, "run_id="); if (r) { char *e = r; while (*e && *e != ' ' && *e != '\n') e++; memmove(r, e, strlen(e) + 1); }
+        if (!strncmp(l, "cap_window ", 11)) { snprintf(last_win, sizeof last_win, "%s", l); continue; }
+        size_t n = strlen(l); if (o + n < cap) memcpy(out + o, l, n + 1), o += n;
+    }
+    size_t n = strlen(last_win); if (n && o + n < cap) memcpy(out + o, last_win, n + 1);
+    if (f) fclose(f);
+}
+static int count_cap_files(void) {
+    char cmd[400]; snprintf(cmd, sizeof cmd, "ls %s | grep -c '^cap_'", g_dir);
+    FILE *f = popen(cmd, "r"); int n = -1; if (f) { if (fscanf(f, "%d", &n) != 1) n = -1; pclose(f); }
+    return n;
+}
+static uint64_t cap_sum(const lagfx_hold_stats_t *h, int role) { uint64_t t = 0; for (int i = 0; i < LAGFX_CAPSUB_COUNT; i++) t += h->cap_ns[role][i]; return t; }
+static void async_env_off(void) { unsetenv("LAGFX_CAPTURE_ASYNC"); unsetenv("LAGFX_CAPTURE_ASYNC_MAX_JOBS"); unsetenv("LAGFX_CAPTURE_ASYNC_MAX_BYTES"); unsetenv("LAGFX_CAPTURE_ASYNC_MAX_EXEC_BYTES"); unsetenv("LAGFX_CAPTURE_ASYNC_FLUSH_MS"); unsetenv("LAGFX_ARM64_DUMP_DATA_DRAWS"); lagfx_a64_capture_test_pause_worker(0); lagfx_a64_capture_test_poison_source(0); lagfx_a64_capture_test_fail_writes(0); }
+static void read_final(lagfx_protocol_t *p, uint8_t *rb, size_t n) { uint32_t w, h; assert(lagfx_a64_exec_readback_texture(p, lagfx_protocol_find_task(p, 1), REF_TEX, rb, n, &w, &h)); }
+
+static uint8_t g_rb_s[RT_W * RT_H * 4], g_rb_a[RT_W * RT_H * 4];
+static __typeof__(((lagfx_protocol_t *)0)->diag2.exec.pipe) g_q_s;
+static lagfx_hold_stats_t g_h_s;
+static int g_files_s;
+
+static void sync_baseline(void) {
+    async_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    lagfx_hold_reset();
+    lagfx_protocol_t *p = two_execs();
+    lagfx_a64_capture_flush(p, 1000);
+    norm_index(g_norm_s, sizeof g_norm_s);
+    g_q_s = p->diag2.exec.pipe;
+    lagfx_hold_get(&g_h_s);
+    read_final(p, g_rb_s, sizeof g_rb_s);
+    g_files_s = count_cap_files();
+    free(p);
+    cap_env_off();
+}
+
+static void test_async_equivalence(void) {
+    sync_baseline();
+    assert(strstr(g_norm_s, "cap_pass") && strstr(g_norm_s, "cap_window") && g_files_s > 4);
+    /* sync accounting: everything happened on the lock thread, the byte counter of the file writes equals what the capture counted as written */
+    assert(g_h_s.cap_n[0][LAGFX_CAPSUB_HASH] > 0 && g_h_s.cap_n[0][LAGFX_CAPSUB_BLOB_IO] > 0 && g_h_s.cap_n[0][LAGFX_CAPSUB_PNG] > 0 && g_h_s.cap_n[0][LAGFX_CAPSUB_INDEX] > 0 && g_h_s.cap_n[0][LAGFX_CAPSUB_FREE] == 2);
+    assert(g_h_s.cap_bytes[0][LAGFX_CAPSUB_BLOB_IO] == g_q_s.cap_bytes && g_q_s.cap_bytes > 0);
+    assert(cap_sum(&g_h_s, 1) == 0 && g_h_s.capq[LAGFX_CAPQ_SUBMITTED] == 0);
+    assert(cap_sum(&g_h_s, 0) > 0 && cap_sum(&g_h_s, 0) <= g_h_s.ph[LAGFX_HOLD_F_HOOK].total_ns && g_h_s.ph[LAGFX_HOLD_F_HOOK].n == 2);   /* the sub-phases sum to the part of f_hook that ran in on_finish */
+
+    async_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    lagfx_hold_reset();
+    lagfx_protocol_t *p = two_execs();
+    assert(p->diag2.exec.run.draws == 2);
+    assert(lagfx_a64_capture_flush(p, 20000));
+    norm_index(g_norm_a, sizeof g_norm_a);
+    if (strcmp(g_norm_s, g_norm_a)) { FILE *d = fopen("/tmp/agentE4/norm_s.txt", "w"); fputs(g_norm_s, d); fclose(d); d = fopen("/tmp/agentE4/norm_a.txt", "w"); fputs(g_norm_a, d); fclose(d); }
+    assert(!strcmp(g_norm_s, g_norm_a));                                   /* same ids, same order, same blob names (= content hashes), same window line */
+    assert(count_cap_files() == g_files_s);
+    __typeof__(p->diag2.exec.pipe) *Q = &p->diag2.exec.pipe;
+    assert(Q->cap_draws == g_q_s.cap_draws && Q->cap_passes == g_q_s.cap_passes && Q->cap_snaps == g_q_s.cap_snaps && Q->cap_bytes == g_q_s.cap_bytes && Q->cap_blobs_dedup == g_q_s.cap_blobs_dedup
+           && Q->cap_truncated == g_q_s.cap_truncated && Q->cap_skipped_cap == g_q_s.cap_skipped_cap && Q->cap_failed == g_q_s.cap_failed);
+    read_final(p, g_rb_a, sizeof g_rb_a);
+    assert(!memcmp(g_rb_s, g_rb_a, sizeof g_rb_a) && px(g_rb_a, 8, 8) == RED);   /* the guest-visible result of the execs is the same */
+    lagfx_hold_stats_t h; lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_SUBMITTED] == 2 && h.capq[LAGFX_CAPQ_DONE] == 2 && h.capq[LAGFX_CAPQ_DROP_BYTES] + h.capq[LAGFX_CAPQ_DROP_JOBS] + h.capq[LAGFX_CAPQ_DROP_OTHER] + h.capq[LAGFX_CAPQ_FAIL] == 0);
+    /* the lock thread did only the hand-off: copies + queue, no hashing / file / png / index work; the worker did all of it, and wrote the same bytes */
+    assert(h.cap_n[0][LAGFX_CAPSUB_COPY] == 2 && h.cap_bytes[0][LAGFX_CAPSUB_COPY] > 0 && h.cap_n[0][LAGFX_CAPSUB_QUEUE] > 0);
+    assert(h.cap_n[0][LAGFX_CAPSUB_HASH] == 0 && h.cap_n[0][LAGFX_CAPSUB_BLOB_IO] == 0 && h.cap_n[0][LAGFX_CAPSUB_PNG] == 0 && h.cap_n[0][LAGFX_CAPSUB_INDEX] == 0 && h.cap_n[0][LAGFX_CAPSUB_FOCUS] == 0);
+    assert(h.cap_bytes[1][LAGFX_CAPSUB_BLOB_IO] == Q->cap_bytes && h.cap_n[1][LAGFX_CAPSUB_HASH] > 0 && h.cap_n[1][LAGFX_CAPSUB_FREE] == 2);
+    assert(cap_sum(&h, 0) <= h.ph[LAGFX_HOLD_F_HOOK].total_ns);
+    if (getenv("LAGFX_TEST_PRINT_HOLD")) {   /* before / after of the accounting on the replayed scenario (two execs, 16x16 targets: shape only, not a timing claim) */
+        char ln[4096]; lagfx_hold_stats_t z; memset(&z, 0, sizeof z);
+        lagfx_hold_format(ln, sizeof ln, &g_h_s, &z, 0.0); printf("HOLD-SYNC : %s\n", strstr(ln, " slow_lines="));
+        lagfx_hold_format(ln, sizeof ln, &h, &z, 0.0); printf("HOLD-ASYNC: %s\n", strstr(ln, " slow_lines="));
+        printf("HOLD-SYNC  f_hook n=%llu ms=%.3f | HOLD-ASYNC f_hook n=%llu ms=%.3f\n", (unsigned long long)g_h_s.ph[LAGFX_HOLD_F_HOOK].n, (double)g_h_s.ph[LAGFX_HOLD_F_HOOK].total_ns / 1e6, (unsigned long long)h.ph[LAGFX_HOLD_F_HOOK].n, (double)h.ph[LAGFX_HOLD_F_HOOK].total_ns / 1e6);
+    }
+    free(p);
+    async_env_off(); cap_env_off();
+    puts("PASS: async capture == sync capture (index, blob names, counters, guest-visible result); lock thread only copies + queues");
+}
+
+/* The queue cannot drain while the source is destroyed and recreated; the written capture still equals the baseline taken from the live source. The original staging bytes are overwritten after the
+ * copy (poison seam), the protocol object is freed, the guest pages and objects rebuilt with different content: nothing the worker writes may come from any of that. */
+static void test_async_lifetime(void) {
+    sync_baseline();
+    async_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    lagfx_a64_capture_test_pause_worker(1);
+    lagfx_a64_capture_test_poison_source(1);
+    lagfx_protocol_t *p = two_execs();
+    lagfx_hold_stats_t h; lagfx_hold_get(&h);
+    assert(!lagfx_a64_capture_flush(NULL, 50));                            /* still queued: the worker is held */
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    norm_index(g_norm_a, sizeof g_norm_a);
+    assert(!strstr(g_norm_a, "cap_pass"));                                 /* nothing written yet: the VM ran both execs without the writer */
+    /* destroy the source: free the protocol object (its object table, task, exec state), refill the guest memory with other bytes, build new objects */
+    free(p);
+    memset(g_mem, 0xA5, MEM_SIZE);
+    lagfx_protocol_t *p2 = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p2, 1);
+    build_objects();
+    memset(g_mem + DATA_PFN0 * 4096u, 0x77, 8 * 4096u);
+    lagfx_a64_capture_test_pause_worker(0);
+    assert(lagfx_a64_capture_flush(NULL, 20000));
+    norm_index(g_norm_a, sizeof g_norm_a);
+    assert(!strcmp(g_norm_s, g_norm_a));                                   /* identical to what the live source produced */
+    assert(count_cap_files() == g_files_s);
+    /* and the blob bytes are the real ones (the red post image), read through the loader */
+    const char *err = NULL;
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, &err);
+    assert(c && c->npasses == 2);
+    size_t n; const lagfx_cap_img_t *post0 = lagfx_cap_find_img(c, c->atts[0].post);
+    uint8_t *post = lagfx_cap_read_blob(c, post0->blob, &n);
+    assert(post && n == RT_W * RT_H * 4u && px(post, 8, 8) == RED);
+    free(post); lagfx_cap_free(c);
+    free(p2);
+    async_env_off(); cap_env_off();
+    puts("PASS: async capture lifetime (source freed / recreated / poisoned while queued: written data == data of the live source)");
+}
+
+static void test_async_saturation(void) {
+    sync_baseline();
+    /* job cap 1 with a held worker: exec 1 is queued, exec 2 is dropped and counted; the VM result is the same */
+    async_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_MAX_JOBS", "1", 1);
+    lagfx_a64_capture_test_pause_worker(1);
+    lagfx_hold_reset();
+    uint64_t t0 = lagfx_hold_now_ns();
+    lagfx_protocol_t *p = two_execs();
+    uint64_t dt = lagfx_hold_now_ns() - t0;
+    assert(dt < 20ull * 1000000000ull);                                    /* never waited for the held worker (a hang would hit the test timeout first) */
+    assert(p->diag2.exec.run.draws == 2);
+    read_final(p, g_rb_a, sizeof g_rb_a);
+    assert(!memcmp(g_rb_s, g_rb_a, sizeof g_rb_a));
+    lagfx_hold_stats_t h; lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_SUBMITTED] == 1 && h.capq[LAGFX_CAPQ_DROP_JOBS] == 1 && h.capq[LAGFX_CAPQ_DROP_BYTES] == 0);
+    lagfx_a64_capture_test_pause_worker(0);
+    assert(lagfx_a64_capture_flush(p, 20000));
+    norm_index(g_norm_a, sizeof g_norm_a);
+    assert(strstr(g_norm_a, "execs_dropped=1") && strstr(g_norm_a, "execs_in_flight=0") && strstr(g_norm_a, "execs_done=1"));
+    const char *err = NULL; lagfx_cap_t *c = lagfx_cap_load(g_dir, &err);
+    assert(c && c->npasses == 1 && c->ndraws == 1);                        /* only exec 1 was written */
+    lagfx_cap_free(c);
+    lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_DONE] == 1 && h.capq[LAGFX_CAPQ_JOBS_MAX] == 1);
+    free(p);
+    /* byte cap: 1 byte admits nothing; every exec is dropped, nothing is written, no cap_header appears */
+    async_env_off(); cap_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_MAX_BYTES", "1", 1);
+    lagfx_hold_reset();
+    p = two_execs();
+    assert(p->diag2.exec.run.draws == 2);
+    read_final(p, g_rb_a, sizeof g_rb_a);
+    assert(!memcmp(g_rb_s, g_rb_a, sizeof g_rb_a));
+    assert(lagfx_a64_capture_flush(p, 20000));
+    lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_DROP_BYTES] == 2 && h.capq[LAGFX_CAPQ_SUBMITTED] == 0 && h.capq[LAGFX_CAPQ_DONE] == 0);
+    norm_index(g_norm_a, sizeof g_norm_a);
+    assert(!g_norm_a[0]);
+    free(p);
+    async_env_off(); cap_env_off();
+    puts("PASS: async capture saturation (job cap and byte cap: the exec's capture is dropped and counted, nothing blocks, guest result unchanged)");
+}
+
+static void test_async_failure(void) {
+    sync_baseline();
+    async_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    lagfx_a64_capture_test_fail_writes(1000000);
+    lagfx_hold_reset();
+    lagfx_protocol_t *p = two_execs();
+    assert(p->diag2.exec.run.draws == 2);                                  /* the VM is not affected by a failing disk */
+    assert(lagfx_a64_capture_flush(p, 20000));
+    read_final(p, g_rb_a, sizeof g_rb_a);
+    assert(!memcmp(g_rb_s, g_rb_a, sizeof g_rb_a));
+    lagfx_hold_stats_t h; lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_DONE] == 2 && h.capq[LAGFX_CAPQ_FAIL] >= 1);
+    assert(p->diag2.exec.pipe.cap_failed > 0);
+    norm_index(g_norm_a, sizeof g_norm_a);
+    assert(strstr(g_norm_a, "capture_stop_reason=file_write_error") && strstr(g_norm_a, "capture_stop_scope=failure"));
+    free(p);
+    /* the disk recovers: the next run writes normally (the failure latched nothing beyond its own window) */
+    async_env_off(); cap_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    p = two_execs();
+    assert(lagfx_a64_capture_flush(p, 20000));
+    norm_index(g_norm_a, sizeof g_norm_a);
+    assert(!strcmp(g_norm_s, g_norm_a));
+    free(p);
+    async_env_off(); cap_env_off();
+    puts("PASS: async capture failure injection (failing writes: VM unaffected, failure counted + stop_reason, recovery works)");
+}
+
+static int count_in_file(const char *needle) {
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    FILE *f = fopen(path, "r"); int n = 0; char l[8192];
+    while (f && fgets(l, sizeof l, f)) if (strstr(l, needle)) n++;
+    if (f) fclose(f);
+    return n;
+}
+static void *unpause_later(void *a) { struct timespec ts = { 0, (long)(intptr_t)a * 1000000L }; nanosleep(&ts, NULL); lagfx_a64_capture_test_pause_worker(0); return NULL; }
+
+/* orphan snapshots (taken but never written: no selected draw in the pass) are neither copied nor counted against the budget; what IS copied equals the sum of what the index refers to */
+static void test_async_orphans_and_budget(void) {
+    sync_baseline();
+    async_env_off();
+    fresh_dir(); cap_env("99", NULL, NULL);                                /* draw 99 only: the two passes have snapshots (pre) but no selected draw */
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    lagfx_hold_reset();
+    lagfx_protocol_t *p = two_execs();
+    assert(lagfx_a64_capture_flush(p, 20000));
+    lagfx_hold_stats_t h; lagfx_hold_get(&h);
+    assert(p->diag2.exec.pipe.cap_snaps >= 1);                             /* snapshots were really taken ... */
+    assert(h.capq[LAGFX_CAPQ_ORPHAN_SKIPPED] >= 1 && h.capq[LAGFX_CAPQ_ORPHAN_BYTES] > 0);   /* ... found unreferenced ... */
+    assert(h.capq[LAGFX_CAPQ_COPIED] == 0 && h.cap_bytes[0][LAGFX_CAPSUB_COPY] == 0);        /* ... and none of their bytes were copied */
+    free(p); async_env_off(); cap_env_off();
+    /* the normal run copies exactly the referenced bytes, within the peak the queue recorded */
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    lagfx_hold_reset();
+    p = two_execs();
+    assert(lagfx_a64_capture_flush(p, 20000));
+    lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_COPIED] > 0 && h.capq[LAGFX_CAPQ_COPIED] == h.cap_bytes[0][LAGFX_CAPSUB_COPY] && h.capq[LAGFX_CAPQ_COPIED] <= h.capq[LAGFX_CAPQ_SUBMITTED] * h.capq[LAGFX_CAPQ_BYTES_MAX]);   /* each exec copied no more than the peak reservation */
+    free(p); async_env_off(); cap_env_off();
+
+    /* per-exec cap: reserved BEFORE copying, so a refused exec copies nothing */
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_MAX_EXEC_BYTES", "1000", 1);
+    lagfx_hold_reset();
+    p = two_execs();
+    read_final(p, g_rb_a, sizeof g_rb_a); assert(!memcmp(g_rb_s, g_rb_a, sizeof g_rb_a));
+    assert(lagfx_a64_capture_flush(p, 20000));
+    lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_DROP_EXEC] == 2 && h.capq[LAGFX_CAPQ_COPIED] == 0 && h.cap_bytes[0][LAGFX_CAPSUB_COPY] == 0 && h.capq[LAGFX_CAPQ_SUBMITTED] == 0);
+    free(p); async_env_off(); cap_env_off();
+
+    /* worker delay: while the worker holds job 1 (held, not draining) the budget (~one exec) refuses job 2; the peak stays under the cap */
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_MAX_BYTES", "40000", 1);
+    lagfx_a64_capture_test_pause_worker(1);
+    lagfx_hold_reset();
+    p = two_execs();
+    lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_SUBMITTED] == 1 && h.capq[LAGFX_CAPQ_DROP_BYTES] == 1 && h.capq[LAGFX_CAPQ_BYTES_MAX] <= 40000 && h.capq[LAGFX_CAPQ_BYTES_MAX] > 20000);
+    lagfx_a64_capture_test_pause_worker(0);
+    assert(lagfx_a64_capture_flush(p, 20000));
+    free(p); async_env_off(); cap_env_off();
+    puts("PASS: async capture budget (orphans not copied, copied == referenced, per-exec cap refuses before copying, held worker keeps the budget, peak <= cap)");
+}
+
+/* end of a run: normal stop, device lost + flush timeout (queued job discarded and counted), killed process (no cap_end), next VM does not inherit the previous one */
+static void test_async_end_run(void) {
+    sync_baseline();
+    async_env_off();
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    lagfx_protocol_t *p = two_execs();
+    lagfx_a64_capture_end_run(p, "stop");                                   /* normal stop: flushes, closes the run */
+    assert(count_in_file("cap_end reason=stop complete=1 flush=ok") == 1);
+    const char *err = NULL; lagfx_cap_t *c = lagfx_cap_load(g_dir, &err);
+    assert(c && c->ended && c->end_complete && !strcmp(c->end_reason, "stop") && c->npasses == 2);
+    lagfx_cap_free(c);
+    free(p);
+    /* the next VM in the same process and directory: new header, ids from 1, nothing of the first run is written again */
+    p = two_execs();
+    assert(lagfx_a64_capture_flush(p, 20000));
+    assert(count_in_file("cap_header") == 2 && count_in_file("cap_end") == 1);
+    c = lagfx_cap_load(g_dir, &err);
+    assert(c && c->npasses == 2 && c->passes[0].id == 1 && !c->ended);       /* last run = the second VM, still open: not ended */
+    lagfx_cap_free(c);
+    free(p);
+    async_env_off(); cap_env_off();
+
+    /* device lost while the worker cannot finish: the flush times out, the queued job is discarded and counted, the run is marked incomplete */
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_FLUSH_MS", "100", 1);
+    lagfx_a64_capture_test_pause_worker(1);
+    lagfx_hold_reset();
+    p = two_execs();                                                        /* job 1 is held by the worker, job 2 waits in the queue */
+    pthread_t th; pthread_create(&th, NULL, unpause_later, (void *)(intptr_t)300);   /* the stuck job ends after the 100 ms flush timeout */
+    uint64_t t0 = lagfx_hold_now_ns();
+    lagfx_a64_capture_end_run(p, "device_lost");
+    uint64_t dt = lagfx_hold_now_ns() - t0;
+    pthread_join(th, NULL);
+    assert(dt >= 90ull * 1000000 && dt < 10ull * 1000000000);               /* bounded by the timeout + the one running job */
+    assert(count_in_file("cap_end reason=device_lost complete=0 flush=timeout") == 1 && count_in_file("jobs_discarded=1") == 1 && count_in_file("execs_dropped=1") >= 1);
+    c = lagfx_cap_load(g_dir, &err);
+    assert(c && c->ended && !c->end_complete && !strcmp(c->end_reason, "device_lost") && c->npasses == 1);   /* job 1 finished, job 2 discarded */
+    lagfx_cap_free(c);
+    /* a following VM must not see a late write of the discarded job */
+    free(p);
+    p = two_execs();
+    assert(lagfx_a64_capture_flush(p, 20000));
+    assert(count_in_file("cap_header") == 2);
+    c = lagfx_cap_load(g_dir, &err);
+    assert(c && c->npasses == 2 && c->passes[0].id == 1);
+    lagfx_cap_free(c);
+    free(p);
+    async_env_off(); cap_env_off();
+
+    /* forced kill: nothing runs at exit, so the index has no cap_end: the loader reports the run as not ended */
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1);
+    p = two_execs();
+    assert(lagfx_a64_capture_flush(p, 20000));
+    assert(count_in_file("cap_end") == 0);
+    c = lagfx_cap_load(g_dir, &err);
+    assert(c && !c->ended && !c->end_complete && c->npasses == 2);
+    lagfx_cap_free(c);
+    free(p);
+    async_env_off(); cap_env_off();
+    puts("PASS: async capture end of run (stop: cap_end complete=1; device lost + flush timeout: discarded + complete=0; kill: no cap_end; next VM starts a fresh run)");
+}
+
+/* default behaviour: LAGFX_CAPTURE_ASYNC unset or 0 = the synchronous writer (nothing queued, no worker thread work) */
+static void test_async_default_off(void) {
+    async_env_off();
+    assert(!lagfx_a64_capture_async_enabled());   /* unset */
+    setenv("LAGFX_CAPTURE_ASYNC", "true", 1); assert(!lagfx_a64_capture_async_enabled());   /* only "1" turns it on */
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); assert(lagfx_a64_capture_async_enabled());
+    unsetenv("LAGFX_CAPTURE_ASYNC");
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    lagfx_hold_reset();
+    lagfx_protocol_t *p = two_execs();
+    lagfx_hold_stats_t h; lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_SUBMITTED] == 0 && cap_sum(&h, 1) == 0 && h.cap_n[0][LAGFX_CAPSUB_BLOB_IO] > 0);
+    norm_index(g_norm_a, sizeof g_norm_a);
+    sync_baseline();
+    fresh_dir(); cap_env(NULL, NULL, NULL);   /* sync_baseline reset the dir: compare the earlier read with the baseline's */
+    assert(g_norm_a[0] && !strcmp(g_norm_a, g_norm_s));
+    free(p);
+    async_env_off(); cap_env_off();
+    puts("PASS: LAGFX_CAPTURE_ASYNC unset (default) / synchronous writer, nothing queued");
+}
+
 int main(void) {
     test_rstat();
     test_margin_probe();
@@ -875,6 +1229,13 @@ int main(void) {
         test_census_st_surr();
         test_named_pass();
         test_reshist_with_capture();
+        test_async_default_off();
+        test_async_equivalence();
+        test_async_lifetime();
+        test_async_saturation();
+        test_async_failure();
+        test_async_orphans_and_budget();
+        test_async_end_run();
         if (g_vs) vkDestroyShaderModule(g_dev->vk->device, g_vs, NULL);
         if (g_fs) vkDestroyShaderModule(g_dev->vk->device, g_fs, NULL);
     } else {

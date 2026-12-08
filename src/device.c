@@ -22,6 +22,7 @@
 #include "protocol/diag.h"
 #include "protocol/arm64_completion.h"
 #include "protocol/arm64_hold.h"
+#include "protocol/arm64_capture.h"
 #include "protocol/arm64_resources.h"
 #include "dispatchers/channel_compute_dispatcher.h"
 #include "vulkan/instance.h"
@@ -100,7 +101,10 @@ uint32_t lagfx_mmio_read(lagfx_device_t *device, uint64_t offset) {
     if (!lagfx_device_is_valid(device)) return 0;
     if (offset < LAGFX_MSIX_RANGE_END) return 0;  /* MSI-X — shell owns */
     lagfx_diag_mmio((lagfx_protocol_t *)device->protocol_state, false);
-    return doorbell_handle_read(device->protocol_state, offset);
+    const uint64_t api_t0 = lagfx_api_enter();   /* hold ledger: whole call as the shell sees it (its device lock is held around it) */
+    uint32_t api_v = doorbell_handle_read(device->protocol_state, offset);
+    lagfx_api_leave(LAGFX_API_MMIO_R, api_t0);
+    return api_v;
 }
 
 void lagfx_diag_root_ptrs(lagfx_device_t *device, uint32_t *write_ptr, uint32_t *read_ptr) {
@@ -113,7 +117,9 @@ void lagfx_mmio_write(lagfx_device_t *device, uint64_t offset, uint32_t value) {
     if (!lagfx_device_is_valid(device)) return;
     if (offset < LAGFX_MSIX_RANGE_END) return;  /* MSI-X — shell owns */
     lagfx_diag_mmio((lagfx_protocol_t *)device->protocol_state, true);
+    const uint64_t api_t0 = lagfx_api_enter();
     doorbell_handle_write(device->protocol_state, offset, value);
+    lagfx_api_leave(LAGFX_API_MMIO_W, api_t0);
 }
 
 /* Opcode trace array (Task O2) — up to 8 entries, populated from LAGFX_TRACE_OPCODE.
@@ -333,6 +339,8 @@ lagfx_device_t *lagfx_device_new_v2(const lagfx_device_descriptor_t *desc, const
 }
 
 static lagfx_device_t *device_new_impl(const lagfx_device_descriptor_t *desc, const lagfx_device_ext_t *ext, char **errp_out) {
+    /* hold ledger: these entry points have a call site in this build (the summary prints name[unwired] otherwise) */
+    lagfx_api_register(LAGFX_API_MMIO_W), lagfx_api_register(LAGFX_API_MMIO_R), lagfx_api_register(LAGFX_API_POLL), lagfx_api_register(LAGFX_API_LOCK_WAIT);
     if (!desc) {
         set_err(errp_out, "lagfx_device_new: desc is NULL");
         return NULL;
@@ -485,13 +493,19 @@ static lagfx_device_t *device_new_impl(const lagfx_device_descriptor_t *desc, co
 size_t lagfx_device_poll_completions(lagfx_device_t *device) {
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
     /* retires finished stamps AND resumes held channels (barrier dependency or exec in flight) without a new doorbell */
-    return lagfx_arm64_poll_completions((lagfx_protocol_t *)device->protocol_state);
+    const uint64_t api_t0 = lagfx_api_enter();
+    size_t api_n = lagfx_arm64_poll_completions((lagfx_protocol_t *)device->protocol_state);
+    lagfx_api_leave(LAGFX_API_POLL, api_t0);
+    return api_n;
 }
 
 size_t lagfx_device_poll_completions_ex(lagfx_device_t *device, uint32_t flags, uint32_t *held_out) {
     if (held_out) *held_out = 0;
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
-    return lagfx_arm64_poll_completions_ex((lagfx_protocol_t *)device->protocol_state, flags & LAGFX_POLL_NO_REDRIVE, held_out);
+    const uint64_t api_t0 = lagfx_api_enter();
+    size_t api_n = lagfx_arm64_poll_completions_ex((lagfx_protocol_t *)device->protocol_state, flags & LAGFX_POLL_NO_REDRIVE, held_out);
+    lagfx_api_leave(LAGFX_API_POLL, api_t0);
+    return api_n;
 }
 
 void lagfx_device_diag_tick(lagfx_device_t *device) {
@@ -632,6 +646,9 @@ void lagfx_device_free(lagfx_device_t *device) {
         lagfx_protocol_t *pfree = (lagfx_protocol_t *)device->protocol_state;
         /* ARM64 deferred completion: outstanding GPU work (fences) is waited for (bounded) and released while Vulkan is still alive. */
         lagfx_arm64_cq_shutdown(pfree, 2000);
+        /* Asynchronous capture (LAGFX_CAPTURE_ASYNC=1): wait (bounded, LAGFX_CAPTURE_ASYNC_FLUSH_MS, default 10 s) for the queued capture jobs, discard what is left, write the run's `cap_end` line and let
+         * the next VM in this process start a fresh run. A process that is killed instead never gets here: its index has no cap_end = incomplete. No-op when capture or async is off. */
+        lagfx_a64_capture_end_run(pfree, lagfx_device_gpu_lost(device) ? "device_lost" : "stop");
         lagfx_diag_final(pfree);   /* cumulative GPU statistics once more at VM end (also when the guest went idle long before) */
 #ifdef LAGFX_HAVE_VULKAN
         /* The lazily-created opaque-white fallback texture is protocol-owned
