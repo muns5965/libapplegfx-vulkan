@@ -9,7 +9,7 @@
  *   (3) surfaces that were not the target of the frame keep their pages and images.
  * "Stale cursor" cases only assert what the guest's own draws define: a Load pass that draws only the new cursor leaves the cursor of three frames ago on the triple-buffered surface (as Metal would).
  * Cases: S1 single surface moved cursor, S2 triple rotation A->B->C->A, S3 load/store combos with partial scissor + viewport (uncovered area), S4 DontCare env modes, S5 partial scissor updates,
- * S6 BGRA8 vs RGBA16F, S7 generation change / remap / descriptor unreadable (WB_RETRY_MAX exhaustion). Lines starting with OBS are the observed product behaviour (not asserted unless stated).
+ * S6 BGRA8 vs RGBA16F, S7 generation change / remap / descriptor unreadable (WB_RETRY_MAX exhaustion), S8 remap boundaries, S9 negative controls (guest data is never overwritten by a stale host image: see the S9 block). Lines starting with OBS are the observed product behaviour (not asserted unless stated).
  * lavapipe only; nothing here ran on a device.
  * SPDX-License-Identifier: MIT */
 #define main wbd_main_unused
@@ -28,7 +28,11 @@
 #define REF_MN     31u    /* MAP_OK again through another ref (a re-created object over the same mapping id) */
 static int g_geom;        /* 1: MAP_OK is served with a 32x40 geometry (the guest re-created the surface smaller under the same id) */
 static int g_unread;      /* 1: MAP_OK's descriptor cannot be read (the guest unmapped / destroyed the surface) */
+static unsigned g_mapok_calls;   /* how often MAP_OK's descriptor was asked for (S9: "no access" checks) */
+static int g_flip_after;         /* > 0: the g_flip_after-th next MAP_OK descriptor request (and every later one) is served with g_flip_list (the guest re-maps again at that very moment) */
+static uint64_t g_flip_list;
 static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len) {
+    if (id == MAP_OK) { g_mapok_calls++; if (g_flip_after > 0 && --g_flip_after == 0) g_remap_list = g_flip_list; }
     if (g_unread && id == MAP_OK) return false;
     if (id == MAP_C) {
         uint8_t d[0x70]; if (cap < sizeof d) return false;
@@ -320,6 +324,28 @@ static void s5(int fmt, int wbd, int wbm) {
     cx_free(c);
 }
 
+/* page-set snapshots shared by S7 / S8 / S9 */
+#define RAWSZ 0x8000u
+typedef struct { uint8_t b[3][RAWSZ]; } raw3_t;
+static uint8_t *setbase(int set) { return set == 0 ? surf_page(0) : set == 1 ? pageB(0) : pageC(0); }
+static void raw_snap(raw3_t *r) { for (int s = 0; s < 3; s++) memcpy(r->b[s], setbase(s), RAWSZ); }
+static bool raw_same(const raw3_t *r, int s) { return !memcmp(r->b[s], setbase(s), RAWSZ); }
+static void set_list(int set) { g_remap_list = set == 0 ? 0 : set == 1 ? (uint64_t)PFN_LISTB << 14 : (uint64_t)PFN_LISTC << 14; }
+static uint32_t gpu_vs_set(cx_t *c, int set) {
+    static img_t gpu, g; uint32_t w = 0, h = 0;
+    assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h) && w == SW && h == SH);
+    guest_img(set, &g);
+    uint32_t d = 0; for (uint32_t k = 0; k < SW * SH; k++) d += !!memcmp(gpu.b + 4 * k, g.b + 4 * k, 4);
+    return d;
+}
+
+/* display commands until the pages of `set` equal the GPU image: the number needed, -1 if not within `max` */
+static int pay_until(cx_t *c, int set, int max) {
+    if (!gpu_vs_set(c, set)) return 0;
+    for (int n = 1; n <= max; n++) { swap(c); if (!gpu_vs_set(c, set)) return n; }
+    return -1;
+}
+
 /* ---------------------------------------------------------------- S7: generation change / remap / unreadable descriptor ---------------------------------------------------------------- */
 static void s7_remap(int wbm) {
     g_fmt = 0; unsetenv("LAGFX_COLOR_DONTCARE_LOAD");
@@ -338,19 +364,27 @@ static void s7_remap(int wbm) {
       uint32_t bad_model = 0, new_vs_gpu = 0; for (uint32_t k = 0; k < SW * SH; k++) { bad_model += !!memcmp(gpu.b + 4 * k, c->mdl[0].b + 4 * k, 4); new_vs_gpu += !!memcmp(gpu.b + 4 * k, newp.b + 4 * k, 4); }
       printf("OBS S7a remap + re-read (wb=%s): image == new pages + draw: %s (%u px differ); frame written to the NEW pages: %s (%u px differ); old pages untouched since the remap: %s\n", wbn(wbm), bad_model ? "NO" : "yes", bad_model, new_vs_gpu ? "NO" : "yes", new_vs_gpu, pages_same(0, &oldpages) ? "n/a" : "n/a");
       assert(!bad_model && !new_vs_gpu); }
-    /* (b) the guest re-maps again (back to A's pages) while the next exec does NOT re-read: the write-back is dropped at the finish (identity changed) */
+    /* (b) the guest re-maps again (back to A's pages) while the next exec does NOT re-read: the write-back is dropped at the finish (identity changed).
+     * Two separate assertions: (b1) right after the exec, BEFORE any display command: nothing is written to the unverified new pages (A), and the old pages (B) and every other set are byte-identical;
+     * (b2) after the display command (ms_remap_scan: the same new mapping seen again, its pages untouched since the first sighting): A has caught up with the GPU image, B and C still byte-identical. */
     g_remap_list = 0;
     const uint64_t rm0 = CNT(c->p).mapped_remapped, dr0 = CNT(c->p).swap_dropped, wbk0 = CNT(c->p).mapped_written_back;
     img_t a_before; snap_pages(0, &a_before);
+    raw3_t rs0; raw_snap(&rs0);
     pass_t e = mkpass(0, 1, K_GREEN, 1); e.q[0][0] = 50, e.q[0][1] = 50, e.q[0][2] = 60, e.q[0][3] = 60;
     u = exec_passes(c, &e, 1); (void)u;
     const bool dropped_exec = pages_same(0, &a_before);   /* the exec's own write-back (flag4 / immediate) is dropped; swap mode has not written yet */
-    swap(c);   /* a display command alone then catches the pages up (arm64_resources.c ms_remap_scan, same new mapping seen again): checked by tests/cursor-remap-boundary-unit.c */
-    { static img_t gpu; uint32_t w, h; assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h));
-      const bool dropped = dropped_exec; const bool red_in_gpu = !memcmp(ipx(&gpu, 55, 55), (const uint8_t[4]){ 0, 0, 255, 255 }, 4);
-      printf("OBS S7b remap seen at the finish, exec without re-read (wb=%s): frame in GPU image: %s; pages of the (new) mapping written: %s; mapped_remapped +%llu swap_dropped +%llu written_back +%llu\n", wbn(wbm), red_in_gpu ? "yes" : "no", dropped ? "NO (write-back dropped, guest pages keep older content)" : "yes",
+    assert(dropped_exec && raw_same(&rs0, 0) && raw_same(&rs0, 1) && raw_same(&rs0, 2));   /* (b1) no write to the new (unverified) pages, old pages B and the other set C byte-identical */
+    assert(CNT(c->p).mapped_written_back == wbk0);
+    swap(c);   /* display commands alone then catch the pages up (arm64_resources.c ms_remap_scan, same new mapping seen again; swap mode: the swap copy is the first sighting, the next display command the second): checked further by tests/cursor-remap-boundary-unit.c */
+    const int n_cmd = 1 + pay_until(c, 0, 3);   /* display commands used (>= 1); pay_until returns -1 when it never caught up within 3 more */
+    { static img_t gpu; uint32_t w, h; assert(n_cmd >= 1 && n_cmd <= 2); assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h));
+      const bool red_in_gpu = !memcmp(ipx(&gpu, 55, 55), (const uint8_t[4]){ 0, 0, 255, 255 }, 4);
+      const bool caught_up = !gpu_vs_set(c, 0);
+      printf("OBS S7b remap seen at the finish, exec without re-read (wb=%s): frame in GPU image: %s; right after the exec the new pages were %s; after %d display command(s) they %s; mapped_remapped +%llu swap_dropped +%llu written_back +%llu\n", wbn(wbm), red_in_gpu ? "yes" : "no", dropped_exec ? "NOT written (verification pending)" : "written", n_cmd, caught_up ? "caught up" : "did NOT catch up",
              (unsigned long long)(CNT(c->p).mapped_remapped - rm0), (unsigned long long)(CNT(c->p).swap_dropped - dr0), (unsigned long long)(CNT(c->p).mapped_written_back - wbk0));
-      assert(red_in_gpu && dropped); }   /* documented design: a frame whose mapping changed under it is not written to the new pages */
+      assert(red_in_gpu && caught_up);   /* (b2) the swap-stage catch-up */
+      assert(raw_same(&rs0, 1) && raw_same(&rs0, 2)); }   /* old pages B and the other set stay byte-identical in both stages */
     /* next exec, no flag 1: what does the surface look like (the drop clears host_valid only on the swap path) */
     pass_t f = mkpass(0, 1, K_GREEN, 1); f.q[0][0] = 5, f.q[0][1] = 60, f.q[0][2] = 15, f.q[0][3] = 70;
     exec_passes(c, &f, 1); swap(c);
@@ -425,19 +459,6 @@ static void s7_retry(int wbd, int wbm) {
  * The surface (REF_M1, mapping MAP_OK) lives on page set A (0, PFN_LISTA..), the guest re-maps it onto B (1) / C (2) by serving another page list. Every case runs for write-back flag4 / immediate / swap and
  * LAGFX_WB_DIRTY 0/1/2 and asserts: pages of the mapped set == GPU image after the catch-up (lagfx_a64_res_readback), pages of a set the guest no longer maps (or never mapped) byte-identical to their snapshot,
  * and the stamp cell written in submit order (every exec completed with its own stamp, the last one last). */
-#define RAWSZ 0x8000u
-typedef struct { uint8_t b[3][RAWSZ]; } raw3_t;
-static uint8_t *setbase(int set) { return set == 0 ? surf_page(0) : set == 1 ? pageB(0) : pageC(0); }
-static void raw_snap(raw3_t *r) { for (int s = 0; s < 3; s++) memcpy(r->b[s], setbase(s), RAWSZ); }
-static bool raw_same(const raw3_t *r, int s) { return !memcmp(r->b[s], setbase(s), RAWSZ); }
-static void set_list(int set) { g_remap_list = set == 0 ? 0 : set == 1 ? (uint64_t)PFN_LISTB << 14 : (uint64_t)PFN_LISTC << 14; }
-static uint32_t gpu_vs_set(cx_t *c, int set) {
-    static img_t gpu, g; uint32_t w = 0, h = 0;
-    assert(lagfx_a64_res_readback(c->p, 1, REF_M1, gpu.b, (size_t)SW * SH * 4, &w, &h) && w == SW && h == SH);
-    guest_img(set, &g);
-    uint32_t d = 0; for (uint32_t k = 0; k < SW * SH; k++) d += !!memcmp(gpu.b + 4 * k, g.b + 4 * k, 4);
-    return d;
-}
 static void frame_nr(cx_t *c, int k) {   /* a Load frame with one draw, no re-read of the guest pages (flag 1 is only sent when c->pulled[0] was cleared) */
     pass_t p = mkpass(0, 1, K_GREEN, 1); p.q[0][0] = 2 + 7 * k, p.q[0][1] = 4 + 9 * k, p.q[0][2] = 8 + 7 * k, p.q[0][3] = 10 + 9 * k;
     exec_passes(c, &p, 1);
@@ -445,12 +466,6 @@ static void frame_nr(cx_t *c, int k) {   /* a Load frame with one draw, no re-re
 static void stamps_ok(void) {
     assert(g_nstamps > 0 && g_nstamps < 256 && g_stamps[g_nstamps - 1] == g_stamp);
     for (int i = 1; i < g_nstamps; i++) assert(g_stamps[i] >= g_stamps[i - 1]);
-}
-/* display commands until the pages of `set` equal the GPU image: the number needed, -1 if not within `max` */
-static int pay_until(cx_t *c, int set, int max) {
-    if (!gpu_vs_set(c, set)) return 0;
-    for (int n = 1; n <= max; n++) { swap(c); if (!gpu_vs_set(c, set)) return n; }
-    return -1;
 }
 static cx_t *s8_new(int wbd, int wbm, uint64_t seed) {
     g_fmt = 0; unsetenv("LAGFX_COLOR_DONTCARE_LOAD"); g_unread = 0; g_nstamps = 0; g_geom = 0;
@@ -595,6 +610,190 @@ static void s8_all(void) {
     printf("PASS: S8 remap boundaries (A->B->C, A->B->A, new generation, released / unmapped while pending, WB_RETRY_MAX + remap, swap-only catch-up incl. idle present), flag4 / immediate / swap x WB_DIRTY 0/1/2 (%u runs)\n", runs);
 }
 
+/* ---------------------------------------------------------------- S9: negative controls: the guest's data is never overwritten by a stale host image ----------------------------------------------------------------
+ * "New pages" = the page set the guest re-mapped the display mapping id onto (B). Distinct per-pixel guest patterns (pat_px) make an overwrite by the host's GPU image visible. Every case runs for write-back
+ * flag4 / immediate / swap and LAGFX_WB_DIRTY 0/1/2 through the real exec / render / write-back path. Contract status (no guarantee that a guest flags pixels it wrote with flag 1) in arm64_resources.c above ms_pages_hash. */
+extern int lagfx_a64_test_remap_guard_off;
+extern void lagfx_a64_test_remap_guard_stats(uint64_t out[4]);   /* hashes, bytes hashed, blocked (guest changed the pages), hash failures */
+static uint32_t pat_px(uint32_t seed, uint32_t x, uint32_t y) { uint32_t v = x * 2654435761u ^ (y * 40503u + seed * 0x9e3779b1u); v ^= v >> 15; v *= 2246822519u; v ^= v >> 13; return v | 0xff000000u; }
+static uint8_t *setpx(int set, uint32_t x, uint32_t y) { return setbase(set) + SFIRST + (uint64_t)y * SROW + (uint64_t)x * 4u; }
+static void fill_pat(int set, uint32_t seed) { for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) { uint32_t v = pat_px(seed, x, y); memcpy(setpx(set, x, y), &v, 4); } }
+static bool in_quad(int k, uint32_t x, uint32_t y) { return x >= (uint32_t)(2 + 7 * k) && x < (uint32_t)(8 + 7 * k) && y >= (uint32_t)(4 + 9 * k) && y < (uint32_t)(10 + 9 * k); }
+/* pixels of `set` outside the quads of frame_nr(k) for every k in `kmask` that differ from the guest pattern `seed` */
+static uint32_t pat_bad(int set, uint32_t seed, unsigned kmask) {
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) {
+        bool q = false; for (int k = 0; k < 8; k++) if ((kmask >> k & 1u) && in_quad(k, x, y)) q = true;
+        if (q) continue;
+        uint32_t v = pat_px(seed, x, y); bad += !!memcmp(setpx(set, x, y), &v, 4);
+    }
+    return bad;
+}
+static uint32_t quad_not_red(int set, int k) { uint32_t bad = 0; for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) if (in_quad(k, x, y)) bad += !!memcmp(setpx(set, x, y), (const uint8_t[4]){ 0, 0, 255, 255 }, 4); return bad; }
+static void idle_present(cx_t *c, int n) {
+    unsetenv("LAGFX_PRESENT_IDLE"); setenv("LAGFX_PRESENT_IDLE_MS", "1", 1);
+    for (int i = 0; i < n; i++) { usleep(4000); lagfx_a64_res_present_idle(c->p); lagfx_a64_res_poll(c->p, 200); }
+    setenv("LAGFX_PRESENT_IDLE", "0", 1);
+}
+static void s9_done(cx_t *c) { g_flip_after = 0; g_flip_list = 0; lagfx_a64_test_remap_guard_off = 0; g_geom = 0; s8_done(c); }
+static void first_sight(cx_t *c, int k) { frame_nr(c, k); if (c->wbmode == WB_SWAP) swap(c); }   /* one rendered frame on a re-mapped surface = the first sighting of the new mapping (swap mode: seen by the swap copy's finish) */
+static void rg_stats(uint64_t o[4]) { lagfx_a64_test_remap_guard_stats(o); }
+
+/* (1) the guest re-mapped, wrote distinct pixels into the new pages AND sends flag 1: its pixels are pulled and preserved; ms_pull clears id_pend (no later stale write over a later guest change) */
+static void s9_flag1(int wbd, int wbm, bool after_first_sighting) {
+    cx_t *c = s8_new(wbd, wbm, 901 + after_first_sighting);
+    set_list(1);
+    if (after_first_sighting) first_sight(c, 1);   /* (2) the first sighting happened BEFORE the guest wrote and flagged */
+    fill_pat(1, 0x11);
+    raw3_t r0; raw_snap(&r0);
+    c->pulled[0] = false;   /* flag 1 on the next exec */
+    frame_nr(c, 3);
+    int n = pay_until(c, 1, 4); assert(n >= 0 && n <= 2);
+    assert(raw_same(&r0, 0) && raw_same(&r0, 2));
+    assert(pat_bad(1, 0x11, 1u << 3) == 0 && quad_not_red(1, 3) == 0);   /* the guest's pixels outside the draw survive, the draw landed */
+    /* ms_pull cleared the pending identity: a guest change of the new pages later (no flag) is never overwritten by display commands / idle presents */
+    uint32_t gv = 0x5a5a5a5au; memcpy(setpx(1, 0, 0), &gv, 4); memcpy(setpx(1, 63, 79), &gv, 4);
+    raw3_t r1; raw_snap(&r1);
+    const uint64_t wb1 = CNT(c->p).mapped_written_back;
+    for (int i = 0; i < 4; i++) swap(c);
+    idle_present(c, 3);
+    assert(raw_same(&r1, 0) && raw_same(&r1, 1) && raw_same(&r1, 2) && CNT(c->p).mapped_written_back == wb1);
+    /* the next frame (no flag) goes to the new pages as the adopted mapping, as before */
+    frame_nr(c, 4); n = pay_until(c, 1, 4); assert(n >= 0 && n <= 2 && !gpu_vs_set(c, 1) && raw_same(&r1, 0) && raw_same(&r1, 2));
+    if (wbd == 0 && wbm == WB_FLAG4) printf("OBS S9.%d guest wrote the new pages and flagged them (flag 1)%s: its pixels outside the draw preserved (0 px differ), draw landed, pending identity cleared by ms_pull (later guest change survives 4 display commands + 3 idle presents)\n", after_first_sighting ? 2 : 1, after_first_sighting ? " after the first sighting" : "");
+    s9_done(c);
+}
+/* (2b) flag 1 AFTER the catch-up (both sightings done): the guest's later pixels + flag 1 are still preserved */
+static void s9_flag1_late(int wbd, int wbm) {
+    cx_t *c = s8_new(wbd, wbm, 903);
+    set_list(1); frame_nr(c, 1); int n = pay_until(c, 1, 4); assert(n >= 0 && n <= 2);   /* caught up */
+    fill_pat(1, 0x33); raw3_t r0; raw_snap(&r0);
+    c->pulled[0] = false; frame_nr(c, 5); n = pay_until(c, 1, 4); assert(n >= 0 && n <= 2);
+    assert(raw_same(&r0, 0) && raw_same(&r0, 2) && pat_bad(1, 0x33, 1u << 5) == 0 && quad_not_red(1, 5) == 0);
+    s9_done(c);
+}
+/* (3) the page list changes AGAIN between the confirming sighting and the actual write-back: nothing is written to the wrong pages */
+static void s9_flip(int wbd, int wbm) {
+    int landed = 0, b_untouched = 0;
+    for (int n = 1; n <= 5; n++) {
+        cx_t *c = s8_new(wbd, wbm, 910 + n);
+        set_list(1); first_sight(c, 1);   /* first sighting of B */
+        raw3_t r0; raw_snap(&r0);
+        g_flip_list = (uint64_t)PFN_LISTC << 14; g_flip_after = n;   /* the n-th descriptor request from now on already names C */
+        swap(c);
+        const bool did = g_flip_after == 0; landed += did; g_flip_after = 0;
+        assert(raw_same(&r0, 0) && raw_same(&r0, 2));   /* A (old mapping) and C (not yet confirmed) are never written */
+        const bool bu = raw_same(&r0, 1);
+        if (!bu) assert(!gpu_vs_set(c, 1) || !did);    /* B written only completely, and only from a descriptor read that still named B */
+        if (did && bu) b_untouched++;
+        raw3_t r1; raw_snap(&r1);
+        const int mapped = g_remap_list == g_flip_list ? 2 : 1;
+        int m = pay_until(c, mapped, 6); assert(m >= 0);
+        assert(raw_same(&r1, 0) && (mapped == 2 ? raw_same(&r1, 1) : raw_same(&r1, 2)));   /* the set that is no longer (or not yet) mapped keeps its bytes */
+        s9_done(c);
+    }
+    assert(landed >= 2 && b_untouched >= 1);   /* the flip landed in the window between the confirming look and the write at least once */
+    if (wbd == 0) printf("OBS S9.3 page list changes again between the confirming sighting and the write-back wb=%s: flip landed in %d of 5 timings, B left untouched in %d of them, A / C never written before C itself was confirmed\n", wbn(wbm), landed, b_untouched);
+}
+/* (4) the mapping id is reused for a different surface (other geometry) while a candidate is pending; another surface of the same display (C pages) keeps its own bytes */
+static void s9_idreuse(int wbd, int wbm) {
+    cx_t *c = s8_new(wbd, wbm, 921); c->nsurf = 3;
+    pass_t o = mkpass(2, 2, K_YEL, 1); o.q[0][0] = 6, o.q[0][1] = 6, o.q[0][2] = 20, o.q[0][3] = 20; exec_passes(c, &o, 1); swap(c);   /* the other surface renders + writes its own pages */
+    set_list(1); first_sight(c, 1);
+    raw3_t r0; raw_snap(&r0); const uint64_t wb0 = CNT(c->p).mapped_written_back;
+    g_geom = 1;   /* the id now names a 32x40 surface */
+    for (int i = 0; i < 4; i++) swap(c);
+    idle_present(c, 3);
+    assert(raw_same(&r0, 0) && raw_same(&r0, 1) && raw_same(&r0, 2) && CNT(c->p).mapped_written_back == wb0 && !lagfx_a64_res_owed_or_parked(c->p));
+    g_geom = 0;
+    pass_t o2 = mkpass(2, 1, K_YEL, 1); o2.q[0][0] = 30, o2.q[0][1] = 30, o2.q[0][2] = 40, o2.q[0][3] = 40; exec_passes(c, &o2, 1); swap(c);   /* the other surface goes on working */
+    { static img_t gpu, g; uint32_t w, h; assert(lagfx_a64_res_readback(c->p, 1, REF_MC, gpu.b, (size_t)SW * SH * 4, &w, &h)); guest_img(2, &g); assert(!memcmp(gpu.b, g.b, (size_t)SW * SH * 4)); }
+    assert(raw_same(&r0, 0) && raw_same(&r0, 1));   /* the stale image of surface 0 never reached the other sets */
+    if (wbd == 0) printf("OBS S9.4 mapping id reused for another geometry while pending wb=%s: no write at all (written_back +0), A/B/C bytes identical, the other surface's pages == its GPU image\n", wbn(wbm));
+    s9_done(c);
+}
+/* (5) the surface is destroyed, then idle presents: no descriptor request, no memory write */
+static void s9_destroyed(int wbd, int wbm) {
+    cx_t *c = s8_new(wbd, wbm, 931);
+    set_list(1); first_sight(c, 1);
+    raw3_t r0; raw_snap(&r0); const uint64_t wb0 = CNT(c->p).mapped_written_back; 
+    lagfx_a64_res_forget(c->p, 1, REF_M1);
+    const unsigned calls0 = g_mapok_calls;
+    for (int i = 0; i < 2; i++) swap(c);
+    idle_present(c, 5);
+    assert(g_mapok_calls == calls0 && CNT(c->p).mapped_written_back == wb0);
+    assert(raw_same(&r0, 0) && raw_same(&r0, 1) && raw_same(&r0, 2) && !lagfx_a64_res_owed_or_parked(c->p));
+    if (wbd == 0) printf("OBS S9.5 destroyed, then 2 display commands + 5 idle presents wb=%s: descriptor requests +0, written_back +0, no page set touched\n", wbn(wbm));
+    s9_done(c);
+}
+/* (6) idle presents repeated with no GPU work: no repeated rewrite; the guest's later change of the pages survives */
+static void s9_idle_repeat(int wbd, int wbm) {
+    cx_t *c = s8_new(wbd, wbm, 941);
+    set_list(1); frame_nr(c, 1); int n = pay_until(c, 1, 4); assert(n >= 0 && n <= 2);
+    const uint64_t wb1 = CNT(c->p).mapped_written_back, dn1 = CNT(c->p).mapped_bytes_down, fl1 = CNT(c->p).swap_idle_flushes, ev1 = CNT(c->p).swap_events;
+    uint64_t h0[4]; rg_stats(h0);
+    uint32_t gv = 0xc3c3c3c3u; memcpy(setpx(1, 10, 70), &gv, 4);   /* the guest changes one pixel afterwards, no flag */
+    raw3_t r1; raw_snap(&r1);
+    idle_present(c, 8);
+    for (int i = 0; i < 3; i++) swap(c);
+    uint64_t h1[4]; rg_stats(h1);
+    assert(CNT(c->p).mapped_written_back == wb1 && CNT(c->p).mapped_bytes_down == dn1 && CNT(c->p).swap_idle_flushes == fl1 && raw_same(&r1, 0) && raw_same(&r1, 1) && raw_same(&r1, 2));
+    assert(h1[0] == h0[0] && h1[1] == h0[1]);   /* no candidate, no hashing */
+    (void)ev1;
+    if (wbd == 0) printf("OBS S9.6 8 idle presents + 3 display commands with no GPU work after the catch-up wb=%s: written_back +0, bytes_down +0, idle_flushes +0, guest's later pixel kept, bytes hashed +0\n", wbn(wbm));
+    s9_done(c);
+}
+/* (7) a new GPU render completes while a candidate is pending: the latest GPU data lands, hashes counted */
+static void s9_new_render(int wbd, int wbm) {
+    cx_t *c = s8_new(wbd, wbm, 951);
+    uint64_t h0[4]; rg_stats(h0);
+    set_list(1); frame_nr(c, 1); frame_nr(c, 2);
+    int n = pay_until(c, 1, 4); assert(n >= 0 && n <= 2);
+    assert(quad_not_red(1, 2) == 0 && !gpu_vs_set(c, 1));   /* the newest frame is in the new pages */
+    uint64_t h1[4]; rg_stats(h1);
+    if (!lagfx_a64_test_remap_guard_off) assert(h1[0] - h0[0] == 2 && h1[1] - h0[1] == 2ull * SW * SH * 4u && h1[2] == h0[2] && h1[3] == h0[3]);   /* one remap event: two hashes (first + confirming sighting), 2 x surface bytes, nothing blocked */
+    if (wbd == 0) printf("OBS S9.7 render completes while a candidate is pending wb=%s: latest frame in the new pages; remap event cost %llu hashes, %llu bytes (surface %u bytes)\n", wbn(wbm), (unsigned long long)(h1[0] - h0[0]), (unsigned long long)(h1[1] - h0[1]), SW * SH * 4u);
+    s9_done(c);
+}
+/* (8) the case the reviewer fears: the guest writes pixels into the new pages WITHOUT flag 1. a = before the first sighting, b = between the two sightings.
+ * guard off = the behaviour of commit 40aa699 (overwritten by the stale host image); guard on: (b) is protected, (a) is the documented residual risk. */
+static bool s9_noflag(int wbd, int wbm, bool before_first, bool guard_off) {
+    lagfx_a64_test_remap_guard_off = guard_off;
+    cx_t *c = s8_new(wbd, wbm, 961 + before_first * 2 + guard_off);
+    set_list(1);
+    if (before_first) fill_pat(1, 0x44);
+    first_sight(c, 1);   /* first sighting (dropped; swap mode: by the display command that pays the frame) */
+    if (!before_first) fill_pat(1, 0x44);
+    for (int i = 0; i < 4; i++) swap(c);
+    idle_present(c, 2);
+    const uint32_t bad = pat_bad(1, 0x44, 0);   /* pixels of the guest's pattern that are gone */
+    const bool kept = bad == 0;
+    if (!guard_off && !before_first) {
+        assert(kept);
+        frame_nr(c, 2);   /* the next use re-reads the guest's pixels (treated as guest-written): image = pattern + draw, then both agree */
+        int n = pay_until(c, 1, 4); assert(n >= 0 && n <= 2 && pat_bad(1, 0x44, 1u << 2) == 0 && quad_not_red(1, 2) == 0);
+        uint64_t st[4]; rg_stats(st); assert(st[2] >= 1);
+    }
+    s9_done(c);
+    return kept;
+}
+static void s9_all(void) {
+    const int wbms[3] = { WB_FLAG4, WB_IMM, WB_SWAP };
+    unsigned runs = 0; uint64_t h0[4]; rg_stats(h0);
+    for (int wbd = 0; wbd < 3; wbd++) for (int k = 0; k < 3; k++) {
+        s9_flag1(wbd, wbms[k], false); s9_flag1(wbd, wbms[k], true); s9_flag1_late(wbd, wbms[k]); s9_flip(wbd, wbms[k]); s9_idreuse(wbd, wbms[k]); s9_destroyed(wbd, wbms[k]); s9_idle_repeat(wbd, wbms[k]); s9_new_render(wbd, wbms[k]);
+        runs += 8;
+        for (int bf = 0; bf < 2; bf++) {
+            const bool off = s9_noflag(wbd, wbms[k], bf != 0, true), on = s9_noflag(wbd, wbms[k], bf != 0, false); runs += 2;
+            printf("OBS S9.8%c guest writes the new pages WITHOUT flag 1 %s the first sighting wbd=%d wb=%s: %s (commit 40aa699 behaviour, guard off); with the guard: %s\n", bf ? 'a' : 'b', bf ? "BEFORE" : "AFTER", wbd, wbn(wbms[k]),
+                   off ? "guest pixels kept" : "guest pixels OVERWRITTEN by the stale host image", on ? "guest pixels kept" : "guest pixels OVERWRITTEN (residual risk: the write is indistinguishable from content the pages always had)");
+            if (bf == 0) { assert(!off && on); }   /* b: overwritten without the guard, protected with it */
+            else assert(!on);                       /* a: documented residual risk; if this ever starts to pass, update the report */
+        }
+    }
+    printf("PASS: S9 negative controls (guest flag 1 preserved, flag 1 after the first sighting, flag 1 after the catch-up, page list changes again before the write, id reused for another geometry, destroyed + idle present, idle repeats, render while pending, guest writes without flag 1), flag4 / immediate / swap x WB_DIRTY 0/1/2 (%u runs)\n", runs);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     g_mem = calloc(1, MEM_SIZE);
@@ -641,6 +840,7 @@ int main(void) {
     s7_newgeom();
     for (int wbd = 0; wbd < 2; wbd++) for (int k = 0; k < 3; k += 2) s7_retry(wbd, wbms[k]);
     s8_all();
+    s9_all();
     printf("INFO: validation messages: %llu\n", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
     printf("PASS: cursor-afterimage-unit (lavapipe)\n");

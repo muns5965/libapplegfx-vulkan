@@ -145,6 +145,7 @@ typedef struct lagfx_a64_msurf {
     VkBuffer stage; VkDeviceMemory stage_mem; uint8_t *stage_map;
     bool host_valid, guest_stale, down_pending, owed, id_set;
     uint64_t id_pend;   /* identity of a re-mapped descriptor whose write-back was dropped once (0 none): seen again by the next finish = adopted (ms_finish_down) */
+    uint64_t pend_hash; /* content hash (ms_pages_hash) of the pending new pages at the FIRST sighting: the confirming sighting writes the GPU image there only if they still hold exactly that (nothing the guest wrote since) */
     uint8_t wb_retries;   /* consecutive failed write-backs of this surface (re-owed each time, up to WB_RETRY_MAX); reset by a successful one */
     uint64_t refused_gen;   /* exec generation in which a pass targeting this surface was refused (render_begin failed) */
     uint64_t up_epoch, down_epoch, down_gen;   /* down_gen: the exec / sync / swap copy that recorded the pending image -> staging copy (0 = none) */
@@ -1146,6 +1147,66 @@ static void ms_wb_verify(lagfx_protocol_t *p, msurf_t *ms, const lagfx_guest_sur
                (unsigned long long)r.half_nonfinite, (unsigned long long)r.half_negative, (unsigned long long)r.half_above_one);
 }
 
+/* ---- remap catch-up guard -------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ * Seeing the SAME new page list twice (ms_finish_down / ms_remap_scan) proves only that the list is stable, not that the guest did not write pixels into the new pages itself (the protocol gives no
+ * guarantee that it flags such a surface with resource flag 0x01: docs/writeback-dirty-region.md section 3 names flag 1 as the guest's announcement, but Apple's own host maps display surfaces
+ * zero-copy (devices/pvg_metal.m makeMappedTexture), where a CPU write needs no announcement). So the first sighting records a hash of the new pages' bytes and the confirming one writes the GPU image
+ * there only if the pages still hold exactly those bytes. Changed = the guest wrote them: the guest wins (the surface is re-read by the next use like a flag-1 surface, nothing is written).
+ * Cost: one read + hash of the surface per sighting, only on a remap event (never on the normal path); counted. Not covered: pixels the guest wrote BEFORE the first sighting (indistinguishable from content
+ * that was always there). */
+int lagfx_a64_test_remap_guard_off;   /* tests only (never from env / protocol input): 1 = the guard is off (the behaviour of commit 40aa699), for the before / after comparison of tests/cursor-afterimage-unit.c */
+static uint64_t g_rg_hashes, g_rg_hash_bytes, g_rg_blocked, g_rg_hash_failed;
+void lagfx_a64_test_remap_guard_stats(uint64_t out[4]) { out[0] = g_rg_hashes, out[1] = g_rg_hash_bytes, out[2] = g_rg_blocked, out[3] = g_rg_hash_failed; }
+/* FNV-style hash of the surface's pixel bytes (tight rows, absent pages read as zero) in bands of at most ~1 MiB; false if a band cannot be read. */
+static bool ms_pages_hash(lagfx_protocol_t *p, const msurf_t *ms, const lagfx_guest_surface_t *gs, uint64_t *out) {
+    const lagfx_shell_callbacks_t *sh = ms_shell(p);
+    const size_t rb = (size_t)ms->w * ms->bpp;
+    if (!sh || !rb || !ms->h) return false;
+    uint32_t rows = (uint32_t)((1u << 20) / rb);
+    if (!rows) rows = 1;
+    if (rows > ms->h) rows = ms->h;
+    uint8_t *buf = malloc((size_t)rows * rb);
+    if (!buf) return false;
+    uint64_t h = 1469598103934665603ull;
+    bool ok = true;
+    for (uint32_t y = 0; y < ms->h && ok; y += rows) {
+        const uint32_t n = ms->h - y < rows ? ms->h - y : rows;
+        lagfx_guest_surface_t g2 = *gs;
+        const uint64_t fo = (uint64_t)gs->first_offset + (uint64_t)y * gs->row_bytes;
+        lagfx_guest_surface_xfer_stats_t st;
+        memset(&st, 0, sizeof st);
+        if (fo > 0xffffffffull) { ok = false; break; }
+        g2.first_offset = (uint32_t)fo, g2.height = n;
+        if (lagfx_guest_surface_xfer(sh, &g2, buf, ms->w, n, rb, false, &st) != LAGFX_OK) { ok = false; break; }
+        const size_t nb = (size_t)n * rb;
+        size_t i = 0;
+        for (; i + 8 <= nb; i += 8) { uint64_t v; memcpy(&v, buf + i, 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
+        for (; i < nb; i++) h = (h ^ buf[i]) * 1099511628211ull;
+        g_rg_hash_bytes += nb;
+    }
+    free(buf);
+    g_rg_hashes++;
+    if (!ok) { g_rg_hash_failed++; return false; }
+    *out = h ? h : 1;
+    return true;
+}
+/* first sighting of a new mapping: remember what its pages hold (false: cannot be verified later, the caller does not make it pending) */
+static bool ms_pend_snapshot(lagfx_protocol_t *p, msurf_t *ms, const lagfx_guest_surface_t *gs) {
+    if (lagfx_a64_test_remap_guard_off) { ms->pend_hash = 0; return true; }
+    return ms_pages_hash(p, ms, gs, &ms->pend_hash);
+}
+/* confirming sighting: true = the new pages still hold what they held at the first sighting (the GPU image may be written there). False = the guest changed them (or they cannot be read): the guest's bytes
+ * win, the surface is treated as guest-written (re-read by its next use, nothing is written, no longer pending). */
+static bool ms_pend_untouched(lagfx_protocol_t *p, msurf_t *ms, const lagfx_guest_surface_t *gs) {
+    if (lagfx_a64_test_remap_guard_off) return true;
+    uint64_t h;
+    if (ms_pages_hash(p, ms, gs, &h) && h == ms->pend_hash) return true;
+    g_rg_blocked++;
+    ms->id_pend = 0, ms->pend_hash = 0, ms->host_valid = false, ms->guest_stale = false, ms->owed = false;
+    ms_mark_all(ms, WBD_REMAP);
+    return false;
+}
+
 /* after the fence: staging buffer -> guest pages (rows at first_offset + y * row; absent pages skipped and counted).
  * Returns 1 written, 0 not written (descriptor unreadable: counted, owed again in every mode (ms_owe, bounded by WB_RETRY_MAX); transfer failed: owed again likewise; or this generation recorded nothing for the surface), -1 the guest re-mapped the surface since the pixels were taken (dropped). */
 static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
@@ -1161,8 +1222,9 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
          * (the guest did not go back to the old pages and did not flag the surface as guest-written), it is the surface's mapping now: adopt it and write the whole image there (WBD_REMAP below makes the
          * copy a full one). Before, the flag-4 / immediate paths (they ignore the -1) kept the OLD identity and dropped EVERY later write-back of that surface until the guest flagged it guest-written. */
         const uint64_t gi = gs_ident(&gs, ms_list_hash(p, &gs));
+        if (ms->id_pend && ms->id_pend == gi && !ms_pend_untouched(p, ms, &gs)) return -1;   /* the guest wrote the new pages since the first sighting: not overwritten (ms_pend_untouched) */
         if (ms->id_pend && ms->id_pend == gi) { ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_pend = 0; }
-        else { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); if (!ms->id_pend) ms->wb_retries = 0; /* a remap is not a failed transfer: a surface whose retries were used up by an earlier failure can still be caught up (ms_remap_scan) */ ms->id_pend = gi; return -1; }
+        else { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); if (!ms->id_pend) ms->wb_retries = 0; /* a remap is not a failed transfer: a surface whose retries were used up by an earlier failure can still be caught up (ms_remap_scan) */ ms->id_pend = ms_pend_snapshot(p, ms, &gs) ? gi : 0; return -1; }
     } else ms->id_pend = 0;   /* the descriptor names the pages the mirror was taken from again (or never changed) */
     if (ms->vchk && ms->shadow) {   /* LAGFX_WB_DIRTY=2: the rows outside the projected band must still hold the bytes they held before this copy (the image did not change there) */
         const size_t rb = (size_t)ms->w * ms->bpp;
@@ -2280,9 +2342,9 @@ static void ms_remap_scan(lagfx_protocol_t *p, mgr2_t *m) {
         if (!ms_desc(p, ms->mapping, ms->plane, &gs)) { if (++ms->wb_retries >= WB_RETRY_MAX) ms->id_pend = 0, ms->wb_retries = 0; continue; }
         if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { ms->id_pend = 0; continue; }
         const uint64_t gi = gs_ident(&gs, ms_list_hash(p, &gs));
-        if (gi == ms->id_pend) { ms_mark_all(ms, WBD_REMAP); ms->owed = true; }
+        if (gi == ms->id_pend) { ms_mark_all(ms, WBD_REMAP); ms->owed = true; }   /* the pages are verified (ms_pend_untouched) by the finish of the copy this owes, right before the write */
         else if (gs.page_list_gpa == ms->id_pl && gs.alloc == ms->id_alloc && gs.first_offset == ms->id_first && gs.npages == ms->id_np && gs.row_bytes == ms->id_row && (!ms->id_hash || ms_list_hash(p, &gs) == ms->id_hash)) ms->id_pend = 0;
-        else { ms->id_pend = gi; if (++ms->wb_retries >= WB_RETRY_MAX) ms->id_pend = 0, ms->wb_retries = 0; }
+        else { ms->id_pend = ms_pend_snapshot(p, ms, &gs) ? gi : 0; if (++ms->wb_retries >= WB_RETRY_MAX) ms->id_pend = 0, ms->wb_retries = 0; }
     }
 }
 static void swap_done(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *vk) {
