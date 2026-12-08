@@ -110,6 +110,9 @@ bool lagfx_cq_flush(lagfx_cq_t *q, uint32_t timeout_ms) {
     return idle;
 }
 
+/* SHUTDOWN BOUND: `timeout_ms` bounds only the wait for QUEUED jobs. After it expires the remaining jobs are discarded, but pthread_join() below has NO time limit: a job the
+ * worker is already executing (a slow / blocked write, ENOSPC retry) is waited for to its end. So timeout_ms is NOT an absolute upper bound of VM shutdown time. The worker's
+ * memory is never freed under it. Open item: make the join bounded (worker-owned cleanup) -- not done; no device / slow-storage test exists. */
 uint64_t lagfx_cq_free(lagfx_cq_t *q, uint32_t timeout_ms) {
     if (!q) return 0;
     struct timespec dl;
