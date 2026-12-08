@@ -1609,6 +1609,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-hold-sub-unit.c')
   test('arm64 hold ledger drain sub-phases (unit)', hold_sub_test)
 endif
 
+
 # (F+D) fence-tracked completion + guest-surface writeback on lavapipe (16 KiB page surface, row stride).
 if fs.is_file(meson.current_source_dir() / 'arm64-surface-writeback-unit.c')
   sw_deps = [libapplegfx_vulkan_dep]
@@ -2100,6 +2101,46 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-llvm-unlowered-unit.c')
   )
   test('air2spv unlowered calls (unit)', air2spv_llvm_unl_test,
     workdir : meson.current_source_dir() / '..')
+endif
+
+# Struct-returning / struct-taking helper functions, helper-degradation + replacement-undef accounting (hand-written fixtures: fixtures/gen-struct-ret-fixtures.sh). The mutation runs MUST fail:
+# 1 = struct support off (old behaviour), 2 = wrong helper return type, 3 = insertvalue of a helper's own return type on the entry-only path.
+if fs.is_file(meson.current_source_dir() / 'air2spv-struct-ret-unit.c')
+  air2spv_struct_ret_test = executable('air2spv-struct-ret-unit',
+    'air2spv-struct-ret-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv struct-return helpers (unit)', air2spv_struct_ret_test,
+    workdir : meson.current_source_dir() / '..')
+  # needs LAGFX_REAL_PATH_CUBIC_AIR=<path of the device-captured real_path_cubic_vert_1_lph.air.bc> (Apple-derived, not in the repo); SKIPs (77) with that reason otherwise
+  test('air2spv struct-return helpers: REAL captured path_cubic_vert (needs env LAGFX_REAL_PATH_CUBIC_AIR, else SKIP)', air2spv_struct_ret_test,
+    args : ['real'], workdir : meson.current_source_dir() / '..')
+  foreach mut : ['1', '2', '3', '4']
+    test('air2spv struct-return helpers (unit) MUTATION ' + mut + ' must fail', air2spv_struct_ret_test,
+      env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true,
+      workdir : meson.current_source_dir() / '..')
+  endforeach
+endif
+
+# The same struct-return fixtures executed on a Vulkan 1.3 device (lavapipe) against an independent expectation. Skips (77) without a suitable device.
+if fs.is_file(meson.current_source_dir() / 'air2spv-struct-ret-lavapipe.c') and vulkan_dep.found()
+  air2spv_struct_ret_vk_test = executable('air2spv-struct-ret-lavapipe',
+    'air2spv-struct-ret-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv struct-return helpers on lavapipe', air2spv_struct_ret_vk_test,
+    workdir : meson.current_source_dir() / '..')
+  foreach mut : ['1', '2', '3', '4']
+    test('air2spv struct-return helpers on lavapipe MUTATION ' + mut + ' must fail', air2spv_struct_ret_vk_test,
+      env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true,
+      workdir : meson.current_source_dir() / '..')
+  endforeach
 endif
 
 # air.sample_texture_{2d,3d} option operands (census X04): bias / explicit level / constant offset / min_lod, checked per call at the SPIR-V level + spirv-val.

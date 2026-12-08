@@ -233,6 +233,48 @@ uint32_t lagfx_air2spv_last_unlowered(char *first_name, size_t cap);
 uint64_t lagfx_air2spv_unlowered_refused(void);
 bool lagfx_air2spv_last_unlowered_refused(void);   /* the calling thread's last translation was refused because of an unlowered call (translate.c then must NOT fall back to a reference stub) */   /* process-wide: translations refused because of an unlowered non-void call */
 
+/* Helper-degradation ledger. A call to a user (non air.* / llvm.*) function that could not be wired to a real SPIR-V function degrades to a typed OpUndef of its return type: the
+ * shader then computes with undefined values. Every such degradation is counted by reason (process-wide, always on) and logged ONCE per (module tag, callee, reason) as
+ *   "g7-xlate-helper-degraded: mod=<16 hex> entry=<function> callee=<name> reason=<reason> (<detail>)"
+ * on stderr (default ON; LAGFX_LOG_HELPER_DEGRADE=0 silences it). The module tag is an FNV-1a hash over the module's function names / type indices (a translator-side id, not the
+ * metallib file hash; examples/dump-translate prints the file hash on its own "g7-xlate-module:" line).
+ *   RET    the callee's return type is not a supported by-value type: the callee is not registered (all its call sites degrade)
+ *   PARAM  one of the callee's parameter types is unsupported: not registered
+ *   SIG    the callee's function type is unusable / more than LAGFX_MAX_HELPER_PARAMS parameters / registry full
+ *   BODY   the callee was registered but its body failed to translate and was rolled back
+ *   CALL   a registered callee whose call site could not be wired (argument kind mismatch, no resource of a kind, ...): that call site is an undef */
+enum { LAGFX_HDEG_RET = 0, LAGFX_HDEG_PARAM, LAGFX_HDEG_SIG, LAGFX_HDEG_BODY, LAGFX_HDEG_CALL, LAGFX_HDEG_COUNT };
+typedef struct { uint64_t reason[LAGFX_HDEG_COUNT]; uint64_t events, modules; } lagfx_helper_degrade_totals_t;   /* events = sum over reasons; modules = translations with >= 1 event */
+void lagfx_air2spv_helper_degrade_totals(lagfx_helper_degrade_totals_t *out);
+void lagfx_air2spv_helper_degrade_reset(void);          /* clear counters AND the once-per-key log memory (tests / scans) */
+uint32_t lagfx_air2spv_last_helper_degraded(void);      /* the calling thread's last translation: number of degradation events */
+const char *lagfx_air2spv_helper_degrade_reason_name(unsigned reason);
+
+/* Replacement-undef accounting (per translation, always on). A "replacement" undef is an OpUndef the TRANSLATOR substituted for a value the shader computes because a user helper
+ * could not be wired (as opposed to a source-level `undef` / `poison` operand of the AIR, which is not counted). Each gets its own OpUndef id; the finished module is walked for the
+ * sinks those ids MAY reach (flow-insensitive, whole-value, over-approximating: any tainted operand taints the result; memory is tracked per root variable; memory written through a helper's
+ * POINTER parameters is not followed back to the caller's variable, so reach through such stores is under-reported).
+ *   causes: ret_unsup (callee return type unsupported), param_unsup (parameter type / signature unsupported), arg_mismatch (a call argument became an undef), body_failed (callee body rolled
+ *           back), call_failed (callee not planned / call site not wireable), retval (a helper's returned value became an undef)
+ *   reach bits: POSITION (BuiltIn Position store), VARYING (vertex Output store), COLOUR (fragment Output store), ADDRESS (an OpAccessChain / OpPtrAccessChain index), CONTROL
+ *               (OpBranchConditional / OpSwitch / OpSelect condition), BUFSTORE (store to a non-Function / non-Output variable: StorageBuffer, Workgroup, Private ...)
+ * Log (default ON, silenced by LAGFX_LOG_HELPER_DEGRADE=0), once per translation with total > 0:
+ *   "g7-xlate-repl-undef: mod=<16 hex> entry=<function> total=N ret_unsup=.. param_unsup=.. arg_mismatch=.. body_failed=.. call_failed=.. retval=.. reach=[position,varying,...|none]"
+ * Strict mode (opt-in, default OFF, independent of every other strict switch): LAGFX_STRICT_REPL_UNDEF=1 refuses (LAGFX_ERR_PROTOCOL) a translation that contains ANY replacement undef;
+ * =2 refuses only when one MAY reach a sink above. Default behaviour (translate with undefs, no refusal) is unchanged. */
+#define LAGFX_REPL_POSITION 0x01u
+#define LAGFX_REPL_VARYING  0x02u
+#define LAGFX_REPL_COLOUR   0x04u
+#define LAGFX_REPL_ADDRESS  0x08u
+#define LAGFX_REPL_CONTROL  0x10u
+#define LAGFX_REPL_BUFSTORE 0x20u
+enum { LAGFX_HRU_RET_UNSUP = 0, LAGFX_HRU_PARAM_UNSUP, LAGFX_HRU_ARG_MISMATCH, LAGFX_HRU_BODY_FAILED, LAGFX_HRU_CALL_FAILED, LAGFX_HRU_RETVAL, LAGFX_HRU_COUNT };
+typedef struct { uint32_t total; uint32_t cause[LAGFX_HRU_COUNT]; uint32_t reach; } lagfx_repl_undef_report_t;
+typedef struct { uint64_t modules, cause[LAGFX_HRU_COUNT], modules_reach[6]; uint64_t refused; } lagfx_repl_undef_totals_t;   /* modules_reach[i]: translations whose reach has bit i */
+void lagfx_air2spv_last_repl_undef(lagfx_repl_undef_report_t *out);   /* the calling thread's last translation */
+void lagfx_air2spv_repl_undef_totals(lagfx_repl_undef_totals_t *out); /* process-wide */
+void lagfx_air2spv_repl_undef_reset(void);
+
 /* Internal (tests): look up an AIR math-intrinsic callee name in the GLSL.std.450 dispatch table. On a hit returns true and fills the GLSL.std.450 instruction
  * number, the operand count and whether it is a chained three-operand form (fmax3/fmin3); any out pointer may be NULL. */
 bool lagfx_air2spv_glsl_intrinsic_lookup(const char *fn_name, uint32_t *glsl_inst, uint32_t *num_args, bool *three_way);

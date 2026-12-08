@@ -113,10 +113,12 @@ typedef struct {
         uint8_t  kind;         /* LAGFX_HPARAM_* */
         uint32_t air_ty;       /* declared AIR param type */
         uint32_t spv_ty;       /* param's SPIR-V type (value type or ptr type) */
+        uint8_t  arrayed;      /* STRUCTBUF: the callee (or a helper it forwards to) indexes the pointer with a LIVE / non-zero first GEP index (`paths[i].field`): an array of structs, the Block is { struct[] } */
         uint32_t pointee_air;  /* THREADPTR: pointee AIR type */
         uint32_t pointee_spv;  /* THREADPTR: pointee SPIR-V type */
     } param[LAGFX_MAX_HELPER_PARAMS];
     bool     emitted;     /* body translated successfully */
+    uint8_t  unreg;       /* why func_id == 0: a LAGFX_HDEG_* reason (RET / PARAM / SIG), see helpers_register */
 } xlate_helper_fn_t;
 
 typedef struct {
@@ -237,7 +239,6 @@ typedef struct {
      * heuristic in gep_base_storage_class can't see through them (VfxXgb:
      * StorageBuffer base, Function-class result → spirv-val reject). */
     uint8_t                  *value_storage;
-
     /* Side-table: int32 literal reverse lookup for SHUFFLEVEC mask resolution. */
     int32_t                  *value_id_to_lit_i32;
     bool                     *value_id_lit_i32_valid;
@@ -806,6 +807,7 @@ static uint32_t emit_type_pointer(xlate_ctx_t *c, uint32_t pointee_air_type,
 }
 
 /* Recursively emit an AIR type as a SPIR-V type, caching the result. */
+extern int lagfx_air2spv_test_helper_struct_mode;
 static uint32_t air_atomic_wrapper_field(const xlate_ctx_t *c, uint32_t ty);
 static uint32_t emit_air_type(xlate_ctx_t *c, uint32_t air_type_idx) {
     if (air_type_idx == LAGFX_AIR_TYPE_BOOL) return emit_type_bool(c);
@@ -1289,6 +1291,30 @@ static uint32_t emit_undef_at(xlate_ctx_t *c, uint32_t spv_type, const char *fn,
     return id;
 }
 #define emit_undef(c, t) emit_undef_at((c), (t), __func__, __LINE__, 0xffffffffu)
+
+/* Translator-generated REPLACEMENT undefs (a value the shader computes was replaced because a helper could not be wired), as opposed to source-level `undef` / `poison` operands of
+ * the AIR (which stay cached / shared and are never recorded). Every replacement gets its OWN fresh OpUndef id (no sharing with source-level or other undefs) so the finished module
+ * can be walked for what it reaches (repl_reach_analyze). Causes: */
+enum { HRU_RET_UNSUP = 0,   /* callee not registered: return type unsupported */
+       HRU_PARAM_UNSUP,     /* callee not registered: parameter type / signature unsupported */
+       HRU_ARG_MISMATCH,    /* call argument unresolved / of a different type than the parameter: that argument is an undef */
+       HRU_BODY_FAILED,     /* callee registered, body translation failed and was rolled back */
+       HRU_CALL_FAILED,     /* callee not planned / call site not wireable (resource arg, void-ness ...) */
+       HRU_RETVAL,          /* inside a helper: the returned value was unresolved / of another type */
+       HRU_COUNT };
+#define REPL_MAX_IDS 512u
+static _Thread_local struct { uint32_t n[HRU_COUNT]; uint32_t total, nids; uint32_t ids[REPL_MAX_IDS]; } t_repl;
+static uint32_t emit_repl_undef_at(xlate_ctx_t *c, uint32_t spv_type, unsigned cause, const char *fn, int line) {
+    if (c->id_void && spv_type == c->id_void) spv_type = emit_type_int_w(c, 32u, 0u);
+    uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+    uint32_t ops[] = { spv_type, id };
+    lagfx_spv_builder_emit_op(c->b, 1 /* OpUndef */, ops, 2);
+    lagfx_undef_site(id, spv_type, fn, line, 0xffffffffu, 0);
+    t_repl.n[cause]++; t_repl.total++;
+    if (t_repl.nids < REPL_MAX_IDS) t_repl.ids[t_repl.nids++] = id;
+    return id;
+}
+#define emit_repl_undef(c, t, cause) emit_repl_undef_at((c), (t), (cause), __func__, __LINE__)
 
 /* ===================================================================
  * Value-id resolution
@@ -4126,6 +4152,11 @@ static void emit_inst_cast(xlate_ctx_t *c, uint32_t inst_idx,
     set_result_air_type(c, result_value_id, dest_ty);
 }
 
+static bool helper_air_is_struct(const xlate_ctx_t *c, uint32_t ty) {
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    return ty < n && (ts[ty].kind == LAGFX_AIR_TYPE_STRUCT_NAMED || ts[ty].kind == LAGFX_AIR_TYPE_STRUCT_ANON);
+}
+
 static uint32_t buffer_arg_runtimearray_elem(xlate_ctx_t *c,
                                              uint32_t ptr_value_id);
 
@@ -4176,9 +4207,21 @@ static bool emit_helper_fncall(xlate_ctx_t *c, uint32_t fn_idx,
                 uint32_t a = resolve_value_spv(c, vid);
                 if (a) {
                     uint32_t vt = get_value_spv_type(c, vid);
-                    if (vt && vt != hf->param[i].spv_ty) a = 0u;
+                    if (vt && vt != hf->param[i].spv_ty) {
+                        /* A [[vertex_id]] / [[instance_id]] argument declared i8 / i16 in AIR (`ushort index`) is loaded as a 32-bit uint builtin (see the VID binding): passing it to an
+                         * i8 / i16 parameter is the AIR-level identity i16 -> i16, which here is a truncation of the unsigned 32-bit builtin (OpUConvert). Anything else stays a typed undef. */
+                        uint32_t wp = air_int_bits(c, hf->param[i].air_ty);
+                        if ((wp == 8u || wp == 16u) && air_int_bits(c, value_air_type_idx(c, vid)) == wp && vt == emit_type_int_w(c, 32u, 0u)) {
+                            uint32_t cv = lagfx_spv_builder_alloc_id(c->b);
+                            uint32_t co[] = { hf->param[i].spv_ty, cv, a };
+                            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_UCONVERT, co, 3);
+                            a = cv;
+                        } else a = 0u;
+                    }
+                    uint32_t vat = value_air_type_idx(c, vid);   /* known AIR type of a different shape/identity: a distinct SPIR-V type */
+                    if (a && helper_air_is_struct(c, hf->param[i].air_ty) && vat != LAGFX_AIR_TYPE_NONE && vat != hf->param[i].air_ty && emit_air_type(c, vat) != hf->param[i].spv_ty) a = 0u;
                 }
-                if (!a) a = emit_undef(c, hf->param[i].spv_ty);
+                if (!a) a = emit_repl_undef(c, hf->param[i].spv_ty, HRU_ARG_MISMATCH);
                 argv[i] = a;
                 break;
             }
@@ -6058,6 +6101,166 @@ static void note_unlowered_call(const char *fn_name, bool is_void) {
     }
     if (env_flag1("LAGFX_LOG_UNLOWERED")) fprintf(stderr, "g7-xlate-unlowered: %s (%s)\n", fn_name, is_void ? "void: dropped" : "non-void: typed undef");
 }
+/* ---- Helper-degradation ledger (see translate_function.h) ---- */
+static _Atomic uint64_t g_hdeg_reason[LAGFX_HDEG_COUNT];
+static _Atomic uint64_t g_hdeg_modules;
+#define HDEG_SEEN_MAX 1024u
+static struct { uint64_t key; } g_hdeg_seen[HDEG_SEEN_MAX];
+static size_t g_hdeg_seen_n;
+static atomic_flag g_hdeg_lock = ATOMIC_FLAG_INIT;
+static _Thread_local uint64_t t_mod_tag;
+static _Thread_local uint32_t t_hdeg_n;
+static _Thread_local char t_entry_name[LAGFX_UNLOWERED_NAME_MAX];
+static uint64_t fnv1a(uint64_t h, const void *p, size_t n) { const unsigned char *b = p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } return h; }
+static void hdeg_set_module(const lagfx_air_module_t *m, uint32_t entry_idx) {
+    uint64_t h = 1469598103934665603ull;
+    uint32_t n = 0; const lagfx_air_function_t *fns = lagfx_air_module_functions(m, &n);
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = lagfx_air_module_string(m, fns[i].name_offset);
+        if (nm) h = fnv1a(h, nm, strlen(nm));
+        h = fnv1a(h, &fns[i].type_index, sizeof fns[i].type_index);
+    }
+    t_mod_tag = h; t_hdeg_n = 0; t_entry_name[0] = 0;
+    if (entry_idx < n) { const char *e = lagfx_air_module_string(m, fns[entry_idx].name_offset); if (e) snprintf(t_entry_name, sizeof t_entry_name, "%s", e); }
+}
+const char *lagfx_air2spv_helper_degrade_reason_name(unsigned r) {
+    static const char *const nm[LAGFX_HDEG_COUNT] = { "unsupported-return", "unsupported-param", "bad-signature", "body-failed", "call-not-wired" };
+    return r < LAGFX_HDEG_COUNT ? nm[r] : "?";
+}
+static void note_helper_degrade(const lagfx_air_module_t *m, uint32_t callee_idx, const char *callee_fallback, unsigned reason, const char *detail) {
+    const char *callee = callee_fallback;
+    if (m && callee_idx != UINT32_MAX) {
+        uint32_t n = 0; const lagfx_air_function_t *fns = lagfx_air_module_functions(m, &n);
+        if (callee_idx < n) { const char *s = lagfx_air_module_string(m, fns[callee_idx].name_offset); if (s) callee = s; }
+    }
+    if (!callee) callee = "?";
+    atomic_fetch_add(&g_hdeg_reason[reason], 1u);
+    if (t_hdeg_n++ == 0u) atomic_fetch_add(&g_hdeg_modules, 1u);
+    uint64_t key = fnv1a(fnv1a(fnv1a(t_mod_tag, callee, strlen(callee)), &reason, sizeof reason), "", 0);
+    bool fresh = false;
+    while (atomic_flag_test_and_set_explicit(&g_hdeg_lock, memory_order_acquire)) { }
+    size_t i = 0;
+    for (; i < g_hdeg_seen_n; i++) if (g_hdeg_seen[i].key == key) break;
+    if (i == g_hdeg_seen_n) { fresh = true; if (g_hdeg_seen_n < HDEG_SEEN_MAX) g_hdeg_seen[g_hdeg_seen_n++].key = key; }
+    atomic_flag_clear_explicit(&g_hdeg_lock, memory_order_release);
+    const char *lv = getenv("LAGFX_LOG_HELPER_DEGRADE");
+    if (fresh && !(lv && lv[0] == '0' && lv[1] == '\0'))
+        fprintf(stderr, "g7-xlate-helper-degraded: mod=%016llx entry=%s callee=%s reason=%s (%s)\n", (unsigned long long)t_mod_tag, t_entry_name, callee, lagfx_air2spv_helper_degrade_reason_name(reason), detail ? detail : "");
+}
+void lagfx_air2spv_helper_degrade_totals(lagfx_helper_degrade_totals_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    for (unsigned i = 0; i < LAGFX_HDEG_COUNT; i++) { out->reason[i] = atomic_load(&g_hdeg_reason[i]); out->events += out->reason[i]; }
+    out->modules = atomic_load(&g_hdeg_modules);
+}
+void lagfx_air2spv_helper_degrade_reset(void) {
+    for (unsigned i = 0; i < LAGFX_HDEG_COUNT; i++) atomic_store(&g_hdeg_reason[i], 0u);
+    atomic_store(&g_hdeg_modules, 0u);
+    while (atomic_flag_test_and_set_explicit(&g_hdeg_lock, memory_order_acquire)) { }
+    g_hdeg_seen_n = 0;
+    atomic_flag_clear_explicit(&g_hdeg_lock, memory_order_release);
+}
+uint32_t lagfx_air2spv_last_helper_degraded(void) { return t_hdeg_n; }
+
+/* ---- Replacement-undef reach analysis (see translate_function.h) ---- */
+static _Thread_local lagfx_repl_undef_report_t t_repl_rep;
+static lagfx_repl_undef_totals_t g_repl_tot;
+static atomic_flag g_repl_lock = ATOMIC_FLAG_INIT;
+void lagfx_air2spv_last_repl_undef(lagfx_repl_undef_report_t *out) { if (out) *out = t_repl_rep; }
+void lagfx_air2spv_repl_undef_totals(lagfx_repl_undef_totals_t *out) {
+    while (atomic_flag_test_and_set_explicit(&g_repl_lock, memory_order_acquire)) { }
+    if (out) *out = g_repl_tot;
+    atomic_flag_clear_explicit(&g_repl_lock, memory_order_release);
+}
+void lagfx_air2spv_repl_undef_reset(void) {
+    while (atomic_flag_test_and_set_explicit(&g_repl_lock, memory_order_acquire)) { }
+    memset(&g_repl_tot, 0, sizeof g_repl_tot);
+    atomic_flag_clear_explicit(&g_repl_lock, memory_order_release);
+}
+
+/* Walk a finished module; return the LAGFX_REPL_* sinks the OpUndef ids ids[0..n) MAY reach. */
+static uint32_t repl_reach_analyze(const uint32_t *w, size_t nw, const uint32_t *ids, uint32_t n_ids, bool vertex_stage) {
+    if (nw < 5u || w[0] != 0x07230203u) return 0u;
+    const uint32_t bound = w[3];
+    if (bound == 0u || bound > (1u << 24)) return 0u;
+    uint8_t *taint = calloc(bound, 1), *memt = calloc(bound, 1), *kind = calloc(bound, 1), *rtaint = calloc(bound, 1);
+    uint32_t *root = calloc(bound, sizeof(uint32_t)), *owner = calloc(bound, sizeof(uint32_t)), *pidx = calloc(bound, sizeof(uint32_t));
+    uint8_t *sc = calloc(bound, 1);
+    uint32_t reach = 0u;
+    if (!taint || !memt || !kind || !rtaint || !root || !owner || !pidx || !sc) goto done;
+    for (uint32_t i = 0; i < n_ids; i++) if (ids[i] < bound) taint[ids[i]] = 1;
+    /* pass 0: decorations (kind: 1 = BuiltIn Position, 2 = Location), variables (storage class), function parameters */
+    uint32_t curfn = 0, pcount = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (wc == 0u || i + wc > nw) break;
+        if (op == 71u && wc >= 4u && w[i + 1] < bound) {                        /* OpDecorate target decoration [value] */
+            if (w[i + 2] == 11u && wc >= 4u && w[i + 3] == 0u) kind[w[i + 1]] = 1;      /* BuiltIn Position */
+            else if (w[i + 2] == 30u && kind[w[i + 1]] == 0u) kind[w[i + 1]] = 2;       /* Location */
+        } else if (op == 59u && wc >= 4u && w[i + 2] < bound) { sc[w[i + 2]] = (uint8_t)w[i + 3]; root[w[i + 2]] = w[i + 2]; }   /* OpVariable */
+        else if (op == 54u && wc >= 3u) { curfn = w[i + 2]; pcount = 0; }
+        else if (op == 55u && wc >= 3u && w[i + 2] < bound) { owner[w[i + 2]] = curfn; pidx[w[i + 2]] = pcount++; root[w[i + 2]] = w[i + 2]; }
+        i += wc;
+    }
+    for (int pass = 0; pass < 24; pass++) {
+        bool changed = false;
+        curfn = 0;
+        for (size_t i = 5; i < nw;) {
+            uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+            if (wc == 0u || i + wc > nw) break;
+            const uint32_t *x = w + i;
+#define TT(id) ((id) < bound && taint[(id)])
+#define SETT(id) do { if ((id) < bound && !taint[(id)]) { taint[(id)] = 1; changed = true; } } while (0)
+            if (op == 54u && wc >= 3u) curfn = x[2];
+            else if (op == 62u && wc >= 3u) {                                       /* OpStore ptr value */
+                uint32_t r = x[1] < bound ? root[x[1]] : 0u;
+                if (TT(x[2]) && r < bound) {
+                    if (!memt[r]) { memt[r] = 1; changed = true; }
+                    uint32_t cls = sc[r];
+                    uint32_t b = 0u;
+                    if (cls == 3u) b = kind[r] == 1u ? LAGFX_REPL_POSITION : vertex_stage ? LAGFX_REPL_VARYING : LAGFX_REPL_COLOUR;
+                    else if (cls != 7u && cls != 0u && cls != 1u) b = LAGFX_REPL_BUFSTORE;
+                    reach |= b;
+                }
+            } else if (op == 250u && wc >= 2u) { if (TT(x[1])) reach |= LAGFX_REPL_CONTROL; }
+            else if (op == 251u && wc >= 2u) { if (TT(x[1])) reach |= LAGFX_REPL_CONTROL; }
+            else if (op == 254u && wc >= 2u) { if (TT(x[1]) && curfn < bound && !rtaint[curfn]) { rtaint[curfn] = 1; changed = true; } }
+            else if (op == 57u && wc >= 4u) {                                        /* OpFunctionCall type result func args... */
+                uint32_t fn = x[3];
+                for (uint32_t a = 4; a < wc; a++) if (TT(x[a])) {                     /* argument k taints the callee's k-th parameter */
+                    for (uint32_t id = 1; id < bound; id++) if (owner[id] == fn && pidx[id] == a - 4u && root[id] == id && sc[id] == 0u) { SETT(id); break; }
+                }
+                if (fn < bound && rtaint[fn]) SETT(x[2]);
+            } else if (op == 61u && wc >= 4u) {                                      /* OpLoad type result ptr */
+                uint32_t r = x[3] < bound ? root[x[3]] : 0u;
+                if ((r < bound && memt[r]) || TT(x[3])) SETT(x[2]);
+            } else if ((op == 65u || op == 66u || op == 67u || op == 68u) && wc >= 5u) {   /* AccessChain / InBounds / PtrAccessChain / InBoundsPtr: type result base indices... */
+                if (x[3] < bound && x[2] < bound) root[x[2]] = root[x[3]];
+                bool any = TT(x[3]);
+                for (uint32_t a = 4; a < wc; a++) if (TT(x[a])) { any = true; reach |= LAGFX_REPL_ADDRESS; }
+                if (any) SETT(x[2]);
+            } else if (op == 169u && wc >= 6u) {                                     /* OpSelect type result cond a b */
+                if (TT(x[3])) reach |= LAGFX_REPL_CONTROL;
+                if (TT(x[3]) || TT(x[4]) || TT(x[5])) SETT(x[2]);
+            } else if (op == 81u && wc >= 5u) { if (TT(x[3])) SETT(x[2]); }          /* CompositeExtract: literal indices follow */
+            else if (op == 82u && wc >= 6u) { if (TT(x[3]) || TT(x[4])) SETT(x[2]); }
+            else if (op == 79u && wc >= 6u) { if (TT(x[3]) || TT(x[4])) SETT(x[2]); }
+            else if (op == 12u && wc >= 6u) { for (uint32_t a = 5; a < wc; a++) if (TT(x[a])) { SETT(x[2]); break; } }
+            else if (op == 245u && wc >= 5u) { for (uint32_t a = 3; a < wc; a += 2) if (TT(x[a])) { SETT(x[2]); break; } }
+            else if ((op >= 109u && op <= 244u && op != 169u && op != 224u && op != 225u && op != 228u) || op == 77u || op == 78u || op == 80u || op == 83u || (op >= 84u && op <= 99u && op != 99u)) {
+                if (wc >= 4u) for (uint32_t a = 3; a < wc; a++) if (TT(x[a])) { SETT(x[2]); break; }   /* arithmetic / conversion / vector / image ops: type result operands... */
+            }
+            i += wc;
+        }
+        if (!changed) break;
+    }
+#undef TT
+#undef SETT
+done:
+    free(taint); free(memt); free(kind); free(rtaint); free(root); free(owner); free(pidx); free(sc);
+    return reach;
+}
+
 size_t lagfx_air2spv_unlowered_calls(lagfx_unlowered_call_t *out, size_t cap) {
     while (atomic_flag_test_and_set_explicit(&g_uc_lock, memory_order_acquire)) { }
     size_t n = g_uc_n;
@@ -7841,6 +8044,15 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                            result_value_id, next_val_id, fn_name)) {
         return;
     }
+    if (!glsl_inst && strncmp(fn_name, "air.", 4u) != 0 && strncmp(fn_name, "llvm.", 5u) != 0) {
+        /* visibility: this user-function call site degrades. A callee that was registered-but-unsupported (func_id 0) or whose body was rolled back was already reported once at that point
+         * (RET / PARAM / SIG / BODY); every other case is reported here. */
+        const xlate_helper_fn_t *hf0 = NULL;
+        if (c->helpers && fn_idx != UINT32_MAX)
+            for (uint32_t i = 0; i < c->helpers->n_fns; i++) if (c->helpers->fns[i].fn_idx == fn_idx) { hf0 = &c->helpers->fns[i]; break; }
+        if (!hf0) note_helper_degrade(c->m, fn_idx, fn_name, LAGFX_HDEG_CALL, c->helpers ? "callee not planned (prototype / depth / recursion / registry full)" : "no helper registry");
+        else if (hf0->func_id && hf0->emitted) note_helper_degrade(c->m, fn_idx, fn_name, LAGFX_HDEG_CALL, "call site could not be wired (argument / resource / void-ness mismatch)");
+    }
     /* A call to a user function that could NOT be wired (unregistered signature, failed body, argument type mismatch) degrades to a typed undef below. If that function (or one it
      * calls) holds an atomic, the atomic would silently never run and its result would be an undefined value: refuse the module instead (LAGFX_ATOMIC_R_HELPER). */
     if (!glsl_inst && strncmp(fn_name, "air.", 4u) != 0 && strncmp(fn_name, "llvm.", 5u) != 0 && fn_idx != UINT32_MAX && fn_reaches_atomic(c, fn_idx, 0))
@@ -7869,7 +8081,13 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
             uint32_t ph_ty = (result_ty_air != LAGFX_AIR_TYPE_NONE)
                                 ? emit_air_type(c, result_ty_air)
                                 : emit_type_vec4_f(c);
-            uint32_t ph = emit_undef(c, ph_ty);
+            uint32_t ph;
+            if (strncmp(fn_name, "air.", 4u) != 0 && strncmp(fn_name, "llvm.", 5u) != 0 && fn_idx != UINT32_MAX) {   /* a user function whose call became a typed undef: a replacement undef, recorded with its cause */
+                const xlate_helper_fn_t *hf1 = NULL;
+                if (c->helpers) for (uint32_t i = 0; i < c->helpers->n_fns; i++) if (c->helpers->fns[i].fn_idx == fn_idx) { hf1 = &c->helpers->fns[i]; break; }
+                unsigned cause = !hf1 ? HRU_CALL_FAILED : !hf1->func_id ? (hf1->unreg == LAGFX_HDEG_RET ? HRU_RET_UNSUP : HRU_PARAM_UNSUP) : !hf1->emitted ? HRU_BODY_FAILED : HRU_CALL_FAILED;
+                ph = emit_repl_undef(c, ph_ty, cause);
+            } else ph = emit_undef(c, ph_ty);
             bind_value_spv(c, result_value_id, ph);
             set_result_air_type(c, result_value_id, result_ty_air);
             LAGFX_TRACE("call: unrecognized non-void '%s' — typed undef "
@@ -8054,7 +8272,6 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
     /* A threadgroup argument is a Workgroup T[N] variable: the LLVM GEP's FIRST index is the element index (kept), applied by an ordinary OpAccessChain on the array. */
     bool tg_base = false;
     if (ptr_id >= c->arg_id_base && ptr_id < c->arg_id_base + c->num_args && ptr_id - c->arg_id_base < LAGFX_MAX_VERTEX_ARGS && c->arg_tg[ptr_id - c->arg_id_base]) { tg_base = true; first_idx = 0u; }
-
     /* Walk the AIR type chain to deduce the result pointer's pointee
      * type. For a runtime-array buffer base, start at the element type and
      * walk through ALL indices; otherwise start at source_ty and skip the
@@ -8460,7 +8677,7 @@ static void emit_inst_insertval(xlate_ctx_t *c, uint32_t inst_idx,
         uint32_t fn_ty = c->fn ? c->fn->type_index : LAGFX_AIR_TYPE_NONE;
         uint32_t ret_ty = (fn_ty < n_types && ts[fn_ty].kind == LAGFX_AIR_TYPE_FUNCTION && ts[fn_ty].num_op >= 2u) ? ts[fn_ty].op[1] : LAGFX_AIR_TYPE_NONE;
         uint32_t n_idx = inst->num_ops - 2u;
-        if (aty != LAGFX_AIR_TYPE_NONE && aty < n_types && aty != ret_ty && n_idx >= 1u && n_idx <= 8u &&
+        if (aty != LAGFX_AIR_TYPE_NONE && aty < n_types && ((c->is_helper && lagfx_air2spv_test_helper_struct_mode != 3) || aty != ret_ty) && n_idx >= 1u && n_idx <= 8u &&
             (ts[aty].kind == LAGFX_AIR_TYPE_STRUCT_ANON || ts[aty].kind == LAGFX_AIR_TYPE_STRUCT_NAMED || ts[aty].kind == LAGFX_AIR_TYPE_ARRAY || ts[aty].kind == LAGFX_AIR_TYPE_VECTOR)) {
             const lagfx_air_type_t *ty = &ts[aty];
             bool ok = true;
@@ -8540,9 +8757,12 @@ static void emit_inst_ret(xlate_ctx_t *c, const lagfx_air_inst_t *inst,
                 if (v) {
                     uint32_t vt = get_value_spv_type(c, val_id);
                     if (vt && vt != c->helper_ret_spv) v = 0u;
+                    /* an aggregate return must have EXACTLY the declared AIR type (two same-shaped structs are distinct SPIR-V types) */
+                    uint32_t vat = value_air_type_idx(c, val_id);
+                    if (v && helper_air_is_struct(c, c->helper_ret_air) && vat != LAGFX_AIR_TYPE_NONE && c->helper_ret_air != LAGFX_AIR_TYPE_NONE && vat != c->helper_ret_air && emit_air_type(c, vat) != c->helper_ret_spv) v = 0u;
                 }
             }
-            if (!v) v = emit_undef(c, c->helper_ret_spv);
+            if (!v) v = emit_repl_undef(c, c->helper_ret_spv, HRU_RETVAL);
             uint32_t o[] = { v };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_RETURN_VALUE, o, 1);
         } else {
@@ -11495,6 +11715,8 @@ static bool tg_elem_ok(const lagfx_air_type_t *ts, uint32_t n, uint32_t t) {   /
     if (t >= n) return false;
     return (ts[t].kind == LAGFX_AIR_TYPE_INTEGER && ts[t].num_op >= 1u && (ts[t].op[0] == 32u || ts[t].op[0] == 64u)) || ts[t].kind == LAGFX_AIR_TYPE_FLOAT;
 }
+static bool helper_param_live_indexed(const xlate_ctx_t *c, uint32_t fn_idx, uint32_t k, int depth);
+static uint32_t call_callee_fn_index(const xlate_ctx_t *c, const lagfx_air_inst_t *inst, uint32_t next_val_id);
 static void prescan_buffer_arg_access_types(xlate_ctx_t *c) {
     uint32_t access_ty[LAGFX_MAX_VERTEX_ARGS] = {0};
     bool     mixed[LAGFX_MAX_VERTEX_ARGS] = {false};
@@ -11561,6 +11783,22 @@ static void prescan_buffer_arg_access_types(xlate_ctx_t *c) {
             ptr_rel = (uint32_t)inst->ops[0];
             acc     = (uint32_t)inst->ops[1];   /* result type */
         } else if (inst->code == LAGFX_AIR_INST_CALL) {
+            {   /* an entry struct buffer arg forwarded to a user helper that indexes its parameter as an array of structs makes the entry arg a struct ARRAY too (its Block must be { struct[] }) */
+                uint32_t fslot = 0;
+                const char *fnm = call_callee_name_slot(c, inst, next_val_id, &fslot);
+                if (fnm && strncmp(fnm, "air.", 4u) != 0 && strncmp(fnm, "llvm.", 5u) != 0) {
+                    uint32_t callee = call_callee_fn_index(c, inst, next_val_id);
+                    if (callee != UINT32_MAX)
+                        for (uint32_t j = 0; fslot + 1u + j < inst->num_ops; j++) {
+                            uint32_t aid = resolve_relative((uint32_t)inst->ops[fslot + 1u + j], next_val_id);
+                            if (aid >= c->arg_id_base && aid < c->arg_id_base + c->num_args && !vview[aid] && aid - c->arg_id_base < LAGFX_MAX_VERTEX_ARGS &&
+                                helper_param_live_indexed(c, callee, j, 0)) {
+                                if (!c->arg_arrayed[aid - c->arg_id_base]) LAGFX_LOG("g7-gep-structarray: buffer arg %u is forwarded to a helper that indexes it as a struct array (struct array Block)", aid - c->arg_id_base);
+                                c->arg_arrayed[aid - c->arg_id_base] = 1u;
+                            }
+                        }
+                }
+            }
             /* An air.atomic.* call on the buffer arg itself accesses it with the call's element type (an opaque-pointer module has no other typing of the arg). */
             uint32_t slot = 0;
             const char *nm = call_callee_name_slot(c, inst, next_val_id, &slot);
@@ -12302,6 +12540,41 @@ static bool helper_value_type_ok(const xlate_ctx_t *c, uint32_t ty) {
     }
 }
 
+/* Aggregate by-value helper parameter / return (struct-return support): a NON-nested struct (named or anonymous, not a Metal atomic wrapper) of 1..16 members, each member either
+ * value-class (scalar, 2..4-lane vector of float / half / <=64-bit integer) or a flat `[N x T]` array (1 <= N <= 64) of a value-class SCALAR or vector (the Metal padding `[8 x i8]`).
+ * Pointers, nested structs, arrays of arrays / of structs, 0-length arrays and unknown types are NOT accepted: such a callee stays unregistered and its call sites degrade (counted and
+ * logged, see the helper-degradation ledger). The struct is emitted as an OpTypeStruct and only ever lives in Function / SSA values (it never reaches a buffer, so no layout is needed).
+ * Pointer parameter / pointee shapes keep using helper_value_type_ok: a struct pointee would need a StorageBuffer layout, so those stay degraded. */
+static bool helper_agg_member_ok(const xlate_ctx_t *c, uint32_t ty) {
+    uint32_t n = 0;
+    const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    if (ty >= n) return false;
+    if (helper_value_type_ok(c, ty)) return true;
+    if (ts[ty].kind == LAGFX_AIR_TYPE_ARRAY)
+        return ts[ty].num_op >= 2u && ts[ty].op[0] >= 1u && ts[ty].op[0] <= 64u && ts[ty].op[1] < n && helper_value_type_ok(c, ts[ty].op[1]);
+    return false;
+}
+static bool helper_agg_type_ok(const xlate_ctx_t *c, uint32_t ty) {
+    uint32_t n = 0;
+    const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    if (ty >= n) return false;
+    if (ts[ty].kind != LAGFX_AIR_TYPE_STRUCT_NAMED && ts[ty].kind != LAGFX_AIR_TYPE_STRUCT_ANON) return false;
+    if (air_atomic_wrapper_field(c, ty)) return false;
+    if (ts[ty].num_op < 2u || ts[ty].num_op - 1u > 16u) return false;
+    for (uint32_t i = 1; i < ts[ty].num_op; i++)
+        if (!helper_agg_member_ok(c, ts[ty].op[i])) return false;
+    return true;
+}
+/* TEST SEAM (tests/air2spv-struct-ret-*.c, mutation checks; 0 = production): 1 = struct by-value support OFF (the behaviour before it existed), 2 = helper return type wrongly registered as float,
+ * 3 = insertvalue into a helper's own return type takes the entry-function-only path again, 4 = struct-array detection of a helper's buffer parameter off. Every mode must make the struct-return tests FAIL. */
+int lagfx_air2spv_test_helper_struct_mode;
+
+/* by-value helper return / parameter type: value-class or such an aggregate */
+static bool helper_byvalue_type_ok(const xlate_ctx_t *c, uint32_t ty) {
+    if (lagfx_air2spv_test_helper_struct_mode == 1) return helper_value_type_ok(c, ty);
+    return helper_value_type_ok(c, ty) || helper_agg_type_ok(c, ty);
+}
+
 int lagfx_air2spv_test_opaque_helper_ptr;   /* TEST SEAM, see classify_helper_param */
 
 /* Classify a helper param's AIR type. Returns a LAGFX_HPARAM_* kind or 0
@@ -12312,7 +12585,7 @@ static int classify_helper_param(const xlate_ctx_t *c, uint32_t air_ty,
     const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
     if (air_ty >= n) return 0;
     if (ts[air_ty].kind != LAGFX_AIR_TYPE_POINTER)
-        return helper_value_type_ok(c, air_ty) ? LAGFX_HPARAM_VALUE : 0;
+        return helper_byvalue_type_ok(c, air_ty) ? LAGFX_HPARAM_VALUE : 0;
     if (ts[air_ty].num_op < 2u) return 0;
     uint32_t pointee   = ts[air_ty].op[0];
     uint32_t addrspace = ts[air_ty].op[1];
@@ -12391,19 +12664,27 @@ static void helpers_register(xlate_ctx_t *c, uint32_t fn_idx) {
     const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n_types);
     uint32_t fn_ty = fns[fn_idx].type_index;
     if (fn_ty >= n_types || ts[fn_ty].kind != LAGFX_AIR_TYPE_FUNCTION ||
-        ts[fn_ty].num_op < 2u)
+        ts[fn_ty].num_op < 2u) {
+        hf->unreg = LAGFX_HDEG_SIG;
+        note_helper_degrade(c->m, fn_idx, NULL, LAGFX_HDEG_SIG, "function type missing / not a function type");
         return;                                    /* func_id stays 0 */
+    }
     uint32_t n_params = ts[fn_ty].num_op - 2u;
-    if (n_params > LAGFX_MAX_HELPER_PARAMS) return;
+    if (n_params > LAGFX_MAX_HELPER_PARAMS) { hf->unreg = LAGFX_HDEG_SIG; note_helper_degrade(c->m, fn_idx, NULL, LAGFX_HDEG_SIG, "too many parameters"); return; }
     uint32_t ret_air = ts[fn_ty].op[1];
 
     if (ret_air < n_types && ts[ret_air].kind == LAGFX_AIR_TYPE_VOID) {
         hf->ret_air = LAGFX_AIR_TYPE_NONE;
         hf->ret_spv = 0u;
-    } else if (helper_value_type_ok(c, ret_air)) {
+    } else if (helper_byvalue_type_ok(c, ret_air)) {
         hf->ret_air = ret_air;
         hf->ret_spv = emit_air_type(c, ret_air);
+        if (lagfx_air2spv_test_helper_struct_mode == 2) hf->ret_spv = emit_type_float32(c);
     } else {
+        char dt[96];
+        snprintf(dt, sizeof dt, "return AIR type %u kind %d is not a value-class / all-value-member struct", ret_air, ret_air < n_types ? (int)ts[ret_air].kind : -1);
+        hf->unreg = LAGFX_HDEG_RET;
+        note_helper_degrade(c->m, fn_idx, NULL, LAGFX_HDEG_RET, dt);
         return;                                    /* unsupported return */
     }
 
@@ -12432,6 +12713,10 @@ static void helpers_register(xlate_ctx_t *c, uint32_t fn_idx) {
             tex_ord++;
         }
         if (!kind) {                               /* unsupported param */
+            char dt[96];
+            snprintf(dt, sizeof dt, "param %u AIR type %u kind %d unsupported", i, air_ty, air_ty < n_types ? (int)ts[air_ty].kind : -1);
+            hf->unreg = LAGFX_HDEG_PARAM;
+            note_helper_degrade(c->m, fn_idx, NULL, LAGFX_HDEG_PARAM, dt);
             LAGFX_TRACE("air2spv: helper fn[%u] param %u air_ty %u kind %d "
                         "unsupported — not registered", fn_idx, i, air_ty,
                         air_ty < n_types ? (int)ts[air_ty].kind : -1);
@@ -12499,7 +12784,8 @@ static void helpers_register(xlate_ctx_t *c, uint32_t fn_idx) {
             }
             case LAGFX_HPARAM_STRUCTBUF: {
                 hf->param[i].pointee_air = pointee;
-                hf->param[i].spv_ty = emit_type_block_ptr(c, pointee);
+                hf->param[i].arrayed = helper_param_live_indexed(c, fn_idx, i, 0) ? 1u : 0u;
+                hf->param[i].spv_ty = hf->param[i].arrayed ? emit_type_arrayed_block_ptr(c, pointee) : emit_type_block_ptr(c, pointee);
                 if (!hf->param[i].spv_ty) {
                     LAGFX_TRACE("air2spv: helper fn[%u] param %u STRUCTBUF "
                                 "pointee %u — Block layout failed", fn_idx,
@@ -12572,6 +12858,56 @@ static uint32_t call_callee_fn_index(const xlate_ctx_t *c,
     if (callee_id < n_globalvars || (callee_id - n_globalvars) >= n_fns)
         return UINT32_MAX;
     return callee_id - n_globalvars;
+}
+
+/* True when parameter k of user function fn_idx is dereferenced as an ARRAY of structs: some GEP whose pointer is the parameter itself has a first index that is a LIVE value (an instruction
+ * result, e.g. `instance >> 3`) or a non-zero constant, or the parameter is forwarded to another user function's parameter for which this is true (depth-limited). Reads the callee body
+ * afresh (registration / prescan time only). Without this the helper's first GEP index was dropped as "LLVM pointer arithmetic over a single struct", so every element read element 0. */
+static int classify_helper_param(const xlate_ctx_t *c, uint32_t air_ty, uint32_t *pointee_out);
+static bool helper_param_live_indexed(const xlate_ctx_t *c, uint32_t fn_idx, uint32_t k, int depth) {
+    uint32_t n_fns = 0;
+    const lagfx_air_function_t *fns = lagfx_air_module_functions(c->m, &n_fns);
+    if (lagfx_air2spv_test_helper_struct_mode == 4) return false;   /* mutation seam: array-of-struct detection off */
+    if (depth > 4 || fn_idx >= n_fns || fns[fn_idx].is_proto || fns[fn_idx].body_offset == 0u) return false;
+    lagfx_air_function_body_t *body = NULL;
+    if (lagfx_air_function_body_open(c->m, fn_idx, &body) != LAGFX_OK || !body) return false;
+    uint32_t n_insts = 0;
+    const lagfx_air_inst_t *insts = lagfx_air_function_body_instructions(body, &n_insts);
+    uint32_t n_types = 0;
+    const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n_types);
+    const uint32_t fn_ty = fns[fn_idx].type_index;
+    const uint32_t num_args = (fn_ty < n_types && ts[fn_ty].kind == LAGFX_AIR_TYPE_FUNCTION && ts[fn_ty].num_op > 2u) ? ts[fn_ty].num_op - 2u : 0u;
+    uint32_t n_local = 0;
+    const lagfx_air_constant_t *lc = lagfx_air_function_body_local_constants(body, &n_local);
+    if (k >= num_args || classify_helper_param(c, ts[fn_ty].op[2u + k], NULL) != LAGFX_HPARAM_STRUCTBUF) { lagfx_air_function_body_free(body); return false; }   /* only a named-struct data pointer (the shared Block type); a `T*` DATABUF parameter is real pointer arithmetic by design */
+    const uint32_t arg_id = c->module_val_count + k, lc_base = c->module_val_count + num_args, inst_base = lc_base + n_local;
+    uint32_t next_val = inst_base;
+    bool found = false;
+    for (uint32_t i = 0; i < n_insts && !found && k < num_args; i++) {
+        const lagfx_air_inst_t *inst = &insts[i];
+        if ((inst->code == LAGFX_AIR_INST_GEP || inst->code == LAGFX_AIR_INST_GEP_OLD) && inst->num_ops >= 4u) {
+            if (resolve_relative((uint32_t)inst->ops[2], next_val) == arg_id) {
+                uint32_t idx0 = resolve_relative((uint32_t)inst->ops[3], next_val);
+                if (idx0 >= inst_base) found = true;
+                else if (lc && idx0 >= lc_base && idx0 < lc_base + n_local) {
+                    const lagfx_air_constant_t *kc = &lc[idx0 - lc_base];
+                    if (kc->kind == LAGFX_AIR_CONST_INTEGER && kc->payload.i64 != 0) found = true;
+                }
+            }
+        } else if (inst->code == LAGFX_AIR_INST_CALL) {
+            uint32_t slot = 0;
+            const char *nm = call_callee_name_slot(c, inst, next_val, &slot);
+            if (nm && strncmp(nm, "air.", 4u) != 0 && strncmp(nm, "llvm.", 5u) != 0) {
+                uint32_t callee = call_callee_fn_index(c, inst, next_val);
+                if (callee != UINT32_MAX && callee != fn_idx)
+                    for (uint32_t j = 0; slot + 1u + j < inst->num_ops && !found; j++)
+                        if (resolve_relative((uint32_t)inst->ops[slot + 1u + j], next_val) == arg_id) found = helper_param_live_indexed(c, callee, j, depth + 1);
+            }
+        }
+        if (inst_produces_value(c, inst)) next_val++;
+    }
+    lagfx_air_function_body_free(body);
+    return found;
 }
 
 /* True when function `fn_idx` (a non-prototype module function) contains an air.atomic.* call, directly or through the user functions it calls (depth-limited). Reads the body
@@ -12766,6 +13102,7 @@ static void translate_one_helper(xlate_ctx_t *ec, uint32_t slot) {
                  * and the shared pointer type need tracking. */
                 set_value_storage(&hc, vid, LAGFX_SPV_STORAGE_STORAGE_BUFFER);
                 set_value_spv_type(&hc, vid, hf->param[i].spv_ty);
+                if (hf->param[i].arrayed) { hc.arg_arrayed[i] = 1u; hc.arg_resource_kind[i] = 3u; }   /* an array of structs: the GEP's first index is the element index (same machinery as an entry struct-array buffer arg) */
                 break;
         }
     }
@@ -12792,6 +13129,7 @@ static void translate_one_helper(xlate_ctx_t *ec, uint32_t slot) {
         hf->emitted = true;
     } else {
         lagfx_spv_builder_funcs_rewind(ec->b, &mark);
+        note_helper_degrade(ec->m, hf->fn_idx, NULL, LAGFX_HDEG_BODY, "body translation failed, rolled back");
         LAGFX_TRACE("air2spv: helper fn[%u] body translation failed (st=%d) "
                     "— rolled back; call sites degrade to typed undef",
                     hf->fn_idx, (int)st);
@@ -12827,7 +13165,8 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     t_unsup_simd.n = 0; t_unsup_simd.first[0] = 0;
     t_unsup_tg.n = 0; t_unsup_tg.first[0] = 0;
     t_unsup_atomic.n = 0; t_unsup_atomic.first[0] = 0; t_unsup_atomic.first_reason = 0;
-    t_unlowered_refused = false; t_unlowered.n = t_unlowered.n_llvm = 0; t_unlowered.first[0] = t_unlowered.first_llvm[0] = 0; t_xlate_serial = atomic_fetch_add(&g_xlate_serial, 1u) + 1u;
+    { const char *tm = getenv("LAGFX_TEST_HELPER_STRUCT_MODE"); if (tm) lagfx_air2spv_test_helper_struct_mode = atoi(tm); }   /* test seam via the environment (offline scans of a dump with the old behaviour), see lagfx_air2spv_test_helper_struct_mode */
+    hdeg_set_module(m, fn_idx); memset(&t_repl, 0, sizeof t_repl); t_unlowered_refused = false; t_unlowered.n = t_unlowered.n_llvm = 0; t_unlowered.first[0] = t_unlowered.first_llvm[0] = 0; t_xlate_serial = atomic_fetch_add(&g_xlate_serial, 1u) + 1u;
     c.b = lagfx_spv_builder_create(256u);
     if (!c.b) return LAGFX_ERR_OUT_OF_MEMORY;
     c.m = m;
@@ -12950,8 +13289,41 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     *out_blob = lagfx_spv_builder_finish(c.b, out_size_bytes);
     if (!*out_blob) goto oom;
 
+    /* Replacement-undef accounting (see translate_function.h): what did the translator substitute for helper values, and what can it reach. Default behaviour is unchanged (log only). */
+    memset(&t_repl_rep, 0, sizeof t_repl_rep);
+    bool repl_refuse = false;
+    if (t_repl.total) {
+        t_repl_rep.total = t_repl.total;
+        for (unsigned k = 0; k < LAGFX_HRU_COUNT; k++) t_repl_rep.cause[k] = t_repl.n[k];
+        t_repl_rep.reach = repl_reach_analyze((const uint32_t *)*out_blob, *out_size_bytes / 4u, t_repl.ids, t_repl.nids, c.stage == LAGFX_XLATE_STAGE_VERTEX);
+        while (atomic_flag_test_and_set_explicit(&g_repl_lock, memory_order_acquire)) { }
+        g_repl_tot.modules++;
+        for (unsigned k = 0; k < LAGFX_HRU_COUNT; k++) g_repl_tot.cause[k] += t_repl.n[k];
+        for (unsigned b = 0; b < 6; b++) if (t_repl_rep.reach & (1u << b)) g_repl_tot.modules_reach[b]++;
+        const char *sv = getenv("LAGFX_STRICT_REPL_UNDEF");
+        if (sv && ((sv[0] == '1' && sv[1] == '\0') || (sv[0] == '2' && sv[1] == '\0' && t_repl_rep.reach))) { repl_refuse = true; g_repl_tot.refused++; }
+        atomic_flag_clear_explicit(&g_repl_lock, memory_order_release);
+        const char *lv = getenv("LAGFX_LOG_HELPER_DEGRADE");
+        if (!(lv && lv[0] == '0' && lv[1] == '\0')) {
+            static const char *const rn[6] = { "position", "varying", "colour", "address", "control", "bufstore" };
+            char rs[96]; rs[0] = 0;
+            for (unsigned b = 0; b < 6; b++) if (t_repl_rep.reach & (1u << b)) { strncat(rs, rs[0] ? "," : "", sizeof rs - strlen(rs) - 1u); strncat(rs, rn[b], sizeof rs - strlen(rs) - 1u); }
+            fprintf(stderr, "g7-xlate-repl-undef: mod=%016llx entry=%s total=%u ret_unsup=%u param_unsup=%u arg_mismatch=%u body_failed=%u call_failed=%u retval=%u reach=[%s]%s\n",
+                    (unsigned long long)t_mod_tag, t_entry_name, t_repl.total, t_repl.n[0], t_repl.n[1], t_repl.n[2], t_repl.n[3], t_repl.n[4], t_repl.n[5], rs[0] ? rs : "none", repl_refuse ? " REFUSED(strict)" : "");
+        }
+    }
+
     lagfx_spv_builder_free(c.b);
     c.b = NULL;
+    if (repl_refuse) {
+        LAGFX_WARN("air2spv: module not translated (LAGFX_STRICT_REPL_UNDEF): %u translator-generated undef(s) replace helper values", t_repl.total);
+        free(*out_blob); *out_blob = NULL; *out_size_bytes = 0u;
+        st = LAGFX_ERR_PROTOCOL;
+        xlate_ctx_free_fn(&c);
+        free(c.spv_type_ids);
+        if (c.helpers) { free(c.helpers->mod_const_spv); free(c.helpers->mod_const_lit); free(c.helpers->mod_const_lit_valid); free(c.helpers); }
+        return st;
+    }
     xlate_ctx_free_fn(&c);
     free(c.spv_type_ids);
     if (c.helpers) {

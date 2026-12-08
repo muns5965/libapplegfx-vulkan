@@ -49,3 +49,7 @@ __pycache__/
 *.c-E
 *.h-E
 *.bak
+
+# Apple-derived local test inputs: never committed (see tests/air2spv-struct-ret-unit.c, LAGFX_REAL_PATH_CUBIC_AIR)
+tests/fixtures/real_*.air.bc
+local-fixtures/
