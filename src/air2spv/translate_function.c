@@ -8263,7 +8263,8 @@ static bool gep_ix_add(xlate_ctx_t *c, const gep_ix_t *a, const gep_ix_t *b, gep
         *out = (gep_ix_t){ emit_const_uint32(c, (uint32_t)v), emit_type_int_w(c, 32u, 0u), 32u, true, v };
         return true;
     }
-    const gep_ix_t *t = a->lit ? b : a;   /* the type donor */
+    /* the type donor: the dynamic operand, the WIDER one when both are dynamic (the narrower is sign-extended below, never the wider truncated) */
+    const gep_ix_t *t = a->lit ? b : (b->lit ? a : (b->w > a->w ? b : a));
     uint32_t opd[2]; const gep_ix_t *in[2] = { a, b };
     for (int k = 0; k < 2; k++) {
         const gep_ix_t *x = in[k];
@@ -8457,14 +8458,17 @@ static void emit_inst_gep(xlate_ctx_t *c, uint32_t inst_idx,
     if (fold) {
         uint32_t idx0_id = resolve_relative((uint32_t)inst->ops[3], next_val_id);
         uint32_t k_spv = resolve_value_spv(c, idx0_id);
-        if (!k_spv) k_spv = emit_const_uint32(c, 0u);
+        bool k_unresolved = (k_spv == 0u);   /* an unresolved offset is NOT folded as 0: the fold is refused and logged below */
+        if (k_unresolved) k_spv = emit_const_uint32(c, 0u);
         int32_t kl = 0;
         if (resolve_value_lit_i32(c, idx0_id, &kl) && kl >= 0) k_spv = emit_const_uint32(c, (uint32_t)kl);
         gep_ix_t kx = gep_ix_make(c, idx0_id, k_spv), sum;
-        bool sum_ok = (lagfx_air2spv_test_gep_chain_mode == 2) ? (sum = kx, true) : gep_ix_add(c, &brec->ix[brec->n - 1u], &kx, &sum);
+        bool too_long = (brec->n + 3u > 16u);   /* the rebuilt chain (root + n indices + runtime-array / component slots) must fit ops[16]: never truncate it */
+        bool sum_ok = k_unresolved || too_long ? false : (lagfx_air2spv_test_gep_chain_mode == 2) ? (sum = kx, true) : gep_ix_add(c, &brec->ix[brec->n - 1u], &kx, &sum);
         if (sum_ok && lagfx_air2spv_test_gep_chain_mode == 3) { gep_ix_t one = { emit_const_uint32(c, 1u), emit_type_int_w(c, 32u, 0u), 32u, true, 1 }, s2; if (gep_ix_add(c, &sum, &one, &s2)) sum = s2; }
         if (!sum_ok) {
-            LAGFX_WARN("gep: constant element offset out of range -- dropped (result addresses the base)");
+            LAGFX_WARN("gep: first index cannot be expressed (%s) -- dropped (result addresses the base): MISTRANSLATED ADDRESS",
+                       k_unresolved ? "offset value unresolved" : too_long ? "address chain too long for ops[16]" : "constant element offset out of range");
             bind_value_spv(c, result_value_id, ptr_spv);
             set_result_air_type(c, result_value_id, pointee);
             set_value_storage(c, result_value_id, storage);
