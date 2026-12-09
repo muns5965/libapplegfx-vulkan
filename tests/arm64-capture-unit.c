@@ -890,6 +890,34 @@ static void test_census_st_surr(void) {
     puts("PASS: census: st_surr / img_created / img_trimmed are printed, line fits the 1100 byte buffer");
 }
 
+static void test_composite_pass(void) {
+    /* ordinary draw cap 1, no focus: pass 1 (REF_TEX, a dependency-size target) records the one ordinary draw. Pass 2 renders REF_TEX2 at the composite size after it
+     * (no ordinary budget left) -> selected by the resource relation, own budget. A composite-size pass BEFORE any dependency target is refused and counted. */
+    setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    setenv("LAGFX_ARM64_DUMP_COMPOSITE", "32x32", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS", "16x16", 1);
+    g_res_tex2 = true;
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true);
+    cb_reset(); cb_pass(REF_TEX2, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true);
+    assert(p->diag2.exec.pipe.cap_draws == 1);                                       /* composite size 32x32 does not match the 16x16 target: pass 2 lost the ordinary budget */
+    free(p); cap_env_off(); setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    setenv("LAGFX_ARM64_DUMP_COMPOSITE", "16x16", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS", "16x16", 1);
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true);   /* no dependency yet: refused, then becomes one */
+    cb_reset(); cb_pass(REF_TEX2, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true);   /* composite */
+    assert(p->diag2.exec.pipe.cap_draws == 2 && p->diag2.exec.pipe.cap_passes == 2);
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    const char *ix = slurp(path);
+    assert(strstr(ix, "cap_composite passes_selected=1 dropped_no_dependency=1 dropped_budget=0 dependency_targets_seen=1"));
+    assert(strstr(ix, "cap_pass_named pass=2 predicted=2 match=1"));
+    free(p); cap_env_off(); g_res_tex2 = false;
+    unsetenv("LAGFX_ARM64_DUMP_COMPOSITE"); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS"); unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
+    puts("PASS: composite pass: selected after a dependency-size target from its own budget, refused (and counted) before one, off switch");
+}
 static void test_named_pass(void) {
     /* ordinary draw cap 1 + total cap 1024 B + no focus: pass 1 is recorded, pass 2 would not be. LAGFX_ARM64_DUMP_PASS=2 gives pass 2 its own budget (draws and blob bytes) */
     setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
@@ -1327,6 +1355,7 @@ int main(void) {
     test_reshist_reserve();
         test_census_st_surr();
         test_named_pass();
+    test_composite_pass();
         test_reshist_with_capture();
         test_async_default_off();
         test_async_equivalence();

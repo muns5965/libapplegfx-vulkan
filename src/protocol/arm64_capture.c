@@ -323,6 +323,8 @@ static struct {
     uint32_t focus_passes, focus_recorded; uint64_t focus_bytes; bool blob_focus;
     uint32_t pass_rec, named_passes; _Atomic uint32_t named_recorded; uint64_t named_bytes, named_snap; bool blob_named;   /* LAGFX_ARM64_DUMP_PASS: passes closed with >= 1 recorded draw (= the cap_pass id the next such pass gets); the named passes' own draw / byte budget */
       /* focus render target (LAGFX_ARM64_DUMP_FOCUS): its own pass / draw / byte budget, independent of the caps above */
+    /* composite-pass priority (LAGFX_ARM64_DUMP_COMPOSITE, default 1920x1080): render targets of the dependency sizes seen so far, and what the composite selection decided */
+    struct { uint32_t task, ref; } dep[32]; uint32_t ndep, depw; uint32_t comp_passes, comp_drop_budget, comp_drop_nodep, comp_deps_seen;
     uint32_t execs;
     uint64_t total;             /* new blob bytes written */
     struct { uint64_t hash, bytes, full; uint32_t id, variant; } blobs[BLOB_TAB];
@@ -765,6 +767,35 @@ bool lagfx_a64_cap_pass_wanted(lagfx_a64_cap_t *c) {
 
 /* Selective capture (AND with the draw range): LAGFX_ARM64_DUMP_DATA_SWAPS="a-b" (swaps completed so far, run.swap_events), LAGFX_ARM64_DUMP_DATA_PASSES="a-b"
  * (process-wide pass number, 1-based), LAGFX_ARM64_DUMP_DATA_REFS="r,.." (a pass whose colour / depth attachment texture ref is listed). Sampled refs are not known yet. */
+/* Composite pass = a pass whose target is LAGFX_ARM64_DUMP_COMPOSITE (default 1920x1080; "0" = off) AFTER a render target of a dependency size (LAGFX_ARM64_DUMP_COMPOSITE_DEPS, default
+ * 800x600,1600x1200) was rendered in this run: chosen by that resource relation, not by size alone (sampled refs are not known at pass start, so the relation is "a dependency-size target exists").
+ * It uses the named-pass budget (own draws / bytes, independent of the ordinary and focus caps) and is capped by LAGFX_ARM64_DUMP_COMPOSITE_PASSES (default 16); every refusal is counted. */
+static bool wh_env(const char *name, const char *def, uint32_t *w, uint32_t *h) { const char *e = getenv(name); if (!e) e = def; unsigned a = 0, b = 0; if (e[0] == '0' && !e[1]) return false; if (sscanf(e, "%ux%u", &a, &b) != 2 || !a || !b) return false; *w = a, *h = b; return true; }
+static bool dep_size(uint32_t w, uint32_t h) {
+    const char *e = getenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS"); if (!e) e = "800x600,1600x1200";
+    for (const char *q = e; *q;) { unsigned a = 0, b = 0; int n = 0; if (sscanf(q, "%ux%u%n", &a, &b, &n) != 2) break; if (a == w && b == h) return true; q += n; if (*q == ',') q++; }
+    return false;
+}
+static bool lagfx_a64_cap_dep_known(const lagfx_a64_cap_t *c, uint32_t ref) { for (uint32_t i = 0; i < C.ndep; i++) if (C.dep[i].ref == ref && C.dep[i].task == c->task) return true; return false; }
+static bool composite_decide(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0) {
+    uint32_t cw, ch;
+    if (!w0 || !h0 || !nrefs) return false;
+    const bool iscomp = wh_env("LAGFX_ARM64_DUMP_COMPOSITE", "1920x1080", &cw, &ch) && w0 == cw && h0 == ch;
+    const bool known = lagfx_a64_cap_dep_known(c, refs[0]);
+    bool take = false;
+    if (iscomp && !known) {   /* a composite-size target that is not itself a dependency target */
+        if (!C.ndep) C.comp_drop_nodep++;
+        else if (C.comp_passes >= env_u64("LAGFX_ARM64_DUMP_COMPOSITE_PASSES", 16) || C.named_recorded >= named_draws_max()) C.comp_drop_budget++;
+        else take = true;
+    }
+    if (dep_size(w0, h0) && !known && !take) {   /* remember what a later pass may composite */
+        C.dep[C.depw % 32u].task = c->task, C.dep[C.depw % 32u].ref = refs[0]; C.depw++; if (C.ndep < 32u) C.ndep++; C.comp_deps_seen++;
+    }
+    if (!take) return false;
+    C.comp_passes++;
+    c->named = true; c->named_pred = C.pass_rec + 1u; c->named_pn = ++C.pass_n; C.named_passes++;
+    return true;
+}
 static bool wanted_focus_impl(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0) {
     c->focus = false, c->named = false;
     {   /* LAGFX_ARM64_DUMP_PASS: decided first; a named pass uses its own budget and leaves the focus / ordinary counters alone */
@@ -775,6 +806,7 @@ static bool wanted_focus_impl(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t
             return true;
         }
     }
+    if (composite_decide(c, refs, nrefs, w0, h0)) return true;
     uint32_t fw, fh;
     if (focus_size(&fw, &fh) && w0 == fw && h0 == fh && C.focus_passes < focus_max_passes() && C.focus_recorded < focus_max_draws()) {
         ++C.pass_n; c->focus_counted = false;   /* the pass is counted against focus_max_passes only once a draw is recorded (an 800x600 pass without a selected draw no longer uses the allowance) */
@@ -1226,6 +1258,9 @@ static void emit_window(lagfx_a64_cap_t *c) {
           C.exec_begun, C.exec_done, C.exec_failed, C.exec_begun - C.exec_done - C.exec_failed - C.exec_dropped, C.exec_dropped, C.last_begin_exec, C.recorded, C.written_draws, C.recorded - C.written_draws,
           dropped, C.drop_total, C.drop_exec, C.drop_obj,
           (unsigned long long)sk_cap, (unsigned long long)sk_fail, (unsigned)C.key_blobs, (unsigned long long)C.key_bytes);
+    iline("cap_composite passes_selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u (composite = target LAGFX_ARM64_DUMP_COMPOSITE after a dependency-size target; dropped_no_dependency = a composite-size pass came before any dependency target; dropped_budget = pass cap or named draw budget)",
+          C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen);
+    CAP_LOG("g7-capture-composite: run_id=%s selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u", run_id(), C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen);
     uint64_t rlo, rhi;
     bool rng = draw_range(&rlo, &rhi);
     CAP_LOG("g7-capture-window: run_id=%s scope=%s execs[begun=%u done=%u failed=%u in_flight=%u dropped=%u last_begin=%u] draws[recorded=%u written=%u lost=%u] start_draw=%u start_pass=%u end_draw=%u end_pass=%u start_exec=%u end_exec=%u bytes=%llu stop_reason=%s dropped_blobs=%u (total=%u exec=%u obj=%u) skipped_resources=%llu failed_resources=%llu "
