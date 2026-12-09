@@ -2644,6 +2644,16 @@ vk_binding_layout_test = executable('vk-binding-layout-lavapipe',
 )
 test('vulkan descriptor binding layout (lavapipe, validation)', vk_binding_layout_test, env : ['LAGFX_VK_VALIDATION=1'], workdir : meson.current_source_dir() / '..', timeout : 120)
 
+# UberCompositeVertex (real AIR fixture, translated) drawn on lavapipe and compared pixel by pixel with a CPU reference: position, uv, 1x/2x RT, viewport, scissor, matrix columns.
+uber_vertex_pixels_test = executable('uber-vertex-pixels-lavapipe',
+  'uber-vertex-pixels-lavapipe.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"', '-D_GNU_SOURCE'],
+  build_by_default : true,
+)
+test('uber vertex pixels (lavapipe, real AIR)', uber_vertex_pixels_test, workdir : meson.current_source_dir() / '..', timeout : 120)
+
 # VkSampler cache by state (lavapipe): distinct states -> distinct samplers.
 if fs.is_file(meson.current_source_dir() / 'vulkan-sampler-cache-unit.c')
   sampler_cache_deps = [libapplegfx_vulkan_dep]
