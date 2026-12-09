@@ -51,6 +51,7 @@ typedef struct {
     uint32_t vtx_slot; lagfx_a64_obj_t *vb; uint64_t vb_off; uint32_t vtx_stride;
     uint32_t n_vtx_in, vtx_in_loc[8], vtx_in_comp[8], vtx_in_class[8]; uint64_t vtx_fmt_mask; uint32_t vtx_fmt_valid; uint32_t n_attr, attr_fmt[8], attr_off[8];
     float vp[6]; uint32_t sc[4]; uint32_t cull, winding; float bias[3];
+    float vk_vp[6]; int32_t vk_sc[4]; uint32_t vk_status, rt_w, rt_h, mvp_set, msc_set; uint64_t swap_events;   /* what was passed to Vulkan (x,y,w,h,minDepth,maxDepth / x,y,w,h; y-flipped), its translation status, the target, the guest values' set flags, swaps completed so far */
     uint32_t blend_set, blend, blend_rgb[3], blend_a[3], write_mask, ncolor_fmts, color_fmts[4];
     uint32_t depth_test, depth_write, depth_cmp, stencil_test, sref[2];
     float blend_color[4]; uint32_t stencil_f[6], stencil_b[6];   /* encoder blend constant; stencil face {compare, fail op, depth-fail op, pass op, read mask, write mask} (Metal enums) */

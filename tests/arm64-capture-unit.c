@@ -218,6 +218,7 @@ static void cb_pass_n(const uint32_t ref[2], const uint16_t load[2], const doubl
     cb_cmd(26, r, sizeof r);
 }
 static void cb_viewport(double w, double h) { double v[6] = { 0, 0, w, h, 0, 1 }; cb_cmd(130, v, sizeof v); }
+static void cb_scissor(uint64_t sx, uint64_t sy, uint64_t sw, uint64_t sh) { uint64_t v[4] = { sx, sy, sw, sh }; cb_cmd(117, v, sizeof v); }
 static void cb_pipeline(uint32_t ref) { cb_cmd(116, &ref, 4); }
 static void cb_vbuf(uint32_t ref, uint64_t off) { uint8_t r[20]; uint32_t idx = 0, cnt = 1; memcpy(r, &idx, 4); memcpy(r + 4, &cnt, 4); memcpy(r + 8, &ref, 4); memcpy(r + 12, &off, 8); cb_cmd(125, r, 20); }
 static void cb_draw(uint32_t start, uint32_t count) { uint8_t r[8]; uint32_t prim = 3; uint16_t s = (uint16_t)start, c = (uint16_t)count; memcpy(r, &prim, 4); memcpy(r + 4, &s, 2); memcpy(r + 6, &c, 2); cb_cmd(1, r, 8); }
@@ -890,6 +891,22 @@ static void test_census_st_surr(void) {
     puts("PASS: census: st_surr / img_created / img_trimmed are printed, line fits the 1100 byte buffer");
 }
 
+static void test_coord_record(void) {
+    /* one focus/named-style pass with a fractional-free viewport and a scissor that sticks out of the 16x16 target: the draw's coordinate line holds the guest values AND what Vulkan got */
+    setenv("LAGFX_ARM64_DUMP_FOCUS", "16x16", 1);
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_scissor(3, 4, 20, 5); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true);
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    const char *ix = slurp(path), *cl = strstr(ix, "cap_draw_coord");
+    assert(cl);
+    const char *tail = strstr(cl, "guest_vp_set=");
+    assert(tail && !strncmp(tail, "guest_vp_set=1 guest_vp=0,0,16,16 guest_sc_set=1 guest_sc=3,4,20,5 vk_status=0 vk_vp=0,16,16,-16,0,1 vk_sc=3,4,13,5", 110));
+    assert(strstr(cl, "rt=16x16") && strstr(cl, "mono_ms="));
+    free(p); cap_env_off(); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
+    puts("PASS: coordinate record: guest viewport / scissor, Vulkan viewport / scissor (clamped, y-flipped), target size, monotonic stamp, per draw");
+}
 static void test_composite_dependency_match(void) {
     /* the product match function: same-size different targets, a full-screen draw that samples nothing, Ref reuse with another Generation, other bindings */
     lagfx_a64_obj_t prod = { .kind = LAGFX_A64_TEXTURE, .task = 1, .ref = 7, .gen = 3 }, other = prod, reuse = prod, buf = prod;
@@ -1381,6 +1398,7 @@ int main(void) {
         test_named_pass();
     test_composite_pass();
     test_composite_dependency_match();
+    test_coord_record();
         test_reshist_with_capture();
         test_async_default_off();
         test_async_equivalence();

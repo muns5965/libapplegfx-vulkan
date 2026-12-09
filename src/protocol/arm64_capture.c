@@ -1041,6 +1041,7 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const 
     q->pass = c->npasses - 1u, q->n = n, q->seq = ++c->seq, q->in = *d;
     snprintf(q->skip, sizeof q->skip, "%s", skip ? skip : "-");
     if (skip) q->in.nbind = 0;   /* skipped draw: no data (its bindings may be unresolved) */
+    { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); q->mono_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u; }
     if (c->comp) {   /* the REAL relation: which recorded dependency targets does this draw sample (ref + generation, per binding)? */
         q->comp = true;
         { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); q->mono_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u; }
@@ -1256,6 +1257,11 @@ static void write_all(lagfx_a64_cap_t *c) {
                   (unsigned long long)in->base_instance, in->index_start, in->index_type, (unsigned long long)in->index_off, ib, in->pipe_ref, (unsigned long long)in->pipe_gen, (unsigned long long)in->pipe_hash, vs, fs,
                   in->vtx_slot, vb, (unsigned long long)in->vb_off, in->vtx_stride, vi, vc, (unsigned long long)in->vtx_fmt_mask, in->vtx_fmt_valid, at, vp, in->sc[0], in->sc[1], in->sc[2], in->sc[3], in->cull, in->winding, bias, in->blend_set, in->blend, in->blend_rgb[0], in->blend_rgb[1],
                   in->blend_rgb[2], in->blend_a[0], in->blend_a[1], in->blend_a[2], in->write_mask, in->ncolor_fmts, cf, in->depth_test, in->depth_write, in->depth_cmp, in->stencil_test, in->sref[0], in->sref[1], in->nbind, bcs, in->stencil_f[0], in->stencil_f[1], in->stencil_f[2], in->stencil_f[3], in->stencil_f[4], in->stencil_f[5], in->stencil_b[0], in->stencil_b[1], in->stencil_b[2], in->stencil_b[3], in->stencil_b[4], in->stencil_b[5]);
+            if (q->named || q->focus)   /* coordinates, one line per draw of a focus / named / composite pass: guest (Metal) values, what Vulkan got, the target; mono_ms = CLOCK_MONOTONIC ms */
+                iline("cap_draw_coord draw=%u pass=%u process_pass=%u exec=%u rt=%ux%u mono_ms=%llu swap_events=%llu guest_vp_set=%u guest_vp=%.9g,%.9g,%.9g,%.9g guest_sc_set=%u guest_sc=%u,%u,%u,%u vk_status=%u vk_vp=%.9g,%.9g,%.9g,%.9g,%.9g,%.9g vk_sc=%d,%d,%d,%d",
+                      d->n, q->id, q->pass_n, c->exec, in->rt_w, in->rt_h, (unsigned long long)d->mono_ms, (unsigned long long)in->swap_events, in->mvp_set, (double)in->vp[0], (double)in->vp[1], (double)in->vp[2], (double)in->vp[3],
+                      in->msc_set, in->sc[0], in->sc[1], in->sc[2], in->sc[3], in->vk_status, (double)in->vk_vp[0], (double)in->vk_vp[1], (double)in->vk_vp[2], (double)in->vk_vp[3], (double)in->vk_vp[4], (double)in->vk_vp[5],
+                      in->vk_sc[0], in->vk_sc[1], in->vk_sc[2], in->vk_sc[3]);
             if (d->comp) {   /* composite pass draw: what it samples of the recorded dependency targets (mono_ms = CLOCK_MONOTONIC ms at record time, NOT Unix time) */
                 iline("cap_draw_dep draw=%u pass=%u mono_ms=%llu sampled_textures=%u dependency_hits=%u", d->n, q->id, (unsigned long long)d->mono_ms, d->ntex, d->ndephit);
                 for (uint32_t k = 0; k < d->ndephit; k++)

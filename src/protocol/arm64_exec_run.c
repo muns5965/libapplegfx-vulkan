@@ -2198,6 +2198,14 @@ static void cap_fill(a64_run_t *r, const cap_dinfo_t *di, lagfx_a64_cap_draw_in_
     o->index_start = di->index_start, o->index_type = d->index_type, o->index_off = d->index_offset, o->ib = di->ib;
     for (int i = 0; i < 4; i++) o->vp[i] = r->region.m_vp_set ? (float)r->region.m_vp[i] : 0.0f, o->sc[i] = r->region.m_sc_set ? (uint32_t)(r->region.m_sc[i] > 0xffffffffull ? 0xffffffffull : r->region.m_sc[i]) : 0u;
     o->vp[4] = r->region.vp_znear, o->vp[5] = r->region.vp_zfar;
+    {   /* the values handed to Vulkan for this draw (same translation lagfx_vk_cmd_set_region used), next to the guest's own */
+        VkViewport tvp; VkRect2D tsc;
+        const lagfx_vp_status_t st = lagfx_vk_region_to_vk(&r->region, r->rt_w, r->rt_h, true, &tvp, &tsc);
+        o->vk_status = (uint32_t)st, o->rt_w = r->rt_w, o->rt_h = r->rt_h, o->mvp_set = r->region.m_vp_set ? 1u : 0u, o->msc_set = r->region.m_sc_set ? 1u : 0u;
+        o->swap_events = r->p->diag2.exec.run.swap_events;
+        if (st == LAGFX_VP_OK) { o->vk_vp[0] = tvp.x, o->vk_vp[1] = tvp.y, o->vk_vp[2] = tvp.width, o->vk_vp[3] = tvp.height, o->vk_vp[4] = tvp.minDepth, o->vk_vp[5] = tvp.maxDepth;
+            o->vk_sc[0] = tsc.offset.x, o->vk_sc[1] = tsc.offset.y, o->vk_sc[2] = (int32_t)tsc.extent.width, o->vk_sc[3] = (int32_t)tsc.extent.height; }
+    }
     o->cull = r->es.cull, o->winding = r->es.winding, memcpy(o->bias, r->es.bias, sizeof o->bias);
     o->depth_test = lagfx_a64_dss_depth_test(&r->es.dss), o->depth_write = r->es.dss.depth_write, o->depth_cmp = r->es.dss.depth_compare, o->stencil_test = lagfx_a64_dss_stencil_test(&r->es.dss);
     o->sref[0] = r->es.sref[0], o->sref[1] = r->es.sref[1];
