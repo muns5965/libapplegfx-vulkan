@@ -2118,6 +2118,14 @@ if fs.is_file(meson.current_source_dir() / 'capture-hash-fast-unit.c') and vulka
   test('capture blob hash (fast key, FNV identity unchanged)', chf_test)
 endif
 
+# capture blob dedup under forced key collisions (bytes are compared, not trusted by the key)
+if fs.is_file(meson.current_source_dir() / 'capture-dedup-collision-unit.c') and vulkan_dep.found()
+  cdc_test = executable('capture-dedup-collision-unit', 'capture-dedup-collision-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep], build_by_default : true)
+  test('capture blob dedup (forced key collisions, earlier-run files, key edges)', cdc_test)
+endif
+
 # ARM64 render replay capture (LAGFX_ARM64_DUMP_DATA=1): format round trip through the loader, filters, caps, on lavapipe.
 if fs.is_file(meson.current_source_dir() / 'arm64-capture-unit.c') and vulkan_dep.found()
   cap_test = executable('arm64-capture-unit',

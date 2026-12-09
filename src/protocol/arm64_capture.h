@@ -204,6 +204,9 @@ void lagfx_a64_capture_reset(void);     /* tests / a new run: flushes the async 
 bool lagfx_a64_capture_flush(lagfx_protocol_t *p, uint32_t timeout_ms);   /* p: where the worker's counters are merged (may be NULL) */
 void lagfx_a64_capture_test_pause_worker(int on);     /* tests: 1 = the worker waits before starting a job (a queue that cannot drain) */
 void lagfx_a64_capture_test_poison_source(int on);    /* tests: 1 = after the hand-off copy the original staging bytes are overwritten with 0xDD */
+uint64_t lagfx_a64_capture_collisions(void);        /* blob / PNG content keys that matched another file with DIFFERENT bytes (each got its own cap_<key>_<n> file instead of being merged) */
+void lagfx_a64_capture_test_force_hash(uint64_t v);   /* tests: nonzero = every blob key is v (forces collisions); 0 = the real key */
+uint32_t lagfx_a64_capture_test_put_blob(const void *data, uint64_t bytes, uint64_t full);   /* tests: the blob writer on its own (needs the dump dir env of a capture run) */
 void lagfx_a64_capture_test_fail_writes(int n);   /* tests: the next n blob / png file writes fail with ENOSPC (a failing disk) */
 /* End of a VM run (lagfx_device_free): flushes the async queue with a bounded wait (LAGFX_CAPTURE_ASYNC_FLUSH_MS), discards and counts what is left, merges the counters into p, appends
  * `cap_end reason=<stop|device_lost|...> complete=<0|1> ...` to the index (complete=1 only if nothing was dropped, discarded, failed or lost) and arms a fresh run: the next VM in this process

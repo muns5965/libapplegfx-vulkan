@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -324,7 +325,7 @@ static struct {
       /* focus render target (LAGFX_ARM64_DUMP_FOCUS): its own pass / draw / byte budget, independent of the caps above */
     uint32_t execs;
     uint64_t total;             /* new blob bytes written */
-    struct { uint64_t hash, bytes, full; uint32_t id; } blobs[BLOB_TAB];
+    struct { uint64_t hash, bytes, full; uint32_t id, variant; } blobs[BLOB_TAB];
     uint32_t nblobs;
     /* capture-window diagnostics (index.txt `cap_window*`, log `g7-capture-window`) */
     _Atomic int stop;           /* STOP_*, set at first occurrence (CAS: both the record and the write side set it) */
@@ -356,6 +357,7 @@ static void set_stop(int why) { int z = 0; atomic_compare_exchange_strong(&C.sto
 /* Counters the WRITE side bumps. It never touches the protocol object (the worker may outlive nothing it owns): deltas are merged into p->diag2 by the next record-side call (merge_deltas),
  * and the cumulative skipped / failed numbers the cap_window line prints come from G_tot (record-side bumps add to both). */
 static struct { _Atomic uint64_t bytes, truncated, dedup, skipped_cap, failed; } G_d;
+static _Atomic uint64_t G_collisions, G_force_hash;   /* G_collisions: same content key, DIFFERENT bytes (found by comparing with the file); G_force_hash: tests, nonzero = every blob key is this value */
 static _Atomic uint64_t G_tot_skipped_cap, G_tot_failed;
 #define W_CNT(f, n) ({ atomic_fetch_add_explicit(&G_d.f, (n), memory_order_relaxed); (void)0; })
 #define W_SKIP() ({ W_CNT(skipped_cap, 1); atomic_fetch_add_explicit(&G_tot_skipped_cap, 1, memory_order_relaxed); (void)0; })
@@ -595,28 +597,72 @@ static bool write_file(const char *name, const void *data, uint64_t bytes, bool 
     return done == bytes;
 }
 
+uint64_t lagfx_a64_capture_collisions(void) { return atomic_load_explicit(&G_collisions, memory_order_relaxed); }
+void lagfx_a64_capture_test_force_hash(uint64_t v) { atomic_store(&G_force_hash, v); }
+
+/* The file `name` in the dump directory holds exactly these `bytes` bytes. The content key is only a name: two different buffers can in principle share it, and a file of an earlier run
+ * can sit under the same name, so a name hit is never trusted without comparing the bytes (a wrong dedup would show one resource's pixels as another's in a replay). */
+static bool file_equals(const char *name, const void *data, uint64_t bytes) {
+    int dfd = dir_fd();
+    if (dfd < 0) return false;
+    LAGFX_CAPSUB_GUARD(LAGFX_CAPSUB_BLOB_IO);
+    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st; bool eq = fstat(fd, &st) == 0 && (uint64_t)st.st_size == bytes;
+    static __thread uint8_t buf[64 * 1024];
+    for (uint64_t off = 0; eq && off < bytes;) {
+        size_t want = (size_t)(bytes - off < sizeof buf ? bytes - off : sizeof buf);
+        ssize_t r = read(fd, buf, want);
+        if (r <= 0 || memcmp(buf, (const uint8_t *)data + off, (size_t)r)) eq = false; else off += (uint64_t)r;
+    }
+    close(fd);
+    return eq;
+}
+static void keyed_name(char *name, size_t n, const char *pre, uint64_t h, uint32_t variant, const char *ext) {
+    if (variant) snprintf(name, n, "%s%016llx_%u%s", pre, (unsigned long long)h, variant, ext);
+    else snprintf(name, n, "%s%016llx%s", pre, (unsigned long long)h, ext);
+}
+/* Writes `data` under the first name of the key that is free or already holds the same bytes (cap_<key>.bin, then cap_<key>_1.bin ...). Returns the variant used, or -1 (file error). */
+static int write_unique(char *name, size_t n, const char *pre, uint64_t h, const char *ext, const void *data, uint64_t bytes, bool *existed) {
+    for (uint32_t v = 0; v < 64u; v++) {
+        keyed_name(name, n, pre, h, v, ext);
+        bool ex;
+        if (!write_file(name, data, bytes, &ex)) return -1;
+        if (!ex) { *existed = false; return (int)v; }
+        if (file_equals(name, data, bytes)) { *existed = true; return (int)v; }
+        atomic_fetch_add_explicit(&G_collisions, 1, memory_order_relaxed);
+    }
+    errno = EEXIST; return -1;
+}
+
 /* 0 = no data (empty, cap reached or write failed). Identical content (hash + sizes) is written once per run and reuses its blob id. */
 static uint32_t put_blob(const void *data, uint64_t bytes, uint64_t full) {
     if (!data || !bytes) return 0;
     uint64_t h;
     { LAGFX_CAPSUB_GUARD(LAGFX_CAPSUB_HASH);
-      h = lagfx_a64_hash64_fast(data, (size_t)bytes);
-      for (uint32_t i = 0; i < C.nblobs; i++)
-        if (C.blobs[i].hash == h && C.blobs[i].bytes == bytes && C.blobs[i].full == full) { W_CNT(dedup, 1); return C.blobs[i].id; } }
+      h = atomic_load_explicit(&G_force_hash, memory_order_relaxed);
+      if (!h) h = lagfx_a64_hash64_fast(data, (size_t)bytes); }
+    for (uint32_t i = 0; i < C.nblobs; i++) {
+        if (C.blobs[i].hash != h || C.blobs[i].bytes != bytes || C.blobs[i].full != full) continue;
+        char nm[96]; keyed_name(nm, sizeof nm, "cap_", h, C.blobs[i].variant, ".bin");
+        if (file_equals(nm, data, bytes)) { W_CNT(dedup, 1); return C.blobs[i].id; }   /* same key AND the same bytes */
+        atomic_fetch_add_explicit(&G_collisions, 1, memory_order_relaxed);             /* same key, other bytes: not the same blob; keep looking, else it gets its own file */
+    }
     const bool fok = C.blob_focus && bytes <= focus_blob_max() && C.focus_bytes + bytes <= focus_max_bytes();
     const bool nok = C.blob_named && C.named_bytes + bytes <= named_bytes_max();
     if (C.total + bytes > max_total() && !fok && !nok && !(bytes <= small_max() && C.total + bytes <= max_total() + small_reserve())) { W_SKIP(); C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
-    char name[64];
-    snprintf(name, sizeof name, "cap_%016llx.bin", (unsigned long long)h);
+    char name[96];
     bool existed;
-    if (!write_file(name, data, bytes, &existed)) { W_FAIL(); set_stop(STOP_FILE_ERR); t_job_failed = true; return 0; }
+    int variant = write_unique(name, sizeof name, "cap_", h, ".bin", data, bytes, &existed);
+    if (variant < 0) { W_FAIL(); set_stop(STOP_FILE_ERR); t_job_failed = true; return 0; }
     if (!existed) { C.total += bytes, W_CNT(bytes, bytes); if (C.blob_focus) C.focus_bytes += bytes; if (C.blob_named) C.named_bytes += bytes; }
     uint32_t id = ++C.next_blob;
-    if (C.nblobs < BLOB_TAB) C.blobs[C.nblobs].hash = h, C.blobs[C.nblobs].bytes = bytes, C.blobs[C.nblobs].full = full, C.blobs[C.nblobs].id = id, C.nblobs++;
+    if (C.nblobs < BLOB_TAB) C.blobs[C.nblobs].hash = h, C.blobs[C.nblobs].bytes = bytes, C.blobs[C.nblobs].full = full, C.blobs[C.nblobs].id = id, C.blobs[C.nblobs].variant = (uint32_t)variant, C.nblobs++;
     iline("cap_blob id=%u file=%s bytes=%llu full=%llu trunc=%d hash=%016llx", id, name, (unsigned long long)bytes, (unsigned long long)full, bytes < full, (unsigned long long)h);
     if (bytes < full) W_CNT(truncated, 1);
     return id;
 }
+uint32_t lagfx_a64_capture_test_put_blob(const void *data, uint64_t bytes, uint64_t full) { return put_blob(data, bytes, full); }
 
 /* ---------------------------------------------------------------- PNG (optional, stored deflate) ---- */
 
@@ -679,8 +725,7 @@ static bool write_png(uint32_t vkfmt, uint32_t w, uint32_t h, const uint8_t *src
     po += png_chunk(png + po, "IEND", NULL, 0);
     uint64_t hh;
     LAGFX_CAPSUB_VOID(LAGFX_CAPSUB_HASH, hh = lagfx_a64_hash64(png, po));
-    snprintf(name, cap, "cap_%016llx.png", (unsigned long long)hh);
-    bool existed, ok = C.total + po <= max_total() && write_file(name, png, po, &existed);
+    bool existed = false, ok = C.total + po <= max_total() && write_unique(name, cap, "cap_", hh, ".png", png, po, &existed) >= 0;
     if (C.total + po > max_total()) { C.drop_total++; set_stop(STOP_TOTAL_CAP); }
     else if (!ok) set_stop(STOP_FILE_ERR), t_job_failed = true;
     if (ok && !existed) C.total += po, W_CNT(bytes, po);
