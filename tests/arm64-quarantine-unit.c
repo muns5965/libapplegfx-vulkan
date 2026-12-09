@@ -378,6 +378,48 @@ static void test_pending_then_lost(void) {
     puts("PASS: fence not signalled (PENDING) then device latched lost: the exec's pipeline is recorded (why=pending, n=1); a PENDING exec that finishes records nothing");
 }
 
+static _Atomic int g_fail_vr, g_fail_calls_left;   /* vr to report; number of calls that still fail (-1: all) */
+static lagfx_status_t vr_builder(VkDevice dev, const lagfx_pipeline_desc_t *d, VkPipeline *out, uint32_t *var) {
+    atomic_fetch_add(&g_calls, 1);
+    int left = atomic_load(&g_fail_calls_left);
+    if (left != 0) {
+        if (left > 0) atomic_fetch_sub(&g_fail_calls_left, 1);
+        lagfx_pipe_async_test_vr = atomic_load(&g_fail_vr);
+        *out = VK_NULL_HANDLE; if (var) *var = 0;
+        return LAGFX_ERR_BACKEND;
+    }
+    return lagfx_pipeline_build_fallback(dev, d, out, var);
+}
+/* the policy per VkResult: a memory shortage is retried (bounded), anything else is cached at once */
+static void test_vkresult_policy(void) {
+    q_env_off();
+    /* OUT_OF_HOST_MEMORY twice, then the driver recovers: the third exec draws */
+    q_begin(); q_warm();
+    atomic_store(&g_calls, 0); atomic_store(&g_fail_vr, VK_ERROR_OUT_OF_HOST_MEMORY); atomic_store(&g_fail_calls_left, 2);
+    lagfx_pipe_test_sync_builder = vr_builder;
+    q_exec(true, false); assert(atomic_load(&g_calls) == 1 && q_pixel() == BLUE && g_p->diag2.exec.pipe.pipe_build_transient == 1);
+    q_exec(true, false); assert(atomic_load(&g_calls) == 2 && q_pixel() == BLUE && g_p->diag2.exec.pipe.pipe_build_transient == 2);
+    q_exec(true, false); assert(atomic_load(&g_calls) == 3 && q_pixel() != BLUE && g_p->diag2.exec.pipe.pipe_build_transient == 2);   /* built: the shortage was not a verdict */
+    q_exec(true, false); assert(atomic_load(&g_calls) == 3);                                                                         /* and now it is cached as a built pipeline */
+    q_end();
+    /* OUT_OF_DEVICE_MEMORY for good: 3 retries, then the failure is cached (no 5th compile) */
+    q_begin(); q_warm();
+    atomic_store(&g_calls, 0); atomic_store(&g_fail_vr, VK_ERROR_OUT_OF_DEVICE_MEMORY); atomic_store(&g_fail_calls_left, -1);
+    lagfx_pipe_test_sync_builder = vr_builder;
+    for (int i = 0; i < 8; i++) q_exec(true, false);
+    assert(atomic_load(&g_calls) == 4 && g_p->diag2.exec.pipe.pipe_build_transient == 3 && g_p->diag2.exec.pipe.pipe_build_transient_gaveup == 1 && q_pixel() == BLUE);
+    q_end();
+    /* UNKNOWN (-13): cached at once: one compile, no retry */
+    q_begin(); q_warm();
+    atomic_store(&g_calls, 0); atomic_store(&g_fail_vr, VK_ERROR_UNKNOWN); atomic_store(&g_fail_calls_left, -1);
+    lagfx_pipe_test_sync_builder = vr_builder;
+    for (int i = 0; i < 5; i++) q_exec(true, false);
+    assert(atomic_load(&g_calls) == 1 && g_p->diag2.exec.pipe.pipe_build_transient == 0 && q_pixel() == BLUE);
+    q_end();
+    atomic_store(&g_fail_calls_left, 0);
+    puts("PASS: pipeline build failure policy per VkResult: memory shortage retried (bounded, then cached), UNKNOWN cached at once");
+}
+
 /* (8) */
 static void test_lost_in_compile(void) {
     q_env("apply", "run-a"); unlink(g_qpath);
@@ -492,6 +534,7 @@ int main(void) {
     RUN_TEST(test_two_pipelines_and_plain_failure);
     RUN_TEST(test_pending_then_lost);
     RUN_TEST(test_lost_in_compile);
+    RUN_TEST(test_vkresult_policy);
     RUN_TEST(test_modes_and_summary);
     unlink(g_qpath); rmdir(g_qdir);
     vk_reset();

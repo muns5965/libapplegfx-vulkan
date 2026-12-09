@@ -92,7 +92,8 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
  * (the shader's real extent is unknown), so copies are usually far smaller than A64_GATHER_MAX. */
 #define A64_GATHER_CACHE 32u
 #define A64_GATHER_BUDGET (64ull << 20)
-#define A64_QV 64u          /* learned quarantine: verdicts remembered per pipeline object (one per VkPipeline variant, like A64_PIPE_CACHE); more are asked again at every draw */
+#define A64_QV 64u
+#define A64_TRANSIENT_RETRIES 3u   /* VK_ERROR_OUT_OF_HOST_MEMORY / _OUT_OF_DEVICE_MEMORY on a pipeline build: not cached for this many failures (the memory may come back); then permanent. Every other failure (UNKNOWN, ...) is cached at once, DEVICE_LOST is never cached */          /* learned quarantine: verdicts remembered per pipeline object (one per VkPipeline variant, like A64_PIPE_CACHE); more are asked again at every draw */
 #define A64_QUAR_EXEC 32u   /* distinct pipelines (SPIR-V hash pair + descriptor hash) remembered per exec for the learned quarantine; more are counted (qx_dropped) and not recorded */
 
 enum { K_PIPE = 3, K_SAMP = 4, K_DSS = 5 };
@@ -118,6 +119,7 @@ typedef struct {
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
     struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; uint8_t spec; } fv[A64_FS_VARIANTS];   /* spec: 1 + index into lagfx_specfs_table (a pre-built specialized fragment module, spec_fs.h), 0 = an unnormalized-sampler / msfetch variant */   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
     uint32_t ref;
+    uint8_t tfail;   /* transient build failures (host / device memory) seen for this object: retried up to A64_TRANSIENT_RETRIES times, then cached like any other failure */
     uint8_t uber_skipped;   /* LAGFX_SKIP_UBER: this object was counted once in uber_skip_pipes */
     /* learned quarantine (LAGFX_QUARANTINE_FILE): q_key 0 = not hashed yet, 1 = q_vs / q_fs are the SPIR-V hashes, 2 = no SPIR-V (never matched / recorded). q_cur: descriptor hash of the
      * VkPipeline pipeline_for returned last (what the next draw runs with; 0 = none). qv: the policy's verdict per VkPipeline variant of this object (kh = hash of the variant's cache key,
@@ -999,14 +1001,14 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     const uint64_t hold_t0 = lagfx_hold_now_ns();
     uint32_t pvar = 0;
     bool built = false; bool have_result = false; uint64_t async_ns = 0;
-    bool orphan_running = false, res_lost = false;
+    bool orphan_running = false, res_lost = false; int32_t fail_vr = 0;
     if (r->force_sync && r->pa) {   /* the deferral bound (LAGFX_PIPE_DEFER_MS) ran out. A result that is ready is used; otherwise NO synchronous build is started: a compile that has not returned in that time would only stall the exec lock again (and could never be bounded).
                                      * The command FAILS at once (counted as a failed pipeline build, never as a normal completion), the worker's late result is destroyed by the worker, and the failure is cached so the same pipeline is not asked for again */
         lagfx_pa_info_t info = { 0, 0 };
         bool deadline = false;
         switch (lagfx_pipe_async_take_finished(r->pa, pp, &k, sizeof k, &pl, &info)) {
         case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
-        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns, res_lost |= info.device_lost; p->diag2.exec.run.pipe_async_fail++; break;
+        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns, res_lost |= info.device_lost, fail_vr = info.vr; p->diag2.exec.run.pipe_async_fail++; break;
         case LAGFX_PA_PENDING: orphan_running = true; deadline = true; break;
         case LAGFX_PA_REFUSED: deadline = true; break;
         }
@@ -1030,13 +1032,14 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
             if (pending) *pending = true;
             return VK_NULL_HANDLE;   /* not cached, not a failure */
         case LAGFX_PA_READY: built = true, have_result = true, pvar = info.variant, async_ns = info.build_ns; p->diag2.exec.run.pipe_async_ok++; break;
-        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns, res_lost |= info.device_lost; p->diag2.exec.run.pipe_async_fail++; break;
+        case LAGFX_PA_FAILED: built = false, have_result = true, pvar = 0, async_ns = info.build_ns, res_lost |= info.device_lost, fail_vr = info.vr; p->diag2.exec.run.pipe_async_fail++; break;
         case LAGFX_PA_REFUSED: break;
         }
     }
     if (!have_result) {
         built = (lagfx_pipe_test_sync_builder ? lagfx_pipe_test_sync_builder : lagfx_pipeline_build_fallback)(r->vk->device, &d, &pl, &pvar) == LAGFX_OK;   /* the original, else the value-preserving variants (pipeline_build.h); the hook is a test seam */
-        if (!built && lagfx_pipe_build_vr() == VK_ERROR_DEVICE_LOST) {
+        if (!built) fail_vr = lagfx_pipe_build_vr();
+        if (!built && fail_vr == VK_ERROR_DEVICE_LOST) {
             res_lost = true;
             if (qd) { const struct a64_qkey qk = { pp->q_vs, pp->q_fs, qd, pp->ref }; quar_record_set(r, p, &qk, 1, 1, "compile"); }   /* synchronous compile; an async one is recorded by its worker (quar_async_lost) */
         }
@@ -1079,6 +1082,14 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     if (!built) {
         p->diag2.exec.pipe.pipe_build_failed++;
         lagfx_a64_dump_spirv(p, d.vertex_spv, d.vertex_spv_bytes, d.fragment_spv, d.fragment_spv_bytes);   /* LAGFX_ARM64_DUMP=1 + dir: the failing modules, for offline spirv-val */
+        if ((fail_vr == VK_ERROR_OUT_OF_HOST_MEMORY || fail_vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) && !lagfx_vk_device_lost(r->vk)) {   /* a resource shortage is not a verdict on the pipeline: retry (bounded) */
+            if (pp->tfail < A64_TRANSIENT_RETRIES) {
+                pp->tfail++; p->diag2.exec.pipe.pipe_build_transient++;
+                LAGFX_WARN("g7-pipe-transient: pipeline_ref=%u build failed with VkResult %d (%s); NOT cached, retry %u of %u", pp->ref, (int)fail_vr, fail_vr == VK_ERROR_OUT_OF_HOST_MEMORY ? "OUT_OF_HOST_MEMORY" : "OUT_OF_DEVICE_MEMORY", (unsigned)pp->tfail, (unsigned)A64_TRANSIENT_RETRIES);
+                return VK_NULL_HANDLE;
+            }
+            p->diag2.exec.pipe.pipe_build_transient_gaveup++;
+        }
         cache_put(pp, fmts, dfm, key, VK_NULL_HANDLE, r);   /* failure cache: the same (pipeline, formats, topology) is not rebuilt (and re-logged) on every draw */
         return VK_NULL_HANDLE;
     }

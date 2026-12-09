@@ -27,6 +27,7 @@ typedef struct pa_entry {
     const void *owner;
     uint8_t key[LAGFX_PA_KEY_MAX]; size_t klen;
     estate_t st;
+    int32_t vr;    /* VkResult of a failed build (0 = none known) */
     bool lost;     /* the build ended with VK_ERROR_DEVICE_LOST / was skipped because the device was latched lost */
     bool orphan;   /* abandoned while RUNNING: the worker destroys the result and unlinks the entry when the build returns */
     lagfx_pipeline_desc_t desc;
@@ -145,7 +146,8 @@ static void *worker(void *arg) {
         const uint64_t t0 = now_ns();
         lagfx_status_t s = fn(dev, &desc, &pl, &var);
         const uint64_t dt = now_ns() - t0;
-        const bool devlost = s != LAGFX_OK && lagfx_pipe_build_vr() == VK_ERROR_DEVICE_LOST;   /* read on THIS thread: the result of the call the thread-local belongs to */
+        const int32_t fvr = s != LAGFX_OK ? lagfx_pipe_build_vr() : 0;
+        const bool devlost = s != LAGFX_OK && fvr == VK_ERROR_DEVICE_LOST;   /* read on THIS thread: the result of the call the thread-local belongs to */
         lagfx_pipe_async_test_vr = 0;
         pthread_mutex_lock(&pa->mu);
         if (devlost && pa->vk && !lagfx_vk_device_lost(pa->vk)) {   /* latch from HERE: the next queued build must not start another compile on a dead device while the exec thread has not looked yet */
@@ -164,7 +166,7 @@ static void *worker(void *arg) {
             pthread_mutex_lock(&pa->mu);
             continue;
         }
-        e->pl = pl, e->variant = var, e->ns = dt, e->lost = devlost;
+        e->pl = pl, e->variant = var, e->ns = dt, e->lost = devlost, e->vr = fvr;
         if (devlost) pa->st.lost_builds++;
         if (dt > pa->st.max_build_ns) pa->st.max_build_ns = dt;
         if (dt >= 1000000000ull) pa->st.slow_builds++;
@@ -192,7 +194,7 @@ lagfx_pa_result_t lagfx_pipe_async_request(lagfx_pipe_async_t *pa, const void *o
         if (e->st == E_QUEUED || e->st == E_RUNNING) { pa->st.dedup_hits++; pthread_mutex_unlock(&pa->mu); return LAGFX_PA_PENDING; }
         lagfx_pa_result_t r = e->st == E_OK ? LAGFX_PA_READY : LAGFX_PA_FAILED;
         *out = e->pl;
-        if (info) info->build_ns = e->ns, info->variant = e->variant, info->device_lost = e->lost;
+        if (info) info->build_ns = e->ns, info->variant = e->variant, info->device_lost = e->lost, info->vr = e->vr;
         entry_unlink(pa, e);
         pa->st.consumed++;
         pthread_mutex_unlock(&pa->mu);
@@ -222,7 +224,7 @@ lagfx_pa_result_t lagfx_pipe_async_take_finished(lagfx_pipe_async_t *pa, const v
     if (e->st == E_QUEUED || e->st == E_RUNNING) { pthread_mutex_unlock(&pa->mu); return LAGFX_PA_PENDING; }
     lagfx_pa_result_t r = e->st == E_OK ? LAGFX_PA_READY : LAGFX_PA_FAILED;
     *out = e->pl;
-    if (info) info->build_ns = e->ns, info->variant = e->variant, info->device_lost = e->lost;
+    if (info) info->build_ns = e->ns, info->variant = e->variant, info->device_lost = e->lost, info->vr = e->vr;
     entry_unlink(pa, e);
     pa->st.consumed++;
     pthread_mutex_unlock(&pa->mu);

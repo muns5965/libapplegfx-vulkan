@@ -44,7 +44,7 @@ typedef enum {
     LAGFX_PA_REFUSED        /* no worker / table full: the caller builds synchronously as before */
 } lagfx_pa_result_t;
 
-typedef struct { uint64_t build_ns; uint32_t variant; bool device_lost; } lagfx_pa_info_t;   /* wall time of the builder call, builder's *variant, FAILED only: the driver answered VK_ERROR_DEVICE_LOST (or the build was skipped because the device was already latched lost) */
+typedef struct { uint64_t build_ns; uint32_t variant; bool device_lost; int32_t vr; } lagfx_pa_info_t;   /* wall time of the builder call, builder's *variant, FAILED only: the driver answered VK_ERROR_DEVICE_LOST (or the build was skipped because the device was already latched lost) */
 
 typedef struct {
     uint64_t requested;      /* distinct builds started */
