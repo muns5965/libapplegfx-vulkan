@@ -907,6 +907,28 @@ static void test_coord_record(void) {
     free(p); cap_env_off(); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
     puts("PASS: coordinate record: guest viewport / scissor, Vulkan viewport / scissor (clamped, y-flipped), target size, monotonic stamp, per draw");
 }
+static void test_composite_budgets(void) {
+    /* product path: ordinary total byte cap 1 KiB (exhausted by the first pass), composite pass cap 1 */
+    setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    setenv("LAGFX_ARM64_DUMP_COMPOSITE", "16x16", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS", "16x16", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE_PASSES", "1", 1);
+    g_res_tex2 = true;
+    fresh_dir(); cap_env(NULL, NULL, "1024");
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    for (int k = 0; k < 3; k++) { cb_reset(); cb_pass(k == 0 ? REF_TEX : REF_TEX2, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true); }
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->npasses == 2 && c->ndraws == 2);                                   /* pass 1 ordinary, pass 2 composite; pass 3 (a second composite) refused by the pass cap */
+    const lagfx_cap_buf_t *vb0 = lagfx_cap_find_buf(c, c->draws[0].vtx_buf), *vb1 = lagfx_cap_find_buf(c, c->draws[1].vtx_buf);
+    assert(vb0 && vb0->blob == 0);                                                    /* the ordinary total cap refused the 16 KiB vertex buffer */
+    assert(vb1 && vb1->blob != 0 && vb1->len == 0x4000);                              /* the composite pass still got its vertex blob: its budget is not the ordinary one */
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    const char *ix = slurp(path);
+    assert(strstr(ix, "cap_composite passes_selected=1 dropped_no_dependency=1 dropped_budget=1"));
+    assert(strstr(ix, "cap_draw_coord draw=") );
+    lagfx_cap_free(c); free(p); cap_env_off(); g_res_tex2 = false;
+    unsetenv("LAGFX_ARM64_DUMP_COMPOSITE"); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS"); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE_PASSES"); unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
+    puts("PASS: composite budgets: vertex blob written past the exhausted ordinary byte cap, pass cap refuses the next composite candidate and counts it");
+}
 static void test_composite_dependency_match(void) {
     /* the product match function: same-size different targets, a full-screen draw that samples nothing, Ref reuse with another Generation, other bindings */
     lagfx_a64_obj_t prod = { .kind = LAGFX_A64_TEXTURE, .task = 1, .ref = 7, .gen = 3 }, other = prod, reuse = prod, buf = prod;
@@ -1397,6 +1419,7 @@ int main(void) {
         test_census_st_surr();
         test_named_pass();
     test_composite_pass();
+    test_composite_budgets();
     test_composite_dependency_match();
     test_coord_record();
         test_reshist_with_capture();
