@@ -73,6 +73,9 @@ void lagfx_a64_cap_pass_close(lagfx_a64_cap_t *cap);                            
 uint32_t lagfx_a64_cap_draw_enter(lagfx_a64_cap_t *cap, uint32_t pipe_ref, bool *selected);
 /* skip == NULL: the draw executed; else the skip reason (recorded only with LAGFX_ARM64_DUMP_DATA_FAIL). Records state + binds at draw time. */
 void lagfx_a64_cap_draw(lagfx_a64_cap_t *cap, uint32_t n, const char *skip, const lagfx_a64_cap_draw_in_t *d);
+/* test hooks: the composite dependency match (a draw's sampled textures vs the recorded dependency targets) */
+uint32_t lagfx_a64_cap_test_comp_match(uint32_t task, const lagfx_a64_cap_bind_in_t *binds, uint32_t nbind, uint32_t *gen_ok_mask);
+void lagfx_a64_cap_test_comp_dep_set(uint32_t task, uint32_t ref, uint64_t gen, uint32_t prod_pass_n);
 
 /* Per-image colour statistics of one captured colour image (BGRA8 vk 44 / RGBA16F vk 97); false = unsupported format or too few bytes.
  * rsat = R>=0.98 && 0<=G<0.02 && 0<=B<0.02 (G,B must not be negative); bbox covers the rsat pixels only. */

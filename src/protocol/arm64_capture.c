@@ -324,7 +324,7 @@ static struct {
     uint32_t pass_rec, named_passes; _Atomic uint32_t named_recorded; uint64_t named_bytes, named_snap; bool blob_named;   /* LAGFX_ARM64_DUMP_PASS: passes closed with >= 1 recorded draw (= the cap_pass id the next such pass gets); the named passes' own draw / byte budget */
       /* focus render target (LAGFX_ARM64_DUMP_FOCUS): its own pass / draw / byte budget, independent of the caps above */
     /* composite-pass priority (LAGFX_ARM64_DUMP_COMPOSITE, default 1920x1080): render targets of the dependency sizes seen so far, and what the composite selection decided */
-    struct { uint32_t task, ref; } dep[32]; uint32_t ndep, depw; uint32_t comp_passes, comp_drop_budget, comp_drop_nodep, comp_deps_seen;
+    struct { uint32_t task, ref, prod_pass_n; uint64_t gen; uint32_t w, h; } dep[32]; uint32_t ndep, depw; uint32_t comp_passes, comp_drop_budget, comp_drop_nodep, comp_deps_seen, comp_draws_dephit, comp_draws_nodephit;
     uint32_t execs;
     uint64_t total;             /* new blob bytes written */
     struct { uint64_t hash, bytes, full; uint32_t id, variant; } blobs[BLOB_TAB];
@@ -534,10 +534,12 @@ typedef struct {
     uint32_t ndraw, first_draw;
     uint32_t id; bool focus, named; uint32_t pred_id, pass_n;
 } cpass_t;
+typedef struct { uint32_t binding, ref, prod_pass_n, w, h; uint64_t gen; bool gen_ok; } cdep_hit_t;
 typedef struct {
     uint32_t pass, n, seq; char skip[24];
     lagfx_a64_cap_draw_in_t in;
     int vs_spv, fs_spv, vb_snap, ib_snap, bind_snap[LAGFX_A64_MAX_BINDINGS];
+    bool comp; uint64_t mono_ms; uint32_t ntex, ndephit; cdep_hit_t dh[4];   /* composite pass: textures this draw samples that are recorded dependency targets */
 } cdraw_t;
 typedef struct { uint64_t hash; uint32_t *w; size_t bytes; } cspv_t;
 
@@ -548,7 +550,7 @@ struct lagfx_a64_cap {
     csnap_t *snaps; uint32_t nsnaps, capsnaps;
     cpass_t *passes; uint32_t npasses, cappasses; bool pass_open;
     cdraw_t *draws; uint32_t ndraws, capdraws;
-    cspv_t *spv; uint32_t nspv, capspv; bool focus, focus_counted, named; uint32_t named_pred, named_pn;   /* the open / being decided pass is a focus pass */
+    cspv_t *spv; uint32_t nspv, capspv; bool focus, focus_counted, named, comp; uint32_t named_pred, named_pn;   /* the open / being decided pass is a focus pass */
     struct { uint32_t ref; uint64_t gen; float lo, hi; uint32_t id; } samp[64]; uint32_t nsamp;
     bool lost;   /* job kind: the exec finished not-done (only the cap_exec_lost line is left to write) */
 };
@@ -789,15 +791,16 @@ static bool composite_decide(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t 
         else take = true;
     }
     if (dep_size(w0, h0) && !known && !take) {   /* remember what a later pass may composite */
-        C.dep[C.depw % 32u].task = c->task, C.dep[C.depw % 32u].ref = refs[0]; C.depw++; if (C.ndep < 32u) C.ndep++; C.comp_deps_seen++;
+        const lagfx_a64_obj_t *po = lagfx_a64_res_lookup(c->p, c->task, refs[0]);
+        C.dep[C.depw % 32u].task = c->task, C.dep[C.depw % 32u].ref = refs[0], C.dep[C.depw % 32u].gen = po ? po->gen : 0, C.dep[C.depw % 32u].prod_pass_n = C.pass_n + 1u, C.dep[C.depw % 32u].w = w0, C.dep[C.depw % 32u].h = h0; C.depw++; if (C.ndep < 32u) C.ndep++; C.comp_deps_seen++;
     }
     if (!take) return false;
     C.comp_passes++;
-    c->named = true; c->named_pred = C.pass_rec + 1u; c->named_pn = ++C.pass_n; C.named_passes++;
+    c->named = true, c->comp = true; c->named_pred = C.pass_rec + 1u; c->named_pn = ++C.pass_n; C.named_passes++;
     return true;
 }
 static bool wanted_focus_impl(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0) {
-    c->focus = false, c->named = false;
+    c->focus = false, c->named = false, c->comp = false;
     {   /* LAGFX_ARM64_DUMP_PASS: decided first; a named pass uses its own budget and leaves the focus / ordinary counters alone */
         uint32_t pred = C.pass_rec + 1u;
         if (named_match(pred, C.pass_n + 1u) && C.named_recorded < named_draws_max()) {
@@ -1001,6 +1004,27 @@ static int spv_get(lagfx_a64_cap_t *c, const uint32_t *w, size_t bytes) {
     return (int)c->nspv++;
 }
 
+/* sampled textures of one draw (image bindings) that are recorded dependency targets: same task + ref; gen_ok = the sampled generation is the one the producer pass rendered */
+static uint32_t comp_match(uint32_t task, const lagfx_a64_cap_bind_in_t *binds, uint32_t nbind, cdep_hit_t *out, uint32_t *ntex) {
+    uint32_t n = 0; *ntex = 0;
+    for (uint32_t i = 0; i < nbind; i++) {
+        const lagfx_a64_cap_bind_in_t *b = &binds[i];
+        if (b->kind != LAGFX_A64_BIND_IMAGE || !b->obj || b->obj->kind != LAGFX_A64_TEXTURE) continue;
+        ++*ntex;
+        for (uint32_t k = 0; k < C.ndep && n < 4u; k++)
+            if (C.dep[k].task == task && C.dep[k].ref == b->obj->ref) {
+                out[n++] = (cdep_hit_t){ b->binding, b->obj->ref, C.dep[k].prod_pass_n, C.dep[k].w, C.dep[k].h, b->obj->gen, C.dep[k].gen == b->obj->gen };
+                break;
+            }
+    }
+    return n;
+}
+uint32_t lagfx_a64_cap_test_comp_match(uint32_t task, const lagfx_a64_cap_bind_in_t *binds, uint32_t nbind, uint32_t *gen_ok_mask) {
+    cdep_hit_t h[4]; uint32_t nt; uint32_t n = comp_match(task, binds, nbind, h, &nt); *gen_ok_mask = 0;
+    for (uint32_t i = 0; i < n; i++) if (h[i].gen_ok) *gen_ok_mask |= 1u << i;
+    return n;
+}
+void lagfx_a64_cap_test_comp_dep_set(uint32_t task, uint32_t ref, uint64_t gen, uint32_t prod_pass_n) { memset(&C.dep, 0, sizeof C.dep); C.ndep = 1, C.depw = 1; C.dep[0].task = task, C.dep[0].ref = ref, C.dep[0].gen = gen, C.dep[0].prod_pass_n = prod_pass_n; }
 void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const lagfx_a64_cap_draw_in_t *d) {
     if (!c || !d || !c->pass_open) return;
     int fm = fail_mode();
@@ -1017,6 +1041,12 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const 
     q->pass = c->npasses - 1u, q->n = n, q->seq = ++c->seq, q->in = *d;
     snprintf(q->skip, sizeof q->skip, "%s", skip ? skip : "-");
     if (skip) q->in.nbind = 0;   /* skipped draw: no data (its bindings may be unresolved) */
+    if (c->comp) {   /* the REAL relation: which recorded dependency targets does this draw sample (ref + generation, per binding)? */
+        q->comp = true;
+        { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); q->mono_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u; }
+        q->ndephit = comp_match(c->task, d->binds, d->nbind, q->dh, &q->ntex);
+        if (!q->ndephit) C.comp_draws_nodephit++; else C.comp_draws_dephit++;
+    }
     q->vs_spv = spv_get(c, d->vs, d->vs_bytes), q->fs_spv = spv_get(c, d->fs, d->fs_bytes);
     q->vb_snap = q->ib_snap = -1;
     for (uint32_t i = 0; i < LAGFX_A64_MAX_BINDINGS; i++) q->bind_snap[i] = -1;
@@ -1226,6 +1256,12 @@ static void write_all(lagfx_a64_cap_t *c) {
                   (unsigned long long)in->base_instance, in->index_start, in->index_type, (unsigned long long)in->index_off, ib, in->pipe_ref, (unsigned long long)in->pipe_gen, (unsigned long long)in->pipe_hash, vs, fs,
                   in->vtx_slot, vb, (unsigned long long)in->vb_off, in->vtx_stride, vi, vc, (unsigned long long)in->vtx_fmt_mask, in->vtx_fmt_valid, at, vp, in->sc[0], in->sc[1], in->sc[2], in->sc[3], in->cull, in->winding, bias, in->blend_set, in->blend, in->blend_rgb[0], in->blend_rgb[1],
                   in->blend_rgb[2], in->blend_a[0], in->blend_a[1], in->blend_a[2], in->write_mask, in->ncolor_fmts, cf, in->depth_test, in->depth_write, in->depth_cmp, in->stencil_test, in->sref[0], in->sref[1], in->nbind, bcs, in->stencil_f[0], in->stencil_f[1], in->stencil_f[2], in->stencil_f[3], in->stencil_f[4], in->stencil_f[5], in->stencil_b[0], in->stencil_b[1], in->stencil_b[2], in->stencil_b[3], in->stencil_b[4], in->stencil_b[5]);
+            if (d->comp) {   /* composite pass draw: what it samples of the recorded dependency targets (mono_ms = CLOCK_MONOTONIC ms at record time, NOT Unix time) */
+                iline("cap_draw_dep draw=%u pass=%u mono_ms=%llu sampled_textures=%u dependency_hits=%u", d->n, q->id, (unsigned long long)d->mono_ms, d->ntex, d->ndephit);
+                for (uint32_t k = 0; k < d->ndephit; k++)
+                    iline("cap_draw_dep_hit draw=%u binding=%u ref=%u gen=%llu producer_process_pass=%u producer_size=%ux%u generation_matches_producer=%d", d->n, d->dh[k].binding, d->dh[k].ref,
+                          (unsigned long long)d->dh[k].gen, d->dh[k].prod_pass_n, d->dh[k].w, d->dh[k].h, d->dh[k].gen_ok ? 1 : 0);
+            }
             for (uint32_t b = 0; b < in->nbind; b++) {
                 const lagfx_a64_cap_bind_in_t *bi = &in->binds[b];
                 bool buf = bi->kind == LAGFX_A64_BIND_BUFFER;
@@ -1258,8 +1294,8 @@ static void emit_window(lagfx_a64_cap_t *c) {
           C.exec_begun, C.exec_done, C.exec_failed, C.exec_begun - C.exec_done - C.exec_failed - C.exec_dropped, C.exec_dropped, C.last_begin_exec, C.recorded, C.written_draws, C.recorded - C.written_draws,
           dropped, C.drop_total, C.drop_exec, C.drop_obj,
           (unsigned long long)sk_cap, (unsigned long long)sk_fail, (unsigned)C.key_blobs, (unsigned long long)C.key_bytes);
-    iline("cap_composite passes_selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u (composite = target LAGFX_ARM64_DUMP_COMPOSITE after a dependency-size target; dropped_no_dependency = a composite-size pass came before any dependency target; dropped_budget = pass cap or named draw budget)",
-          C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen);
+    iline("cap_composite passes_selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u draws_sampling_dependency=%u draws_not_sampling_dependency=%u (composite = target LAGFX_ARM64_DUMP_COMPOSITE after a dependency-size target; dropped_no_dependency = a composite-size pass came before any dependency target; dropped_budget = pass cap or named draw budget)",
+          C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen, C.comp_draws_dephit, C.comp_draws_nodephit);
     CAP_LOG("g7-capture-composite: run_id=%s selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u", run_id(), C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen);
     uint64_t rlo, rhi;
     bool rng = draw_range(&rlo, &rhi);

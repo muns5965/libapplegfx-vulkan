@@ -890,6 +890,30 @@ static void test_census_st_surr(void) {
     puts("PASS: census: st_surr / img_created / img_trimmed are printed, line fits the 1100 byte buffer");
 }
 
+static void test_composite_dependency_match(void) {
+    /* the product match function: same-size different targets, a full-screen draw that samples nothing, Ref reuse with another Generation, other bindings */
+    lagfx_a64_obj_t prod = { .kind = LAGFX_A64_TEXTURE, .task = 1, .ref = 7, .gen = 3 }, other = prod, reuse = prod, buf = prod;
+    other.ref = 8; reuse.gen = 4; buf.kind = LAGFX_A64_BUFFER;
+    lagfx_a64_cap_test_comp_dep_set(1, 7, 3, 12);
+    lagfx_a64_cap_bind_in_t b[3]; uint32_t mask = 99;
+    memset(b, 0, sizeof b);
+    b[0].kind = LAGFX_A64_BIND_IMAGE; b[0].obj = &prod; b[0].binding = 5;
+    assert(lagfx_a64_cap_test_comp_match(1, b, 1, &mask) == 1 && mask == 1u);                       /* samples the producer's target, same generation */
+    b[0].obj = &other;
+    assert(lagfx_a64_cap_test_comp_match(1, b, 1, &mask) == 0);                                      /* same size, other target: no dependency */
+    assert(lagfx_a64_cap_test_comp_match(1, b, 0, &mask) == 0);                                      /* full-screen draw sampling nothing */
+    b[0].obj = &reuse;
+    assert(lagfx_a64_cap_test_comp_match(1, b, 1, &mask) == 1 && mask == 0u);                       /* Ref reused, Generation changed: found, flagged as not the producer's generation */
+    b[0].obj = &prod;
+    assert(lagfx_a64_cap_test_comp_match(2, b, 1, &mask) == 0);                                      /* other task */
+    b[0].kind = LAGFX_A64_BIND_SAMPLER;
+    assert(lagfx_a64_cap_test_comp_match(1, b, 1, &mask) == 0); b[0].kind = LAGFX_A64_BIND_IMAGE;   /* a sampler binding is not a texture read */
+    b[0].obj = &buf;
+    assert(lagfx_a64_cap_test_comp_match(1, b, 1, &mask) == 0);                                      /* a buffer with the same ref number */
+    b[1] = b[0]; b[1].obj = &prod; b[1].binding = 9; b[0].obj = &other;
+    assert(lagfx_a64_cap_test_comp_match(1, b, 2, &mask) == 1 && mask == 1u);                       /* one of two bindings */
+    puts("PASS: composite dependency match: ref + task + generation, same-size other target, no-sampling draw, ref reuse, kinds");
+}
 static void test_composite_pass(void) {
     /* ordinary draw cap 1, no focus: pass 1 (REF_TEX, a dependency-size target) records the one ordinary draw. Pass 2 renders REF_TEX2 at the composite size after it
      * (no ordinary budget left) -> selected by the resource relation, own budget. A composite-size pass BEFORE any dependency target is refused and counted. */
@@ -1356,6 +1380,7 @@ int main(void) {
         test_census_st_surr();
         test_named_pass();
     test_composite_pass();
+    test_composite_dependency_match();
         test_reshist_with_capture();
         test_async_default_off();
         test_async_equivalence();
