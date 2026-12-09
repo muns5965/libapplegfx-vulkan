@@ -832,10 +832,12 @@ static bool skip_uber_on(void) { const char *e = getenv("LAGFX_SKIP_UBER"); retu
 
 /* pl == VK_NULL_HANDLE records a failed build (looked up like a hit, returns NULL). */
 enum { PF_NONE = 0, PF_UBER_SKIP, PF_QUARANTINE, PF_DEVICE_LOST, PF_SHAPE, PF_DEADLINE };   /* a_run_t.pf_refuse: only PF_NONE (a real vkCreateGraphicsPipelines failure) may be answered with a specialized module */
+uint32_t lagfx_a64_test_pipe_cache_cap;   /* unit-test hook: a smaller VkPipeline cache per pipeline object (0 = A64_PIPE_CACHE) */
 static void cache_put(a64_pipe_t *pp, const VkFormat fmts[4], const VkFormat dfm[2], uint32_t topo, VkPipeline pl, a64_run_t *r) {
-    if (pp->ncache == A64_PIPE_CACHE) {   /* full: drop the oldest BUILT pipeline; a cached build failure (pl == 0) is kept (dropping it makes the next draw rebuild and fail again, which is the expensive case) unless every entry is one */
+    const uint32_t cap = lagfx_a64_test_pipe_cache_cap && lagfx_a64_test_pipe_cache_cap < A64_PIPE_CACHE ? lagfx_a64_test_pipe_cache_cap : A64_PIPE_CACHE;
+    if (pp->ncache >= cap) {   /* full: drop the oldest BUILT pipeline; a cached build failure (pl == 0) is kept (dropping it makes the next draw rebuild and fail again, which is the expensive case) unless every entry is one */
         uint32_t v = 0; for (uint32_t i = 0; i < pp->ncache; i++) if (pp->cache[i].pl) { v = i; break; }
-        defer(r, 1, NULL, pp->cache[v].pl); memmove(&pp->cache[v], &pp->cache[v + 1u], (A64_PIPE_CACHE - 1u - v) * sizeof pp->cache[0]); pp->ncache--; }
+        defer(r, 1, NULL, pp->cache[v].pl); memmove(&pp->cache[v], &pp->cache[v + 1u], (pp->ncache - 1u - v) * sizeof pp->cache[0]); pp->ncache--; }
     pp->cache[pp->ncache].pl = pl, memcpy(pp->cache[pp->ncache].fmt, fmts, 4 * sizeof(VkFormat)), memcpy(pp->cache[pp->ncache].dfmt, dfm, 2 * sizeof(VkFormat)), pp->cache[pp->ncache].topo = (uint16_t)topo, pp->cache[pp->ncache].samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u), pp->cache[pp->ncache].fmask = (uint8_t)run_fetch_mask(r), pp->cache[pp->ncache].lkey = pp->src.layout_key, pp->cache[pp->ncache].qd = 0, pp->cache[pp->ncache].why = r->pf_refuse;
     pp->ncache++;
 }

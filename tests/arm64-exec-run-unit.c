@@ -634,6 +634,26 @@ static void test_exec_fail_cache(void) {
     lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
     g_blend.fail = 0;
     puts("PASS: failed pipeline build is cached (one attempt for three draws)");
+    /* eviction with a 2-entry cache per pipeline object (the product's is 64): (a) built pipelines are evicted and rebuilt under repeated use, every draw still draws (the evicted VkPipeline goes through the deferred destroy); (b) a cache holding only failures evicts the oldest failure and a later draw of it builds (and fails) again, counted. NOTE: the failure/success mix cannot be built here (the harness decides a pipeline OBJECT's failure when it is resolved, not per topology). */
+    for (int allfail = 0; allfail < 2; allfail++) {
+        lagfx_a64_test_pipe_cache_cap = 2; g_blend.fail = allfail;
+        setenv("LAGFX_ARM64_EXEC", "1", 1);
+        lagfx_protocol_t *p2 = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+        def_task(p2, 1); build_objects();
+        lagfx_a64_exec_set_pipeline_resolver(p2, resolver, NULL);
+        static const double cc[4] = { 0, 0, 1, 1 };
+        const uint32_t seq_prim[8] = { 1, 2, 3, 1, 2, 3, 4, 1 };
+        for (int i = 0; i < 8; i++) {
+            cb_reset(); cb_pass(REF_TEX, 2, cc); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw_inst(0, 3, 1, seq_prim[i]);
+            exec(p2, 1, cb_finish(), true);
+        }
+        const __typeof__(p2->diag2.exec.run) *R = &p2->diag2.exec.run;
+        if (!allfail) assert(R->draws == 8 && R->draws_skipped == 0 && p2->diag2.exec.pipe.pipe_build_failed == 0);
+        else assert(R->draws == 0 && R->draws_skipped == 8 && p2->diag2.exec.pipe.pipe_build_failed == 8);   /* every draw's cache entry had been evicted by the two others: 8 builds, 8 failures (no cache hit at all with 3+ keys in a 2-entry cache) */
+        lagfx_a64_exec_drop_task(p2, 1); lagfx_a64_exec_free(p2); unmk(p2);
+        g_blend.fail = 0; lagfx_a64_test_pipe_cache_cap = 0;
+    }
+    puts("PASS: pipeline cache eviction under a 2-entry cache (built pipelines rebuilt, draws intact; all-failure cache evicts the oldest failure, counted)");
 }
 
 /* A failed exec writes a bundle of the pipelines it drew with. The descriptor in it must be the one the VkPipeline was BUILT from (two colour attachments, their formats), not the
