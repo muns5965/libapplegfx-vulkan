@@ -394,7 +394,10 @@ VkDescriptorSet lagfx_build_draw_descriptor_set(
                         uint64_t k = atomic_fetch_add_explicit(&g_authbind_conflict, 1, memory_order_relaxed);
                         if (k == 0u || (k & (k - 1u)) == 0u)
                             LAGFX_LOG("AUTHBIND-CONFLICT #%llu: AIR puts the matrix at buffer(%d) but slots 0 and 1 are the multi-stream pos/tex streams (lldb: mvp at slot 2); binding "
-                                      "vertex_buffers[%d] ref=0x%x off=%llu as the matrix", (unsigned long long)(k + 1u), (int)midx, (int)midx, auth->ref, (unsigned long long)auth->offset);
+                                      "vertex_buffers[%d] ref=0x%x off=%llu as the matrix [pso_ref=%u n_vtx_inputs=%u in0_comp=%u in1_comp=%u slot0.ref=0x%x slot1.ref=0x%x slot2.ref=0x%x]",
+                                      (unsigned long long)(k + 1u), (int)midx, (int)midx, auth->ref, (unsigned long long)auth->offset,
+                                      (unsigned)task->pending_pipeline.reference, (unsigned)task->pending_pipeline.n_vtx_inputs, (unsigned)task->pending_pipeline.vtx_in_comp[0], (unsigned)task->pending_pipeline.vtx_in_comp[1],
+                                      task->bindings.vertex_buffers[0].ref, task->bindings.vertex_buffers[1].ref, task->bindings.vertex_buffers[2].ref);
                     }
                     LAGFX_LOG("AUTHBIND: binding %u -> %s_buffers[%d] ref=0x%x off=%llu",
                               binding_no[i], bind_is_frag ? "fragment" : "vertex",
