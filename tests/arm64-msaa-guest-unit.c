@@ -380,6 +380,9 @@ int main(void) {
     assert(g_dev);
     if (!g_dev->vk || !g_dev->vk->initialized) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
     VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(g_dev->vk->phys_device, &pr);
+    /* The exact-mode refusal cases below ask for 8 samples and assert a device that offers 1|4 only (Mesa 25 lavapipe: framebufferColorSampleCounts 0x5). A device that offers 8x
+     * (Mesa 26 lavapipe: 0xd) grants them, so those assertions would fail for a reason that has nothing to do with the code under test: skip, loudly, instead of a false FAIL. */
+    if (pr.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_8_BIT) { printf("SKIP: the device offers 8x MSAA (framebufferColorSampleCounts=0x%x); this suite's refusal cases need a device with 1|4 only\n", (unsigned)pr.limits.framebufferColorSampleCounts); lagfx_device_free(g_dev); free(g_mem); return 77; }
     if (!(pr.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) || !pr.limits.standardSampleLocations) { puts("SKIP: needs 4x and standard sample locations"); return 77; }
     { char bn[64]; snprintf(bn, sizeof bn, "msaa guest, backend=%s", lagfx_vk_render_backend(g_dev->vk) == LAGFX_RENDER_LEGACY ? "legacy" : "dynamic");
       if (lagfx_test_validation_expect(g_dev->vk, bn) != 0) { puts("FAIL: validation positive control"); return 1; } }
