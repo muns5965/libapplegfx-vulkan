@@ -800,7 +800,7 @@ static void test_exec_spec_fs_pso(void) {
     spec_ent(&tab2[0], "unitA", A, 1);
     spec_ent(&tab2[1], "unitB", B, 2);
     unsetenv("LAGFX_SPEC_FS"); unsetenv("LAGFX_SKIP_UBER");
-    const uint64_t z[8] = { 0 };
+    const uint64_t z[128] = { 0 };   /* offsets for up to 128 draws (was 8: the 16-draw scenario read past it) */
 
     /* the same pipeline object: A -> B -> C (no entry) -> A: two modules built once each, C keeps the failure, A comes back from its slot */
     { const uint8_t seq[4][52] = { { 0 } }; uint8_t s4[4][52]; memcpy(s4[0], A, 52); memcpy(s4[1], B, 52); memcpy(s4[2], C, 52); memcpy(s4[3], A, 52); (void)seq;
@@ -817,11 +817,19 @@ static void test_exec_spec_fs_pso(void) {
       spec_scenario(tab2, 2, 0x9999, 1, 1, (const uint8_t (*)[52])s1, z, 1);
       assert(g_sR.draws == 0 && g_sR.spec_pair_miss == 1 && g_sR.spec_built == 0); }
 
-    /* slot saturation: 16 distinct configs / modules on one pipeline, 15 slots (4-bit key): the 16th keeps the failure, counted */
-    { static lagfx_specfs_t tabn[16]; uint8_t sn[16][52]; char nm[16][8];
-      for (int i = 0; i < 16; i++) { memcpy(sn[i], A, 52); sn[i][0] = (uint8_t)(0x40 + i); snprintf(nm[i], sizeof nm[i], "u%d", i); spec_ent(&tabn[i], nm[i], sn[i], (unsigned)i + 1u); }
+    /* slots: 16 and 33 distinct modules on one pipeline all get a slot (the 15-slot / 4-bit-key limit is gone: the Y700's PSO 38 needs 22); every one is reused on a second pass */
+    { static lagfx_specfs_t tabn[33]; uint8_t sn[66][52]; char nm[33][8];
+      for (int i = 0; i < 33; i++) { memcpy(sn[i], A, 52); sn[i][0] = (uint8_t)(0x40 + i); snprintf(nm[i], sizeof nm[i], "u%d", i); spec_ent(&tabn[i], nm[i], sn[i], (unsigned)i + 1u); memcpy(sn[33 + i], sn[i], 52); }
       spec_scenario(tabn, 16, 0x1111, 1, 1, (const uint8_t (*)[52])sn, z, 16);
-      assert(g_sR.draws == 15 && g_sR.spec_built == 15 && g_sR.spec_build_failed == 1 && g_sR.draws_skipped == 1); }
+      assert(g_sR.draws == 16 && g_sR.spec_built == 16 && g_sR.spec_build_failed == 0 && g_sR.spec_variant_full == 0 && g_sR.draws_skipped == 0);
+      spec_scenario(tabn, 33, 0x1111, 1, 1, (const uint8_t (*)[52])sn, z, 66);
+      assert(g_sR.draws == 66 && g_sR.spec_built == 33 && g_sR.spec_variant_hit == 33 && g_sR.spec_variant_full == 0 && g_sR.spec_build_failed == 0 && g_sR.draws_skipped == 0); }
+
+    /* beyond the slot table (49 distinct modules, 48 slots): the 49th keeps the failure and is counted as SLOTS FULL, not as a build failure */
+    { static lagfx_specfs_t tabm[49]; uint8_t sm[49][52]; char nm[49][8];
+      for (int i = 0; i < 49; i++) { memcpy(sm[i], A, 52); sm[i][0] = (uint8_t)(0x40 + i); snprintf(nm[i], sizeof nm[i], "w%d", i); spec_ent(&tabm[i], nm[i], sm[i], (unsigned)i + 1u); }
+      spec_scenario(tabm, 49, 0x1111, 1, 1, (const uint8_t (*)[52])sm, z, 49);
+      assert(g_sR.draws == 48 && g_sR.spec_built == 48 && g_sR.spec_variant_full == 1 && g_sR.spec_build_failed == 0 && g_sR.draws_skipped == 1); }
 
     /* masks: bytes outside the mask do not matter (same module, same slot), a differing masked byte does; two entries with one module share one slot */
     { static lagfx_specfs_t tm[2]; spec_ent(&tm[0], "m0", A, 1); memset(tm[0].mask + 48, 0, 4);   /* bytes 48..51 were not folded */

@@ -83,8 +83,8 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #define A64_MAX_VB    31u
 #define A64_MAX_FB    32u
 #define A64_MAX_FSAMP 16u
-#define A64_PIPE_CACHE 8u
-#define A64_FS_VARIANTS 15u   /* variant index 1..15 lives in key bits 4..7 of the uint8_t cache key */
+#define A64_PIPE_CACHE 64u   /* was 8: one entry per (formats, topology | variant); the Y700 log has pipelines with 22 specialized fragment modules, which with 8 entries evicted each other (and the cached build failure of the original, which was then rebuilt and failed again) */
+#define A64_FS_VARIANTS 48u   /* variant index 1..48 lives in key bits 4..9 of the cache key (uint16_t topo; 6 bits hold up to 63). Was 15 (uint8_t key): one Y700 pipeline (PSO 38) needs 22 distinct specialized modules */
 #define A64_GATHER_MAX (8ull << 20)
 /* Gather limits per exec. A64_GATHER_CACHE bounds the number of private copies (each is one of the exec's MAX_TMP=64 scratch slots, which blit tail staging also
  * uses: 32 leaves 32 for those). A64_GATHER_BUDGET bounds their total bytes: 64 MiB = the worst case the old limits allowed (8 copies x A64_GATHER_MAX 8 MiB), so
@@ -92,7 +92,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
  * (the shader's real extent is unknown), so copies are usually far smaller than A64_GATHER_MAX. */
 #define A64_GATHER_CACHE 32u
 #define A64_GATHER_BUDGET (64ull << 20)
-#define A64_QV 8u          /* learned quarantine: verdicts remembered per pipeline object (one per VkPipeline variant, like A64_PIPE_CACHE); more are asked again at every draw */
+#define A64_QV 64u          /* learned quarantine: verdicts remembered per pipeline object (one per VkPipeline variant, like A64_PIPE_CACHE); more are asked again at every draw */
 #define A64_QUAR_EXEC 32u   /* distinct pipelines (SPIR-V hash pair + descriptor hash) remembered per exec for the learned quarantine; more are counted (qx_dropped) and not recorded */
 
 enum { K_PIPE = 3, K_SAMP = 4, K_DSS = 5 };
@@ -112,7 +112,7 @@ typedef struct { objhdr_t h; lagfx_a64_dss_t d; } a64_dss_t;   /* a decoded dept
 typedef struct {
     objhdr_t h;
     lagfx_a64_pipeline_src_t src;
-    struct { VkPipeline pl; VkFormat fmt[4]; VkFormat dfmt[2]; uint8_t topo, samples, fmask, why; uint64_t lkey; uint64_t qd; } cache[A64_PIPE_CACHE];   /* qd: learned quarantine, lagfx_pipeline_desc_hash of the descriptor pl was built from (0 = the feature was off then) */   /* topo: topology | (1 + variant index) << 4 for an unnormalized-sampler shader variant */   /* one VkPipeline per (colour formats of slots 0..3, depth / stencil attachment formats, topology, descriptor binding table key), owned by THIS object only */
+    struct { VkPipeline pl; VkFormat fmt[4]; VkFormat dfmt[2]; uint16_t topo; uint8_t samples, fmask, why; uint64_t lkey; uint64_t qd; } cache[A64_PIPE_CACHE];   /* qd: learned quarantine, lagfx_pipeline_desc_hash of the descriptor pl was built from (0 = the feature was off then) */   /* topo: topology | (1 + variant index) << 4 for an unnormalized-sampler shader variant */   /* one VkPipeline per (colour formats of slots 0..3, depth / stencil attachment formats, topology, descriptor binding table key), owned by THIS object only */
     uint32_t ncache;
     /* Shader variants for draws that bind an unnormalized-coordinates sampler (spv_unnorm.c): keyed by the set of unnormalized sampler slots of the vertex / fragment table. rc 0 = the shader never
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
@@ -833,8 +833,10 @@ static bool skip_uber_on(void) { const char *e = getenv("LAGFX_SKIP_UBER"); retu
 /* pl == VK_NULL_HANDLE records a failed build (looked up like a hit, returns NULL). */
 enum { PF_NONE = 0, PF_UBER_SKIP, PF_QUARANTINE, PF_DEVICE_LOST, PF_SHAPE, PF_DEADLINE };   /* a_run_t.pf_refuse: only PF_NONE (a real vkCreateGraphicsPipelines failure) may be answered with a specialized module */
 static void cache_put(a64_pipe_t *pp, const VkFormat fmts[4], const VkFormat dfm[2], uint32_t topo, VkPipeline pl, a64_run_t *r) {
-    if (pp->ncache == A64_PIPE_CACHE) { defer(r, 1, NULL, pp->cache[0].pl); memmove(&pp->cache[0], &pp->cache[1], (A64_PIPE_CACHE - 1u) * sizeof pp->cache[0]); pp->ncache--; }
-    pp->cache[pp->ncache].pl = pl, memcpy(pp->cache[pp->ncache].fmt, fmts, 4 * sizeof(VkFormat)), memcpy(pp->cache[pp->ncache].dfmt, dfm, 2 * sizeof(VkFormat)), pp->cache[pp->ncache].topo = (uint8_t)topo, pp->cache[pp->ncache].samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u), pp->cache[pp->ncache].fmask = (uint8_t)run_fetch_mask(r), pp->cache[pp->ncache].lkey = pp->src.layout_key, pp->cache[pp->ncache].qd = 0, pp->cache[pp->ncache].why = r->pf_refuse;
+    if (pp->ncache == A64_PIPE_CACHE) {   /* full: drop the oldest BUILT pipeline; a cached build failure (pl == 0) is kept (dropping it makes the next draw rebuild and fail again, which is the expensive case) unless every entry is one */
+        uint32_t v = 0; for (uint32_t i = 0; i < pp->ncache; i++) if (pp->cache[i].pl) { v = i; break; }
+        defer(r, 1, NULL, pp->cache[v].pl); memmove(&pp->cache[v], &pp->cache[v + 1u], (A64_PIPE_CACHE - 1u - v) * sizeof pp->cache[0]); pp->ncache--; }
+    pp->cache[pp->ncache].pl = pl, memcpy(pp->cache[pp->ncache].fmt, fmts, 4 * sizeof(VkFormat)), memcpy(pp->cache[pp->ncache].dfmt, dfm, 2 * sizeof(VkFormat)), pp->cache[pp->ncache].topo = (uint16_t)topo, pp->cache[pp->ncache].samples = (uint8_t)(r->ms.samples > 1u ? r->ms.samples : 1u), pp->cache[pp->ncache].fmask = (uint8_t)run_fetch_mask(r), pp->cache[pp->ncache].lkey = pp->src.layout_key, pp->cache[pp->ncache].qd = 0, pp->cache[pp->ncache].why = r->pf_refuse;
     pp->ncache++;
 }
 
@@ -1579,16 +1581,16 @@ static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) 
     spec_cfg_note(pp, cfg, me != 0);
     if (!me) { CNT(p).spec_cfg_nomatch++; return 0; }
     const unsigned m = lagfx_specfs_entry(me)->canon;   /* the slot is keyed by the module (entries with identical SPIR-V share it) */
-    for (uint32_t i = 0; i < pp->nfv; i++) if (pp->fv[i].spec == m) return pp->fv[i].rc < 0 ? 0u : i + 1u;
-    if (pp->nfv >= A64_FS_VARIANTS) { CNT(p).spec_build_failed++; return 0; }   /* the pipeline key holds a 4-bit variant index (1..15 = slot + 1) */
+    for (uint32_t i = 0; i < pp->nfv; i++) if (pp->fv[i].spec == m) { if (pp->fv[i].rc < 0) return 0u; CNT(p).spec_variant_hit++; return i + 1u; }
+    if (pp->nfv >= A64_FS_VARIANTS) { CNT(p).spec_variant_full++; return 0; }   /* the pipeline key holds a 6-bit variant index (1..48 = slot + 1): counted apart from a real build failure */
     const lagfx_specfs_t *e = lagfx_specfs_entry(m);
     const uint32_t slot = pp->nfv++;
     pp->fv[slot].vmask = pp->fv[slot].fmask = pp->fv[slot].swmask = 0, pp->fv[slot].ms = 0, pp->fv[slot].spec = (uint8_t)m, pp->fv[slot].rc = -1, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
     uint32_t caps = 0; const bool okc = lagfx_spv_required_caps_ex(e->spv, e->spv_bytes, &caps);
-    if (!okc || (caps & ~r->vk->caps_enabled)) { CNT(p).spec_build_failed++; LAGFX_WARN("g7-spec-fs: module %s needs a device capability that is not enabled (caps 0x%x): not used", e->name, caps); return 0; }
+    if (!okc || (caps & ~r->vk->caps_enabled)) { CNT(p).spec_cap_rejected++; LAGFX_WARN("g7-spec-fs: module %s needs a device capability that is not enabled (caps 0x%x): not used", e->name, caps); return 0; }
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = e->spv_bytes, .pCode = e->spv };
     VkShaderModule mod = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(r->vk->device, &ci, NULL, &mod) != VK_SUCCESS) { CNT(p).spec_build_failed++; return 0; }
+    if (vkCreateShaderModule(r->vk->device, &ci, NULL, &mod) != VK_SUCCESS) { CNT(p).spec_module_failed++; return 0; }
     pp->fv[slot].fm = mod, pp->fv[slot].rc = 1;
     CNT(p).spec_built++;
     LAGFX_WARN("g7-spec-fs: pipeline_ref=%u uses the pre-built specialized fragment module %s (its masked config bytes matched) because the original pipeline could not be built", pp->ref, e->name);
