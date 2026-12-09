@@ -2654,6 +2654,16 @@ uber_vertex_pixels_test = executable('uber-vertex-pixels-lavapipe',
 )
 test('uber vertex pixels (lavapipe, real AIR)', uber_vertex_pixels_test, workdir : meson.current_source_dir() / '..', timeout : 120)
 
+# The product function lagfx_build_draw_descriptor_set on fake guest memory: which guest buffer becomes the vertex mvp (buffer(1) vs slot 2, offsets, rewritten payload).
+draw_desc_slot_test = executable('draw-descriptors-slot-lavapipe',
+  'draw-descriptors-slot-lavapipe.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  c_args : ['-D_GNU_SOURCE'],
+  build_by_default : true,
+)
+test('draw descriptors slot judgement (lavapipe, product function)', draw_desc_slot_test, workdir : meson.current_source_dir() / '..', timeout : 120)
+
 # VkSampler cache by state (lavapipe): distinct states -> distinct samplers.
 if fs.is_file(meson.current_source_dir() / 'vulkan-sampler-cache-unit.c')
   sampler_cache_deps = [libapplegfx_vulkan_dep]
