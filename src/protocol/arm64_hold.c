@@ -102,7 +102,7 @@ void lagfx_capsub_bytes(lagfx_capsub_t s, uint64_t bytes) { if (t_cap.open && (u
 
 /* ---- queue counters ---- */
 const char *lagfx_capq_name(lagfx_capq_ctr_t c) {
-    static const char *const nm[LAGFX_CAPQ_COUNT] = { "submitted", "done", "drop_bytes", "drop_jobs", "drop_other", "fail", "bytes_max", "jobs_max", "drop_exec", "copied", "orphan_skipped", "orphan_bytes" };
+    static const char *const nm[LAGFX_CAPQ_COUNT] = { "submitted", "done", "drop_bytes", "drop_jobs", "drop_other", "fail", "bytes_max", "jobs_max", "drop_exec", "copied", "orphan_skipped", "orphan_bytes", "prio_admitted", "prio_dropped" };
     return (unsigned)c < LAGFX_CAPQ_COUNT ? nm[c] : "?";
 }
 void lagfx_capq_add(lagfx_capq_ctr_t c, uint64_t v) { if ((unsigned)c < LAGFX_CAPQ_COUNT) atomic_fetch_add_explicit(&g_capq[c], v, memory_order_relaxed); }

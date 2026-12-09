@@ -1454,6 +1454,7 @@ static lagfx_cq_t *queue_get(void) {
     q = lagfx_cq_new(env_u64("LAGFX_CAPTURE_ASYNC_MAX_BYTES", mb << 20), (uint32_t)jobs, cjob_run, NULL);   /* _MAX_BYTES (exact) overrides _MAX_MB; tests and fine tuning */
     if (!q) return NULL;
     lagfx_cq_set_max_job_bytes(q, env_u64("LAGFX_CAPTURE_ASYNC_MAX_EXEC_BYTES", env_u64("LAGFX_CAPTURE_ASYNC_MAX_EXEC_MB", 48) << 20));   /* default 48 MiB: a 16.6 MB attachment pre+post (33 MB) fits */
+    lagfx_cq_set_priority_reserve(q, env_u64("LAGFX_CAPTURE_ASYNC_PRIO_MB", 32) << 20, (uint32_t)env_u64("LAGFX_CAPTURE_ASYNC_PRIO_JOBS", 2));   /* bounded allowance for execs that carry the diagnosis (named / composite pass, failed draw); 0 = off */
     atomic_store(&G_q, q);
     bool f = false;
     if (atomic_compare_exchange_strong(&G_atexit, &f, true)) atexit(capture_atexit);
@@ -1467,13 +1468,19 @@ bool lagfx_a64_capture_flush(lagfx_protocol_t *p, uint32_t timeout_ms) {
     return idle;
 }
 
+/* an exec whose capture holds a named / composite pass (the passes the investigation asked for) or a draw that was skipped / failed */
+static bool exec_important(const lagfx_a64_cap_t *c) {
+    for (uint32_t i = 0; i < c->npasses; i++) if (c->passes[i].named && c->passes[i].ndraw) return true;
+    for (uint32_t i = 0; i < c->ndraws; i++) if (c->draws[i].skip[0] && strcmp(c->draws[i].skip, "-")) return true;
+    return false;
+}
 static void note_drop(lagfx_a64_cap_t *c, lagfx_cq_rc_t why) {
     C.exec_dropped++;
     lagfx_capq_add(why == LAGFX_CQ_E_BYTES ? LAGFX_CAPQ_DROP_BYTES : why == LAGFX_CQ_E_JOBS ? LAGFX_CAPQ_DROP_JOBS : why == LAGFX_CQ_E_EXEC ? LAGFX_CAPQ_DROP_EXEC : LAGFX_CAPQ_DROP_OTHER, 1);
     static _Atomic uint32_t shown;
     uint32_t n = atomic_fetch_add(&shown, 1);
     if (n < 4 || (n & (n - 1)) == 0)   /* log the first few and then every power of two: a saturated queue must not flood the log */
-        CAP_WARN("g7-capture-async-drop: exec=%u task=%u reason=%s drops_so_far=%u (the capture of this exec is not written; the VM is not delayed)", c->exec, c->task,
+        CAP_WARN("g7-capture-async-drop: exec=%u task=%u important=%d draws=%u passes=%u reason=%s drops_so_far=%u (the capture of this exec is not written; the VM is not delayed)", c->exec, c->task, exec_important(c) ? 1 : 0, c->ndraws, c->npasses,
                  why == LAGFX_CQ_E_BYTES ? "queue_bytes_cap" : why == LAGFX_CQ_E_JOBS ? "queue_jobs_cap" : why == LAGFX_CQ_E_EXEC ? "exec_larger_than_per_exec_cap" : "queue_stopped", n + 1u);
 }
 
@@ -1491,7 +1498,12 @@ static void async_finish(lagfx_a64_cap_t *c, bool done) {
         if (refs) bytes = job_bytes(c, refs);
     }
     if (!q || (done && !refs)) { note_drop(c, LAGFX_CQ_E_STOPPED); free(refs); LAGFX_CAPSUB_VOID(LAGFX_CAPSUB_FREE, cap_free(c)); return; }
-    { LAGFX_CAPSUB_GUARD(LAGFX_CAPSUB_QUEUE); rc = lagfx_cq_reserve(q, bytes); }
+    { LAGFX_CAPSUB_GUARD(LAGFX_CAPSUB_QUEUE);
+      rc = lagfx_cq_reserve(q, bytes);
+      if ((rc == LAGFX_CQ_E_BYTES || rc == LAGFX_CQ_E_JOBS) && !c->lost && exec_important(c)) {   /* the ordinary admission refused an exec that carries the diagnosis: its own bounded reserve */
+          rc = lagfx_cq_reserve_prio(q, bytes);
+          lagfx_capq_add(rc == LAGFX_CQ_OK ? LAGFX_CAPQ_PRIO_ADMITTED : LAGFX_CAPQ_PRIO_DROPPED, 1);
+      } }
     if (rc != LAGFX_CQ_OK) { if (!c->lost) note_drop(c, rc); else lagfx_capq_add(LAGFX_CAPQ_DROP_OTHER, 1); free(refs); LAGFX_CAPSUB_VOID(LAGFX_CAPSUB_FREE, cap_free(c)); return; }
     cjob_t *j = calloc(1, sizeof *j);
     bool ok = j != NULL;

@@ -1180,6 +1180,44 @@ static void test_async_lifetime(void) {
     puts("PASS: async capture lifetime (source freed / recreated / poisoned while queued: written data == data of the live source)");
 }
 
+static void test_async_priority(void) {
+    /* job cap 1, worker held: exec 1 (ordinary) fills the queue; exec 2 carries a composite pass: refused by the ordinary admission, taken from the priority reserve; exec 3 (ordinary) is dropped */
+    async_env_off();
+    setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE", "16x16", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS", "16x16", 1);
+    g_res_tex2 = true;
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_MAX_JOBS", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_PRIO_JOBS", "1", 1);
+    lagfx_a64_capture_test_pause_worker(1);
+    lagfx_hold_reset();
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    for (int k = 0; k < 3; k++) { cb_reset(); cb_pass(k == 1 ? REF_TEX2 : REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true); }
+    lagfx_hold_stats_t h; lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_SUBMITTED] == 2 && h.capq[LAGFX_CAPQ_PRIO_ADMITTED] == 1 && h.capq[LAGFX_CAPQ_PRIO_DROPPED] == 0 && h.capq[LAGFX_CAPQ_DROP_JOBS] == 1);
+    lagfx_a64_capture_test_pause_worker(0);
+    assert(lagfx_a64_capture_flush(p, 20000));
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->npasses == 2 && c->ndraws == 2);                                 /* exec 1 and the composite exec 2 were written; the ordinary exec 3 was the one dropped */
+    lagfx_cap_free(c); free(p);
+    /* reserve exhausted: two composite execs behind a full queue, reserve of 1 job: the second important exec is dropped AND counted as such */
+    async_env_off(); cap_env_off();
+    setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE", "16x16", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS", "16x16", 1);
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    setenv("LAGFX_CAPTURE_ASYNC", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_MAX_JOBS", "1", 1); setenv("LAGFX_CAPTURE_ASYNC_PRIO_JOBS", "1", 1);
+    lagfx_a64_capture_test_pause_worker(1);
+    lagfx_hold_reset();
+    p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    for (int k = 0; k < 4; k++) { cb_reset(); cb_pass(k == 0 ? REF_TEX : REF_TEX2, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true); }
+    lagfx_hold_get(&h);
+    assert(h.capq[LAGFX_CAPQ_SUBMITTED] == 2 && h.capq[LAGFX_CAPQ_PRIO_ADMITTED] == 1 && h.capq[LAGFX_CAPQ_PRIO_DROPPED] >= 1);
+    lagfx_a64_capture_test_pause_worker(0);
+    assert(lagfx_a64_capture_flush(p, 20000));
+    free(p); async_env_off(); cap_env_off(); g_res_tex2 = false;
+    unsetenv("LAGFX_ARM64_DUMP_COMPOSITE"); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS"); unsetenv("LAGFX_CAPTURE_ASYNC_PRIO_JOBS");
+    puts("PASS: async capture priority: a composite exec is admitted from the bounded reserve past a full queue, ordinary execs are dropped, an exhausted reserve is counted");
+}
+
 static void test_async_saturation(void) {
     sync_baseline();
     /* job cap 1 with a held worker: exec 1 is queued, exec 2 is dropped and counted; the VM result is the same */
@@ -1427,6 +1465,7 @@ int main(void) {
         test_async_equivalence();
         test_async_lifetime();
         test_async_saturation();
+    test_async_priority();
         test_async_failure();
         test_async_orphans_and_budget();
         test_async_end_run();

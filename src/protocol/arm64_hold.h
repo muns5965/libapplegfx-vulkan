@@ -107,6 +107,8 @@ typedef enum {
     LAGFX_CAPQ_COPIED,         /* bytes the hand-off really copied (sum; <= what admission reserved) */
     LAGFX_CAPQ_ORPHAN_SKIPPED, /* snapshots (and bytes in ORPHAN_BYTES) not copied because no pass / draw refers to them */
     LAGFX_CAPQ_ORPHAN_BYTES,
+    LAGFX_CAPQ_PRIO_ADMITTED,  /* important execs (named / composite pass, failed draw) admitted from the priority reserve after the ordinary admission refused them */
+    LAGFX_CAPQ_PRIO_DROPPED,   /* important execs dropped even with the reserve (reserve exhausted) */
     LAGFX_CAPQ_COUNT
 } lagfx_capq_ctr_t;
 const char *lagfx_capq_name(lagfx_capq_ctr_t c);

@@ -220,12 +220,15 @@ typedef struct lagfx_cq lagfx_cq_t;
 /* Runs on the worker thread, once per job, in submission order. discard=true: the queue is being torn down after its timeout; free the job without writing. */
 typedef void (*lagfx_cq_fn)(void *job, void *ctx, bool discard);
 typedef enum { LAGFX_CQ_OK = 0, LAGFX_CQ_E_BYTES, LAGFX_CQ_E_JOBS, LAGFX_CQ_E_STOPPED, LAGFX_CQ_E_EXEC } lagfx_cq_rc_t;   /* E_EXEC: one reservation larger than the per-job cap */
-typedef struct { uint64_t submitted, done, drop_bytes, drop_jobs, drop_stopped, drop_exec, discarded, bytes_now, jobs_now, bytes_max, jobs_max; } lagfx_cq_stats_t;   /* bytes_now / bytes_max count queued AND running jobs */
+typedef struct { uint64_t prio_admitted, prio_refused, submitted, done, drop_bytes, drop_jobs, drop_stopped, drop_exec, discarded, bytes_now, jobs_now, bytes_max, jobs_max; } lagfx_cq_stats_t;   /* bytes_now / bytes_max count queued AND running jobs */
 /* max_bytes / max_jobs are hard limits (0 admits nothing: usable by tests). NULL if the thread cannot start. */
 lagfx_cq_t *lagfx_cq_new(uint64_t max_bytes, uint32_t max_jobs, lagfx_cq_fn run, void *ctx);
 void lagfx_cq_set_max_job_bytes(lagfx_cq_t *q, uint64_t max_job_bytes);   /* per-reservation cap (0 = none); a larger reservation is refused with E_EXEC and counted in drop_exec */
 /* Admission: reserves `bytes` and one job slot, or returns the reason it cannot (nothing reserved, counted as a drop). Then build the job and push it, or cancel. Never blocks. */
 lagfx_cq_rc_t lagfx_cq_reserve(lagfx_cq_t *q, uint64_t bytes);
+/* Priority reserve: a SECOND, bounded allowance ABOVE max_bytes / max_jobs that only lagfx_cq_reserve_prio may use (ordinary reservations never reach it). Default 0 = none. Never blocks. */
+void lagfx_cq_set_priority_reserve(lagfx_cq_t *q, uint64_t extra_bytes, uint32_t extra_jobs);
+lagfx_cq_rc_t lagfx_cq_reserve_prio(lagfx_cq_t *q, uint64_t bytes);   /* ordinary limits + the reserve; counted in prio_admitted / (refused) drop_* + prio_refused */
 void lagfx_cq_push(lagfx_cq_t *q, void *job, uint64_t bytes);     /* consumes a reservation of the same `bytes` */
 void lagfx_cq_cancel(lagfx_cq_t *q, uint64_t bytes);               /* gives a reservation back (not counted as a drop) */
 bool lagfx_cq_flush(lagfx_cq_t *q, uint32_t timeout_ms);           /* true = nothing queued or running */

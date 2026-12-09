@@ -8,7 +8,7 @@ struct lagfx_cq {
     pthread_mutex_t mu; pthread_cond_t cv_work, cv_idle;
     pthread_t th; bool th_ok, stopping, discard;
     cq_item_t *head, *tail;
-    uint64_t max_bytes, max_job_bytes; uint32_t max_jobs;
+    uint64_t max_bytes, max_job_bytes, prio_bytes; uint32_t max_jobs, prio_jobs;
     uint64_t bytes_now, jobs_now;   /* reserved + queued + running */
     bool running;
     lagfx_cq_stats_t st;
@@ -71,6 +71,26 @@ lagfx_cq_rc_t lagfx_cq_reserve(lagfx_cq_t *q, uint64_t bytes) {
     else if (bytes > q->max_bytes || q->bytes_now > q->max_bytes - bytes) rc = LAGFX_CQ_E_BYTES, q->st.drop_bytes++;
     else {
         q->bytes_now += bytes, q->jobs_now++;
+        if (q->bytes_now > q->st.bytes_max) q->st.bytes_max = q->bytes_now;
+        if (q->jobs_now > q->st.jobs_max) q->st.jobs_max = q->jobs_now;
+    }
+    pthread_mutex_unlock(&q->mu);
+    return rc;
+}
+
+void lagfx_cq_set_priority_reserve(lagfx_cq_t *q, uint64_t eb, uint32_t ej) { if (!q) return; pthread_mutex_lock(&q->mu); q->prio_bytes = eb, q->prio_jobs = ej; pthread_mutex_unlock(&q->mu); }
+
+lagfx_cq_rc_t lagfx_cq_reserve_prio(lagfx_cq_t *q, uint64_t bytes) {
+    if (!q) return LAGFX_CQ_E_STOPPED;
+    lagfx_cq_rc_t rc = LAGFX_CQ_OK;
+    pthread_mutex_lock(&q->mu);
+    const uint64_t mb = q->max_bytes + q->prio_bytes; const uint32_t mj = q->max_jobs + q->prio_jobs;
+    if (q->stopping) rc = LAGFX_CQ_E_STOPPED, q->st.drop_stopped++;
+    else if (q->max_job_bytes && bytes > q->max_job_bytes) rc = LAGFX_CQ_E_EXEC, q->st.drop_exec++;
+    else if (q->jobs_now + 1 > mj) rc = LAGFX_CQ_E_JOBS, q->st.prio_refused++;
+    else if (bytes > mb || q->bytes_now > mb - bytes) rc = LAGFX_CQ_E_BYTES, q->st.prio_refused++;
+    else {
+        q->bytes_now += bytes, q->jobs_now++; q->st.prio_admitted++;
         if (q->bytes_now > q->st.bytes_max) q->st.bytes_max = q->bytes_now;
         if (q->jobs_now > q->st.jobs_max) q->st.jobs_max = q->jobs_now;
     }
