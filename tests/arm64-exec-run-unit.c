@@ -442,6 +442,51 @@ static void test_exec_disabled(void) {
     puts("PASS: execution off by default / in x86 mode");
 }
 
+/* The common binding record (tag 125 = setVertexBuffers: {index, count}, {ref, offset}): which buffer (Ref) and which byte (Offset) the draw reads, on final pixels (lavapipe).
+ * A: REF_VB offset 0 = big triangle; B: REF_VB offset 32 = a small triangle in the right half; C: another buffer (REF_CFG) offset 0 = a small triangle in the left half.
+ * Each draw runs in its own exec with a fresh clear. Asserted: B differs from A and covers less; C differs from A and B; B and C do not overlap; repeating A afterwards gives A again
+ * (no stale Ref / Offset kept from the previous exec). */
+static int red_count(const uint8_t *img) { int n = 0; for (uint32_t y = 0; y < RT_H; y++) for (uint32_t x = 0; x < RT_W; x++) n += px(img, x, y) == RED; return n; }
+static void bind_draw(lagfx_protocol_t *p, lagfx_task_entry_t *t, uint32_t ref, uint64_t off, uint8_t *img) {
+    static const double g[4] = { 0, 1, 0, 1 }; uint32_t w, h;
+    cb_reset(); cb_pass(REF_TEX, 2, g); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(ref, off); cb_draw(0, 3);
+    exec(p, 1, cb_finish(), true);
+    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, img, RT_W * RT_H * 4u, &w, &h) && w == RT_W && h == RT_H);
+}
+static void test_exec_vbuf_ref_offset(void) {
+    setenv("LAGFX_ARM64_EXEC", "1", 1);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    lagfx_task_entry_t *t = def_task(p, 1);
+    build_objects();
+    const float vb2[6] = { 0.1f, -0.8f, 0.9f, -0.8f, 0.9f, 0.8f };   /* offset 32 of REF_VB: right half */
+    va_write(((uint64_t)VPN_VB << 14) + 32, vb2, sizeof vb2);
+    const float cb2[6] = { -0.9f, -0.8f, -0.1f, -0.8f, -0.9f, 0.8f };   /* REF_CFG offset 0: left half */
+    va_write((uint64_t)VPN_CFG << 14, cb2, sizeof cb2);
+    put_buffer_object(REF_CFG, 0x240, 0x4000, VPN_CFG);
+    lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    g_res_cfg = 1;
+    uint8_t A[RT_W * RT_H * 4], B[RT_W * RT_H * 4], C[RT_W * RT_H * 4], A2[RT_W * RT_H * 4];
+    bind_draw(p, t, REF_VB, 0, A);
+    bind_draw(p, t, REF_VB, 32, B);
+    bind_draw(p, t, REF_CFG, 0, C);
+    bind_draw(p, t, REF_VB, 0, A2);
+    /* D: both bindings re-bound inside ONE exec (B's buffer then C's): the second record must replace the first (union of B and C) */
+    uint8_t D[RT_W * RT_H * 4]; { static const double g[4] = { 0, 1, 0, 1 }; uint32_t w, h;
+      cb_reset(); cb_pass(REF_TEX, 2, g); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 32); cb_draw(0, 3); cb_vbuf(REF_CFG, 0); cb_draw(0, 3);
+      exec(p, 1, cb_finish(), true);
+      assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, D, sizeof D, &w, &h) && w == RT_W && h == RT_H); }
+    g_res_cfg = 0;
+    const int na = red_count(A), nb = red_count(B), nc = red_count(C);
+    assert(na > 40 && nb > 6 && nc > 6);                 /* every draw covered something */
+    assert(nb * 2 < na && nc * 2 < na);                  /* B and C are the small triangles */
+    assert(memcmp(A, B, sizeof A) && memcmp(A, C, sizeof A) && memcmp(B, C, sizeof B));
+    for (uint32_t y = 0; y < RT_H; y++) for (uint32_t x = 0; x < RT_W; x++) assert(!(px(B, x, y) == RED && px(C, x, y) == RED));   /* right half vs left half */
+    for (uint32_t y = 0; y < RT_H; y++) for (uint32_t x = 0; x < RT_W; x++) assert((px(D, x, y) == RED) == (px(B, x, y) == RED || px(C, x, y) == RED));
+    assert(!memcmp(A, A2, sizeof A));                    /* no stale Ref / Offset from the previous exec */
+    lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
+    puts("PASS: common binding record (tag 125): Ref swap and Offset change decide the pixels (A big / B offset 32 / C other buffer / A again)");
+}
+
 static void test_exec_render(void) {
     setenv("LAGFX_ARM64_EXEC", "1", 1);
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
@@ -1222,6 +1267,7 @@ int main(void) {
     if (g_dev->vk && g_dev->vk->initialized) {
         test_exec_disabled();
         test_exec_render();
+        test_exec_vbuf_ref_offset();
         test_exec_blend();
         test_exec_mrt();
         test_exec_fail_cache();
