@@ -907,6 +907,44 @@ static void test_coord_record(void) {
     free(p); cap_env_off(); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
     puts("PASS: coordinate record: guest viewport / scissor, Vulkan viewport / scissor (clamped, y-flipped), target size, monotonic stamp, per draw");
 }
+static int count_str(const char *h, const char *n) { int c = 0; for (const char *q = h; (q = strstr(q, n)); q += strlen(n)) c++; return c; }
+static void test_coord_lite(void) {
+    /* product path: the ordinary data cap lets ONE draw through; the other draws of the exec are not selected, yet each distinct geometry still gets a coordinate-lite record, a repeat is merged,
+       and the record count is bounded (the FIRST records are kept) */
+    setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE", "0", 1);
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0);
+    cb_scissor(1, 2, 3, 4); cb_draw(0, 3); cb_draw(0, 3); cb_scissor(5, 6, 7, 2); cb_draw(0, 3); cb_scissor(0, 0, 8, 8); cb_draw(0, 3);
+    exec(p, 1, cb_finish(), true);
+    lagfx_a64_capture_end_run(p, "test");
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    const char *ix = slurp(path);
+    assert(count_str(ix, "cap_draw_coord ") <= 1);                                                       /* only the one selected draw has the full coordinate line */
+    assert(count_str(ix, "cap_coord_lite seq=") == 3);                                                   /* four draws, three geometries: the repeat is merged */
+    assert(strstr(ix, "cap_coord_lite seq=1 repeat=2 ") && strstr(ix, "guest_sc=1,2,3,4"));            /* draws 1 and 2 share a scissor */
+    assert(strstr(ix, "guest_sc=5,6,7,2") && strstr(ix, "guest_sc=0,0,8,8") && strstr(ix, "mono_ms="));
+    assert(strstr(ix, "cap_coord_lite_summary draws_seen=4 records=3 merged_into_previous=1 dropped_after_max=0"));
+    free(p); cap_env_off();
+    /* bounded: max 2 records keep the FIRST two, count what is lost */
+    setenv("LAGFX_ARM64_DUMP_COORD_MAX", "2", 1);
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0);
+    cb_scissor(1, 2, 3, 4); cb_draw(0, 3); cb_scissor(5, 6, 7, 2); cb_draw(0, 3); cb_scissor(0, 0, 8, 8); cb_draw(0, 3);
+    exec(p, 1, cb_finish(), true);
+    lagfx_a64_capture_end_run(p, "test");
+    snprintf(path, sizeof path, "%s/index.txt", g_dir); ix = slurp(path);
+    assert(count_str(ix, "cap_coord_lite seq=") == 2 && strstr(ix, "guest_sc=1,2,3,4") && strstr(ix, "guest_sc=5,6,7,2") && !strstr(ix, "guest_sc=0,0,8,8"));
+    assert(strstr(ix, "cap_coord_lite_summary draws_seen=3 records=2 merged_into_previous=0 dropped_after_max=1 max=2"));
+    free(p); cap_env_off();
+    /* off */
+    unsetenv("LAGFX_ARM64_DUMP_COORD_MAX");
+    puts("PASS: coordinate-lite: a record for draws the data capture did not select, repeats merged, the first records kept under the bound, totals counted");
+    unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS"); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE");
+}
 static void test_composite_budgets(void) {
     /* product path: ordinary total byte cap 1 KiB (exhausted by the first pass), composite pass cap 1 */
     setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
@@ -1062,6 +1100,8 @@ static void norm_index(char *out, size_t cap) {
     while (f && fgets(l, sizeof l, f)) {
         if (strncmp(l, "cap_", 4) || !strncmp(l, "cap_run", 7)) continue;
         char *r = strstr(l, "run_id="); if (r) { char *e = r; while (*e && *e != ' ' && *e != '\n') e++; memmove(r, e, strlen(e) + 1); }
+        if (!strncmp(l, "cap_coord_lite", 14)) continue;   /* clock readings and the exec after which a record is written differ between the sync and the async writer; test_coord_lite checks their content */
+        { char *m = strstr(l, " mono_ms="); if (m) { char *e = m + 1; while (*e && *e != ' ' && *e != '\n') e++; memmove(m, e, strlen(e) + 1); } }   /* a clock reading differs between two runs of the same sequence */
         if (!strncmp(l, "cap_window ", 11)) { snprintf(last_win, sizeof last_win, "%s", l); continue; }
         size_t n = strlen(l); if (o + n < cap) memcpy(out + o, l, n + 1), o += n;
     }
@@ -1458,6 +1498,7 @@ int main(void) {
         test_named_pass();
     test_composite_pass();
     test_composite_budgets();
+    test_coord_lite();
     test_composite_dependency_match();
     test_coord_record();
         test_reshist_with_capture();

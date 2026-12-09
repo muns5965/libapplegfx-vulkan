@@ -389,10 +389,15 @@ static lagfx_cq_t *_Atomic G_q;
 static _Atomic bool G_ended;
 static uint32_t flush_ms(void);
 static uint64_t env_u64(const char *name, uint64_t def);
+/* coordinate-lite records (see arm64_capture_rec.h); functions below, before emit_window */
+typedef struct { uint64_t mono0, mono1, seq0; uint32_t exec, rep; lagfx_a64_cap_lite_in_t g; } lrec_t;
+static struct { lrec_t *a; uint32_t n, cap, written; uint64_t seen, merged, dropped, wr_seen; } L;
+static pthread_mutex_t L_mu = PTHREAD_MUTEX_INITIALIZER;
 void lagfx_a64_capture_reset(void) {
     lagfx_cq_t *q = atomic_exchange(&G_q, NULL);   /* drain + join the worker first: it uses C */
     if (q) lagfx_cq_free(q, flush_ms());
     memset(&C, 0, sizeof C);
+    pthread_mutex_lock(&L_mu); free(L.a); memset(&L, 0, sizeof L); pthread_mutex_unlock(&L_mu);
     memset(&G_d, 0, sizeof G_d);
     atomic_store(&G_tot_skipped_cap, 0), atomic_store(&G_tot_failed, 0);
     lagfx_a64_reshist_reset();
@@ -1286,8 +1291,51 @@ static void write_all(lagfx_a64_cap_t *c) {
     }
 }
 
+static uint64_t mono_ms_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u; }
+bool lagfx_a64_cap_coord_lite_on(void) {
+    static atomic_int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) { const char *e = getenv("LAGFX_ARM64_DUMP_COORD"); v = !(e && e[0] == '0' && !e[1]); atomic_store_explicit(&on, v, memory_order_relaxed); }
+    return v != 0;
+}
+void lagfx_a64_cap_coord_lite(lagfx_a64_cap_t *c, const lagfx_a64_cap_lite_in_t *d) {
+    if (!c || !d || !lagfx_a64_cap_coord_lite_on()) return;
+    const uint64_t t = mono_ms_now(), max = env_u64("LAGFX_ARM64_DUMP_COORD_MAX", 8000);
+    pthread_mutex_lock(&L_mu);
+    L.seen++;
+    lrec_t *q = L.n ? &L.a[L.n - 1u] : NULL;
+    if (q && !memcmp(&q->g, d, sizeof *d)) { q->rep++; q->mono1 = t; L.merged++; }
+    else if (L.n >= max) L.dropped++;
+    else {
+        if (L.n == L.cap) { uint32_t nc = L.cap ? L.cap * 2u : 256u; void *tmp = realloc(L.a, nc * sizeof *L.a); if (!tmp) { L.dropped++; pthread_mutex_unlock(&L_mu); return; } L.a = tmp, L.cap = nc; }
+        q = &L.a[L.n++];
+        memset(q, 0, sizeof *q);
+        q->mono0 = q->mono1 = t, q->seq0 = L.seen, q->exec = c->exec, q->rep = 1, q->g = *d;
+    }
+    pthread_mutex_unlock(&L_mu);
+}
+/* writes the records that are complete (all but the newest, which may still grow) and the running totals; the last cap_coord_lite_summary line is the final one. At the end of a run the newest record is written by emit_lite(true). */
+static void emit_lite(bool all) {
+    pthread_mutex_lock(&L_mu);
+    uint32_t n = L.n > 0 && !all ? L.n - 1u : L.n, from = L.written;
+    lrec_t *snap = n > from ? malloc((size_t)(n - from) * sizeof *snap) : NULL;
+    if (snap) { memcpy(snap, L.a + from, (size_t)(n - from) * sizeof *snap); L.written = n; }
+    const uint64_t seen = L.seen, merged = L.merged, dropped = L.dropped; const uint32_t total = L.n; const bool changed = seen != L.wr_seen || snap;
+    L.wr_seen = seen;
+    pthread_mutex_unlock(&L_mu);
+    for (uint32_t i = 0; snap && i < n - from; i++) {
+        const lrec_t *r = &snap[i]; const lagfx_a64_cap_lite_in_t *g = &r->g;
+        iline("cap_coord_lite seq=%llu repeat=%u exec=%u swap_events=%llu mono_ms=%llu..%llu rt=%ux%u guest_vp_set=%u guest_vp=%.9g,%.9g,%.9g,%.9g guest_sc_set=%u guest_sc=%u,%u,%u,%u vk_status=%u vk_vp=%.9g,%.9g,%.9g,%.9g vk_sc=%d,%d,%d,%d",
+              (unsigned long long)r->seq0, r->rep, r->exec, (unsigned long long)g->swap_events, (unsigned long long)r->mono0, (unsigned long long)r->mono1, g->rt_w, g->rt_h, g->mvp_set, g->vp[0], g->vp[1], g->vp[2], g->vp[3],
+              g->msc_set, g->sc[0], g->sc[1], g->sc[2], g->sc[3], g->vk_status, g->vk_vp[0], g->vk_vp[1], g->vk_vp[2], g->vk_vp[3], g->vk_sc[0], g->vk_sc[1], g->vk_sc[2], g->vk_sc[3]);
+    }
+    free(snap);
+    if (changed) iline("cap_coord_lite_summary draws_seen=%llu records=%u merged_into_previous=%llu dropped_after_max=%llu max=%llu (mono_ms is CLOCK_MONOTONIC ms like cap_draw_coord; the newest record is written with the next exec or at the end of the run)", (unsigned long long)seen, total, (unsigned long long)merged, (unsigned long long)dropped, (unsigned long long)env_u64("LAGFX_ARM64_DUMP_COORD_MAX", 8000));
+}
+
 /* cumulative window summary after every written exec: the last `cap_window` line of index.txt is the final one */
 static void emit_window(lagfx_a64_cap_t *c) {
+    emit_lite(false);   /* before the window check: the coordinate records exist even when no data window did */
     if (!C.win) return;
     LAGFX_CAPSUB_GUARD(LAGFX_CAPSUB_INDEX);   /* the cap_window line + log line (their log part is charged to LOG) */
     const uint64_t sk_cap = atomic_load(&G_tot_skipped_cap), sk_fail = atomic_load(&G_tot_failed);
@@ -1434,6 +1482,7 @@ void lagfx_a64_capture_end_run(lagfx_protocol_t *p, const char *reason) {
     }
     merge_deltas(p);
     if (C.header) {
+        emit_lite(true);   /* the newest coordinate record and the final totals, before cap_end */
         const bool complete = C.exec_begun == C.exec_done && !C.exec_dropped && !discarded && C.stop != STOP_FILE_ERR && C.stop != STOP_EXEC_LOST;
         iline("cap_end reason=%s complete=%d flush=%s execs_begun=%u execs_done=%u execs_failed=%u execs_dropped=%u jobs_discarded=%llu stop_reason=%s", reason ? reason : "stop", complete ? 1 : 0,
               idle ? "ok" : "timeout", C.exec_begun, C.exec_done, C.exec_failed, C.exec_dropped, (unsigned long long)discarded, stop_names[C.stop]);

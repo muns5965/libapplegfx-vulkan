@@ -74,6 +74,17 @@ void lagfx_a64_cap_pass_close(lagfx_a64_cap_t *cap);                            
 uint32_t lagfx_a64_cap_draw_enter(lagfx_a64_cap_t *cap, uint32_t pipe_ref, bool *selected);
 /* skip == NULL: the draw executed; else the skip reason (recorded only with LAGFX_ARM64_DUMP_DATA_FAIL). Records state + binds at draw time. */
 void lagfx_a64_cap_draw(lagfx_a64_cap_t *cap, uint32_t n, const char *skip, const lagfx_a64_cap_draw_in_t *d);
+/* COORDINATE-LITE: one small record per draw that reaches the executor, selected for data capture or not, written to index.txt as "cap_coord_lite" (default ON while capture is on; LAGFX_ARM64_DUMP_COORD=0 = off).
+ * It holds only the guest viewport / scissor, what Vulkan got, the target size, the swap count and the CLOCK_MONOTONIC ms of the draw: no blob, so it does not depend on any byte / exec / draw budget of the data capture.
+ * Records that repeat the previous draw's geometry in the same swap are merged (repeat=N). The FIRST LAGFX_ARM64_DUMP_COORD_MAX (default 8000) merged records are kept, so the earliest draws of a run are never the ones lost. */
+typedef struct {
+    uint64_t swap_events;
+    uint32_t rt_w, rt_h, vk_status, mvp_set, msc_set;
+    float vp[4]; uint32_t sc[4];
+    float vk_vp[4]; int32_t vk_sc[4];
+} lagfx_a64_cap_lite_in_t;
+bool lagfx_a64_cap_coord_lite_on(void);
+void lagfx_a64_cap_coord_lite(lagfx_a64_cap_t *cap, const lagfx_a64_cap_lite_in_t *d);
 /* test hooks: the composite dependency match (a draw's sampled textures vs the recorded dependency targets) */
 uint32_t lagfx_a64_cap_test_comp_match(uint32_t task, const lagfx_a64_cap_bind_in_t *binds, uint32_t nbind, uint32_t *gen_ok_mask);
 void lagfx_a64_cap_test_comp_dep_set(uint32_t task, uint32_t ref, uint64_t gen, uint32_t prod_pass_n);

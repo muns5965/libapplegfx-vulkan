@@ -2202,6 +2202,17 @@ static void cap_counters(lagfx_protocol_t *p, uint64_t *v) {
     v[7] = p->diag2.exec.pipe.desc_unaligned, v[8] = p->diag2.exec.pipe.desc_feedback, v[9] = p->diag2.exec.pipe.desc_failed, v[10] = p->diag2.exec.pipe.point_no_size, v[11] = p->diag2.exec.pipe.stub_fbfetch, v[12] = CNT(p).ext_unnorm_skipped;
 }
 
+/* the coordinate-lite record of the draw that was just handled (selected for data capture or not): the same translation lagfx_vk_cmd_set_region used, next to the guest's values */
+static void cap_lite(a64_run_t *r) {
+    lagfx_a64_cap_lite_in_t g;
+    memset(&g, 0, sizeof g);
+    for (int i = 0; i < 4; i++) g.vp[i] = r->region.m_vp_set ? (float)r->region.m_vp[i] : 0.0f, g.sc[i] = r->region.m_sc_set ? (uint32_t)(r->region.m_sc[i] > 0xffffffffull ? 0xffffffffull : r->region.m_sc[i]) : 0u;
+    VkViewport tvp; VkRect2D tsc;
+    const lagfx_vp_status_t st = lagfx_vk_region_to_vk(&r->region, r->rt_w, r->rt_h, true, &tvp, &tsc);
+    g.vk_status = (uint32_t)st, g.rt_w = r->rt_w, g.rt_h = r->rt_h, g.mvp_set = r->region.m_vp_set ? 1u : 0u, g.msc_set = r->region.m_sc_set ? 1u : 0u, g.swap_events = r->p->diag2.exec.run.swap_events;
+    if (st == LAGFX_VP_OK) { g.vk_vp[0] = tvp.x, g.vk_vp[1] = tvp.y, g.vk_vp[2] = tvp.width, g.vk_vp[3] = tvp.height; g.vk_sc[0] = tsc.offset.x, g.vk_sc[1] = tsc.offset.y, g.vk_sc[2] = (int32_t)tsc.extent.width, g.vk_sc[3] = (int32_t)tsc.extent.height; }
+    lagfx_a64_cap_coord_lite(r->cap, &g);
+}
 static void cap_fill(a64_run_t *r, const cap_dinfo_t *di, lagfx_a64_cap_draw_in_t *o) {
     memset(o, 0, sizeof *o);
     const lagfx_a64_draw_t *d = &di->d;
@@ -2351,13 +2362,20 @@ static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, cons
     if (!r->cap) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
     bool sel = false;
     uint32_t dn = lagfx_a64_cap_draw_enter(r->cap, r->pipe ? r->pipe->ref : r->pipe_req_ref, &sel);
-    if (!sel) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
+    if (!sel) {   /* not selected for data capture: still one coordinate-lite record (no blob, no budget) */
+        if (!lagfx_a64_cap_coord_lite_on()) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
+        cap_dinfo_t dl; memset(&dl, 0, sizeof dl);
+        draw_cmd_inner(r, p, tag, rec, n, &dl);
+        if (dl.have) cap_lite(r);
+        return;
+    }
     uint64_t c0[13], d0 = CNT(p).draws, s0 = CNT(p).draws_skipped;
     cap_counters(p, c0);
     cap_dinfo_t di;
     memset(&di, 0, sizeof di);
     draw_cmd_inner(r, p, tag, rec, n, &di);
     if (!di.have) return;   /* not decodable / zero-sized: no record */
+    cap_lite(r);
     lagfx_a64_cap_draw_in_t *in = malloc(sizeof *in);
     if (!in) return;
     cap_fill(r, &di, in);
