@@ -1547,10 +1547,18 @@ static int unnorm_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, uin
 /* One line per DISTINCT (pipeline, 52-byte config) of a draw the specialized path was asked about (independent of the g7-draw-cfg capture budgets, which a repeating matched config can use up):
  * result=matched / nomatch. These are exactly the configs a new table entry would have to cover. Process-wide, bounded (128 distinct), overflow counted. */
 static void spec_cfg_note(const a64_pipe_t *pp, const uint8_t cfg[LAGFX_SPECFS_CFG_BYTES], bool matched) {
-    static struct { uint32_t pso; uint8_t cfg[LAGFX_SPECFS_CFG_BYTES]; } seen[128]; static unsigned n, over;
-    for (unsigned i = 0; i < n; i++) if (seen[i].pso == pp->ref && !memcmp(seen[i].cfg, cfg, LAGFX_SPECFS_CFG_BYTES)) return;
+    static struct { uint32_t pso; uint8_t cfg[LAGFX_SPECFS_CFG_BYTES]; uint64_t draws; } seen[128]; static unsigned n, over;
+    for (unsigned i = 0; i < n; i++) if (seen[i].pso == pp->ref && !memcmp(seen[i].cfg, cfg, LAGFX_SPECFS_CFG_BYTES)) {
+        const uint64_t d = ++seen[i].draws;   /* per-config draw count: logged at every power of two (2, 4, 8, ...), so the frequency of an unmatched config is readable from the log */
+        if ((d & (d - 1u)) == 0u) {
+            char hx[2u * LAGFX_SPECFS_CFG_BYTES + 1u];
+            for (unsigned k = 0; k < LAGFX_SPECFS_CFG_BYTES; k++) snprintf(hx + 2u * k, 3, "%02x", cfg[k]);
+            LAGFX_WARN("g7-spec-cfg: pso=%u cfg=%s result=%s draws>=%llu", pp->ref, hx, matched ? "matched" : "nomatch", (unsigned long long)d);
+        }
+        return;
+    }
     if (n == 128u) { if (!over++) LAGFX_WARN("g7-spec-cfg: more than 128 distinct (pipeline, config) pairs; further ones are not listed"); return; }
-    seen[n].pso = pp->ref, memcpy(seen[n].cfg, cfg, LAGFX_SPECFS_CFG_BYTES), n++;
+    seen[n].pso = pp->ref, memcpy(seen[n].cfg, cfg, LAGFX_SPECFS_CFG_BYTES), seen[n].draws = 1, n++;
     char hex[2u * LAGFX_SPECFS_CFG_BYTES + 1u];
     for (unsigned i = 0; i < LAGFX_SPECFS_CFG_BYTES; i++) snprintf(hex + 2u * i, 3, "%02x", cfg[i]);
     LAGFX_WARN("g7-spec-cfg: pso=%u cfg=%s result=%s", pp->ref, hex, matched ? "matched" : "nomatch");
