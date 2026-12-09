@@ -27,6 +27,29 @@ uint64_t lagfx_a64_hash64(const void *data, size_t n) {
     return h;
 }
 
+/* Content key for the capture's blob dedup / file name (src/protocol/arm64_capture.c put_blob) ONLY. lagfx_a64_hash64 (FNV-1a, one byte at a time, a serial multiply chain of
+ * ~4 cycles per byte) is the identity of shaders / pipelines / payloads in logs, the spec_fs table and old captures and must not change; the capture hashed every snapshot of
+ * every exec with it ON THE EXEC LOCK (Y700 2026-12-08: 275.7 s of 284.7 s total hook time in 75 hold windows). This one reads 32 bytes per step through four independent lanes
+ * (no serial chain), ~10x or more faster. The value is an opaque key (the loader never recomputes it; dedup also compares byte count and full size). */
+uint64_t lagfx_a64_hash64_fast(const void *data, size_t n) {
+    const uint8_t *b = data;
+    const uint64_t P1 = 0x9e3779b97f4a7c15ull, P2 = 0xc2b2ae3d27d4eb4full, P3 = 0x165667b19e3779f9ull;
+    uint64_t a = 0x243f6a8885a308d3ull ^ (uint64_t)n, c = 0x13198a2e03707344ull, d = 0xa4093822299f31d0ull, e = 0x082efa98ec4e6c89ull;
+#define ROT(x, r) (((x) << (r)) | ((x) >> (64 - (r))))
+    while (n >= 32u) {
+        uint64_t w[4]; memcpy(w, b, 32);
+        a = ROT(a ^ (w[0] * P2), 31) * P1; c = ROT(c ^ (w[1] * P2), 31) * P1;
+        d = ROT(d ^ (w[2] * P2), 31) * P1; e = ROT(e ^ (w[3] * P2), 31) * P1;
+        b += 32, n -= 32u;
+    }
+    uint64_t h = ROT(a, 1) + ROT(c, 7) + ROT(d, 12) + ROT(e, 18);
+    while (n >= 8u) { uint64_t w; memcpy(&w, b, 8); h = ROT(h ^ (w * P2), 27) * P1 + P3; b += 8, n -= 8u; }
+    while (n) { h = (h ^ *b++) * P3; h = ROT(h, 11); n--; }
+#undef ROT
+    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
+    return h;
+}
+
 /* Colour attachment array: the LAST chunk `0c 00 00 00 <len u32> <count u8>` whose first element is `00 04 <0 u32>` (attachment index 0) followed by
  * `01 04 <pixel format>` (earlier chunks hold vertex attributes, whose `01 04` value is a vertex format). `count` is the number of 6-byte tokens of attachment 0
  * (index + format + the non-default properties); the real dump (36 descriptors) always satisfies len == 6 * count + 13: the count byte, the tokens, and the

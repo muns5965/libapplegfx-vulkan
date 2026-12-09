@@ -96,6 +96,7 @@ bool lagfx_a64_pdesc_decode(const uint8_t *blob, uint32_t n, bool (*is_fn)(void 
 
 /* FNV-1a 64 of a byte range (object and payload identity in caches and logs). */
 uint64_t lagfx_a64_hash64(const void *data, size_t n);
+uint64_t lagfx_a64_hash64_fast(const void *data, size_t n);   /* capture blob dedup key only (see arm64_pipeline.c); NOT the shader / pipeline identity */
 
 /* Reads the serialized payload an object entry points at (size = entry[0] >> 8, capped at LAGFX_A64_PIPE_MAX_BLOB). Returns a malloc'd buffer (caller
  * frees) and its length, or NULL. *full_size gets the uncapped size. */

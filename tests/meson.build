@@ -2110,6 +2110,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-fbfetch-check-unit.c')
   test('arm64 framebuffer-fetch binding check', fbf_check_test)
 endif
 
+# capture blob dedup key (lagfx_a64_hash64_fast): determinism / sensitivity / length / FNV identity unchanged
+if fs.is_file(meson.current_source_dir() / 'capture-hash-fast-unit.c') and vulkan_dep.found()
+  chf_test = executable('capture-hash-fast-unit', 'capture-hash-fast-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep], build_by_default : true)
+  test('capture blob hash (fast key, FNV identity unchanged)', chf_test)
+endif
+
 # ARM64 render replay capture (LAGFX_ARM64_DUMP_DATA=1): format round trip through the loader, filters, caps, on lavapipe.
 if fs.is_file(meson.current_source_dir() / 'arm64-capture-unit.c') and vulkan_dep.found()
   cap_test = executable('arm64-capture-unit',

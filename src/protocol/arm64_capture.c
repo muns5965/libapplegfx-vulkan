@@ -600,7 +600,7 @@ static uint32_t put_blob(const void *data, uint64_t bytes, uint64_t full) {
     if (!data || !bytes) return 0;
     uint64_t h;
     { LAGFX_CAPSUB_GUARD(LAGFX_CAPSUB_HASH);
-      h = lagfx_a64_hash64(data, (size_t)bytes);
+      h = lagfx_a64_hash64_fast(data, (size_t)bytes);
       for (uint32_t i = 0; i < C.nblobs; i++)
         if (C.blobs[i].hash == h && C.blobs[i].bytes == bytes && C.blobs[i].full == full) { W_CNT(dedup, 1); return C.blobs[i].id; } }
     const bool fok = C.blob_focus && bytes <= focus_blob_max() && C.focus_bytes + bytes <= focus_max_bytes();
