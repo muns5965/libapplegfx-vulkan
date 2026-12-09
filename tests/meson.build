@@ -2126,6 +2126,13 @@ if fs.is_file(meson.current_source_dir() / 'spec-fs-caps-unit.c')
   test('spec_fs modules need no Int64 (unit)', sfc_test)
 endif
 
+if fs.is_file(meson.current_source_dir() / 'spec-fs-coverage-unit.c')
+  sfv_test = executable('spec-fs-coverage-unit', 'spec-fs-coverage-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep], build_by_default : true)
+  test('spec_fs table covers the Y700 configs exactly (unit)', sfv_test)
+endif
+
 # capture blob dedup under forced key collisions (bytes are compared, not trusted by the key)
 if fs.is_file(meson.current_source_dir() / 'capture-dedup-collision-unit.c') and vulkan_dep.found()
   cdc_test = executable('capture-dedup-collision-unit', 'capture-dedup-collision-unit.c',
