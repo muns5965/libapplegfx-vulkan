@@ -1,6 +1,7 @@
 /*
  * libapplegfx-vulkan — ARM64 GPU exec (0x43 / 0x45): execution of Render segments on Vulkan. See arm64_exec_run.h.
  */
+#include "../vulkan/draw_acct.h"
 #include "protocol/color_load_op.h"
 #include "spec_fs.h"
 #include "arm64_exec_run.h"
@@ -183,6 +184,7 @@ typedef struct {
      * begun undoable). defer_exec: a draw met a pipeline that is still compiling. committed: something with an effect outside the mirror ran (an Info segment wrote the guest's reply, compute):
      * from then on a missing pipeline is built synchronously as before. defer_streak: consecutive deferrals (a cap makes the next run synchronous, so a command can never starve). */
     lagfx_pipe_async_t *pa; bool async_ok, defer_exec, committed, leak_pipes, force_sync; uint32_t defer_streak;
+    lagfx_draw_acct_t *da;   /* g7-draw-acct: what became of every draw, per pipeline (see src/vulkan/draw_acct.h); created at the first exec */
     /* Pipeline objects whose release has to wait for a compile worker that is still inside the driver (the exec thread must not block on it with the exec lock held: a Turnip compile is 20-34 s). They are
      * out of the object table already; flush_deferred retries them, lagfx_a64_exec_free releases them after the workers were joined. */
     void **zomb; uint32_t nzomb, capzomb;
@@ -613,6 +615,7 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
         if (r->lost_seen) lost_summary(r, p, "final, at teardown");
         quar_settle(r, p);                    /* an exec still pending at shutdown on a device that was latched lost meanwhile: record it before the state goes away */
     }
+    if (r && r->da) { char b[1024]; lagfx_draw_acct_format(r->da, b, sizeof b); LAGFX_WARN("%s", b); }
     if (r && r->pa) {   /* queued builds are cancelled, a running driver call is waited for (bounded): before anything it uses is destroyed */
         const char *e = getenv("LAGFX_PIPE_JOIN_MS");
         lagfx_pipe_async_t *pa = r->pa; r->pa = NULL;
@@ -654,6 +657,7 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) {
         LAGFX_WARN("g7-pipe-leak: %u pipeline object(s) deliberately NOT freed at teardown: a compile worker was still inside the driver after LAGFX_PIPE_JOIN_MS and reads them (freeing = use-after-free). Once per teardown, with the VkDevice; nothing accumulates while the device runs", r->leaked_pipes);
     }
     lagfx_quar_free(r->quar);
+    lagfx_draw_acct_free(r->da);
     free(r);
     lagfx_a64_exec_unlock(p);
 }
@@ -743,6 +747,8 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     { const char *e = getenv("LAGFX_A64_GATHER_BUDGET"); if (e && *e) { char *end; unsigned long long v = strtoull(e, &end, 10); if (!*end && v <= A64_GATHER_BUDGET) r->gc_budget = v; } }   /* test / tuning hook: may only LOWER the budget */
     { const char *e = getenv("LAGFX_A64_GATHER_CACHE"); if (e && *e) { char *end; unsigned long v = strtoul(e, &end, 10); if (!*end && v <= A64_GATHER_CACHE) r->gc_cap = (uint32_t)v; } }   /* same, for the copy count */
     r->exec_draw = 0; memset(&r->xd, 0, sizeof r->xd); r->nqx = 0, r->qx_dropped = 0;
+    if (!r->da) r->da = lagfx_draw_acct_new();
+    lagfx_draw_acct_attempt_begin(r->da);
     if (!task || (nres && !res)) return false;
     /* ONE exec context + ONE command buffer for Render and Blit segments; the resource-flag rules (0x01 / 0x02 uploads, stale guard) are applied inside */
     if (lagfx_pipe_async_enabled() && p->a64cq && p->a64_drain_depth > 0 && r->defer_streak < 8u && !r->force_sync) {   /* only where the command stays in the ring if it is deferred */
@@ -2086,7 +2092,28 @@ static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const la
  * indices or zero instances draws nothing and is done, not skipped. */
 typedef struct { bool have; lagfx_a64_draw_t d; uint32_t index_start; lagfx_a64_obj_t *ib; } cap_dinfo_t;   /* what draw_cmd_inner resolved (indirect arguments included) */
 
+static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n, cap_dinfo_t *di);
+/* The ledger sees what the draw did to the exec counters (executed / deferred for re-run / skipped and why), so no skip site has to be touched. */
 static void draw_cmd_inner(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n, cap_dinfo_t *di) {
+    const uint64_t ex0 = CNT(p).draws, sk0 = CNT(p).draws_skipped, df0 = CNT(p).draws_deferred_pend, nw0[4] = { CNT(p).no_pipeline_why[0], CNT(p).no_pipeline_why[1], CNT(p).no_pipeline_why[2], CNT(p).no_pipeline_why[3] };
+    draw_cmd_core(r, p, tag, rec, n, di);
+    if (!r->da) return;
+    uint32_t key[2] = { r->pipe ? r->pipe->ref : r->pipe_req_ref, 0 };
+    uint64_t dex = CNT(p).draws - ex0, dsk = CNT(p).draws_skipped - sk0, ddf = CNT(p).draws_deferred_pend - df0;
+    if (dex > 64u) dex = 64u;
+    if (dsk > 64u) dsk = 64u;
+    for (uint64_t i = 0; i < dex; i++) lagfx_draw_acct_note(r->da, key, sizeof key, LAGFX_DA_EXECUTED, LAGFX_DA_WHY_NONE_SET, 0);
+    for (uint64_t i = 0; i < dsk; i++) {
+        if (i < ddf) { lagfx_draw_acct_note(r->da, key, sizeof key, LAGFX_DA_DEFERRED, LAGFX_DA_WHY_NONE_SET, 0); continue; }
+        lagfx_da_why_t w = LAGFX_DA_WHY_OTHER;
+        if (CNT(p).no_pipeline_why[0] != nw0[0]) w = LAGFX_DA_WHY_NONE_SET;
+        else if (CNT(p).no_pipeline_why[1] != nw0[1]) w = LAGFX_DA_WHY_UNRESOLVED;
+        else if (CNT(p).no_pipeline_why[2] != nw0[2]) w = LAGFX_DA_WHY_BUILD_FAILED;
+        else if (CNT(p).no_pipeline_why[3] != nw0[3]) w = LAGFX_DA_WHY_BIND_FAILED;
+        lagfx_draw_acct_note(r->da, key, sizeof key, LAGFX_DA_DROPPED, w, 0);   /* the VkResult is not kept per draw here (unknown = 0); the build failure itself is logged by the pipeline cache */
+    }
+}
+static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n, cap_dinfo_t *di) {
     lagfx_a64_draw_t d;
     r->exec_draw++;   /* 1-based index of this draw record in the exec (diagnostics) */
     if (lagfx_a64_draw_decode(tag, rec, n, &d) != LAGFX_A64_DRAW_OK) { CNT(p).bad_rec++; tag_unsup(p, tag); return; }
@@ -2725,6 +2752,7 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
             if (r->cw[ch].has_key) r->cw[ch].owner = r->key_owner, r->cw[ch].klen = r->key_len, memcpy(r->cw[ch].key, r->key_buf, sizeof r->cw[ch].key);
             r->conflict = r->have_key = false;
         }
+        lagfx_draw_acct_attempt_end(r->da, 0);   /* thrown away: its draws will be seen again */
         lagfx_a64_res_abort(dx);
         CNT(p).exec_deferred_pipe++;
         return LAGFX_A64_EXEC_DEFERRED;
@@ -2732,6 +2760,7 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
     if (r->defer_streak) CNT(p).exec_redriven_pipe++;
     r->defer_streak = 0;
     r->cw[p->current_chan_id & 31u].live = false;   /* the command this channel had deferred has run */
+    lagfx_draw_acct_attempt_end(r->da, 1);   /* submitted: its draws are final */
     lagfx_a64_rexec_t *x = r->x;
     r->x = NULL, r->cap = NULL;   /* the capture now belongs to the mirror's finish hook (written once the fence signalled) */
     const uint64_t hold_t0 = lagfx_hold_now_ns(), hold_down0 = CNT(p).mapped_bytes_down;
