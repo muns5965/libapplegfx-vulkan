@@ -165,28 +165,53 @@ int main(void) {
     CHECK(!memcmp(got, &B, 64), "rewritten payload: expected B, got %s", who(got, &A, &B, &S));
     memcpy(obj_data(2), &A, 64);
 
-    /* INFO a. slot 1 empty, matrix only at slot 2 */
+    /* CHARACTERIZATION a (asserted so a change is deliberate, and so the mutation script can see these branches): slot 1 empty, matrix only at slot 2.
+     * Default = legacy heuristic fallback: the stage-in bytes get bound as "the matrix" (a candidate defect, kept for compatibility, counted as AUTHBIND-MISS).
+     * LAGFX_STRICT_BUFFER_SLOT=1 binds nothing instead. */
     bind_slot(t, 1, 0, 0); bind_slot(t, 2, 3, 0);
+    uint64_t am0, ac0, am1, ac1;
+    lagfx_authbind_stats(&am0, &ac0);
     CHECK(bound64(p, t, got) == 0, "build failed");
-    printf("  INFO slot1 empty, slot2=B       bound: %s   (default: heuristic fallback, unchanged; counted as AUTHBIND-MISS)\n", who(got, &A, &B, &S));
+    lagfx_authbind_stats(&am1, &ac1);
+    CHECK(am1 == am0 + 1, "slot 1 empty: exactly one AUTHBIND-MISS expected, got %llu", (unsigned long long)(am1 - am0));
+    CHECK(!strcmp(who(got, &A, &B, &S), "stage-in"), "default with slot 1 empty: characterization is 'stage-in bytes bound' (legacy fallback), got %s", who(got, &A, &B, &S));
     setenv("LAGFX_STRICT_BUFFER_SLOT", "1", 1);
+    lagfx_authbind_stats(&am0, &ac0);
     CHECK(bound64(p, t, got) == 0, "build failed");
-    printf("  slot1 empty, slot2=B, STRICT    bound: %s\n", who(got, &A, &B, &S));
+    lagfx_authbind_stats(&am1, &ac1);
+    CHECK(am1 == am0 + 1, "strict: the miss is counted too");
     CHECK(!memcmp(got, &Z, 64), "strict mode: an empty buffer(1) must bind nothing, got %s", who(got, &A, &B, &S));
-    bind_slot(t, 1, 2, 0);   /* strict mode does not change a present slot */
+    bind_slot(t, 1, 2, 0);   /* strict mode does not change a present slot, and no miss is counted */
+    lagfx_authbind_stats(&am0, &ac0);
     CHECK(bound64(p, t, got) == 0 && !memcmp(got, &A, 64), "strict mode with slot 1 present: expected A");
-    bind_slot(t, 1, 0, 0);
+    lagfx_authbind_stats(&am1, &ac1);
+    CHECK(am1 == am0, "a present slot is not a miss");
     unsetenv("LAGFX_STRICT_BUFFER_SLOT");
+    /* a slot flagged valid but with ref 0 is not a usable buffer: same as empty (default: legacy fallback, counted) */
+    bind_slot(t, 1, 0, 0); t->bindings.vertex_buffers[1].valid = true; bind_slot(t, 2, 3, 0);
+    lagfx_authbind_stats(&am0, &ac0);
+    CHECK(bound64(p, t, got) == 0, "build failed");
+    lagfx_authbind_stats(&am1, &ac1);
+    CHECK(am1 == am0 + 1 && !strcmp(who(got, &A, &B, &S), "stage-in"), "valid slot with ref 0 must count as a miss and not bind object 0, got %s (miss delta %llu)", who(got, &A, &B, &S), (unsigned long long)(am1 - am0));
+    t->bindings.vertex_buffers[1].valid = false;
 
-    /* INFO b. AIR metadata absent, slot 1 = A, slot 2 = B, slot 0 stage-in data passes the mvp signature */
+    /* CHARACTERIZATION b: AIR metadata absent, slot 1 = A, slot 2 = B, slot 0 stage-in data passes the mvp signature.
+     * Default: the content scan (MTXSCAN) picks the stage-in bytes (a candidate defect for any pipeline without metadata); MTXSCAN disabled: the +1 stage-in skip picks A. */
     t->pending_pipeline.spv_binding_metal[0] = -1;
     bind_slot(t, 1, 2, 0); bind_slot(t, 2, 3, 0);
     CHECK(bound64(p, t, got) == 0, "build failed");
-    printf("  INFO no AIR metadata, 0=stage-in(mvp-like) 1=A 2=B   bound: %s\n", who(got, &A, &B, &S));
+    CHECK(!strcmp(who(got, &A, &B, &S), "stage-in"), "no AIR metadata, mvp-like stage-in: characterization 'stage-in' (MTXSCAN), got %s", who(got, &A, &B, &S));
     setenv("LAGFX_DISABLE_M2_MTXSCAN", "1", 1);
     CHECK(bound64(p, t, got) == 0, "build failed");
-    printf("  INFO same, MTXSCAN disabled                          bound: %s\n", who(got, &A, &B, &S));
+    CHECK(!memcmp(got, &A, 64), "no AIR metadata, MTXSCAN off: the +1 stage-in skip must pick slot 1 (A), got %s", who(got, &A, &B, &S));
     unsetenv("LAGFX_DISABLE_M2_MTXSCAN");
+    /* c: metadata absent and the stage-in bytes are NOT matrix-like (positions): the scan must not take them, the matrix at slot 1 is found */
+    { uint8_t keep[64]; memcpy(keep, obj_data(1), 64);
+      float pos[16]; for (int i = 0; i < 16; i++) pos[i] = 100.0f + (float)i * 37.0f;
+      memcpy(obj_data(1), pos, 64);
+      CHECK(bound64(p, t, got) == 0, "build failed");
+      CHECK(!memcmp(got, &A, 64), "no AIR metadata, non-matrix stage-in: expected A, got %s", who(got, &A, &B, &S));
+      memcpy(obj_data(1), keep, 64); }
 
     /* AUTHBIND-CONFLICT: the multi-stream composite family (two float2 stage-in streams at slots 0 and 1, lldb: mvp at slot 2) with an AIR that says buffer(1). The bound bytes follow
      * the AIR (unchanged behaviour), the conflict is counted. A normal pipeline (one stream) is not counted. */
