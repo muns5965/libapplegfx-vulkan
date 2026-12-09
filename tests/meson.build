@@ -2141,6 +2141,13 @@ if fs.is_file(meson.current_source_dir() / 'capture-dedup-collision-unit.c') and
   test('capture blob dedup (forced key collisions, earlier-run files, key edges)', cdc_test)
 endif
 
+# capture lock-thread cost per blob (sync hash+write / repeat compare vs async memcpy hand-off): a bench, run by hand; built, not registered as a test
+if fs.is_file(meson.current_source_dir() / 'capture-lock-cost-bench.c') and vulkan_dep.found()
+  executable('capture-lock-cost-bench', 'capture-lock-cost-bench.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep], build_by_default : true)
+endif
+
 # ARM64 render replay capture (LAGFX_ARM64_DUMP_DATA=1): format round trip through the loader, filters, caps, on lavapipe.
 if fs.is_file(meson.current_source_dir() / 'arm64-capture-unit.c') and vulkan_dep.found()
   cap_test = executable('arm64-capture-unit',
