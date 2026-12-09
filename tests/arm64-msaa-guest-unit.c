@@ -59,6 +59,9 @@ static VkResult scm_ifp(void *c, const VkPhysicalDeviceImageFormatInfo2 *in, VkI
     if (r == VK_SUCCESS) o->imageFormatProperties.sampleCounts &= s->mask;
     return r;
 }
+static bool g_has8;
+static void scm_set(VkSampleCountFlags mask);
+static void base_backend(void) { if (g_has8) scm_set(VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT); else lagfx_fmtcap_test_backend = NULL; }
 static void scm_set(VkSampleCountFlags mask) {
     static lagfx_fmtcap_backend_t st; const lagfx_fmtcap_backend_t *real = lagfx_fmtcap_device_backend(g_dev->vk->phys_device, &st);
     g_scm.real = *real; g_scm.mask = mask;
@@ -382,7 +385,8 @@ int main(void) {
     VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(g_dev->vk->phys_device, &pr);
     /* The exact-mode refusal cases below ask for 8 samples and assert a device that offers 1|4 only (Mesa 25 lavapipe: framebufferColorSampleCounts 0x5). A device that offers 8x
      * (Mesa 26 lavapipe: 0xd) grants them, so those assertions would fail for a reason that has nothing to do with the code under test: skip, loudly, instead of a false FAIL. */
-    if (pr.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_8_BIT) { printf("SKIP: the device offers 8x MSAA (framebufferColorSampleCounts=0x%x); this suite's refusal cases need a device with 1|4 only\n", (unsigned)pr.limits.framebufferColorSampleCounts); lagfx_device_free(g_dev); free(g_mem); return 77; }
+    /* Mesa 26 lavapipe offers 1|4|8 (0xd); this suite's refusal cases are written for a device with 1|4 only. Instead of skipping the whole suite, present such a device through the format-capability injection (base_backend()) so every case runs; the device's real limit is reported below. */
+    g_has8 = (pr.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0; if (g_has8) printf("NOTE: the device offers 8x (framebufferColorSampleCounts=0x%x): presented as 1|4 through the format-capability injection\n", (unsigned)pr.limits.framebufferColorSampleCounts); base_backend();
     if (!(pr.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) || !pr.limits.standardSampleLocations) { puts("SKIP: needs 4x and standard sample locations"); return 77; }
     { char bn[64]; snprintf(bn, sizeof bn, "msaa guest, backend=%s", lagfx_vk_render_backend(g_dev->vk) == LAGFX_RENDER_LEGACY ? "legacy" : "dynamic");
       if (lagfx_test_validation_expect(g_dev->vk, bn) != 0) { puts("FAIL: validation positive control"); return 1; } }
@@ -402,7 +406,7 @@ int main(void) {
       dim_set(1 | 2, 1 | 2);               assert(devinfo_msaa(LAGFX_PROTO_ARM64_VMAPPLE, &ms) == 2u && ms.devinfo_clamped == 1);
       dim_set(1 | 2 | 4, 1 | 2);           assert(devinfo_msaa(LAGFX_PROTO_ARM64_VMAPPLE, &ms) == 2u && ms.devinfo_clamped == 1);       /* depth lacks 4x: the pass colour + depth pair would be refused */
       dim_set(1 | 4, 1 | 2);               assert(devinfo_msaa(LAGFX_PROTO_ARM64_VMAPPLE, &ms) == 1u && ms.devinfo_clamped == 1);       /* no common count above 1 */
-      lagfx_fmtcap_test_backend = NULL;
+      base_backend();
       puts("PASS device-info reply (arm64 and x86 table): MSAASamples = largest exact-mode count of the common colour + depth formats, ceiling 4: 1|4 -> 4 (2x gap counted devinfo_gap), 1|2|4 -> 4, 1|2|4|8 -> 4, 1 -> 1, 1|2 -> 2, colour 1|2|4 + depth 1|2 -> 2, colour 1|4 + depth 1|2 -> 1"); }
 
     /* alpha-to-coverage / sample-shading plumbing from the injectable flag (msaa_host.h; UNWIRED from the guest pipeline descriptor [N]): the exec path's pipeline build carries them and counts them.
@@ -476,7 +480,7 @@ int main(void) {
     { sc_t s = sc(REF_MS8, 80, 4, 4, 4, 2, REF_TEX); s.sentinel = true; gr_run(&s, &g);
       assert(g.ms.ms_exact_refused == 1 && g.ms.ms_images_created == 0 && g.ms.ms_compat_1x == 0 && g.draws == 0 && g.val == 0 && is_sentinel(g.bgra, sizeof g.bgra));
       puts("PASS exact: injected 1-sample-only device, 4x asked: refused"); }
-    lagfx_fmtcap_test_backend = NULL;
+    base_backend();
     /* exact 4x still works on this device (control for the refusals above): test_resolve ran first */
 
     /* COMPAT (LAGFX_MSAA_COMPAT=1, default OFF): the downgrades are permitted and counted separately; they are NOT exact MSAA */
@@ -500,7 +504,7 @@ int main(void) {
     { sc_t s = sc(REF_MS8, 80, 4, 4, 4, 2, REF_TEX); s.sentinel = true; gr_run(&s, &g);
       assert(g.ms.ms_images_created == 0 && g.ms.ms_compat_1x == 1 && g.ms.resolves_by_copy == 1 && g.draws == 1 && g.val == 0);
       puts("PASS compat: injected 1-sample-only device: 4x asked -> compat_1x counted, copy resolve, renders"); }
-    lagfx_fmtcap_test_backend = NULL;
+    base_backend();
 
     /* mode switched after a compat image exists: an exact-mode pass must not render into the approximation */
     { sc_t s = sc(REF_MS8, 80, 4, 4, 8, 2, REF_TEX); s.sentinel = true; gr_run_switch(&s, &g);
