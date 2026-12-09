@@ -141,6 +141,26 @@ static void run_matrix(ctx_t *c, const lagfx_pipeline_desc_t *d0, const uint32_t
         variant(c, "c3", "both of the above", DIAG_MEANING, build_once(c, &d, vs, vsn, fs, fsn, ve, fe), true, NULL);
         if (d0->raster_order_access) { d = *d0, d.raster_order_access = 0; variant(c, "c4", "without the rasterization-order attachment access flag", DIAG_MEANING, build_once(c, &d, vs, vsn, fs, fsn, ve, fe), true, NULL); }
     }
+    /* (c5..) colour write mask variants (DIAGNOSTIC; the Y700 PSO 40 built with mask 0 and failed with 0xf): the same state with every attachment's mask set to one value,
+       then one slot masked alone. The mask changes what the fragment shader must write, so these rows only locate the failing part: they are never a product fix. */
+    {
+        static const struct { const char *id, *what; uint32_t m; } mk[] = {
+            { "c5", "colour write mask 0x0 on every attachment", 0x0 }, { "c6r", "write mask R only", 0x1 }, { "c6g", "write mask G only", 0x2 },
+            { "c6b", "write mask B only", 0x4 }, { "c6a", "write mask A only", 0x8 }, { "c6rgb", "write mask RGB (no alpha)", 0x7 } };
+        for (unsigned k = 0; k < sizeof mk / sizeof mk[0]; k++) {
+            lagfx_pipeline_desc_t d = *d0;
+            d.color_write_mask = mk[k].m, d.masks_valid = 1;
+            for (unsigned q = 0; q < 4; q++) d.color_write_masks[q] = mk[k].m;
+            variant(c, mk[k].id, mk[k].what, "DIAGNOSTIC: changes which outputs are written", build_once(c, &d, vs, vsn, fs, fsn, ve, fe), true, NULL);
+        }
+        if (d0->n_color >= 2) for (unsigned keep = 0; keep < 2; keep++) {
+            lagfx_pipeline_desc_t d = *d0;
+            d.masks_valid = 1;
+            for (unsigned q = 0; q < 4; q++) d.color_write_masks[q] = d0->masks_valid ? d0->color_write_masks[q] : 0xfu;
+            d.color_write_masks[keep ? 0 : 1] = 0;
+            variant(c, keep ? "c7b" : "c7a", keep ? "attachment 0 masked off, the rest as recorded" : "attachment 1 masked off, the rest as recorded", "DIAGNOSTIC: changes which outputs are written", build_once(c, &d, vs, vsn, fs, fsn, ve, fe), true, NULL);
+        }
+    }
     /* (d) which stage: stubs (valid, no inputs / outputs) for one or both stages */
     variant(c, "d0", "both stages stubbed (does the STATE alone build?)", "DIAGNOSTIC: changes meaning (no real shader)", build_once(c, d0, lagfx_stub_vs_spv, sizeof lagfx_stub_vs_spv, lagfx_stub_fs_spv, sizeof lagfx_stub_fs_spv, "main", "main"), true, NULL);
     variant(c, "d1", "real VERTEX + stub fragment (the VS fails if this fails)", "DIAGNOSTIC: changes meaning (stub stage)", build_once(c, d0, vs, vsn, lagfx_stub_fs_spv, sizeof lagfx_stub_fs_spv, ve, "main"), true, NULL);
