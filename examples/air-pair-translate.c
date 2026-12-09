@@ -67,6 +67,7 @@ static int table(const char *label, const uint8_t *spv, size_t n, lagfx_spv_bind
 
 int main(int argc, char **argv) {
     { const char *k = getenv("LAGFX_KEEP_UNUSED_BUFFER_ARGS"); if (k && k[0] == '1') lagfx_air2spv_set_keep_unused_buffer_args(1); }
+    { const char *k = getenv("LAGFX_NARROW_INT64"); if (k && k[0] == '1') lagfx_air2spv_set_narrow_int64(1); }   /* the product's Int64 narrowing (arm64_pipeline.c) for a device without shaderInt64: used by tools/spec-config */
     if (argc != 4) { fprintf(stderr, "usage: %s <vs.air.bc> <fs.air.bc> <out-prefix>\n", argv[0]); return 2; }
     size_t vn = 0, fn = 0;
     uint8_t *vbc = slurp(argv[1], &vn), *fbc = slurp(argv[2], &fn);

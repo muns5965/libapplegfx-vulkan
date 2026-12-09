@@ -2118,6 +2118,14 @@ if fs.is_file(meson.current_source_dir() / 'capture-hash-fast-unit.c') and vulka
   test('capture blob hash (fast key, FNV identity unchanged)', chf_test)
 endif
 
+# the pre-built specialized fragment modules need no Int64 (the Y700 has no shaderInt64: the fallback never ran)
+if fs.is_file(meson.current_source_dir() / 'spec-fs-caps-unit.c')
+  sfc_test = executable('spec-fs-caps-unit', 'spec-fs-caps-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep], build_by_default : true)
+  test('spec_fs modules need no Int64 (unit)', sfc_test)
+endif
+
 # capture blob dedup under forced key collisions (bytes are compared, not trusted by the key)
 if fs.is_file(meson.current_source_dir() / 'capture-dedup-collision-unit.c') and vulkan_dep.found()
   cdc_test = executable('capture-dedup-collision-unit', 'capture-dedup-collision-unit.c',
