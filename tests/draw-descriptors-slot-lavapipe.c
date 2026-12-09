@@ -168,7 +168,15 @@ int main(void) {
     /* INFO a. slot 1 empty, matrix only at slot 2 */
     bind_slot(t, 1, 0, 0); bind_slot(t, 2, 3, 0);
     CHECK(bound64(p, t, got) == 0, "build failed");
-    printf("  INFO slot1 empty, slot2=B       bound: %s   (heuristic fallback: stage-in skip + MTXSCAN)\n", who(got, &A, &B, &S));
+    printf("  INFO slot1 empty, slot2=B       bound: %s   (default: heuristic fallback, unchanged; counted as AUTHBIND-MISS)\n", who(got, &A, &B, &S));
+    setenv("LAGFX_STRICT_BUFFER_SLOT", "1", 1);
+    CHECK(bound64(p, t, got) == 0, "build failed");
+    printf("  slot1 empty, slot2=B, STRICT    bound: %s\n", who(got, &A, &B, &S));
+    CHECK(!memcmp(got, &Z, 64), "strict mode: an empty buffer(1) must bind nothing, got %s", who(got, &A, &B, &S));
+    bind_slot(t, 1, 2, 0);   /* strict mode does not change a present slot */
+    CHECK(bound64(p, t, got) == 0 && !memcmp(got, &A, 64), "strict mode with slot 1 present: expected A");
+    bind_slot(t, 1, 0, 0);
+    unsetenv("LAGFX_STRICT_BUFFER_SLOT");
 
     /* INFO b. AIR metadata absent, slot 1 = A, slot 2 = B, slot 0 stage-in data passes the mvp signature */
     t->pending_pipeline.spv_binding_metal[0] = -1;

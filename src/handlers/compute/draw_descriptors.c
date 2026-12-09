@@ -27,6 +27,7 @@
 #endif
 
 #include <stddef.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -386,8 +387,23 @@ VkDescriptorSet lagfx_build_draw_descriptor_set(
                               (int)midx, auth->ref, (unsigned long long)auth->offset);
                 }
             }
-            if (bs) {
-                /* authoritative hit — skip all heuristics below */
+            /* The AIR names this binding's Metal slot (midx >= 0) but that slot holds no buffer: the heuristics below would bind ANOTHER slot's bytes
+             * (typically the stage-in vertex stream) as the shader's buffer. Default: unchanged (compatibility), but counted and the first case logged.
+             * LAGFX_STRICT_BUFFER_SLOT=1: bind nothing (a zero buffer) instead of a guess. Tests: tests/draw-descriptors-slot-lavapipe.c. */
+            bool strict_empty = false;
+            if (!bs && midx >= 0 && midx < (int16_t)LAGFX_MAX_BINDING_SLOTS) {
+                static _Atomic uint64_t miss_n;
+                uint64_t k = atomic_fetch_add_explicit(&miss_n, 1, memory_order_relaxed);
+                strict_empty = getenv("LAGFX_STRICT_BUFFER_SLOT") != NULL;
+                if (k == 0u || (k & (k - 1u)) == 0u)   /* 1st, 2nd, 4th, 8th ... occurrence */
+                    LAGFX_LOG("AUTHBIND-MISS #%llu: binding %u names Metal buffer(%d) but that slot is empty (ref=0x%x valid=%d); %s",
+                              (unsigned long long)(k + 1u), binding_no[i], (int)midx,
+                              (bind_is_frag ? task->bindings.fragment_buffers[midx].ref : task->bindings.vertex_buffers[midx].ref),
+                              (int)(bind_is_frag ? task->bindings.fragment_buffers[midx].valid : task->bindings.vertex_buffers[midx].valid),
+                              strict_empty ? "STRICT: nothing bound" : "heuristic fallback (may bind another slot's bytes)");
+            }
+            if (bs || strict_empty) {
+                /* authoritative hit — skip all heuristics below (or strict: no guess) */
             } else if (m1_texcomp) {
                 /* TEXCOMP demux: fragment buffers are at binding >= FRAG_BASE
                  * (resolve by ordinal among fragment STORAGE bindings →
