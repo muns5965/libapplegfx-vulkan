@@ -306,6 +306,8 @@ static void maybe_summary(uint64_t now_ns) {
         char line[4096];
         lagfx_hold_format(line, sizeof line, &cur, &g_since, (double)(now_ns - last) / 1e9);
         atomic_fetch_add_explicit(&g_summaries, 1, memory_order_relaxed);
+        { struct timespec ct; clock_gettime(CLOCK_MONOTONIC, &ct);   /* the host's g7-display-mode abs_ms is CLOCK_MONOTONIC in ms too: this line ties the two logs (the library log has no per-line time) */
+          LAGFX_LOG("g7-clock: mono_ms=%llu (CLOCK_MONOTONIC; same clock as the host log's g7-display-mode abs_ms; written before every g7-gpu-hold line)", (unsigned long long)ct.tv_sec * 1000ull + (unsigned long long)ct.tv_nsec / 1000000ull); }
         LAGFX_LOG("%s", line);
     }
     g_since = cur;
