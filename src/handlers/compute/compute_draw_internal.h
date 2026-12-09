@@ -69,6 +69,9 @@ VkDescriptorSet lagfx_build_draw_descriptor_set(
         const uint8_t *binding_no, const uint8_t *binding_kind, const uint64_t *cxs_raw, uint32_t n,
         VkBuffer *out_bufs, VkDeviceMemory *out_mems, uint32_t *out_n);
 
+/* draw_descriptors.c — AUTHBIND diagnostics: empty AIR-named slot (miss) / AIR slot that is also a multi-stream stage-in stream (conflict) */
+void lagfx_authbind_stats(uint64_t *miss, uint64_t *conflict);
+
 /* draw_emit.c — pipeline cache, vertex upload, draw emission */
 void lagfx_pending_pipeline_drop_cache(lagfx_task_entry_t *task, VkDevice device);
 VkPipeline lagfx_get_cached_pipeline(lagfx_task_entry_t *task, VkDevice device,

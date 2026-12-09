@@ -43,6 +43,14 @@ typedef int lagfx_draw_descriptors_not_empty_t;
  * binding number doubles as the Metal resource index (the translator assigns
  * bindings in resource-arg/index order); we bind the guest buffer at that slot,
  * checking the fragment then vertex buffer table. */
+/* AUTHBIND diagnostics (process-wide, relaxed): miss = the AIR names buffer(n) but that slot is empty; conflict = the AIR-named slot is ALSO a stage-in stream of the multi-stream
+ * composite family (lagfx_vtx_multi_stream(): lldb ground truth pos@0 tex@1 mvp@2), i.e. the AIR's buffer(n) and the live binding disagree about which slot holds the matrix. */
+static _Atomic uint64_t g_authbind_miss, g_authbind_conflict;
+void lagfx_authbind_stats(uint64_t *miss, uint64_t *conflict) {
+    if (miss) *miss = atomic_load_explicit(&g_authbind_miss, memory_order_relaxed);
+    if (conflict) *conflict = atomic_load_explicit(&g_authbind_conflict, memory_order_relaxed);
+}
+
 VkDescriptorSet lagfx_build_draw_descriptor_set(
         lagfx_protocol_t *p, lagfx_task_entry_t *task,
         struct lagfx_vk_state *vk, VkDescriptorSetLayout dsl,
@@ -382,6 +390,12 @@ VkDescriptorSet lagfx_build_draw_descriptor_set(
                         : &task->bindings.vertex_buffers[midx];
                 if (auth->valid && auth->ref != 0u) {
                     bs = auth;
+                    if (!bind_is_frag && midx < 2 && lagfx_vtx_multi_stream(task)) {   /* slots 0/1 are the pos/tex streams of this family: the AIR says one of them is the matrix */
+                        uint64_t k = atomic_fetch_add_explicit(&g_authbind_conflict, 1, memory_order_relaxed);
+                        if (k == 0u || (k & (k - 1u)) == 0u)
+                            LAGFX_LOG("AUTHBIND-CONFLICT #%llu: AIR puts the matrix at buffer(%d) but slots 0 and 1 are the multi-stream pos/tex streams (lldb: mvp at slot 2); binding "
+                                      "vertex_buffers[%d] ref=0x%x off=%llu as the matrix", (unsigned long long)(k + 1u), (int)midx, (int)midx, auth->ref, (unsigned long long)auth->offset);
+                    }
                     LAGFX_LOG("AUTHBIND: binding %u -> %s_buffers[%d] ref=0x%x off=%llu",
                               binding_no[i], bind_is_frag ? "fragment" : "vertex",
                               (int)midx, auth->ref, (unsigned long long)auth->offset);
@@ -392,8 +406,7 @@ VkDescriptorSet lagfx_build_draw_descriptor_set(
              * LAGFX_STRICT_BUFFER_SLOT=1: bind nothing (a zero buffer) instead of a guess. Tests: tests/draw-descriptors-slot-lavapipe.c. */
             bool strict_empty = false;
             if (!bs && midx >= 0 && midx < (int16_t)LAGFX_MAX_BINDING_SLOTS) {
-                static _Atomic uint64_t miss_n;
-                uint64_t k = atomic_fetch_add_explicit(&miss_n, 1, memory_order_relaxed);
+                uint64_t k = atomic_fetch_add_explicit(&g_authbind_miss, 1, memory_order_relaxed);
                 strict_empty = getenv("LAGFX_STRICT_BUFFER_SLOT") != NULL;
                 if (k == 0u || (k & (k - 1u)) == 0u)   /* 1st, 2nd, 4th, 8th ... occurrence */
                     LAGFX_LOG("AUTHBIND-MISS #%llu: binding %u names Metal buffer(%d) but that slot is empty (ref=0x%x valid=%d); %s",

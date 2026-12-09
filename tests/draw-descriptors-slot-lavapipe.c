@@ -188,6 +188,27 @@ int main(void) {
     printf("  INFO same, MTXSCAN disabled                          bound: %s\n", who(got, &A, &B, &S));
     unsetenv("LAGFX_DISABLE_M2_MTXSCAN");
 
+    /* AUTHBIND-CONFLICT: the multi-stream composite family (two float2 stage-in streams at slots 0 and 1, lldb: mvp at slot 2) with an AIR that says buffer(1). The bound bytes follow
+     * the AIR (unchanged behaviour), the conflict is counted. A normal pipeline (one stream) is not counted. */
+    t->pending_pipeline.spv_binding_metal[0] = 1;
+    bind_slot(t, 0, 1, 0); bind_slot(t, 1, 2, 0); bind_slot(t, 2, 3, 0);
+    uint64_t m0, c0, m1, c1;
+    lagfx_authbind_stats(&m0, &c0);
+    t->pending_pipeline.n_vtx_inputs = 3; t->pending_pipeline.vtx_in_comp[0] = 4; t->pending_pipeline.vtx_in_comp[1] = 2;   /* interleaved family: not multi-stream */
+    CHECK(bound64(p, t, got) == 0, "build failed");
+    lagfx_authbind_stats(&m1, &c1);
+    CHECK(c1 == c0, "a non-multi-stream pipeline must not count a conflict (%llu -> %llu)", (unsigned long long)c0, (unsigned long long)c1);
+    t->pending_pipeline.vtx_in_comp[0] = 2; t->pending_pipeline.vtx_in_comp[1] = 2;                                            /* pos2 + tex2: multi-stream */
+    CHECK(bound64(p, t, got) == 0, "build failed");
+    lagfx_authbind_stats(&m1, &c1);
+    printf("  multi-stream (pos@0 tex@1 mvp@2), AIR buffer(1)  bound: %s   conflicts counted: %llu\n", who(got, &A, &B, &S), (unsigned long long)(c1 - c0));
+    CHECK(c1 == c0 + 1, "multi-stream pipeline with the AIR matrix at buffer(1): expected one AUTHBIND-CONFLICT, got %llu", (unsigned long long)(c1 - c0));
+    CHECK(!memcmp(got, &A, 64), "behaviour must be unchanged by the diagnostic (still the AIR slot)");
+    t->pending_pipeline.spv_binding_metal[0] = 2;   /* AIR says buffer(2): agrees with the lldb layout, no conflict */
+    CHECK(bound64(p, t, got) == 0, "build failed");
+    lagfx_authbind_stats(&m1, &c1);
+    CHECK(c1 == c0 + 1 && !memcmp(got, &B, 64), "AIR buffer(2) on a multi-stream pipeline: B, no further conflict");
+
     vkDestroyDescriptorSetLayout(vk->device, g_dsl, NULL);
     printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "PASS", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
