@@ -127,8 +127,9 @@ size_t lagfx_draw_acct_format(const lagfx_draw_acct_t *a, char *buf, size_t cap)
         if (!lost && !s->unresolved) continue;
         n += (size_t)snprintf(buf + n, cap - n, " key=");
         for (uint32_t b = 0; b < s->klen && b < 12u && n < cap; b++) n += (size_t)snprintf(buf + n, cap - n, "%02x", s->key[b]);
-        if (n < cap) n += (size_t)snprintf(buf + n, cap - n, "{exec=%llu deferred=%llu rerun_ok=%llu rerun_lost=%llu unresolved=%llu lost=%llu vk=%d}", (unsigned long long)s->executed, (unsigned long long)s->deferred,
-                                           (unsigned long long)s->rerun_ok, (unsigned long long)s->rerun_lost, (unsigned long long)s->unresolved, (unsigned long long)lost, (int)s->vk_result);
+        char vkbuf[16]; if (s->vk_result) snprintf(vkbuf, sizeof vkbuf, "%d", (int)s->vk_result); else snprintf(vkbuf, sizeof vkbuf, "unknown");
+        if (n < cap) n += (size_t)snprintf(buf + n, cap - n, "{exec=%llu deferred=%llu rerun_ok=%llu rerun_lost=%llu unresolved=%llu lost=%llu vk=%s}", (unsigned long long)s->executed, (unsigned long long)s->deferred,
+                                           (unsigned long long)s->rerun_ok, (unsigned long long)s->rerun_lost, (unsigned long long)s->unresolved, (unsigned long long)lost, vkbuf);   /* 0 = no VkResult was noted: shown as "unknown", never as VK_SUCCESS */
     }
     if (n >= cap) n = cap - 1u, buf[n] = 0;
     return n;
