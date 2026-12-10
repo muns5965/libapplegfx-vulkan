@@ -22,7 +22,7 @@
  *                                                                                                                              serialized descriptor naming a kernel function: also ASSUMED (tag unknown)
  *   211  0xd3  setThreadgroupMemoryLength    {u64 length, u32 index}  (20 B total)                                            documented (pvg-vulkan oracle + Henge, henge docs/research/oss-opcodes.md 2.4)
  *   219  0xdb  writeDescriptor               {u32 dispatchType 0 serial / 1 concurrent} (12 B total)                          documented (same); recorded, dispatches stay serial (a valid refinement of concurrent)
- *   212..215 0xd4..0xd7 fences / barriers, 0xd8 imageblock size, 0xe3 compressed texture flush: no-ops here (every dispatch is bracketed by full barriers).
+ *   212..215 0xd4..0xd7 fences / barriers, 0xe3 compressed texture flush: no-ops here; 0xd8 (216) setImageblockWidth:height: {u32 w, u32 h} is recorded in the state (documented: Apple's host, pvg_metal.m compute:) (every dispatch is bracketed by full barriers).
  *   204  0xcc  "table A"                     {u32 first, u32 count, count x u32 ref}  (20 B total for count 1)                       SHAPE ASSUMED from the device census (g7-seg-census: tag 204 = SAMPLER table per device evidence, 20 B, payload u32 0,1,2; present in
  *                                                                                                                              120 of 153 segments, 160 of 204 in the larger runs); WHAT it binds (textures? offsets?) is NOT known
  *   206  0xce  "table B"                     same shape                                                                         device census: tag 206, 20 B, payload u32 0,1,12; twice per segment (306 / 153)
@@ -65,7 +65,8 @@ typedef enum {
     LAGFX_A64_CMP_REC_DESCRIPTOR,
     LAGFX_A64_CMP_REC_AUX_TABLE,      /* tags 204 / 206: {u32 first, u32 count, count x u32 ref} (ASSUMED shape, meaning unknown): recorded, does not taint */
     LAGFX_A64_CMP_REC_DISPATCH,       /* dispatchThreadgroups / dispatchThreads */
-    LAGFX_A64_CMP_REC_IGNORED,        /* no-op by design (fences, barriers, imageblock size, compressed flush) */
+    LAGFX_A64_CMP_REC_IMAGEBLOCK,     /* tag 216 {u32 width, u32 height}, both 1..256 (Apple's host: setImageblockWidth:height:); recorded in the state only, see the table in docs/agx-tag-correspondence.md */
+    LAGFX_A64_CMP_REC_IGNORED,        /* no-op by design (fences, barriers, compressed flush; an out-of-range imageblock size, which Apple's host also skips) */
     LAGFX_A64_CMP_REC_TAINT,          /* a state-changing record whose layout is not known: the encoder state can no longer be trusted */
     LAGFX_A64_CMP_REC_UNSUPPORTED     /* no layout / no executor (indirect dispatches, anything else) */
 } lagfx_a64_cmp_kind_t;
@@ -80,6 +81,7 @@ typedef struct {
     uint32_t index; uint64_t length;  /* TGMEM (SET_BUFFER_OFFSET: index, and the new offset in `offset`) */
     uint64_t offset;                  /* SET_BUFFER_OFFSET */
     uint32_t dispatch_type;           /* DESCRIPTOR */
+    uint32_t ib_w, ib_h;              /* IMAGEBLOCK */
     bool threads;                     /* DISPATCH: dispatchThreads (n = thread grid) instead of dispatchThreadgroups (n = group grid) */
     uint64_t n[3], tg[3];             /* DISPATCH */
 } lagfx_a64_cmp_rec_t;
@@ -100,6 +102,7 @@ typedef struct {
     struct { bool set; uint64_t len; } tg[LAGFX_A64_CMP_MAX_SLOTS];
     struct { bool set; uint32_t ref; } aux[2][LAGFX_A64_CMP_MAX_SLOTS];   /* [0] = tag 204 = SAMPLER table (applied to runtime sampler arguments: arm64_compute.c table_sampler; default sampler when absent), [1] = tag 206 = TEXTURE table (bound by Metal texture index; device evidence in arm64_compute.c) */
     uint32_t dispatch_type;
+    uint32_t imageblock_w, imageblock_h;   /* tag 216, 0 = never set. RECORDED ONLY: the translator has no compute imageblock memory (pipeline info 0x1cb answers length 0), so no dispatch consumes it yet */
     bool tainted;
 } lagfx_a64_cmp_state_t;
 

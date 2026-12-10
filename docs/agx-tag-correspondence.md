@@ -155,9 +155,9 @@ cheap and safe they are, not by evidence of use.
 | 211 | 0xd3 | setThreadgroupMemoryLength | `{length u64, index u32}` | applies | none | implemented; documented |
 | 212, 213 | 0xd4, 0xd5 | updateFence / waitForFence | `{ref}` | applies | none | ignored (every dispatch is bracketed by full barriers) |
 | 214, 215 | 0xd6, 0xd7 | memoryBarrier(buffers+textures) | - | applies | none | ignored (same reason) |
-| 216 | 0xd8 | setImageblockWidth:height: | `{width u32, height u32}` each <= 256 | applies | none | **ignored (gap)**: Apple's own source says a macOS 27 glass / blur kernel has undefined imageblock memory without it ("toolbars black with coloured blocks") |
+| 216 | 0xd8 | setImageblockWidth:height: | `{width u32, height u32}` each 1..256 | applies | decoded + recorded in `lagfx_a64_cmp_state_t.imageblock_w/h` (out of range or < 8 bytes: ignored, as Apple) | **partial**: the value is kept but NOTHING consumes it - the translator has no compute imageblock memory (only tile kernels, `arm64_tile.c`; pipeline info 0x1cb answers length 0). Apple's source: a macOS 27 glass / blur kernel without it shows black toolbars with coloured blocks. Host-tested only |
 | 219 | 0xdb | not a Metal call | `{dispatch type}` | no-op | none | recorded; dispatches stay serial |
-| 205, 210, 217, 218 | 0xcd, 0xd2, 0xd9, 0xda | - | layouts unknown | skips and continues | none | **taint**: every later dispatch of the segment is skipped; Apple carries on. A difference in behaviour, no guest has been seen to send them (the 153 logged compute segments carry 200, 203, 204, 206, 208, 219 only) |
+| 205, 210, 217, 218 | 0xcd, 0xd2, 0xd9, 0xda | - | 210 = indirect stage-in region `{u32 buffer ref, u64 offset}` (oss-opcodes 2.4); 205 / 217 / 218 unknown | skips and continues | none | **taint kept (decided, pinned by test)**: later dispatches of the segment are skipped. Ignoring is only right if the record cannot change a result; for 210 (stage-in, like 209) and the three undocumented ones that is not shown. No guest has been seen to send them (153 logged compute segments: 200, 203, 204, 206, 208, 219 only). Revisit when a capture shows one |
 | 227, 230 | 0xe3, 0xe6 | compressed flush / dispatchThreads indirect | - | skips | none | ignored / unsupported |
 
 ## Blit segment (type 2)

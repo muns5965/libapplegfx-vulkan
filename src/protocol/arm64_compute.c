@@ -65,9 +65,18 @@ bool lagfx_a64_cmp_decode(uint32_t tag, const uint8_t *rec, uint32_t n, lagfx_a6
         if (o->count > LAGFX_A64_CMP_MAX_SLOTS || o->first > LAGFX_A64_CMP_MAX_SLOTS || o->first + o->count > LAGFX_A64_CMP_MAX_SLOTS || (uint64_t)n != 8ull + 4ull * o->count) { o->kind = LAGFX_A64_CMP_REC_BAD; return false; }
         o->entries = rec + 8, o->kind = LAGFX_A64_CMP_REC_AUX_TABLE;
         return true;
-    case 212: case 213: case 214: case 215: case 216: case 227:   /* 0xd4..0xd8 fences / barriers / imageblock size, 0xe3 */
+    case 216:   /* 0xd8 setImageblockWidth:height: {u32 width, u32 height}. Apple's host applies it only when the record has 8 bytes and both values are 1..256, and skips it silently otherwise: the same here */
+        if (n < 8u) { o->kind = LAGFX_A64_CMP_REC_IGNORED; return true; }
+        o->ib_w = lagfx_le32(rec), o->ib_h = lagfx_le32(rec + 4);
+        o->kind = (o->ib_w && o->ib_h && o->ib_w <= 256u && o->ib_h <= 256u) ? LAGFX_A64_CMP_REC_IMAGEBLOCK : LAGFX_A64_CMP_REC_IGNORED;
+        return true;
+    case 212: case 213: case 214: case 215: case 227:   /* 0xd4..0xd7 fences / barriers, 0xe3 */
         o->kind = LAGFX_A64_CMP_REC_IGNORED; return true;
-    case 205: case 209: case 210: case 217: case 218:   /* 0xcd, 0xd1 (stage-in region: Apple's host applies it, a stage_in kernel is not translated here), 0xd2, 0xd9, 0xda */
+    /* STAY TAINTS (checked, see docs/agx-tag-correspondence.md): Apple's host skips 205 / 210 / 217 / 218 ("compute command N skipped") and goes on, but ignoring is only right when the record cannot change a
+     * kernel's result, and for these four that is NOT established by any source: 209 (stage-in region) and 210 (its indirect form {u32 buffer ref, u64 offset}, henge docs/research/oss-opcodes.md 2.4) feed a
+     * stage_in kernel, which is not translated here; 205 sits between the sampler (204) and texture (206) tables and 217 / 218 have no documented layout or meaning. A dispatch after an unknown state change
+     * stays skipped (counted skip_bad_rec) rather than run with state the guest meant to differ. */
+    case 205: case 209: case 210: case 217: case 218:
         o->kind = LAGFX_A64_CMP_REC_TAINT; return true;
     default:
         o->kind = LAGFX_A64_CMP_REC_UNSUPPORTED; return true;   /* indirect dispatches, ICB, control flow, ... */
@@ -100,6 +109,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
         case LAGFX_A64_CMP_REC_SET_PIPELINE: st->have_pipe = true, st->pipe_ref = r.ref; break;
         case LAGFX_A64_CMP_REC_TGMEM: st->tg[r.index].set = true, st->tg[r.index].len = r.length; break;
         case LAGFX_A64_CMP_REC_DESCRIPTOR: st->dispatch_type = r.dispatch_type; break;
+        case LAGFX_A64_CMP_REC_IMAGEBLOCK: st->imageblock_w = r.ib_w, st->imageblock_h = r.ib_h; break;
         case LAGFX_A64_CMP_REC_IGNORED: CNTC(p, rec_ignored); break;
         case LAGFX_A64_CMP_REC_TAINT: CNTC(p, rec_unsupported); CLS(p, 1, tag); st->tainted = true; break;
         case LAGFX_A64_CMP_REC_UNSUPPORTED: CNTC(p, rec_unsupported); CLS(p, 0, tag); break;

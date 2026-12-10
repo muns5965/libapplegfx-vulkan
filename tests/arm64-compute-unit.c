@@ -175,6 +175,20 @@ static int cpu_tests(void) {
     { uint8_t t[4]; w32(t, 1); CHECK(lagfx_a64_cmp_decode(219, t, 4, &r) && r.kind == LAGFX_A64_CMP_REC_DESCRIPTOR && r.dispatch_type == 1); }
     CHECK(lagfx_a64_cmp_decode(201, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_UNSUPPORTED);
     CHECK(lagfx_a64_cmp_decode(209, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);   /* 0xd1 stage-in region: a state record this path does not apply */
+    {   /* 216 setImageblockWidth:height: {u32 w, u32 h}: Apple's host applies it only for 8+ bytes and 1..256 each */
+        uint8_t t[8]; w32(t, 32); w32(t + 4, 16);
+        CHECK(lagfx_a64_cmp_decode(216, t, 8, &r) && r.kind == LAGFX_A64_CMP_REC_IMAGEBLOCK && r.ib_w == 32 && r.ib_h == 16);
+        w32(t, 256); w32(t + 4, 256); CHECK(lagfx_a64_cmp_decode(216, t, 8, &r) && r.kind == LAGFX_A64_CMP_REC_IMAGEBLOCK);
+        w32(t, 257); w32(t + 4, 16); CHECK(lagfx_a64_cmp_decode(216, t, 8, &r) && r.kind == LAGFX_A64_CMP_REC_IGNORED);
+        w32(t, 0); w32(t + 4, 16); CHECK(lagfx_a64_cmp_decode(216, t, 8, &r) && r.kind == LAGFX_A64_CMP_REC_IGNORED);
+        w32(t, 16); w32(t + 4, 0); CHECK(lagfx_a64_cmp_decode(216, t, 8, &r) && r.kind == LAGFX_A64_CMP_REC_IGNORED);
+        CHECK(lagfx_a64_cmp_decode(216, t, 7, &r) && r.kind == LAGFX_A64_CMP_REC_IGNORED);
+    }
+    /* 205 / 209 / 210 / 217 / 218 stay TAINT (not result-neutral by any source; Apple's host skips them) */
+    CHECK(lagfx_a64_cmp_decode(205, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);
+    CHECK(lagfx_a64_cmp_decode(210, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);
+    CHECK(lagfx_a64_cmp_decode(217, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);
+    CHECK(lagfx_a64_cmp_decode(218, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);
     {   /* 207 setBufferOffset {u32 index, u64 offset}: the layout of Apple's host (devices/pvg_metal.m case 207) */
         uint8_t t[12]; w32(t, 3); w64(t + 4, 0x123456789abcull);
         CHECK(lagfx_a64_cmp_decode(207, t, 12, &r) && r.kind == LAGFX_A64_CMP_REC_SET_BUFFER_OFFSET && !r.assumed && r.index == 3 && r.offset == 0x123456789abcull);
