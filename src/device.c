@@ -182,10 +182,10 @@ static FILE *lagfx_log_file = NULL;
  * Opens the configured log file once, flushes after every write to ensure
  * real-time visibility in Docker logs. Falls back to stderr if file open
  * fails. */
-static uint64_t lagfx_log_bytes = 0, lagfx_log_errs = 0;
+static uint64_t lagfx_log_bytes = 0, lagfx_log_errs = 0;   /* updated from every thread that logs (async build worker, drain, main): relaxed atomics */
 
-uint64_t lagfx_log_bytes_written(void) { return lagfx_log_bytes; }
-uint64_t lagfx_log_write_errors(void) { return lagfx_log_errs; }
+uint64_t lagfx_log_bytes_written(void) { return __atomic_load_n(&lagfx_log_bytes, __ATOMIC_RELAXED); }
+uint64_t lagfx_log_write_errors(void) { return __atomic_load_n(&lagfx_log_errs, __ATOMIC_RELAXED); }
 
 static void lagfx_log_internal_(const char *prefix, const char *fmt, va_list args) {
     /* Initialize opcode trace array from env var on first log call */
@@ -238,7 +238,7 @@ static void lagfx_log_internal_(const char *prefix, const char *fmt, va_list arg
     int w1 = fprintf(lagfx_log_file, "LAGFX [%s] ", prefix);
     int w2 = vfprintf(lagfx_log_file, fmt, args_copy);
     int w3 = fprintf(lagfx_log_file, "\n");
-    if (w1 < 0 || w2 < 0 || w3 < 0) lagfx_log_errs++; else lagfx_log_bytes += (uint64_t)(w1 + w2 + w3);
+    if (w1 < 0 || w2 < 0 || w3 < 0) __atomic_fetch_add(&lagfx_log_errs, 1, __ATOMIC_RELAXED); else __atomic_fetch_add(&lagfx_log_bytes, (uint64_t)(w1 + w2 + w3), __ATOMIC_RELAXED);
     fflush(lagfx_log_file);  /* Ensure immediate flush for real-time visibility */
     va_end(args_copy);
 }
