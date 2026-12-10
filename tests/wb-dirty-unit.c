@@ -418,6 +418,19 @@ static void blit_exec(lagfx_protocol_t *p, int fmt, uint32_t flags, uint32_t ox,
     assert(lagfx_a64_res_end(x) == LAGFX_A64_DONE);
 }
 
+/* blit 303 (image -> image) from the second surface (src_ref) into rows [oy, oy + ch) of the target at x = ox (the same box on both sides, so the result is deterministic) */
+static void blit303_exec(lagfx_protocol_t *p, int fmt, uint32_t flags, uint32_t ox, uint32_t oy, uint32_t cw, uint32_t ch) {
+    uint32_t wire[4] = { tgt_ref(fmt), flags, src_ref(fmt), 1 };
+    lagfx_a64_rexec_t *x = lagfx_a64_res_begin(p, 1, (const uint8_t *)wire, 2);
+    assert(x);
+    uint8_t r[0x58]; memset(r, 0, sizeof r);
+    uint32_t a = src_ref(fmt), b = tgt_ref(fmt); uint64_t sx = ox, sy = oy, sz0 = 0, w = cw, h = ch, d = 1, dx = ox, dy = oy, dz = 0;
+    memcpy(r, &a, 4); memcpy(r + 4, &b, 4); memcpy(r + 8, &sx, 8); memcpy(r + 0x10, &sy, 8); memcpy(r + 0x18, &sz0, 8);
+    memcpy(r + 0x20, &w, 8); memcpy(r + 0x28, &h, 8); memcpy(r + 0x30, &d, 8); memcpy(r + 0x38, &dx, 8); memcpy(r + 0x40, &dy, 8); memcpy(r + 0x48, &dz, 8);
+    assert(lagfx_a64_blit_op(p, 303, r, sizeof r) == 1);
+    assert(lagfx_a64_res_end(x) == LAGFX_A64_DONE);
+}
+
 /* one randomized sequence; the same (seed, fmt, wbmode) must give the same guest-visible trace for every LAGFX_WB_DIRTY */
 static void do_run(run_t *out, int wbd, int fmt, int wbmode, uint64_t seed, int mutation) {
     lagfx_protocol_t *p;
@@ -435,7 +448,7 @@ static void do_run(run_t *out, int wbd, int fmt, int wbmode, uint64_t seed, int 
         else if (op < 42u) { rnd_region(SH, true); pass_exec(p, fmt, fl, 0, true); need_pull = false; force_exec = false; }
         else if (op < 46u) { pass_exec(p, fmt, fl, 1, false); need_pull = false; force_exec = false; }   /* flagged GPU write, no pass: nothing tracked */
         else if (op < 56u) { uint32_t ry = rn(SH - 1), rh = 1 + rn(SH - ry - 1 > 20 ? 20 : SH - ry - 1); raw_exec(p, fmt, fl, ry, rh, true, false, 0, 0); need_pull = false; force_exec = false; }
-        else if (op < 66u) { uint32_t cw = 1 + rn(SW), ch = 1 + rn(12), ox = rn(SW - cw + 1), oy = rn(SH - ch + 1); blit_exec(p, fmt, fl, ox, oy, cw, ch); need_pull = false; force_exec = false; }
+        else if (op < 66u) { uint32_t cw = 1 + rn(SW), ch = 1 + rn(12), ox = rn(SW - cw + 1), oy = rn(SH - ch + 1); if (rn(2)) blit303_exec(p, fmt, fl, ox, oy, cw, ch); else blit_exec(p, fmt, fl, ox, oy, cw, ch); need_pull = false; force_exec = false; }
         else if (op < 70u) { rnd_region(SH, false); g_sc[1] = rn(20); g_sc[3] = 1 + rn(3); pass_exec(p, fmt, fl, 1, true); need_pull = false; force_exec = false; }   /* a thin band near the top */
         else if (op < 82u) {   /* guest CPU writes some rows (pixel bytes only) */
             uint32_t y0 = rn(SH), n = 1 + rn(10);
