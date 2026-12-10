@@ -2157,7 +2157,7 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
         d.base_vertex > 0x7fffffffll || d.base_vertex < -0x7fffffffll - 1) { CNT(p).prim_unsupported++; CNT(p).draws_skipped++; tag_partial(p, tag); return; }
     if (d.instances > 1u) CNT(p).ext_draw_instanced++;
     if (d.base_instance || d.base_vertex) CNT(p).ext_draw_base++;
-    if (tag < 12u && !(tag & 1u)) CNT(p).ext_draw_wide++;
+    if ((tag < 12u && !(tag & 1u)) || tag == 28u) CNT(p).ext_draw_wide++;
     lagfx_a64_obj_t *ib = NULL;
     uint32_t isz = d.index_type == 1u ? 4u : 2u;
     if (d.indexed) {
@@ -2569,7 +2569,7 @@ static void render_tag(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const ui
         tag_done(p, tag);
         break;
     }
-    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 16: case 17:
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 16: case 17: case 28: case 29:
         draw_cmd(r, p, tag, rec, n);
         break;
     case 113: case 128:                      /* {index, count}, {ref, lod min f32, lod max f32}...: fragment / vertex sampler with LOD clamps */
@@ -2654,7 +2654,7 @@ static bool supported_tag(uint32_t tag) {
 static bool hint_tag(uint32_t tag) { return tag == 137u || tag == 27u || tag == 134u || tag == 135u || tag == 24u || tag == 25u; }
 static bool direct_tag(uint32_t tag) {
     switch (tag) {
-    case 0: case 2: case 3: case 4: case 5: case 6: case 8: case 9: case 10: case 11: case 16: case 17: case 113: case 128: case 127: case 129: case 101:
+    case 0: case 2: case 3: case 4: case 5: case 6: case 8: case 9: case 10: case 11: case 16: case 17: case 28: case 29: case 113: case 128: case 127: case 129: case 101:
     case 137: case 27: case 134: case 135: case 24: case 25: case 22: case 23: case 133: return true;
     case 155: case 156: case 157: case 158: case 159: case 160: case 161: case 162: case 163: case 164: return true;
     default: return false;

@@ -179,11 +179,11 @@ static void k_draw(void) {
     case 1: p32(r, 0, 3), p16(r, 4, (uint16_t)d->first), p16(r, 6, (uint16_t)d->count); cb_cmd(1, r, 8); break;
     case 2:
         if (!d->bv) { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)d->count), p16(r, 10, (uint16_t)d->ioff); cb_cmd(7, r, 12); }
-        else { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)d->ioff), p16(r, 10, (uint16_t)d->count), p16(r, 12, 1), p16(r, 14, (uint16_t)(int16_t)d->bv), p16(r, 16, 0); cb_cmd(11, r, 20); }
+        else { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)d->ioff), p16(r, 10, (uint16_t)d->count), p16(r, 12, 1), p16(r, 14, (uint16_t)(int16_t)d->bv), p16(r, 16, 0); cb_cmd(d->bv < 0 ? 29 : 11, r, 20); }   /* Apple's host: a negative 16-bit base vertex is sent as tag 0x1d, tag 0x0b reads it unsigned */
         break;
     case 3:
         if (!d->bv) { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p64(r, 8, d->count), p64(r, 16, d->ioff); cb_cmd(6, r, 24); }
-        else { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p64(r, 8, d->ioff), p64(r, 16, d->count), p64(r, 24, 1), p64(r, 32, (uint64_t)(int64_t)d->bv), p64(r, 40, 0); cb_cmd(10, r, 48); }
+        else { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p64(r, 8, d->ioff), p64(r, 16, d->count), p64(r, 24, 1), p64(r, 32, (uint64_t)(int64_t)d->bv), p64(r, 40, 0); cb_cmd(d->bv < 0 ? 28 : 10, r, 48); }   /* 0x1c carries the 0x0a record: both tags are exercised (negative base vertices use the "_2" form) */
         break;
     case 4: p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p32(r, 8, REF_IND), p64(r, 12, d->ioff), p64(r, 20, 0); cb_cmd(17, r, 28); break;
     }
@@ -252,7 +252,7 @@ static void test_indexed_attr(void) {
         check(M_ATTR, (draw_t){ .rec = 2, .type = 0, .ioff = offs[i], .count = 3u * (1u + i % 3u) }, 4u * (1u + 3u * i));
     check(M_ATTR, (draw_t){ .rec = 2, .type = 0, .ioff = IB16_FAR + 10, .count = 6 }, 8);   /* an offset deep in the page */
     static const int bvs[] = { 3, -3, 12 };
-    for (uint32_t i = 0; i < 3; i++) {   /* base vertex (0x0b, i16) with an odd (2 byte) index offset */
+    for (uint32_t i = 0; i < 3; i++) {   /* base vertex (0x0b unsigned / 0x1d signed, i16) with an odd (2 byte) index offset */
         check(M_ATTR, (draw_t){ .rec = 2, .type = 0, .ioff = 2u * (2u * i + 1u), .count = 6, .bv = bvs[i] }, 16);
         check(M_ATTR, (draw_t){ .rec = 3, .type = 0, .ioff = 2u * (3u * i + 2u), .count = 6, .bv = bvs[i] }, 16);   /* wide forms: 0x06 / 0x0a */
     }

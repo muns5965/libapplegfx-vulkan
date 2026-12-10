@@ -1,5 +1,5 @@
 /*
- * libapplegfx-vulkan — ARM64 render segment: draw command decoder (tags 0x00-0x0b direct, 0x10 / 0x11 indirect).
+ * libapplegfx-vulkan — ARM64 render segment: draw command decoder (tags 0x00-0x0b and 0x1c / 0x1d direct, 0x10 / 0x11 indirect).
  * src/protocol/arm64_draw_decode.h
  *
  * Pure decoding of the draw records into one neutral description; nothing here touches Vulkan or guest memory, so the layouts are unit-tested on their own
@@ -19,14 +19,16 @@
  *   0x09 indexed inst.    as 0x07, then u16 instances                                          (14 of 16)
  *   0x08 ... wide         as 0x06, then u64 instances                                          (32)
  *   0x0b indexed full     u16 prim, u16 index_type, u32 index_ref, u16 index_offset, u16 count (NOTE: offset BEFORE count), u16 instances,
- *                         i16 base_vertex (truncated by the serializer, sign-extended here), u16 base_instance   (18 of 20)
+ *                         u16 base_vertex (UNSIGNED: Apple's host, devices/pvg_metal.m case 11), u16 base_instance   (18 of 20)
+ *   0x1d indexed full, signed base vertex: the same record as 0x0b, but base_vertex is i16 (pvg_metal.m case 29: "can be negative")   (18 of 20)
  *   0x0a ... wide         u16 prim, u16 index_type, u32 index_ref, u64 index_offset, u64 count, u64 instances, i64 base_vertex, u64 base_instance   (48)
+ *   0x1c                  the same record as 0x0a (pvg_metal.m case 10 / 28 share one body)   (48)
  *   0x10 draw indirect    u64 indirect_offset, u32 indirect_ref, u16 prim                      (14 of 16)
  *   0x11 indexed indirect u16 prim, u16 index_type, u32 index_ref, u32 indirect_ref, u64 index_offset, u64 indirect_offset   (28)
  *
  * The indirect argument blocks (Metal's MTLDrawPrimitivesIndirectArguments / MTLDrawIndexedPrimitivesIndirectArguments) are four / five u32:
  *   {vertexCount, instanceCount, vertexStart, baseInstance}   and   {indexCount, instanceCount, indexStart, baseVertex (signed), baseInstance}.
- * Source of the layouts: the independent derivation in medfa12/apple-silicon-anyos-project (pvg-vulkan-wire ops/render.rs, contract/draw.rs), used for
+ * Source of the layouts: Apple's host (devices/pvg_metal.m in Henge, the 0x1c / 0x1d forms and the sign of 0x0b) and the independent derivation in medfa12/apple-silicon-anyos-project (pvg-vulkan-wire ops/render.rs, contract/draw.rs), used for
  * protocol facts only.
  */
 #ifndef LAGFX_PROTOCOL_ARM64_DRAW_DECODE_H

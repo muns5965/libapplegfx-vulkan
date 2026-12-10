@@ -21,6 +21,7 @@
 #include "../vulkan/planar422.h"
 #include "../vulkan/gpu_readback.h"
 #include "../translate/blit_encoder.h"
+#include "../translate/mip_gen.h"
 #include "../handlers/compute/blit_inner_ops.h"
 #include "opcodes.h"
 
@@ -2059,6 +2060,27 @@ static bool blit_319(lagfx_a64_rexec_t *x, const uint8_t *r) {
     return true;
 }
 
+/* 307 (0x133) generateMipmaps {u32 texture ref}: every level and slice of the texture from level 0. The layout is Apple's own host (devices/pvg_metal.m, blit() case 307:
+ * U32(0) is the texture, nothing else, then generateMipmapsForTexture:). The recorder (translate/mip_gen.c) refuses what Vulkan cannot blit (multisample, depth / stencil,
+ * block-compressed, formats without linear blit support) and records nothing then; a texture with one level has nothing to generate. Images of this mirror are in
+ * GENERAL between commands, which is the layout the recorder is told to restore. */
+static bool blit_307(lagfx_a64_rexec_t *x, const uint8_t *r) {
+    lagfx_a64_obj_t *t = lagfx_a64_res_object(x, lagfx_le32(r));
+    if (!t) return bw_obj(x, BW_OBJ_A, lagfx_le32(r));
+    if (t->kind != LAGFX_A64_TEXTURE || !t->img) return bw(BW_KIND);
+    if (t->mips <= 1u) return true;   /* Metal does nothing for one level */
+    lagfx_mipgen_image_t info = { .format = t->format, .width = t->width, .height = t->height, .mip_levels = t->mips, .array_layers = t->layers ? t->layers : 1u,
+                                  .samples = t->samples > 1u ? (VkSampleCountFlagBits)t->samples : VK_SAMPLE_COUNT_1_BIT, .type = t->img_type, .usage = t->usage,
+                                  .depth = t->img_type == VK_IMAGE_TYPE_3D ? t->depth : 1u };
+    const lagfx_mipgen_status_t st = lagfx_mipgen_record(x->cb, x->vk->phys_device, t->img, &info, VK_IMAGE_LAYOUT_GENERAL);
+    switch (st) {
+    case LAGFX_MIPGEN_OK: case LAGFX_MIPGEN_NOTHING_TO_DO: return true;
+    case LAGFX_MIPGEN_REFUSED_MULTISAMPLE: return bw(BW_MS);
+    case LAGFX_MIPGEN_REFUSED_DEPTH_STENCIL: case LAGFX_MIPGEN_REFUSED_COMPRESSED: case LAGFX_MIPGEN_REFUSED_FEATURES: case LAGFX_MIPGEN_REFUSED_USAGE: return bw(BW_FORMAT);
+    default: return bw(BW_OTHER);
+    }
+}
+
 /* Entry from src/handlers/compute/blit_inner_ops.c (arm64 mode only): opcode == the wire tag (0x12c == 300 ...), payload = after the 8-byte header.
  * Returns 1 if the command was executed (recorded), 0 if rejected. */
 int lagfx_a64_blit_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *r, size_t pl) {
@@ -2072,6 +2094,7 @@ int lagfx_a64_blit_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *r, size_
     case 302: need = 0x56; break;
     case 301: need = 0x20; break;
     case 306: need = 21; break;
+    case 307: need = 4; break;
     case 319: need = 24; break;
     default: return 0;
     }
@@ -2083,6 +2106,7 @@ int lagfx_a64_blit_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *r, size_
         case 301: ok = blit_301(x, r); break;
         case 303: ok = blit_303(x, r); break;
         case 306: ok = blit_306(x, r); break;
+        case 307: ok = blit_307(x, r); break;
         case 319: ok = blit_319(x, r); break;
         }
     }
@@ -2110,10 +2134,10 @@ void lagfx_a64_res_blit_segment(lagfx_a64_rexec_t *x, const uint8_t *body, uint3
         if (sz < 8 || sz > len - q) break;
         m->st.blit_seen++;
         if (tag == 300 || tag == 301 || tag == 302 || tag == 303 || tag == 306) lagfx_blit_inner_dispatch(x->p, tag, body + q + 8, sz - 8);
-        else if (tag == 319) lagfx_a64_blit_op(x->p, tag, body + q + 8, sz - 8);               /* fill buffer with a 32-bit pattern: no x86-era table entry, executed directly */
+        else if (tag == 319 || tag == 307) lagfx_a64_blit_op(x->p, tag, body + q + 8, sz - 8);               /* 319 fill buffer with a 32-bit pattern (no x86-era table entry) and 307 generateMipmaps (the x86 entry is an ack stub): executed directly */
         else if ((tag >= 308 && tag <= 311) || tag == 314 || tag == 315) m->st.blit_noop++;   /* hints: Apple does nothing either */
         else if (tag == 316 || tag == 317 || tag == 322 || tag == 323) m->st.blit_noop++;    /* blit fences (one in-order command buffer) and invalidate-compressed-texture (compressed textures are not mirrored) */
-        else {   /* 304 305 307 312 313 318 320 321 and unknown tags: not executed. Counted per tag, and the first 4 payloads of each tag are logged raw: no layout exists in this repository for them (docs/blit-coverage.md), so real guest records are the evidence needed to implement them */
+        else {   /* 304 305 312 313 318 320 321 and unknown tags: not executed. Counted per tag, and the first 4 payloads of each tag are logged raw: no layout exists in this repository for them (docs/blit-coverage.md), so real guest records are the evidence needed to implement them */
             m->st.blit_unsupported++;
             if (tag - 300u < 32u) {
                 const uint64_t seen = m->st.blit_unsup_tag[tag - 300u]++;

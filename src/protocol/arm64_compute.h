@@ -51,6 +51,7 @@
 
 enum {
     LAGFX_A64_CMP_TAG_DISPATCH_TG = 200, LAGFX_A64_CMP_TAG_DISPATCH_TG_IND = 201, LAGFX_A64_CMP_TAG_DISPATCH_THREADS = 202, LAGFX_A64_CMP_TAG_SET_BUFFERS = 203,
+    LAGFX_A64_CMP_TAG_SET_BUFFER_OFFSET = 207,
     LAGFX_A64_CMP_TAG_AUX_A = 204, LAGFX_A64_CMP_TAG_AUX_B = 206, LAGFX_A64_CMP_TAG_SET_PIPELINE = 208, LAGFX_A64_CMP_TAG_TGMEM = 211, LAGFX_A64_CMP_TAG_DESCRIPTOR = 219, LAGFX_A64_CMP_TAG_DISPATCH_THREADS_IND = 230
 };
 #define LAGFX_A64_CMP_MAX_SLOTS 31u   /* Metal buffer / threadgroup-memory argument table size */
@@ -58,6 +59,7 @@ enum {
 typedef enum {
     LAGFX_A64_CMP_REC_BAD = 0,        /* known tag, payload too short / inconsistent */
     LAGFX_A64_CMP_REC_SET_BUFFERS,
+    LAGFX_A64_CMP_REC_SET_BUFFER_OFFSET,   /* tag 207 {u32 index, u64 offset} (Apple's host: setBufferOffset:atIndex:) */
     LAGFX_A64_CMP_REC_SET_PIPELINE,
     LAGFX_A64_CMP_REC_TGMEM,
     LAGFX_A64_CMP_REC_DESCRIPTOR,
@@ -75,7 +77,8 @@ typedef struct {
     const uint8_t *entries;           /* SET_BUFFERS: points into the record (AUX_TABLE: count x u32 ref) */
     uint32_t table;                   /* AUX_TABLE: 0 = tag 204, 1 = tag 206 */
     uint32_t ref;                     /* SET_PIPELINE */
-    uint32_t index; uint64_t length;  /* TGMEM */
+    uint32_t index; uint64_t length;  /* TGMEM (SET_BUFFER_OFFSET: index, and the new offset in `offset`) */
+    uint64_t offset;                  /* SET_BUFFER_OFFSET */
     uint32_t dispatch_type;           /* DESCRIPTOR */
     bool threads;                     /* DISPATCH: dispatchThreads (n = thread grid) instead of dispatchThreadgroups (n = group grid) */
     uint64_t n[3], tg[3];             /* DISPATCH */

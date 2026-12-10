@@ -174,7 +174,13 @@ static int cpu_tests(void) {
     { uint8_t t[12]; w64(t, 0x1100); w32(t + 8, 3); CHECK(lagfx_a64_cmp_decode(211, t, 12, &r) && r.kind == LAGFX_A64_CMP_REC_TGMEM && !r.assumed && r.length == 0x1100 && r.index == 3); }
     { uint8_t t[4]; w32(t, 1); CHECK(lagfx_a64_cmp_decode(219, t, 4, &r) && r.kind == LAGFX_A64_CMP_REC_DESCRIPTOR && r.dispatch_type == 1); }
     CHECK(lagfx_a64_cmp_decode(201, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_UNSUPPORTED);
-    CHECK(lagfx_a64_cmp_decode(207, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);
+    CHECK(lagfx_a64_cmp_decode(209, NULL, 0, &r) && r.kind == LAGFX_A64_CMP_REC_TAINT);   /* 0xd1 stage-in region: a state record this path does not apply */
+    {   /* 207 setBufferOffset {u32 index, u64 offset}: the layout of Apple's host (devices/pvg_metal.m case 207) */
+        uint8_t t[12]; w32(t, 3); w64(t + 4, 0x123456789abcull);
+        CHECK(lagfx_a64_cmp_decode(207, t, 12, &r) && r.kind == LAGFX_A64_CMP_REC_SET_BUFFER_OFFSET && !r.assumed && r.index == 3 && r.offset == 0x123456789abcull);
+        CHECK(!lagfx_a64_cmp_decode(207, t, 11, &r) && r.kind == LAGFX_A64_CMP_REC_BAD);                      /* short */
+        w32(t, 31); CHECK(!lagfx_a64_cmp_decode(207, t, 12, &r) && r.kind == LAGFX_A64_CMP_REC_BAD);          /* index beyond the 31 slots */
+    }
     /* tags 204 / 206: the two device samples (20 B total, payload u32 0,1,2 and 0,1,12) are well-formed {first, count, count x ref} tables: recorded, NOT a taint (they were before) */
     { const uint8_t a[12] = { 0,0,0,0, 1,0,0,0, 2,0,0,0 }, b[12] = { 0,0,0,0, 1,0,0,0, 12,0,0,0 };
       CHECK(lagfx_a64_cmp_decode(204, a, 12, &r) && r.kind == LAGFX_A64_CMP_REC_AUX_TABLE && r.assumed && r.table == 0 && r.first == 0 && r.count == 1 && r.entries[0] == 2);
@@ -195,8 +201,21 @@ static int cpu_tests(void) {
     rec_disp(200, 1, 1);
     CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0 && g_ev.n == 0);
     memset(&st, 0, sizeof st); g_segn = 0;
-    rec_pipe(5); rec(207, NULL, 0); rec_disp(200, 1, 1);
+    rec_pipe(5); rec(209, NULL, 0); rec_disp(200, 1, 1);
     CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0 && g_ev.n == 0 && st.tainted);
+    {   /* 207 moves the offset of a BOUND buffer; a later dispatch sees it (the first one saw the old offset); an unbound index is dropped, a short record taints like any broken state record */
+        uint8_t o[12]; memset(&st, 0, sizeof st); memset(&g_ev, 0, sizeof g_ev); g_segn = 0;
+        w32(o, 0); w64(o + 4, 4096);
+        rec_pipe(5); rec_buf(0, 7, 256); rec_disp(200, 4, 64); rec(207, o, 12); rec_disp(200, 4, 64);
+        CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 2 && g_ev.n == 2 && g_ev.off0 == 4096 && !st.tainted && st.buf[0].ref == 7);
+        memset(&st, 0, sizeof st); memset(&g_ev, 0, sizeof g_ev); g_segn = 0;
+        w32(o, 5); w64(o + 4, 64);
+        rec_pipe(5); rec_buf(0, 7, 256); rec(207, o, 12); rec_disp(200, 4, 64);
+        CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 1 && g_ev.off0 == 256 && !st.buf[5].bound && !st.tainted);
+        memset(&st, 0, sizeof st); memset(&g_ev, 0, sizeof g_ev); g_segn = 0;
+        rec_pipe(5); rec_buf(0, 7, 256); rec(207, o, 8); rec_disp(200, 4, 64);
+        CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0 && st.tainted);
+    }
     /* a segment shaped like the device census (g7-seg-census, 153 compute segments: per segment 219 x1, 208 x1, 203 x4, 204 x0.78, 206 x2, 200 x1; sizes 12 / 12 / 28 / 20 / 20 / 56; the sample
      * payloads: 208 = {10}, 203 = {0,1,7,0,0}, 204 = {0,1,2}, 206 = {0,1,12}, 200 = {4,8,1 / 32,32,1}). The ORDER inside a segment is not in the log (only the order of first sightings), so 204 / 206 are
      * placed between the buffer tables and the dispatch, the position that matters most (a taint there blocks the dispatch). */
@@ -225,16 +244,16 @@ static int cpu_tests(void) {
     /* truncated record stops the walk */
     memset(&st, 0, sizeof st); g_segn = 0; rec_pipe(5); w32(g_seg + g_segn, 200); w32(g_seg + g_segn + 4, 56); g_segn += 8;
     CHECK(lagfx_a64_cmp_walk(p, g_seg, g_segn, &st, on_disp, NULL) == 0);
-    {   /* per-tag histogram of the records that are NOT applied (g7-gpu-compute-unsup): unsupported (201 / 230 / unknown), taint (207), bad (short 208), out of range, applied ones not counted */
+    {   /* per-tag histogram of the records that are NOT applied (g7-gpu-compute-unsup): unsupported (201 / 230 / unknown), taint (209), bad (short 208), out of range, applied ones not counted */
         lagfx_protocol_t *q = calloc(1, sizeof *q);
         memset(&st, 0, sizeof st); g_segn = 0;
-        rec_pipe(5); rec(201, NULL, 0); rec(201, NULL, 0); rec(230, NULL, 0); rec(207, NULL, 0); rec(300, NULL, 0); rec(4000000000u, NULL, 0); rec(208, "\0\0", 2);
+        rec_pipe(5); rec(201, NULL, 0); rec(201, NULL, 0); rec(230, NULL, 0); rec(209, NULL, 0); rec(300, NULL, 0); rec(4000000000u, NULL, 0); rec(208, "\0\0", 2);
         lagfx_a64_cmp_walk(q, g_seg, g_segn, &st, on_disp, NULL);
         const __typeof__(q->diag2.exec.cmp) *C = &q->diag2.exec.cmp;
-        CHECK(C->rec_cls_tag[0][1] == 2 && C->rec_cls_tag[0][30] == 1 && C->rec_cls_tag[1][7] == 1 && C->rec_cls_tag[2][8] == 1);
+        CHECK(C->rec_cls_tag[0][1] == 2 && C->rec_cls_tag[0][30] == 1 && C->rec_cls_tag[1][9] == 1 && C->rec_cls_tag[2][8] == 1);
         CHECK(C->rec_cls_over[0] == 2 && C->rec_cls_over[1] == 0 && C->rec_cls_over[2] == 0);
         uint64_t tot = 0; for (int c = 0; c < 3; c++) { for (int t = 0; t < 64; t++) tot += C->rec_cls_tag[c][t]; tot += C->rec_cls_over[c]; }
-        CHECK(tot == 7 && C->rec_unsupported == 6 && C->rec_bad == 1);   /* 201 x2, 230, 207, 300, 4e9 = 6 unsupported/taint; 208 short = bad */
+        CHECK(tot == 7 && C->rec_unsupported == 6 && C->rec_bad == 1);   /* 201 x2, 230, 209, 300, 4e9 = 6 unsupported/taint; 208 short = bad */
         free(q);
     }
     free(p);
@@ -280,7 +299,7 @@ static int gpu_run(const char *tag, uint32_t dispatch_tag, uint64_t tg, uint64_t
     uint32_t sent[NELEM]; memset(sent, 0xEE, sizeof sent); va_write((uint64_t)VPN_OUT << 14, sent, sizeof sent);
     { uint8_t pl[64] = {0}; w32(pl, 0x33); w32(pl + 4, 16); w32(pl + 8, REF_PIPE); va_write(VA_PAY + 0x100, pl, 16); entry(REF_PIPE, LAGFX_A64_OBJ_SERIALIZED, 16, VA_PAY + 0x100); }
     lagfx_a64_exec_set_compute_resolver(p, test_resolver, NULL);
-    g_segn = 8; rec_pipe(REF_PIPE); rec_buf(0, REF_IN, 0); rec_buf(1, REF_OUT, 0); if (taint) rec(207, NULL, 0);
+    g_segn = 8; rec_pipe(REF_PIPE); rec_buf(0, REF_IN, 0); rec_buf(1, REF_OUT, 0); if (taint) rec(209, NULL, 0);
     if (g_aux) { const uint8_t a[12] = { 0,0,0,0, 1,0,0,0, 2,0,0,0 }, b[12] = { 0,0,0,0, 1,0,0,0, 12,0,0,0 }; rec(204, a, 12); rec(206, b, 12); rec(206, b, 12); }
     rec_disp(dispatch_tag, grid_arg, tg); put_seg(1);
     exec_compute(p, 1, g_segn);

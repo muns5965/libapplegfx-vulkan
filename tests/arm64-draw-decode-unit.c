@@ -33,11 +33,21 @@ static void test_draws(void) {
     w64(r, 8, 0x10005), w64(r, 16, 0x10006), w64(r, 24, 0x10007);
     assert(lagfx_a64_draw_decode(0x06, r, 24, &d) == 0 && d.count == 0x10005 && d.index_offset == 0x10006 && d.instances == 1 && d.index_ref == 5151);
     assert(lagfx_a64_draw_decode(0x08, r, 32, &d) == 0 && d.count == 0x10005 && d.index_offset == 0x10006 && d.instances == 0x10007);
-    /* 0x0b: the byte offset comes BEFORE the count, base vertex is signed 16 bit */
-    w16(r, 8, 0x2222), w16(r, 10, 0x1111), w16(r, 12, 7), w16(r, 14, (uint16_t)-2), w16(r, 16, 8);
-    assert(lagfx_a64_draw_decode(0x0b, r, 18, &d) == 0 && d.index_offset == 0x2222 && d.count == 0x1111 && d.instances == 7 && d.base_vertex == -2 && d.base_instance == 8);
+    /* 0x0b: the byte offset comes BEFORE the count; its base vertex is UNSIGNED 16 bit (Apple's host), 0x1d is the same record with a signed one */
+    w16(r, 8, 0x2222), w16(r, 10, 0x1111), w16(r, 12, 7), w16(r, 14, 0xfffe), w16(r, 16, 8);
+    assert(lagfx_a64_draw_decode(0x0b, r, 18, &d) == 0 && d.index_offset == 0x2222 && d.count == 0x1111 && d.instances == 7 && d.base_vertex == 0xfffe && d.base_instance == 8);
+    assert(lagfx_a64_draw_decode(0x1d, r, 18, &d) == 0 && d.index_offset == 0x2222 && d.count == 0x1111 && d.instances == 7 && d.base_vertex == -2 && d.base_instance == 8);
+    w16(r, 14, 40000);   /* fits an unsigned 16-bit field, not a signed one: the old signed reading made this -25536 */
+    assert(lagfx_a64_draw_decode(0x0b, r, 18, &d) == 0 && d.base_vertex == 40000);
+    assert(lagfx_a64_draw_decode(0x1d, r, 17, &d) == LAGFX_A64_DRAW_SHORT && lagfx_a64_draw_decode(0x0b, r, 17, &d) == LAGFX_A64_DRAW_SHORT);
     w64(r, 8, 0x10009), w64(r, 16, 0x1000a), w64(r, 24, 0x1000b), w64(r, 32, (uint64_t)-70000ll), w64(r, 40, 0x1000c);
     assert(lagfx_a64_draw_decode(0x0a, r, 48, &d) == 0 && d.index_offset == 0x10009 && d.count == 0x1000a && d.instances == 0x1000b && d.base_vertex == -70000 && d.base_instance == 0x1000c);
+    {   /* 0x1c is the 0x0a record under another tag (pvg_metal.m case 10 / 28) */
+        lagfx_a64_draw_t e;
+        assert(lagfx_a64_draw_decode(0x1c, r, 48, &e) == 0 && e.indexed && e.index_offset == d.index_offset && e.count == d.count && e.instances == d.instances &&
+               e.base_vertex == d.base_vertex && e.base_instance == d.base_instance && e.prim == d.prim && e.index_ref == d.index_ref);
+        assert(lagfx_a64_draw_decode(0x1c, r, 47, &e) == LAGFX_A64_DRAW_SHORT);
+    }
     /* indirect */
     w64(r, 0, 0x1111), w32(r, 8, 5151), w16(r, 12, 3);
     assert(lagfx_a64_draw_decode(0x10, r, 14, &d) == 0 && d.indirect && !d.indexed && d.indirect_offset == 0x1111 && d.indirect_ref == 5151 && d.prim == 3);

@@ -32,6 +32,11 @@ bool lagfx_a64_cmp_decode(uint32_t tag, const uint8_t *rec, uint32_t n, lagfx_a6
         o->entries = rec + 8, o->kind = LAGFX_A64_CMP_REC_SET_BUFFERS;
         return true;
     }
+    case LAGFX_A64_CMP_TAG_SET_BUFFER_OFFSET:   /* {u32 index, u64 offset}: Apple's host (devices/pvg_metal.m, case 207) calls setBufferOffset:U64(4) atIndex:U32(0) */
+        if (n < 12u) { o->kind = LAGFX_A64_CMP_REC_BAD; return false; }
+        o->index = lagfx_le32(rec), o->offset = lagfx_le64(rec + 4), o->kind = LAGFX_A64_CMP_REC_SET_BUFFER_OFFSET;
+        if (o->index >= LAGFX_A64_CMP_MAX_SLOTS) { o->kind = LAGFX_A64_CMP_REC_BAD; return false; }
+        return true;
     case LAGFX_A64_CMP_TAG_SET_PIPELINE:    /* ASSUMED {u32 ref} */
         o->assumed = true;
         if (n < 4u) { o->kind = LAGFX_A64_CMP_REC_BAD; return false; }
@@ -62,7 +67,7 @@ bool lagfx_a64_cmp_decode(uint32_t tag, const uint8_t *rec, uint32_t n, lagfx_a6
         return true;
     case 212: case 213: case 214: case 215: case 216: case 227:   /* 0xd4..0xd8 fences / barriers / imageblock size, 0xe3 */
         o->kind = LAGFX_A64_CMP_REC_IGNORED; return true;
-    case 205: case 207: case 209: case 210: case 217: case 218:   /* 0xcd, 0xcf, 0xd1, 0xd2, 0xd9, 0xda */
+    case 205: case 209: case 210: case 217: case 218:   /* 0xcd, 0xd1 (stage-in region: Apple's host applies it, a stage_in kernel is not translated here), 0xd2, 0xd9, 0xda */
         o->kind = LAGFX_A64_CMP_REC_TAINT; return true;
     default:
         o->kind = LAGFX_A64_CMP_REC_UNSUPPORTED; return true;   /* indirect dispatches, ICB, control flow, ... */
@@ -78,11 +83,15 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
         lagfx_a64_cmp_rec_t r;
         bool ok = lagfx_a64_cmp_decode(tag, body + q + 8, sz - 8u, &r);
         CNTC(p, records);
-        if (!ok) { CNTC(p, rec_bad); CLS(p, 2, tag); if (r.kind == LAGFX_A64_CMP_REC_BAD && (tag == LAGFX_A64_CMP_TAG_SET_BUFFERS || tag == LAGFX_A64_CMP_TAG_SET_PIPELINE || tag == LAGFX_A64_CMP_TAG_AUX_A || tag == LAGFX_A64_CMP_TAG_AUX_B)) st->tainted = true; q += sz; continue; }
+        if (!ok) { CNTC(p, rec_bad); CLS(p, 2, tag); if (r.kind == LAGFX_A64_CMP_REC_BAD && (tag == LAGFX_A64_CMP_TAG_SET_BUFFERS || tag == LAGFX_A64_CMP_TAG_SET_BUFFER_OFFSET || tag == LAGFX_A64_CMP_TAG_SET_PIPELINE || tag == LAGFX_A64_CMP_TAG_AUX_A || tag == LAGFX_A64_CMP_TAG_AUX_B)) st->tainted = true; q += sz; continue; }
         if (r.assumed) CNTC(p, rec_assumed); else if (r.kind != LAGFX_A64_CMP_REC_IGNORED && r.kind != LAGFX_A64_CMP_REC_UNSUPPORTED && r.kind != LAGFX_A64_CMP_REC_TAINT) CNTC(p, rec_known);
         switch (r.kind) {
         case LAGFX_A64_CMP_REC_SET_BUFFERS:
             for (uint32_t i = 0; i < r.count; i++) { uint32_t ref; uint64_t off; lagfx_a64_cmp_buffers_entry(&r, i, &ref, &off); st->buf[r.first + i].bound = ref != 0u, st->buf[r.first + i].ref = ref, st->buf[r.first + i].off = off; }
+            break;
+        case LAGFX_A64_CMP_REC_SET_BUFFER_OFFSET:   /* a buffer that is not bound has nothing to move: Apple's host calls Metal with it, here it is simply dropped */
+            if (st->buf[r.index].bound) st->buf[r.index].off = r.offset;
+            else CNTC(p, rec_ignored);
             break;
         case LAGFX_A64_CMP_REC_AUX_TABLE:
             for (uint32_t i = 0; i < r.count; i++) { const uint8_t *e = r.entries + 4u * i; st->aux[r.table][r.first + i].set = true, st->aux[r.table][r.first + i].ref = lagfx_le32(e); }

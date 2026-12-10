@@ -49,11 +49,19 @@ static void c_wide(void) { uint8_t r[20]; p32(r, 0, 3), p64(r, 4, 0), p64(r, 12,
 static void c_idx_full(uint16_t off, uint16_t count, uint16_t inst, int16_t bv, uint16_t bi) {
     uint8_t r[20] = {0}; p16(r, 0, 3), p16(r, 2, 0), p32(r, 4, REF_IB), p16(r, 8, off), p16(r, 10, count), p16(r, 12, inst), p16(r, 14, (uint16_t)bv), p16(r, 16, bi); cb_cmd(11, r, 20);
 }
+static void c_idx_full_tag(uint32_t tag, uint16_t off, uint16_t count, uint16_t inst, uint16_t bv16) {   /* the "_2" tags 0x1d (signed base vertex) / 0x0b (unsigned) share one record */
+    uint8_t r[20] = {0}; p16(r, 0, 3), p16(r, 2, 0), p32(r, 4, REF_IB), p16(r, 8, off), p16(r, 10, count), p16(r, 12, inst), p16(r, 14, bv16), p16(r, 16, 0); cb_cmd(tag, r, 20);
+}
+static void c_idx_wide2(int64_t bv) { uint8_t r[48] = {0}; p16(r, 0, 3), p16(r, 2, 0), p32(r, 4, REF_IB), p64(r, 8, 0), p64(r, 16, 3), p64(r, 24, 1), p64(r, 32, (uint64_t)bv), p64(r, 40, 0); cb_cmd(28, r, 48); }
 static void c_idx_inst(uint16_t inst) { uint8_t r[16] = {0}; p16(r, 0, 3), p16(r, 2, 0), p32(r, 4, REF_IB), p16(r, 8, 3), p16(r, 10, 0), p16(r, 12, inst); cb_cmd(9, r, 16); }
 static void c_idx_wide(void) { uint8_t r[24]; p16(r, 0, 3), p16(r, 2, 0), p32(r, 4, REF_IB), p64(r, 8, 3), p64(r, 16, 0); cb_cmd(6, r, 24); }
 static void c_ind(uint64_t off) { uint8_t r[16] = {0}; p64(r, 0, off), p32(r, 8, REF_IND), p16(r, 12, 3); cb_cmd(16, r, 16); }
 static void c_ind_idx(void) { uint8_t r[28]; p16(r, 0, 3), p16(r, 2, 0), p32(r, 4, REF_IB), p32(r, 8, REF_IND), p64(r, 12, 0), p64(r, 20, 0); cb_cmd(17, r, 28); }
 
+static void k_full29_bv1(void) { c_idx_full_tag(29, 0, 3, 1, 1); }
+static void k_full29_bv0(void) { c_idx_full_tag(29, 0, 3, 1, 0); }
+static void k_wide28_bv0(void) { c_idx_wide2(0); }
+static void k_wide28_bv1(void) { c_idx_wide2(1); }
 static void k_inst2(void) { c_instanced(0, 3, 2); }
 static void k_inst0(void) { c_instanced(0, 3, 0); }
 static void k_first1(void) { c_instanced(1, 3, 1); }
@@ -117,6 +125,14 @@ static void test_ext_draws(void) {
     assert(red_left(img) && p->diag2.exec.run.draws == 1); done(p);                                                              /* offset BEFORE count in this record */
     p = ext_run(k_full_off2_bv1, img);
     assert(green_left(img) && p->diag2.exec.run.draws == 1); done(p);
+    p = ext_run(k_full29_bv0, img); R = &p->diag2.exec.run;
+    assert(red_left(img) && R->draws == 1 && R->tag_done[29] == 1 && R->draws_skipped == 0); done(p);                           /* tag 29 is drawn (it was counted unsupported before) */
+    p = ext_run(k_full29_bv1, img);
+    assert(green_left(img) && p->diag2.exec.run.draws == 1 && p->diag2.exec.run.ext_draw_base == 1); done(p);                  /* and its base vertex is applied: vertices 1, 2, 3 */
+    p = ext_run(k_wide28_bv0, img); R = &p->diag2.exec.run;
+    assert(red_left(img) && R->draws == 1 && R->tag_done[28] == 1 && R->ext_draw_wide == 1); done(p);
+    p = ext_run(k_wide28_bv1, img);
+    assert(green_left(img) && p->diag2.exec.run.draws == 1 && p->diag2.exec.run.tag_done[28] == 1); done(p);
     p = ext_run(k_idx_inst2, img);
     assert(red_left(img) && p->diag2.exec.run.draws == 1 && p->diag2.exec.run.ext_draw_instanced == 1 && p->diag2.exec.run.tag_done[9] == 1); done(p);
     p = ext_run(k_idx_wide, img);

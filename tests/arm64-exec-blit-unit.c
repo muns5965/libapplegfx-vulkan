@@ -121,7 +121,7 @@ static void mk_texture(uint32_t ref, uint64_t len, uint32_t vpage, uint32_t mtyp
 }
 
 /* refs */
-enum { R_A = 1, R_B, R_C, R_T, R_U, R_TALL, R_UNM, R_FUNC, R_TEX3D, R_EMPTY };
+enum { R_A = 1, R_B, R_C, R_T, R_U, R_TALL, R_UNM, R_FUNC, R_TEX3D, R_EMPTY, R_MIP };
 
 static void build_objects(void) {
     g_desc_off = 0;
@@ -135,6 +135,8 @@ static void build_objects(void) {
     put_obj(R_FUNC, 6, 16, VA_DESC);   /* a function object: unsupported by the mirror */
     const uint64_t m3[1][5] = {{0, 64, 16, 16, 4}};   /* 3D 16x16x4 R8? use RGBA8 (row 64), image 1024 */
     mk_texture(R_TEX3D, PG, VPN_UNM + 8 /*unmapped vpage content: reads as zero*/, 7, 70, 16, 16, 4, 1, 1, 0, 0, m3);
+    const uint64_t mm[3][5] = {{0, 256, 64, 64, 1}, {16384, 128, 32, 32, 1}, {20480, 64, 16, 16, 1}};   /* 64x64 RGBA8 with three levels (64, 32, 16) */
+    mk_texture(R_MIP, 2 * PG, 25, 2, 70, 64, 64, 1, 3, 1, 0, 0, mm);
 }
 
 static void def_task(uint32_t task) {
@@ -164,6 +166,7 @@ static void c303(cmds_t *c, uint32_t a, uint32_t b, uint64_t sx, uint64_t sy, ui
     uint8_t *p = add(c, 303, 0x58); w32(p, a); w32(p + 4, b); w64(p + 8, sx); w64(p + 0x10, sy); w64(p + 0x18, sz); w64(p + 0x20, w); w64(p + 0x28, h); w64(p + 0x30, d);
     w64(p + 0x38, dx); w64(p + 0x40, dy); w64(p + 0x48, dz); p[0x50] = (uint8_t)ss; p[0x52] = (uint8_t)sl; p[0x54] = (uint8_t)ds; p[0x56] = (uint8_t)dl;
 }
+static void c307(cmds_t *c, uint32_t tex) { uint8_t *p = add(c, 307, 4); w32(p, tex); }   /* generateMipmaps {u32 texture ref} (pvg_metal.m blit() case 307) */
 static void c306(cmds_t *c, uint32_t buf, uint64_t loc, uint64_t len, uint8_t v) { uint8_t *p = add(c, 306, 0x18); w32(p, buf); w64(p + 4, loc); w64(p + 12, len); p[20] = v; }
 
 /* run one exec: resources {ref, flags}, one blit segment */
@@ -290,6 +293,58 @@ static void test_texture_roundtrip(void) {
     CHECK(ok, "303 texture to texture sub-rect (then read back through U)");
 }
 
+/* 307 generateMipmaps {u32 ref}: level 0 is written by a 300, 307 builds levels 1 and 2 on the device, 302 reads them back. Four flat colour quadrants whose edges fall on level
+ * boundaries, so a correct 2x2 box average is exactly the quadrant colour (+-1 for the filter's rounding). */
+static void test_generate_mipmaps(void) {
+    build_objects();
+    static const uint8_t qc[4][4] = { {200, 10, 20, 255}, {100, 50, 60, 255}, {40, 80, 120, 255}, {250, 250, 0, 255} };   /* TL, TR, BL, BR */
+    uint8_t a[2 * PG], got[2 * PG];
+    memset(a, 0, sizeof a);
+    for (uint32_t y = 0; y < 64; y++) for (uint32_t x = 0; x < 64; x++) memcpy(a + y * 256 + x * 4, qc[(y >= 32) * 2 + (x >= 32)], 4);
+    va_write((uint64_t)VPN_A << 14, a, sizeof a);
+    va_fill((uint64_t)VPN_B << 14, 0, 2 * PG);
+    cmds_t c = {0};
+    c300(&c, R_A, R_MIP, 0, 256, 16384, 64, 64, 1, 0, 0, 0, 0, 0);
+    c307(&c, R_MIP);
+    c302(&c, R_MIP, R_B, 0, 0, 0, 32, 32, 1, 0, 1, 0, 128, 4096);
+    c302(&c, R_MIP, R_B, 0, 0, 0, 16, 16, 1, 0, 2, 8192, 64, 1024);
+    uint32_t rf[6] = { R_A, 1, R_MIP, 1, R_B, 1 | 4 };
+    lagfx_a64_stats_t s0 = *S();
+    run(rf, 3, &c);
+    CHECK(S()->blit_done == s0.blit_done + 4 && S()->blit_rejected == s0.blit_rejected && S()->blit_unsupported == s0.blit_unsupported, "300, 307 and two 302 all executed (307 is no longer counted unsupported)");
+    va_read((uint64_t)VPN_B << 14, got, sizeof got);
+    uint32_t bad1 = 0, bad2 = 0;
+    for (uint32_t y = 0; y < 32; y++) for (uint32_t x = 0; x < 32; x++)
+        for (int k = 0; k < 4; k++) { int d = (int)got[y * 128 + x * 4 + k] - (int)qc[(y >= 16) * 2 + (x >= 16)][k]; if (d > 1 || d < -1) bad1++; }
+    for (uint32_t y = 0; y < 16; y++) for (uint32_t x = 0; x < 16; x++)
+        for (int k = 0; k < 4; k++) { int d = (int)got[8192 + y * 64 + x * 4 + k] - (int)qc[(y >= 8) * 2 + (x >= 8)][k]; if (d > 1 || d < -1) bad2++; }
+    CHECK(bad1 == 0, "generated level 1 (32x32) is the 2x2 average of level 0, quadrant by quadrant");
+    CHECK(bad2 == 0, "generated level 2 (16x16) follows from level 1");
+    /* without the 307 the same readback shows nothing: the levels are not built by the other commands (control for the check above) */
+    va_fill((uint64_t)VPN_B << 14, 0, 2 * PG);
+    setup_guest(); def_task(1); build_objects();
+    va_write((uint64_t)VPN_A << 14, a, sizeof a); va_fill((uint64_t)VPN_B << 14, 0, 2 * PG);
+    c.n = 0;
+    c300(&c, R_A, R_MIP, 0, 256, 16384, 64, 64, 1, 0, 0, 0, 0, 0);
+    c302(&c, R_MIP, R_B, 0, 0, 0, 32, 32, 1, 0, 1, 0, 128, 4096);
+    run(rf, 3, &c);
+    va_read((uint64_t)VPN_B << 14, got, 4);
+    CHECK(!(got[0] == qc[0][0] && got[1] == qc[0][1]), "control: level 1 stays empty when no 307 ran");
+    /* one level, a buffer, and a short record */
+    setup_guest(); def_task(1); build_objects();
+    uint32_t rf1[4] = { R_A, 1, R_B, 1 };
+    s0 = *S();
+    c.n = 0; c307(&c, R_T);
+    run(rf1, 2, &c);
+    CHECK(S()->blit_done == s0.blit_done + 1 && S()->blit_rejected == s0.blit_rejected, "307 on a one-level texture: nothing to do, accepted");
+    s0 = *S(); c.n = 0; c307(&c, R_A);
+    run(rf1, 2, &c);
+    CHECK(S()->blit_rejected == s0.blit_rejected + 1 && S()->blit_rej_why[4] >= 1, "307 on a buffer is refused as a wrong kind");
+    s0 = *S(); c.n = 0; (void)add(&c, 307, 0);
+    run(rf1, 2, &c);
+    CHECK(S()->blit_rejected == s0.blit_rejected + 1 && S()->blit_rej_why[1] >= 1, "307 without its texture ref is refused as short");
+}
+
 static void test_tall_texture_straddle(void) {
     build_objects();
     /* the guest's 32x600 texture: 128-byte rows, pages break mid-row-group; guest data uploaded on first use, GPU copy out, GPU edit written back */
@@ -392,7 +447,7 @@ static void test_bad_inputs(void) {
     c303(&c, R_A, R_U, 0, 0, 0, 4, 4, 1, 0, 0, 0, 0, 0, 0, 0);        /* a buffer as texture */
     { uint8_t *p = add(&c, 300, 0x10); (void)p; }                    /* too short for its tag */
     { uint8_t *p = add(&c, 306, 4); (void)p; }
-    { uint8_t *p = add(&c, 9999, 0x20); (void)p; add(&c, 307, 4); }  /* unknown tag, generate-mipmaps: counted unsupported */
+    { uint8_t *p = add(&c, 9999, 0x20); (void)p; add(&c, 304, 92); }  /* unknown tag, copy-with-options (no layout known): counted unsupported */
     lagfx_a64_stats_t s0 = *S();
     uint32_t rf[4] = { R_A, 1, R_B, 1 | 4 };
     /* one exec per command, so a command that is wrongly accepted is identified */
@@ -405,13 +460,13 @@ static void test_bad_inputs(void) {
         bool valid = (idx == 3);   /* the A->B 100..150 copy */
         uint64_t dn = S()->blit_done - b0.blit_done, rj = S()->blit_rejected - b0.blit_rejected, un = S()->blit_unsupported - b0.blit_unsupported;
         if (valid ? dn != 1 : dn != 0) wrongly_done++, fprintf(stderr, "dbg: command #%u tag %u done=%llu\n", idx, tag, (unsigned long long)dn);
-        if (!valid && tag != 307 && tag != 9999 && rj != 1) silent++, fprintf(stderr, "dbg: command #%u tag %u not rejected (rej=%llu un=%llu)\n", idx, tag, (unsigned long long)rj, (unsigned long long)un);
+        if (!valid && tag != 304 && tag != 9999 && rj != 1) silent++, fprintf(stderr, "dbg: command #%u tag %u not rejected (rej=%llu un=%llu)\n", idx, tag, (unsigned long long)rj, (unsigned long long)un);
         q += sz, idx++;
     }
     CHECK(wrongly_done == 0, "only the single valid command ran; every bad one was refused");
     CHECK(silent == 0, "every bad command counted as rejected");
-    CHECK(S()->blit_unsupported >= s0.blit_unsupported + 2, "307 / unknown tags counted unsupported");
-    CHECK(S()->blit_unsup_tag[307 - 300] >= s0.blit_unsup_tag[307 - 300] + 1, "307 counted in the per-tag unsupported census");
+    CHECK(S()->blit_unsupported >= s0.blit_unsupported + 2, "304 / unknown tags counted unsupported");
+    CHECK(S()->blit_unsup_tag[304 - 300] >= s0.blit_unsup_tag[304 - 300] + 1, "304 counted in the per-tag unsupported census");
     CHECK(S()->blit_rej_tag[303 - 300] >= s0.blit_rej_tag[303 - 300] + 4, "refused 303 commands counted per tag (65-wide, destination outside, overlap, 2D->3D, buffer as texture)");
     { uint64_t sw = 0; for (unsigned i = 0; i < 16u; i++) sw += S()->blit_rej_why[i];
       CHECK(sw == S()->blit_rejected, "every rejected blit has a named reason (rej_why sums to rejected)");
@@ -424,7 +479,7 @@ static void test_bad_inputs(void) {
         fflush(stderr); dup2(saved, 2); close(saved);
         char buf[65536]; lseek(fd, 0, SEEK_SET); ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); unlink(path); buf[n > 0 ? n : 0] = 0;
         const char *l = strstr(buf, "g7-gpu-blit:");
-        CHECK(l && strstr(l, "unsup[307]=") && strstr(l, "rej[303]="), "diag prints the blit census line with the per-tag counters");
+        CHECK(l && strstr(l, "unsup[304]=") && strstr(l, "rej[303]="), "diag prints the blit census line with the per-tag counters");
     }
     uint8_t exp[2 * PG]; memset(exp, 0x44, sizeof exp); memcpy(exp + 110, a + 100, 50);
     CHECK(!memcmp(got, exp, sizeof got), "rejected commands changed nothing");
@@ -529,6 +584,7 @@ int main(void) {
     setup_guest(); def_task(1);
     test_buffer_copy_and_fill();
     setup_guest(); def_task(1); test_texture_roundtrip();
+    setup_guest(); def_task(1); test_generate_mipmaps();
     setup_guest(); def_task(1); test_tall_texture_straddle();
     setup_guest(); def_task(1); test_fill_reject_records_nothing();
     setup_guest(); def_task(1); test_flag_semantics();
