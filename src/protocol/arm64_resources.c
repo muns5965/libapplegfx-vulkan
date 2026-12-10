@@ -1276,6 +1276,35 @@ static bool ms_pend_untouched(lagfx_protocol_t *p, msurf_t *ms, const lagfx_gues
     return false;
 }
 
+/* LAGFX_WB_READBENCH=1 (default off, product code, no effect on the copy): for the first few write-backs of >= 1 MiB, how fast does the CPU read the staging buffer compared with plain RAM?
+ * Logs ns / MB/s of memcpy(staging -> RAM), memcpy(RAM -> RAM), hash(staging) and hash(RAM) so a device log separates "reading staging is slow" from "the algorithm / the guest write is slow". */
+static void wb_readbench(const msurf_t *ms) {
+    static _Atomic unsigned done;
+    const char *e = getenv("LAGFX_WB_READBENCH");
+    if (!e || e[0] != '1' || e[1] || !ms->stage_map) return;
+    const size_t n = (size_t)ms->w * ms->bpp * ms->h;
+    const char *mn = getenv("LAGFX_WB_READBENCH_MIN");   /* bytes; default 1 MiB (a test sets it lower) */
+    const size_t minb = mn ? (size_t)strtoull(mn, NULL, 10) : (size_t)1 << 20;
+    if (n < minb || !n || atomic_load(&done) >= 6u) return;
+    atomic_fetch_add(&done, 1u);
+    uint8_t *a = malloc(n), *b = malloc(n);
+    if (!a || !b) { free(a); free(b); return; }
+    memset(a, 1, n), memset(b, 2, n);   /* first touch outside the timed part */
+    const uint64_t t0 = up_now_ns();
+    memcpy(a, ms->stage_map, n);
+    const uint64_t t1 = up_now_ns();
+    memcpy(b, a, n);
+    const uint64_t t2 = up_now_ns();
+    const uint64_t h1 = lagfx_wba_hash(ms->stage_map, n);
+    const uint64_t t3 = up_now_ns();
+    const uint64_t h2 = lagfx_wba_hash(a, n);
+    const uint64_t t4 = up_now_ns();
+    #define MBS(dt) ((dt) ? (double)n / 1048576.0 / ((double)(dt) / 1e9) : 0.0)
+    LAGFX_WARN("g7-wb-readbench: mapping=%u bytes=%zu staging_to_ram_copy_ns=%llu (%.0f MiB/s) ram_to_ram_copy_ns=%llu (%.0f MiB/s) hash_staging_ns=%llu (%.0f MiB/s) hash_ram_ns=%llu (%.0f MiB/s) same_hash=%d",
+               ms->mapping, n, (unsigned long long)(t1 - t0), MBS(t1 - t0), (unsigned long long)(t2 - t1), MBS(t2 - t1), (unsigned long long)(t3 - t2), MBS(t3 - t2), (unsigned long long)(t4 - t3), MBS(t4 - t3), h1 == h2);
+    #undef MBS
+    free(a); free(b);
+}
 /* after the fence: staging buffer -> guest pages (rows at first_offset + y * row; absent pages skipped and counted).
  * Returns 1 written, 0 not written (descriptor unreadable: counted, owed again in every mode (ms_owe, bounded by WB_RETRY_MAX); transfer failed: owed again likewise; or this generation recorded nothing for the surface), -1 the guest re-mapped the surface since the pixels were taken (dropped). */
 static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
@@ -1310,6 +1339,7 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     }
     const bool wa_fb = ms->dall || ms->dy0 >= ms->dy1;   /* write-back audit: the rows the tracking knew to be written before this copy resets the hull */
     const uint32_t wa_y0 = wa_fb ? 0 : ms->dy0, wa_y1 = wa_fb ? ms->h : (ms->dy1 < ms->h ? ms->dy1 : ms->h);
+    wb_readbench(ms);
     lagfx_guest_surface_xfer_stats_t st;
     memset(&st, 0, sizeof st);
     const lagfx_status_t xs = ms->down_all ? lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st)
