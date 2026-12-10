@@ -1646,7 +1646,7 @@ static void memo_fail(mgr2_t *m, uint32_t task, uint32_t ref, const uint32_t e[3
 
 /* find or (re)create the object for ref in this task; a changed table entry replaces it (Apple: a reused ref is noticed) */
 static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *vk, const lagfx_task_entry_t *t, uint32_t ref, bool allow_replace) {
-    if (!ref || !t->lists_set || !t->objects_addr || (t->objects_len && ((uint64_t)ref + 1u) * 12u > t->objects_len)) return NULL;
+    if (!ref || !lagfx_task_lists_ready(t) || !t->objects_addr || (t->objects_len && ((uint64_t)ref + 1u) * 12u > t->objects_len)) return NULL;
     uint8_t eb[12];
     if (!lagfx_arm64_task_read(p, t, t->objects_addr + (uint64_t)ref * 12u, eb, 12)) return NULL;
     uint32_t e[3] = { lagfx_le32(eb), lagfx_le32(eb + 4), lagfx_le32(eb + 8) };
@@ -2965,7 +2965,7 @@ bool lagfx_a64_res_diagnose(lagfx_protocol_t *p, uint32_t task, uint32_t ref, la
     if (!out) out = &dg;
     memset(out, 0, sizeof *out);
     if (!ref) { out->why = TEXWHY_REF_ZERO; return true; }
-    if (!t || !t->lists_set || !t->objects_addr || (t->objects_len && ((uint64_t)ref + 1u) * 12u > t->objects_len)) { out->why = TEXWHY_NO_TABLE; return true; }
+    if (!t || !lagfx_task_lists_ready(t) || !t->objects_addr || (t->objects_len && ((uint64_t)ref + 1u) * 12u > t->objects_len)) { out->why = TEXWHY_NO_TABLE; return true; }
     uint8_t eb[12];
     if (!lagfx_arm64_task_read(p, t, t->objects_addr + (uint64_t)ref * 12u, eb, 12)) { out->why = TEXWHY_ENTRY_READ; return true; }
     uint32_t e[3] = { lagfx_le32(eb), lagfx_le32(eb + 4), lagfx_le32(eb + 8) };

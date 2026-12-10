@@ -202,13 +202,14 @@ void lagfx_arm64_exec_decode(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
         if (fl & ~7u) E->res_flag_hi++;
         uint32_t e[3] = {0, 0, 0};
         bool have = false;
-        if (ref && t && t->lists_set && t->objects_addr && (!t->objects_len || ((uint64_t)ref + 1u) * 12u <= t->objects_len)) {
+        if (ref && t && lagfx_task_lists_ready(t) && t->objects_addr && (!t->objects_len || ((uint64_t)ref + 1u) * 12u <= t->objects_len)) {
             uint8_t eb[12];
             if (lagfx_arm64_task_read(p, t, t->objects_addr + (uint64_t)ref * 12u, eb, 12)) {
                 e[0] = lagfx_le32(eb), e[1] = lagfx_le32(eb + 4), e[2] = lagfx_le32(eb + 8);
                 have = true;
             }
         }
+        if (have && t->lists_fallback && !e[0] && !e[1] && !e[2]) have = false;   /* macOS 14 fallback table: an all-zero entry is an empty slot / nothing mapped there, still 'missing' as before the fallback existed */
         if (have) E->obj_kind[(e[0] & 0xffu) < 31u ? (e[0] & 0xffu) : 31u]++;
         else if (ref) E->obj_missing++, failed = true;   /* 'decoded' means complete: a missing object makes the command incomplete */
         if (logit && i < 12u) {

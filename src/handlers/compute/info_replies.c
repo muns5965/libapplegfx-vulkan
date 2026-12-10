@@ -442,7 +442,7 @@ int lagfx_info_dispatch_a64(lagfx_protocol_t *p, const lagfx_task_entry_t *task,
     if (!p || !task || !body) return -1;
     info_reply_t ir;
     if (!info_build(inner_opcode, body, body_len, ((lagfx_device_t *)p->dev)->vk, task->id, &ir)) return 0;   /* no-reply opcode or too small a body: nothing to answer */
-    if (!task->lists_set || !task->objects_addr || (task->objects_len && ((uint64_t)ir.buffer_id + 1u) * 12u > task->objects_len)) {
+    if (!lagfx_task_lists_ready(task) || !task->objects_addr || (task->objects_len && ((uint64_t)ir.buffer_id + 1u) * 12u > task->objects_len)) {
         LAGFX_WARN("info_reply(arm64): %s buffer_id=%u has no object table entry (lists_set=%d)", ir.opname, ir.buffer_id, (int)task->lists_set);
         return -1;
     }

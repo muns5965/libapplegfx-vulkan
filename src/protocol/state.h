@@ -290,6 +290,7 @@ typedef struct {
     uint64_t placement_addr;
     uint32_t placement_len;
     bool lists_set;
+    bool lists_fallback;        /* lists_set came from lagfx_task_lists_ready (macOS 14: no 0x44 ever came), not from a 0x44 */
     bool live;                  /* Slot is in use */
     
     /* Render pass description from PGCmdDescribeRenderPass (0x1a).
@@ -382,6 +383,25 @@ typedef struct {
     uint8_t   slowsnap_bindno[32];  /* SPIR-V binding number per window */
     uint32_t  slowsnap_n;           /* windows captured for the last draw */
 } lagfx_task_entry_t;
+
+/* macOS 14 guests ("old driver") define a task with 0x38 and never send 0x44. Apple's host (and upstream Henge, devices/pvg_lite.c hv_pvg_lite_task_objects) then
+ * reads the object list at task offset 0x4000 (a value upstream found by probing; NOT verified against a real macOS 14 guest here). This is the one place that
+ * decides it: called by every site that needs the object table, it returns whether the table is usable. The fallback is applied only when the table is
+ * first NEEDED (never at 0x38 time), for a live task with a root page and no 0x44 so far, so a macOS 15 guest whose 0x44 arrives later is never touched
+ * before it arrives. A 0x44 that arrives afterwards simply overwrites the lists (lagfx_define_task_lists) and clears lists_fallback.
+ * The entry lives in the protocol's task array (never a const object); the cast only follows the read-only signatures of the callers. */
+#define LAGFX_OLD_DRIVER_OBJECTS 0x4000u
+static inline bool lagfx_task_lists_ready(const lagfx_task_entry_t *t) {
+    if (!t) return false;
+    if (t->lists_set) return true;
+    if (!t->live || !t->root_page_pfn) return false;
+    lagfx_task_entry_t *w = (lagfx_task_entry_t *)(uintptr_t)t;
+    w->objects_addr = LAGFX_OLD_DRIVER_OBJECTS;
+    w->objects_len = 0;
+    w->lists_set = true;
+    w->lists_fallback = true;
+    return true;
+}
 
 /* === FIFO Entry ================================================== */
 typedef struct {

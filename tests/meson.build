@@ -3956,6 +3956,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-buffer-mirror-unit.c') and vul
   test('arm64 buffer mirror freshness across execs (unit, lavapipe)', bufmirror_test, timeout : 120)
 endif
 
+# macOS 14 object-table fallback: 0x38 without 0x44 reads the object list at task offset 0x4000 when first needed; macOS 15 (0x44) and a late 0x44 are unchanged (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'arm64-old-driver-lists-unit.c') and vulkan_dep.found()
+  old_driver_lists_test = executable('arm64-old-driver-lists-unit',
+    'arm64-old-driver-lists-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('arm64 macOS 14 object table fallback at 0x4000 (unit, lavapipe)', old_driver_lists_test, timeout : 120)
+endif
+
 # Draw accounting ledger: deferred-then-rerun-ok vs finally-lost draws per pipeline key with reason (pure unit, no GPU).
 if fs.is_file(meson.current_source_dir() / 'pipe-draw-acct-unit.c')
   pipe_draw_acct_test = executable('pipe-draw-acct-unit',

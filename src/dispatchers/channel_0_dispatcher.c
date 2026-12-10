@@ -115,6 +115,8 @@ bool lagfx_define_task_lists(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
     t->placement_addr = (uint64_t)lagfx_le32(a + 16) << 32 | lagfx_le32(a + 12);
     t->objects_len    = lagfx_le32(a + 20);
     t->placement_len  = lagfx_le32(a + 24);
+    if (t->lists_fallback) LAGFX_LOG("compute 0x44: task=%u: a real 0x44 after the macOS 14 object-table fallback; the real lists (objects 0x%llx) replace it", task_id, (unsigned long long)t->objects_addr);
+    t->lists_fallback = false;
     t->lists_set      = true;
     LAGFX_LOG("compute 0x44: task=%u objects=0x%llx len=0x%x placement=0x%llx len=0x%x skip=%u",
               task_id, (unsigned long long)t->objects_addr, t->objects_len,
