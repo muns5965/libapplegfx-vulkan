@@ -3,6 +3,7 @@
 #include "vtx_caps.h"
 #include "caps.h"
 #include "spv_variants.h"
+#include "spv_ssa.h"
 #include "spv_cause.h"
 #include "pipeline_bundle.h"
 #include "pipeline_cache.h"
@@ -1176,6 +1177,33 @@ lagfx_status_t lagfx_pipeline_build_fallback(VkDevice device, const lagfx_pipeli
                 } else LAGFX_WARN("pipeline-fallback: fetch-strip variant (%u read(s) -> 0) also failed to build", nr32);
             } else LAGFX_WARN("pipeline-fallback: fetch-strip requested but not applicable (%s)", xi[0] ? xi : "no SubpassData read");
             free(xo);
+        }
+    }
+    /* variant 5 (default ON, opt out LAGFX_PIPE_FALLBACK_SSA=0): the LARGE fragment module with its promotable Function variables turned into SSA values (spv_ssa, LSSA_DCE | LSSA_MAXPHI(8)), on top of
+     * variants 1 and 4. MEANING-PRESERVING (not an approximation). Only tried after every variant above failed with -13 and only for a fragment module of >= 64 KiB: the unrecovered Adreno 730 case
+     * (A2Xghfc, 286 KB, 353 Function variables, 2211 loads / 1478 stores, no OpPhi) is the target; whether the driver builds it is NOT established (needs the device). Small modules never get here
+     * changed: the first-try path and variants 1/4 are untouched. */
+    if (st != LAGFX_OK && orig_vr == VK_ERROR_UNKNOWN && g_last_vr != VK_ERROR_DEVICE_LOST) {
+        const char *ss_env = getenv("LAGFX_PIPE_FALLBACK_SSA");
+        if (!(ss_env && ss_env[0] == '0' && !ss_env[1])) {
+            const uint32_t *fb = b > 0 ? fo : desc->fragment_spv; const size_t fbn = b > 0 ? fon : desc->fragment_spv_bytes / 4u;
+            const uint32_t *vb = a > 0 ? vo : desc->vertex_spv; const size_t vbn = a > 0 ? von : desc->vertex_spv_bytes / 4u;
+            if (fbn * 4u >= 65536u) {
+                uint32_t *po = NULL; size_t pn = 0; char pw[160] = ""; lagfx_ssa_stats_t ps; memset(&ps, 0, sizeof ps);
+                int pc = lagfx_spv_ssa_promote(fb, fbn, LSSA_DCE | LSSA_MAXPHI(8), &po, &pn, &ps, pw, sizeof pw);
+                if (pc == 1 && po) {
+                    uint32_t *ufo = NULL; size_t ufn = 0; char ufi[140] = "";
+                    int uf = lagfx_spv_variant_drop_unused_inputs(po, pn, &ufo, &ufn, ufi, sizeof ufi);
+                    atomic_fetch_add(&lagfx_pipeline_fallback_tries, 1u);
+                    if (build_with_modules(device, desc, vb, vbn * 4u, uf > 0 ? ufo : po, (uf > 0 ? ufn : pn) * 4u, false, out) == LAGFX_OK) {
+                        if (variant) *variant = 5;
+                        LAGFX_WARN("pipeline-fallback: the original failed; BUILT with the fragment module SSA-promoted (%u of %u locals promoted, %u -> %u words)", ps.promoted, ps.vars, ps.words_before, ps.words_after);
+                        st = LAGFX_OK;
+                    } else LAGFX_WARN("pipeline-fallback: SSA-promoted fragment variant also failed to build (%u of %u locals promoted)", ps.promoted, ps.vars);
+                    free(ufo);
+                }
+                free(po);
+            }
         }
     }
     if (st != LAGFX_OK && pr_on && orig_vr == VK_ERROR_UNKNOWN && g_last_vr != VK_ERROR_DEVICE_LOST) {   /* opt-in -13 ladder, after everything above failed */

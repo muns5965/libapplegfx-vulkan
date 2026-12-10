@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 #include "arm64-exec-run-shaders.h"
 #include "pipe-unused-in-vs.h"
+#include "pipe-big-fs-local.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,27 @@ static int32_t refuse_unread_inputs(const uint32_t *vs, size_t vn, const uint32_
     (void)fs; (void)fn; int inputs = 0;
     for (size_t i = 5; i < vn;) { uint32_t op = vs[i] & 0xffffu, wc = vs[i] >> 16; if (!wc) break; if (op == 59 && wc >= 4 && vs[i + 3] == 1u) inputs++; i += wc; }
     return inputs > 1 ? -13 : 0;
+}
+
+/* test seam for variant 5: the "driver" refuses a LARGE (>= 64 KiB) fragment module that still holds a Function-storage OpVariable (the Adreno 730 A2Xghfc shape as far as the evidence goes) */
+static int32_t refuse_big_local_fs(const uint32_t *vs, size_t vn, const uint32_t *fs, size_t fn) {
+    (void)vs; (void)vn; if (fn * 4u < 65536u) return 0;
+    for (size_t i = 5; i < fn;) { uint32_t op = fs[i] & 0xffffu, wc = fs[i] >> 16; if (!wc) break; if (op == 59 && wc >= 4 && fs[i + 3] == 7u) return -13; i += wc; }
+    return 0;
+}
+/* k_fs_local_spv padded with `pad` OpSourceExtension instructions (debug section, before OpSource): valid and semantically identical */
+static int32_t refuse_any_local_fs(const uint32_t *vs, size_t vn, const uint32_t *fs, size_t fn) {
+    (void)vs; (void)vn;
+    for (size_t i = 5; i < fn;) { uint32_t op = fs[i] & 0xffffu, wc = fs[i] >> 16; if (!wc) break; if (op == 59 && wc >= 4 && fs[i + 3] == 7u) return -13; i += wc; }
+    return 0;
+}
+static uint32_t *padded_fs(size_t pad, size_t *words) {
+    const size_t n0 = sizeof k_fs_local_spv / 4, per = 16;   /* 1 header word + 15 string words */
+    uint32_t *o = malloc((n0 + pad * per) * 4); size_t at = 5, k = 0;
+    while (((k_fs_local_spv[at] & 0xffffu) != 3u)) at += k_fs_local_spv[at] >> 16;   /* OpSource */
+    memcpy(o, k_fs_local_spv, at * 4); k = at;
+    for (size_t i = 0; i < pad; i++) { o[k++] = (per << 16) | 4u; for (size_t j = 0; j < per - 1; j++) o[k++] = 0x61616161u; o[k - 1] = 0x00616161u; }
+    memcpy(o + k, k_fs_local_spv + at, (n0 - at) * 4); k += n0 - at; *words = k; return o;
 }
 
 static uint32_t memtype(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -171,16 +193,34 @@ static void run_path(bool legacy) {
         lagfx_pipeline_test_module_vr = NULL;
     }
 
+    VkPipeline pd = VK_NULL_HANDLE;
+    {   /* D: variant 5. A 70 KB fragment module with a Function variable; the test "driver" refuses it (and every earlier variant: nothing to strip / drop), the SSA-promoted module builds and draws the same pixels as A. */
+        size_t bn = 0; uint32_t *bf = padded_fs(1100, &bn); assert(bn * 4u >= 65536u);
+        lagfx_pipeline_desc_t e = d; e.fragment_spv = bf, e.fragment_spv_bytes = bn * 4u;
+        lagfx_pipeline_test_module_vr = refuse_big_local_fs; lagfx_pipeline_test_fail_original = 1; var = 99;
+        assert(lagfx_pipeline_build_fallback(dev, &e, &pd, &var) == LAGFX_OK && pd && var == 5);
+        VkPipeline pn = VK_NULL_HANDLE; var = 99;   /* opted out: stays failed */
+        setenv("LAGFX_PIPE_FALLBACK_SSA", "0", 1);
+        assert(lagfx_pipeline_build_fallback(dev, &e, &pn, &var) != LAGFX_OK && !pn);
+        unsetenv("LAGFX_PIPE_FALLBACK_SSA");
+        /* size gate: the same shader unpadded (small) is never promoted by the fallback: first-try behaviour of small modules is untouched */
+        lagfx_pipeline_desc_t sm = d; sm.fragment_spv = k_fs_local_spv, sm.fragment_spv_bytes = sizeof k_fs_local_spv;
+        lagfx_pipeline_test_module_vr = refuse_any_local_fs; var = 99;
+        assert(lagfx_pipeline_build_fallback(dev, &sm, &pn, &var) != LAGFX_OK && !pn);
+        lagfx_pipeline_test_fail_original = 0; lagfx_pipeline_test_module_vr = NULL; free(bf);
+    }
+
     uint32_t ia[W * H], ib[W * H];
-    uint32_t ic[W * H]; draw(pa, rp, legacy, ia); draw(pb, rp, legacy, ib); draw(pc, rp, legacy, ic);
+    uint32_t ic[W * H], id[W * H]; draw(pd, rp, legacy, id); draw(pa, rp, legacy, ia); draw(pb, rp, legacy, ib); draw(pc, rp, legacy, ic);
     int red = 0, blue = 0;
     for (int i = 0; i < W * H; i++) { if (ia[i] == 0xFFFF0000u) red++; else if (ia[i] == 0xFF0000FFu) blue++; }
     assert(red > 0 && blue > 0 && red + blue == W * H);              /* really drawn (red triangle) over the blue clear: not an all-clear image */
+    assert(memcmp(ia, id, sizeof ia) == 0);                           /* the SSA-promoted large-fragment variant (5) renders every pixel identically */
     assert(memcmp(ia, ic, sizeof ia) == 0);                           /* the unread-input variant (4) renders every pixel identically too */
     assert(memcmp(ia, ib, sizeof ia) == 0);                           /* the fallback pipeline renders every pixel identically */
     printf("PASS: fallback pipeline draws pixel-identical (%s path): %d triangle pixels, %d clear pixels\n", legacy ? "legacy VkRenderPass" : "dynamic rendering", red, blue);
 
-    vkDestroyPipeline(dev, pa, NULL); vkDestroyPipeline(dev, pb, NULL); vkDestroyPipeline(dev, pc, NULL);
+    vkDestroyPipeline(dev, pa, NULL); vkDestroyPipeline(dev, pb, NULL); vkDestroyPipeline(dev, pc, NULL); vkDestroyPipeline(dev, pd, NULL);
     if (rp) vkDestroyRenderPass(dev, rp, NULL);
     vkDestroyShaderModule(dev, vs, NULL); vkDestroyShaderModule(dev, fs, NULL);
 }

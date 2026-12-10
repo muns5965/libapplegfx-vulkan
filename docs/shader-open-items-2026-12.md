@@ -33,3 +33,14 @@ The four runnable ones are not in CI because the AIR is Apple-derived and is not
 ## 6. What a device run must produce next (smallest useful)
 1. Rows R0V, CH11, IW1.all, XG354.null, YSINK, FBKDL, LKALL of uber-13-host-analysis.md section 5 on the current APK, one build per row, with the log lines `reduce: row=... result=...` and the final `pipe_fallback_built` / `g7-gpu-pipe` counters.
 2. For the small class (optional): the same run with `LAGFX_PIPE_FALLBACK_UNUSED_IN=0` to confirm, from one log, that those -13 come back unhealed (the two outcomes are both already in the 2026-12-05 and 2026-12-08 logs, so this is confirmation only).
+
+## A2Xghfc -13 on Adreno 730: measurements and variant 5 (2026-12-11)
+
+Device data (Y700, run 20261211-001843-269, refs 39 and 43, VS b3ff20df / FS a08c83bf, 286,428-byte FS, 7,996-byte VS, colour formats 44 + 97, 2 colour attachments both written, 30-32 layout bindings with 2 input attachments, driver build 700cfb7ebe / compiler EV031.36.08.30):
+
+- Pipeline matrix: only M11a (real VS + stub FS) and M16 (stub + stub) BUILT. All 25 other rows FAIL, including SPIR-V 1.3, OpUndef rewrites, layout variants (ANGLE-style input-attachment block, separate set, all-stage bindings), legacy render pass + self-dependency, DCE, flatten, splat, M21 chain, M23. So the pipeline STATE and the vertex stage are fine; the fragment BODY is what the driver refuses. M11b (stub VS + real FS) also fails, which is only suggestive (stub VS cannot feed the varyings).
+- Descriptor counts are 1 per binding and within the device limits (input attachments 2 <= 8), so no limit violation.
+- Recovered refs (30/45/90/140): 1.3-1.6 KB FS, 1 written output; they were rescued by variant 4 (unread VS inputs removed). Failing refs: 286 KB FS, 56 functions, 353 Function variables with 2,211 loads / 1,478 stores and 0 OpPhi, 597 selection merges, 14 loops, 2 OpImageRead of input attachments, 48 ImageQuerySize, SPIR-V 1.4, VariablePointersStorageBuffer + 32 pointer parameters.
+- No single feature separates them in the data we have. NOT established which construct the driver rejects.
+
+Variant 5 (default ON, `LAGFX_PIPE_FALLBACK_SSA=0` opts out): after variants 1/4 (and the opt-in ones) failed with -13 and only for a fragment module of at least 64 KiB, the fragment module is rebuilt with `lagfx_spv_ssa_promote(LSSA_DCE | LSSA_MAXPHI(8))` (meaning-preserving). It never changes the first-try path or small modules. Whether Adreno builds the promoted module is UNKNOWN until a device run; the log line `pipeline-fallback: ... SSA-promoted` / `SSA-promoted fragment variant also failed to build` and `pipe_fallback_built` tell. Host test: `pipeline-fallback-draw-lavapipe` block D (fake driver refuses a >=64 KiB fragment module that still has a Function variable; variant 5 builds and draws pixel-identical; opt-out stays failed; a small module is not promoted).
