@@ -925,7 +925,7 @@ static void test_coord_lite(void) {
     assert(count_str(ix, "cap_coord_lite seq=") == 3);                                                   /* four draws, three geometries: the repeat is merged */
     assert(strstr(ix, "cap_coord_lite seq=1 repeat=2 ") && strstr(ix, "guest_sc=1,2,3,4"));            /* draws 1 and 2 share a scissor */
     assert(strstr(ix, "guest_sc=5,6,7,2") && strstr(ix, "guest_sc=0,0,8,8") && strstr(ix, "mono_ms="));
-    assert(strstr(ix, "cap_coord_lite_summary draws_seen=4 records=3 merged_into_previous=1 dropped_after_max=0"));
+    assert(strstr(ix, "cap_coord_lite_summary draws_seen=4 records=3 merged_into_previous=1 dropped_after_max=0 first_dropped_mono_ms=0"));
     free(p); cap_env_off();
     /* bounded: max 2 records keep the FIRST two, count what is lost */
     setenv("LAGFX_ARM64_DUMP_COORD_MAX", "2", 1);
@@ -938,8 +938,21 @@ static void test_coord_lite(void) {
     lagfx_a64_capture_end_run(p, "test");
     snprintf(path, sizeof path, "%s/index.txt", g_dir); ix = slurp(path);
     assert(count_str(ix, "cap_coord_lite seq=") == 2 && strstr(ix, "guest_sc=1,2,3,4") && strstr(ix, "guest_sc=5,6,7,2") && !strstr(ix, "guest_sc=0,0,8,8"));
-    assert(strstr(ix, "cap_coord_lite_summary draws_seen=3 records=2 merged_into_previous=0 dropped_after_max=1 max=2"));
+    assert(strstr(ix, "cap_coord_lite_summary draws_seen=3 records=2 merged_into_previous=0 dropped_after_max=1 "));
+    assert(strstr(ix, "first_dropped_seq=3 max=2"));
     free(p); cap_env_off();
+    /* merge key: the same geometry in a DIFFERENT pass (and render target) must not merge into one record */
+    unsetenv("LAGFX_ARM64_DUMP_COORD_MAX");
+    g_res_tex2 = true;
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    for (int k = 0; k < 2; k++) { cb_reset(); cb_pass(k == 0 ? REF_TEX : REF_TEX2, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_scissor(1, 2, 3, 4); cb_draw(0, 3); cb_draw(0, 3); exec(p, 1, cb_finish(), true); }
+    lagfx_a64_capture_end_run(p, "test");
+    snprintf(path, sizeof path, "%s/index.txt", g_dir); ix = slurp(path);
+    assert(count_str(ix, "cap_coord_lite seq=") == 2 && strstr(ix, "repeat=2 ") && strstr(ix, "pass=1 ") && strstr(ix, "pass=2 "));
+    assert(strstr(ix, "rt_ref=") && strstr(ix, "pipe="));
+    free(p); cap_env_off(); g_res_tex2 = false;
     /* off */
     unsetenv("LAGFX_ARM64_DUMP_COORD_MAX");
     puts("PASS: coordinate-lite: a record for draws the data capture did not select, repeats merged, the first records kept under the bound, totals counted");

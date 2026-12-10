@@ -2210,6 +2210,7 @@ static void cap_lite(a64_run_t *r) {
     VkViewport tvp; VkRect2D tsc;
     const lagfx_vp_status_t st = lagfx_vk_region_to_vk(&r->region, r->rt_w, r->rt_h, true, &tvp, &tsc);
     g.vk_status = (uint32_t)st, g.rt_w = r->rt_w, g.rt_h = r->rt_h, g.mvp_set = r->region.m_vp_set ? 1u : 0u, g.msc_set = r->region.m_sc_set ? 1u : 0u, g.swap_events = r->p->diag2.exec.run.swap_events;
+    g.pass_n = (uint64_t)CNT(r->p).passes, g.rt_ref = r->rts[0] ? (uint32_t)r->rts[0]->ref : 0u, g.pipe_ref = r->pipe ? r->pipe->ref : r->pipe_req_ref;
     if (st == LAGFX_VP_OK) { g.vk_vp[0] = tvp.x, g.vk_vp[1] = tvp.y, g.vk_vp[2] = tvp.width, g.vk_vp[3] = tvp.height; g.vk_sc[0] = tsc.offset.x, g.vk_sc[1] = tsc.offset.y, g.vk_sc[2] = (int32_t)tsc.extent.width, g.vk_sc[3] = (int32_t)tsc.extent.height; }
     lagfx_a64_cap_coord_lite(r->cap, &g);
 }

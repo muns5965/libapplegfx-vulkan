@@ -76,10 +76,11 @@ uint32_t lagfx_a64_cap_draw_enter(lagfx_a64_cap_t *cap, uint32_t pipe_ref, bool 
 void lagfx_a64_cap_draw(lagfx_a64_cap_t *cap, uint32_t n, const char *skip, const lagfx_a64_cap_draw_in_t *d);
 /* COORDINATE-LITE: one small record per draw that reaches the executor, selected for data capture or not, written to index.txt as "cap_coord_lite" (default ON while capture is on; LAGFX_ARM64_DUMP_COORD=0 = off).
  * It holds only the guest viewport / scissor, what Vulkan got, the target size, the swap count and the CLOCK_MONOTONIC ms of the draw: no blob, so it does not depend on any byte / exec / draw budget of the data capture.
- * Records that repeat the previous draw's geometry in the same swap are merged (repeat=N). The FIRST LAGFX_ARM64_DUMP_COORD_MAX (default 8000) merged records are kept, so the earliest draws of a run are never the ones lost. */
+ * Records that repeat the previous draw's geometry AND swap, pass, render target and pipeline are merged (repeat=N). The FIRST LAGFX_ARM64_DUMP_COORD_MAX (default 8000) merged records are kept, so the earliest draws of a run are never the ones lost. */
 typedef struct {
-    uint64_t swap_events;
+    uint64_t swap_events, pass_n;                 /* pass_n = process-wide pass number (CNT.passes) */
     uint32_t rt_w, rt_h, vk_status, mvp_set, msc_set;
+    uint32_t rt_ref, pipe_ref, pad_;              /* colour target 0 ref, requested PSO ref; pad_ stays 0 so the whole-struct compare has no padding */
     float vp[4]; uint32_t sc[4];
     float vk_vp[4]; int32_t vk_sc[4];
 } lagfx_a64_cap_lite_in_t;
