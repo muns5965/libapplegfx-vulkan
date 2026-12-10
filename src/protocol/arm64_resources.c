@@ -98,6 +98,8 @@ void lagfx_a64_res_target_mode(lagfx_a64_rexec_t *x, int mode) { (void)x; (void)
 void lagfx_a64_res_rows_note(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t y1) { (void)x; (void)o; (void)y0; (void)y1; }
 void lagfx_a64_res_mark_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, int why) { (void)x; (void)o; (void)why; }
 const char *lagfx_a64_wbd_why_name(unsigned why) { (void)why; return "?"; }
+const char *lagfx_a64_g1_why_name(unsigned why) { (void)why; return "?"; }
+int lagfx_a64_test_g1_mutation;
 static lagfx_a64_stats_t g_zero;
 const lagfx_a64_stats_t *lagfx_a64_res_stats(lagfx_protocol_t *p) { (void)p; return &g_zero; }
 void lagfx_a64_res_destroy(lagfx_protocol_t *p) { (void)p; }
@@ -162,6 +164,8 @@ typedef struct lagfx_a64_msurf {
     uint64_t wa_list_hash;   /* page-list hash the audit last measured the layout of */
     uint64_t wgen;     /* creation generation (write-back audit key: an id re-used after the surface was freed is another generation) */
     uint32_t wcause;   /* write-back audit (wb_audit.h): LAGFX_PERF_WBC_* bits of what touched the surface since its last successful write-back; always maintained, behaviour-neutral */
+    /* G1 (LAGFX_WB_G1=1, default off; docs/g1-writeback-findings.md): what the guest pages held right after the last successful write-back, to prove a later copy would write the same bytes */
+    bool g1_valid, down_skip; uint64_t g1_hash, g1_wgen, g1_ident; VkImage g1_img;
     uint8_t *shadow; bool vchk, vfull; uint32_t vy0, vy1;   /* LAGFX_WB_DIRTY=2 only: copy of the staging bytes before this copy and the band it is checked against */
 } msurf_t;
 #define MS_PLANE_RGB541 3u   /* msurf_t.plane / lagfx_guest_surface_t.plane: BOTH planes of a '422f' surface as one RGB image (Metal pixel format 541, opt-in; see the block above ms_desc_541) */
@@ -192,6 +196,13 @@ static int wbd_mode(void) {
     return e && (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;
 }
 int lagfx_a64_wbd_mode(void) { return wbd_mode(); }   /* perf snapshot (src/protocol/perf_snapshot.c) */
+static bool g1_on(void) { const char *e = getenv("LAGFX_WB_G1"); return e && e[0] == '1' && !e[1]; }
+int lagfx_a64_test_g1_mutation;   /* tests only (never from env / protocol input): 0 off, else one safety condition of g1_check is skipped (1 baseline, 2 dirty/dall, 3 stale, 4 pending, 5 identity, 6 plane, 7 guest hash); the tests must notice */
+enum { G1_SKIP = 0, G1_NO_BASELINE, G1_DIRTY, G1_STALE_UNTRACKED, G1_PENDING, G1_IDENTITY, G1_PLANE, G1_DESC, G1_HASH_UNREADABLE, G1_GUEST_CHANGED, G1_COUNT };
+const char *lagfx_a64_g1_why_name(unsigned w) {
+    static const char *const nm[G1_COUNT] = { "skipped", "no_baseline", "dirty_or_unknown", "stale_no_tracked_write", "copy_pending", "identity_changed", "plane", "descriptor_unreadable", "guest_hash_unreadable", "guest_changed" };
+    return w < G1_COUNT ? nm[w] : "?";
+}
 static bool wbd_skip_clean(void) { const char *e = getenv("LAGFX_WB_DIRTY_SKIP_CLEAN"); return e && e[0] == '1' && !e[1]; }
 /* the surface's image may differ from its staging copy on every row (or nothing is known): the next copy is a full one */
 static unsigned wbd_why_cause(unsigned why) {   /* the write-back audit cause of a writer reason (failure / baseline reasons are not writers: -1) */
@@ -1103,6 +1114,7 @@ static uint64_t gs_ident(const lagfx_guest_surface_t *gs, uint64_t hash) {
 /* A write-back of this surface failed (descriptor unreadable, transfer failed, sync copy not done): the GPU image is still the newer one, so the surface is owed again
  * in EVERY mode and the next display command pays it (lagfx_a64_res_display_swap). Bounded so a surface the guest never maps again cannot cost a copy per display command forever. */
 static void ms_owe(lagfx_protocol_t *p, msurf_t *ms) {
+    ms->g1_valid = false;
     if (!ms->host_valid) return;
     ms_mark_all(ms, WBD_FAILED);   /* whatever failed, nothing about staging vs image is trusted any more: the next copy is a full one */
     if (ms->wb_retries >= WB_RETRY_MAX) { ms->owed = false; MRUN(p).wb_retry_exhausted++; return; }
@@ -1111,16 +1123,50 @@ static void ms_owe(lagfx_protocol_t *p, msurf_t *ms) {
 }
 
 /* The guest re-created the surface with another geometry / format under the same mapping id: this mirror surface is no longer a copy of anything (same as swap_done's drop). */
-static void ms_drop_mapping(msurf_t *ms) { ms->owed = false, ms->host_valid = false, ms->guest_stale = false, ms->id_set = false; }
+static void ms_drop_mapping(msurf_t *ms) { ms->g1_valid = false, ms->owed = false, ms->host_valid = false, ms->guest_stale = false, ms->id_set = false; }
 
 /* image -> staging buffer (recorded); only a surface that holds meaningful pixels (host_valid). Once per epoch.
  * LAGFX_WB_DIRTY=1: only the rows recorded GPU work may have written since the last successful write-back (msurf_t.dy0..dy1) are copied, a full copy when nothing is known (dall) or the list
  * says the GPU wrote the surface but no tracked writer ran. LAGFX_WB_DIRTY=2 computes the same band, copies everything and checks that the rows outside the band did not change. */
+static bool ms_pages_hash(lagfx_protocol_t *p, const msurf_t *ms, const lagfx_guest_surface_t *gs, uint64_t *out);
+static bool ms_desc(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, lagfx_guest_surface_t *gs);
+/* G1 (LAGFX_WB_G1=1): 0 (G1_SKIP) when the image -> staging -> guest copy of this surface provably writes the bytes the guest pages already hold, else the reason the full copy stays.
+ * Proof: the tracking says the GPU image equals the staging bytes on every row (not dall, empty hull, not guest_stale, nothing in flight), the surface is the same image / generation / guest mapping the last
+ * successful write-back was taken from, and the guest pages hash to exactly what they held right after that write-back (so no CPU write, alias write or pull changed them either). The remaining assumption is the one
+ * LAGFX_WB_DIRTY_SKIP_CLEAN already makes: a GPU write is either tracked or flagged in the exec list (flag 2 -> guest_stale). Device-unverified. */
+static unsigned g1_check(mgr2_t *m, const msurf_t *ms) {
+    const int mu = lagfx_a64_test_g1_mutation;
+    if (mu != 6 && ms->plane != 0) return G1_PLANE;
+    if (mu != 1 && !ms->g1_valid) return G1_NO_BASELINE;
+    if (mu != 2 && (ms->dall || ms->dy0 < ms->dy1)) return G1_DIRTY;
+    if (mu != 3 && ms->guest_stale) return G1_STALE_UNTRACKED;
+    if (mu != 4 && ms->down_pending) return G1_PENDING;
+    if (mu != 5 && (!ms->id_set || ms->wgen != ms->g1_wgen || ms->img != ms->g1_img || ms_ident(ms) != ms->g1_ident)) return G1_IDENTITY;
+    lagfx_guest_surface_t gs;
+    if (!ms_desc(m->p, ms->mapping, ms->plane, &gs)) return G1_DESC;
+    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) return G1_IDENTITY;
+    if (mu != 5 && (gs.page_list_gpa != ms->id_pl || gs.alloc != ms->id_alloc || gs.first_offset != ms->id_first || gs.npages != ms->id_np || gs.row_bytes != ms->id_row)) return G1_IDENTITY;
+    uint64_t h;
+    if (!ms_pages_hash(m->p, ms, &gs, &h)) return G1_HASH_UNREADABLE;
+    if (mu != 7 && h != ms->g1_hash) return G1_GUEST_CHANGED;
+    return G1_SKIP;
+}
 static bool ms_record_down(mgr2_t *m, VkCommandBuffer cb, msurf_t *ms, uint64_t gen) {
     if (ms->plane == MS_PLANE_RGB541) { p541_skip_wb(m->p, ms, gen); return false; }   /* an RGB image has no way back into the guest's YCbCr planes: never copied down, never written (counted) */
     if (!ms->host_valid) return false;
     if (ms->refused_gen == gen && ms->down_gen != gen) MRUN(m->p).wb_after_refused_pass++;   /* once per surface and exec */
     if (ms->down_gen == gen && ms->down_pending) return true;
+    ms->down_skip = false;
+    if (g1_on()) {   /* G1: nothing to copy when the guest already holds exactly the bytes a copy would write (g1_check); otherwise the unchanged paths below run */
+        const unsigned why = g1_check(m, ms);
+        if (why == G1_SKIP) {
+            const uint64_t fb = (uint64_t)ms->w * ms->bpp * ms->h;
+            MRUN(m->p).g1_skipped++, MRUN(m->p).g1_skipped_bytes += 2u * fb;   /* the image -> staging and the staging -> guest copy of the whole surface */
+            ms->down_skip = true, ms->down_pending = true, ms->down_epoch = m->epoch, ms->down_gen = gen;
+            return true;
+        }
+        MRUN(m->p).g1_fallback[why < G1_COUNT ? why : G1_COUNT - 1u]++;
+    }
     const int wm = wbd_mode();
     const uint64_t row_b = (uint64_t)ms->w * ms->bpp, full_b = row_b * ms->h;
     uint32_t y0 = 0, y1 = ms->h; bool all = true; unsigned why = WBD_NONE;   /* the band the tracking asks for; all: it covers every row */
@@ -1325,6 +1371,12 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
         if (ms->id_pend && ms->id_pend == gi) { ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_pend = 0; }
         else { MRUN(p).mapped_remapped++; ms_mark_all(ms, WBD_REMAP); if (!ms->id_pend) ms->wb_retries = 0; /* a remap is not a failed transfer: a surface whose retries were used up by an earlier failure can still be caught up (ms_remap_scan) */ ms->id_pend = ms_pend_snapshot(p, ms, &gs) ? gi : 0; return -1; }
     } else ms->id_pend = 0;   /* the descriptor names the pages the mirror was taken from again (or never changed) */
+    if (ms->down_skip) {   /* G1: the copy was not recorded; the identity checks above held, so the guest pages stay as they are */
+        ms->down_skip = false, ms->vchk = false;
+        MRUN(p).mapped_written_back++;
+        ms->guest_stale = false, ms->wb_retries = 0, ms->owed = false;
+        return 1;
+    }
     if (ms->vchk && ms->shadow) {   /* LAGFX_WB_DIRTY=2: the rows outside the projected band must still hold the bytes they held before this copy (the image did not change there) */
         const size_t rb = (size_t)ms->w * ms->bpp;
         for (uint32_t y = 0; y < ms->h; y++) {
@@ -1365,6 +1417,11 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     }
     if (lagfx_wbv_enabled()) ms_wb_verify(p, ms, &gs);
     if (ms->rb && lagfx_rb_enabled()) lagfx_rb_finish(vk_of(p), &ms->rb, ms_shell(p), &gs, ms->stage_map, ms->img, ms->mapping, ms_ident(ms), gen, (uint64_t)p->diag2.disp.op_swap);
+    if (g1_on() && ms->plane == 0 && ms->id_set) {   /* G1 baseline: what the guest pages hold right after this write-back */
+        uint64_t h;
+        if (ms_pages_hash(p, ms, &gs, &h)) ms->g1_hash = h, ms->g1_wgen = ms->wgen, ms->g1_img = ms->img, ms->g1_ident = ms_ident(ms), ms->g1_valid = true;
+        else ms->g1_valid = false;
+    }
     ms->guest_stale = false;
     ms->wb_retries = 0;
     ms->owed = false;   /* whoever paid it (flag 4, synchronize, swap): the guest is current */

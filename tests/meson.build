@@ -1797,6 +1797,17 @@ if fs.is_file(meson.current_source_dir() / 'wb-dirty-unit.c') and vulkan_dep.fou
   test('wb dirty-row write-back equals the full write-back (lavapipe, validation)', wbd_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
 
+# G1 duplicate write-back elimination (LAGFX_WB_G1, default off): scenarios, G1-on == G1-off randomized equivalence, mutation checks of each safety condition (lavapipe, validation).
+if fs.is_file(meson.current_source_dir() / 'wb-g1-unit.c') and vulkan_dep.found()
+  wbg1_test = executable('wb-g1-unit',
+    'wb-g1-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('wb G1 duplicate write-back elimination (lavapipe, validation)', wbg1_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 # Write-back audit (LAGFX_WB_AUDIT) table + the LAGFX_WB_DIRTY invariants per writer kind (Clear / DontCare / Load / Blit / Compute / Resolve / alias / multiple attachments) + mode-2 predictions (lavapipe, validation).
 if fs.is_file(meson.current_source_dir() / 'wb-audit-unit.c') and vulkan_dep.found()
   wba_test = executable('wb-audit-unit',

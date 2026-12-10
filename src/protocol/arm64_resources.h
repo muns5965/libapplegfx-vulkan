@@ -212,6 +212,8 @@ void lagfx_a64_res_target_mode(lagfx_a64_rexec_t *x, int mode);
 void lagfx_a64_res_rows_note(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t y1);
 void lagfx_a64_res_mark_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, int why);
 const char *lagfx_a64_wbd_why_name(unsigned why);
+const char *lagfx_a64_g1_why_name(unsigned why);   /* G1 (LAGFX_WB_G1) fallback reason names */
+extern int lagfx_a64_test_g1_mutation;   /* tests only */
 int lagfx_a64_wbd_mode(void);   /* LAGFX_WB_DIRTY as the write-back code reads it: 0, 1 or 2 */   /* run.wbd_full_why[] index -> name */
 
 void lagfx_a64_res_note_pass_refused(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);   /* diagnostics: a pass targeting o was refused after target_begin */

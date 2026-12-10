@@ -22,3 +22,18 @@ Run once with `LAGFX_WB_DIRTY=2` (verify) and once with `LAGFX_WB_DIRTY=1` plus 
 
 ## Safety tests still to write before any default change
 untracked CPU write, aliasing surfaces, Ref reuse, GPU failure mid write-back, Vulkan device recreation (all listed in C-002).
+
+## G1 product code: `LAGFX_WB_G1=1` (opt-in, default OFF)
+`ms_record_down` / `g1_check` / `ms_finish_down` in `src/protocol/arm64_resources.c`. Independent of `LAGFX_WB_DIRTY` (0/1/2) and `LAGFX_WB_DIRTY_SKIP_CLEAN`; with the flag unset the code paths are unchanged.
+
+What it does: after every successful whole-surface write-back it hashes the guest pages (`ms_pages_hash`, plane 0 only) and remembers hash, creation generation (`wgen`), `VkImage` and guest mapping identity. At the next write-back of the same surface the image -> staging and staging -> guest copies are NOT recorded when ALL hold, otherwise the unchanged full copy runs:
+- baseline exists (`no_baseline`), plane 0 (`plane`);
+- tracking says image == staging everywhere: not `dall`, empty dirty hull (`dirty_or_unknown`), not `guest_stale` (`stale_no_tracked_write`), no copy in flight (`copy_pending`);
+- same surface generation, same `VkImage` (a Vulkan device / image re-create), same guest mapping identity and a readable descriptor with the same geometry (`identity_changed`, `descriptor_unreadable`);
+- the guest pages hash to exactly what they held after the last write-back (`guest_changed`, `guest_hash_unreadable`): no guest CPU write, alias write or pull changed them, so the copy would write the same bytes.
+
+Explicit synchronize contract: unchanged. A guest CPU write between two syncs changes the hash -> the full copy overwrites it as before (`arm64-mapped-unit` untouched). Only a sync that would have written bytes the guest already holds is skipped.
+
+Counters in the `g7-gpu-sync` line: `g1=0|1 g1_skipped= g1_skipped_bytes= g1_fallback_reason=name:count,...` (`g1_skipped_bytes` = image -> staging + staging -> guest bytes avoided).
+
+Remaining assumption (host cannot prove): a GPU write is tracked or flagged in the exec list (flag 2 -> `stale_no_tracked_write`); the same assumption `SKIP_CLEAN` makes. A window between the check at record time and finish is not re-hashed: a guest write in it is kept, not overwritten. Cost: one guest read of the surface per write-back (record-time hash) plus one after each real write-back; unmeasured on a device. Host proof: `tests/wb-g1-unit.c`. NOT verified on a device; performance gain unmeasured.

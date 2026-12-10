@@ -218,6 +218,11 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                 n = strlen(line);
                 n += (size_t)snprintf(line + n, sizeof line - n, " full_copy_bytes_by_reason=");   /* bytes (not counts) of the whole-surface copies, per reason: what an optimisation can actually save */
                 { const size_t b0 = n; for (unsigned k = 1; k < 16u && n + 48u < sizeof line; k++) if (X->run.wbd_full_why_bytes[k]) n += (size_t)snprintf(line + n, sizeof line - n, "%s%s:%llu", n > b0 ? "," : "", lagfx_a64_wbd_why_name(k), (unsigned long long)X->run.wbd_full_why_bytes[k]); if (n == b0) snprintf(line + n, sizeof line - n, "-"); }
+                { const char *g1e = getenv("LAGFX_WB_G1"); n = strlen(line);   /* G1 counters (LAGFX_WB_G1=1): skipped copies and the reasons the full copy stayed */
+                  n += (size_t)snprintf(line + n, sizeof line - n, " g1=%s g1_skipped=%llu g1_skipped_bytes=%llu g1_fallback_reason=", g1e && g1e[0] == '1' ? "1" : "0", (unsigned long long)X->run.g1_skipped, (unsigned long long)X->run.g1_skipped_bytes);
+                  const size_t b1 = n;
+                  for (unsigned k = 1; k < 10u && n + 48u < sizeof line; k++) if (X->run.g1_fallback[k]) n += (size_t)snprintf(line + n, sizeof line - n, "%s%s:%llu", n > b1 ? "," : "", lagfx_a64_g1_why_name(k), (unsigned long long)X->run.g1_fallback[k]);
+                  if (n == b1) snprintf(line + n, sizeof line - n, "-"); }
             }
             fprintf(stderr, "%s\n", line);
             LAGFX_LOG("%s", line);
