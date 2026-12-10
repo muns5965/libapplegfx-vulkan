@@ -440,6 +440,25 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
 }
 
 static void channel_compute_dispatcher_redrive_held_cb(lagfx_protocol_t *p);
+/* ARM64, macOS 13's GPU driver: its work command 0x37 is 0x43's {task, resources, buffers} with 24-byte resource entries ({ref, flags} and four more words)
+ * ahead of the 16-byte buffers. Henge's pvg_metal.m (upstream 623d9f11) replays it as 0x43; this does the same in the command's own scratch copy, in place
+ * (every destination word is at or before its source word), so the exec carrier and everything behind it see an ordinary 0x43. The barriers (arg_count_8b * 8
+ * bytes, first in the payload) stay where they are. false = does not fit / bad counts: the command is left as 0x37 (counted and logged by the reject path). */
+static bool a64_repack_0x37(uint8_t *cmd_buf, uint32_t length, uint16_t arg_count_8b, uint32_t *new_length) {
+    const uint32_t skip = (uint32_t)arg_count_8b * 8u;
+    if (length < LAGFX_CMD_HEADER_BYTES + skip + 12u) return false;
+    uint8_t *args = cmd_buf + LAGFX_CMD_HEADER_BYTES + skip;
+    const uint32_t n = length - LAGFX_CMD_HEADER_BYTES - skip;
+    uint32_t nres = lagfx_le32(args + 4), nbuf = lagfx_le32(args + 8);
+    if (nres >= 65536u || nbuf >= 65536u || 12ull + nres * 24ull + nbuf * 16ull > n) return false;
+    for (uint32_t i = 0; i < nres; i++) {   /* {ref, flags} of each 24-byte entry, packed to 8 bytes (forward: dest <= source) */
+        memmove(args + 12u + i * 8u, args + 12u + i * 24u, 8u);
+    }
+    memmove(args + 12u + nres * 8u, args + 12u + nres * 24u, nbuf * 16ull);
+    *new_length = LAGFX_CMD_HEADER_BYTES + skip + 12u + nres * 8u + nbuf * 16u;
+    return true;
+}
+
 static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id);
 
 /* Drain ring buffer for compute channels. Returns number of commands processed. */
@@ -631,7 +650,7 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
         const uint32_t cbit = 1u << (chan_id & 31u);
         /* Async pipeline compile (LAGFX_PIPE_ASYNC=1): an exec deferred on ANOTHER channel keeps its place (order), and on this channel the deferred command waits while anything still compiles. */
         if (a64 && p->a64_pipe_wait_mask) pipe_wait_expire(p);   /* a build that never ends must not hold anything for ever */
-        const bool is_exec = opcode == 0x43 || opcode == 0x45;
+        const bool is_exec = opcode == 0x43 || opcode == 0x45 || (a64 && opcode == 0x37);   /* 0x37: macOS 13's exec, repacked as 0x43 below */
         bool pipe_wait;
         if (a64 && p->a64_pipe_wait_mask && lagfx_a64_exec_chan_hold_enabled()) {
             /* LAGFX_PIPE_CHAN_HOLD=1: only THIS channel waits for ITS build (or for an older deferred command it shares a resource with: decided inside the exec, which defers a conflicting
@@ -639,7 +658,7 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
             const bool own = (p->a64_pipe_wait_mask & cbit) && lagfx_a64_exec_chan_wait_held(p, chan_id);
             pipe_wait = own || (!is_exec && (p->a64_pipe_wait_mask & ~cbit));
         } else pipe_wait = a64 && p->a64_pipe_wait_mask && ((p->a64_pipe_wait_mask & ~cbit) || lagfx_a64_exec_pipe_inflight(p) > 0);
-        if (a64 && p->a64cq && (opcode == 0x43 || opcode == 0x45 || opcode == 0x34 || opcode == 0x35 || opcode == 0x3e) &&
+        if (a64 && p->a64cq && (is_exec || opcode == 0x34 || opcode == 0x35 || opcode == 0x3e) &&
             (pipe_wait || (lagfx_a64_res_is_pending(p) && !lagfx_arm64_gpu_faulted(p) && lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING))) {
             p->a64_held_chan_mask |= 1u << (chan_id & 31u);
             p->a64_redrive = channel_compute_dispatcher_redrive_held_cb;
@@ -683,13 +702,16 @@ static size_t drain_impl(lagfx_protocol_t *p, uint32_t chan_id) {
         lagfx_sub_leave();
         if (!body_ok) break;
 
+        uint16_t hop = opcode;
+        uint32_t hlen = length;   /* the command as handed on (rp still advances by `length`, the ring's size of it) */
+        if (a64 && opcode == 0x37 && a64_repack_0x37(cmd_buf, length, arg_count_8b, &hlen)) hop = 0x43;
         lagfx_cmd_header_t hdr;
-        hdr.opcode       = opcode;
+        hdr.opcode       = hop;
         hdr.arg_count_8b = arg_count_8b;
-        hdr.length       = length;
+        hdr.length       = hlen;
         hdr.stamp        = stamp;
-        hdr.payload_size = (uint16_t)((length > LAGFX_CMD_HEADER_BYTES)
-                                       ? (length - LAGFX_CMD_HEADER_BYTES)
+        hdr.payload_size = (uint16_t)((hlen > LAGFX_CMD_HEADER_BYTES)
+                                       ? (hlen - LAGFX_CMD_HEADER_BYTES)
                                        : 0u);
         hdr.payload      = (hdr.payload_size > 0)
                               ? (cmd_buf + LAGFX_CMD_HEADER_BYTES)

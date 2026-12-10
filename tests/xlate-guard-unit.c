@@ -146,7 +146,8 @@ int main(void) {
         assert(a->unknown_opcode_count == 0);
 #if HAVE_XG
         lagfx_xg_snapshot(&s);
-        assert(s.rejected[LAGFX_XG_REJ_COMPUTE_37] == 3 && s.rejected_total == 3);
+        /* the two 0x37 whose {task, resources, buffers} counts fit are macOS 13's exec (repacked as 0x43, translated through the task's own tables, never the legacy walker); only the empty one is rejected */
+        assert(s.rejected[LAGFX_XG_REJ_COMPUTE_37] == 1 && s.rejected_total == 1);
         assert(s.legacy_xlate_in_arm64 == 0);                       /* the legacy chain was never entered */
 #endif
         /* the backstop: calling the legacy walker directly in arm64 mode refuses, reads nothing, completes nothing */

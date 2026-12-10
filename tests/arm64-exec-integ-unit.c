@@ -227,6 +227,7 @@ static void cb_buf_to_tex(uint32_t buf, uint32_t tex) {
     cb_cmd(300, r, sizeof r);
 }
 
+static int g_v37;   /* 1: send the exec as macOS 13's 0x37 (24-byte resource entries) instead of 0x43 */
 /* one exec: R1 (clear green + triangle) -> B1 (texture -> A, buffer B -> texture patch) -> R2 (Load + indexed triangle) -> B2 (texture -> C) */
 static void exec_chain(lagfx_protocol_t *p, uint32_t stamp) {
     static const double g[4] = { 0, 1, 0, 1 };
@@ -236,12 +237,12 @@ static void exec_chain(lagfx_protocol_t *p, uint32_t stamp) {
     cb_reset(0); cb_pass(REF_TEX, 1, g); cb_render_common();
     { uint8_t r[12] = {0}; uint32_t ref = REF_IB; uint16_t prim = 3, c = 3; memcpy(r, &prim, 2); memcpy(r + 4, &ref, 4); memcpy(r + 8, &c, 2); cb_cmd(7, r, 12); } len[2] = cb_finish(2);
     cb_reset(2); cb_tex_to_buf(REF_TEX, REF_C); len[3] = cb_finish(3);
-    uint32_t w[3 + 14 + 16], n = 0;
+    uint32_t w[3 + 42 + 16], n = 0;
     w[n++] = 1; w[n++] = 7; w[n++] = 4;
     const uint32_t res[7][2] = { { REF_TEX, 2 }, { REF_VB, 1 }, { REF_PIPE, 0 }, { REF_IB, 1 }, { REF_A, 4 | 2 }, { REF_B, 1 }, { REF_C, 4 | 2 } };
-    for (int i = 0; i < 7; i++) { w[n++] = res[i][0]; w[n++] = res[i][1]; }
+    for (int i = 0; i < 7; i++) { w[n++] = res[i][0]; w[n++] = res[i][1]; if (g_v37) { w[n++] = 0xdead0001u + i; w[n++] = 0xdead1001u + i; w[n++] = 0xdead2001u + i; w[n++] = 0xdead3001u + i; } }
     for (uint32_t i = 0; i < 4; i++) { uint64_t off = (uint64_t)(VPN_CMD + i) << 14, l = len[i]; memcpy(w + n, &off, 8); n += 2; memcpy(w + n, &l, 8); n += 2; }
-    submit(p, 0x43, stamp, w, n);
+    submit(p, g_v37 ? 0x37 : 0x43, stamp, w, n);
 }
 
 /* ---- pipeline resolver: the two trivial SPIR-V shaders + the empty layout ---- */
@@ -375,6 +376,14 @@ int main(void) {
       assert(c == RED && e == GREEN); }
     assert(S->linear_made == 2 && S->linear_unsupported == 0);
     printf("PASS: linear texture over a buffer, pitch 96: pixels written back, padding untouched\n");
+
+    /* (5b) macOS 13's driver sends the same exec as 0x37 with 24-byte resource entries: repacked as 0x43, so the result is identical (upstream Henge 623d9f11) */
+    { memset(va_ptr((uint64_t)VPN_A << 14), 0, 0x4000); memset(va_ptr((uint64_t)VPN_C << 14), 0, 0x4000);
+      uint64_t e0 = S->execs, rej0 = p->diag2.exec.run.submits;
+      g_v37 = 1; exec_chain(p, 50); g_v37 = 0;
+      assert(cell(1) == 50 && S->execs == e0 + 1 && p->diag2.exec.run.submits == rej0 + 1);
+      check_images("0x37"); }
+    printf("PASS: macOS 13 command 0x37 (24-byte resource entries) is repacked as 0x43: same images, stamp completed, one exec\n");
 
     /* (6) two threads: the shell timer polls while the vCPU thread rings doorbells (drains) and the GPU finishes. Three execs, the 2nd and 3rd held behind the
      * slow first: each runs exactly once, stamps strictly in order, then a protocol reset races with the timer poll. */
