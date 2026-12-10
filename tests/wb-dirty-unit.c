@@ -579,7 +579,8 @@ int main(int argc, char **argv) {
            (unsigned long long)tot_down_act, (unsigned long long)tot_down_eq, 100.0 * (double)tot_down_act / (double)tot_down_eq);
     for (int k = 1; k < 16; k++) if (tot_why[k]) printf(" %s=%llu", lagfx_a64_wbd_why_name((unsigned)k), (unsigned long long)tot_why[k]);
     printf(" (random mix, not a workload model)\n");
-    assert(tot_why[5] > 0 && tot_why[7] > 0 && tot_why[9] > 0 && tot_why[11] > 0 && tot_why[13] > 0);   /* stale-without-tracked-write, load_not_load, blit, tex_written and clean_sync all occurred */
+    assert(tot_why[5] > 0 && tot_why[7] > 0 && tot_why[11] > 0 && tot_why[13] > 0);   /* stale-without-tracked-write, load_not_load, blit, tex_written and clean_sync all occurred */
+    assert(tot_why[9] == 0);   /* blit into level 0 / slice 0 is now marked by its destination rows (ms_mark_blit_dst), no longer as a whole-surface write */
 
     /* 2. mutation: a band one row short (bottom, then top) must be seen: by the guest trace in mode 1, by the staging check in mode 2 */
     for (int mut = 1; mut <= 2; mut++) {

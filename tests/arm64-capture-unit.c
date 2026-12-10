@@ -123,6 +123,7 @@ static lagfx_task_entry_t *def_task(lagfx_protocol_t *p, uint32_t task) {
 #define REF_TEX 1u
 #define REF_VB  2u
 #define REF_PIPE 3u
+#define REF_PIPE2 7u
 #define REF_IB  4u
 #define REF_TEX2 5u
 #define VPN_TEX2 13u
@@ -166,6 +167,7 @@ static void build_objects(void) {
     uint8_t pl[16] = {0}; uint32_t ptag = 0xe; memcpy(pl, &ptag, 4);
     va_write(VA_PAY + 0x300, pl, 16);
     entry(REF_PIPE, LAGFX_A64_OBJ_SERIALIZED, 16, VA_PAY + 0x300);
+    entry(REF_PIPE2, LAGFX_A64_OBJ_SERIALIZED, 16, VA_PAY + 0x300);   /* a second pipeline ref (same payload; the resolver tells them apart by ref) */
     {   /* a second render target: RGBA16Float (pixel format 115), 8 bytes per pixel */
         uint8_t t2[220]; memset(t2, 0, sizeof t2);
         uint64_t len2 = RT_W * RT_H * 8u; uint32_t vp2 = VPN_TEX2;
@@ -288,7 +290,6 @@ static void test_objects(void) {
 /* ---- pipeline resolver: the two trivial SPIR-V shaders + the empty layout ---- */
 static VkShaderModule g_vs, g_fs, g_fs_half, g_fs_mrt, g_vs3, g_fs_green;
 static struct { int on; } g_ds;   /* depth / stencil / raster tests: float3 positions, REF_PIPE draws red, REF_PIPE2 green */
-#define REF_PIPE2 7u
 static struct { int set, enable, mrt; uint32_t sf, df, op, saf, daf, aop, mask, mask1; int s1add, nomasks, fetch, fail; } g_blend;
 static VkShaderModule g_fs_fetch2, g_fetch2_unused; static VkDescriptorSetLayout g_fetch2_dsl; static VkPipelineLayout g_fetch2_pl;
 static VkShaderModule g_fs_fetch; static VkDescriptorSetLayout g_fetch_dsl; static VkPipelineLayout g_fetch_pl;   /* desc.blend_* the resolver hands out (set == 0: the fixed state) */
@@ -953,6 +954,16 @@ static void test_coord_lite(void) {
     assert(count_str(ix, "cap_coord_lite seq=") == 2 && strstr(ix, "repeat=2 ") && strstr(ix, "pass=1 ") && strstr(ix, "pass=2 "));
     assert(strstr(ix, "rt_ref=") && strstr(ix, "pipe="));
     free(p); cap_env_off(); g_res_tex2 = false;
+    /* merge key: two PIPELINES in the same pass with the same geometry must not merge either */
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_scissor(1, 2, 3, 4); cb_draw(0, 3); cb_pipeline(REF_PIPE2); cb_draw(0, 3); cb_draw(0, 3);
+    exec(p, 1, cb_finish(), true);
+    lagfx_a64_capture_end_run(p, "test");
+    snprintf(path, sizeof path, "%s/index.txt", g_dir); ix = slurp(path);
+    assert(count_str(ix, "cap_coord_lite seq=") == 2 && strstr(ix, "pipe=3 ") && strstr(ix, "pipe=7 ") && strstr(ix, "repeat=2 "));
+    free(p); cap_env_off();
     /* off */
     unsetenv("LAGFX_ARM64_DUMP_COORD_MAX");
     puts("PASS: coordinate-lite: a record for draws the data capture did not select, repeats merged, the first records kept under the bound, totals counted");

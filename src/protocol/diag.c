@@ -215,6 +215,9 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                                       (unsigned long long)X->run.wbd_skip_clean, (unsigned long long)X->run.wbd_violations);
                 for (unsigned k = 1; k < 16u && n + 40u < sizeof line; k++) if (X->run.wbd_full_why[k]) n += (size_t)snprintf(line + n, sizeof line - n, "%s%s:%llu", k > 1u && line[n - 1] != '=' ? "," : "", lagfx_a64_wbd_why_name(k), (unsigned long long)X->run.wbd_full_why[k]);
                 if (line[n - 1] == '=') snprintf(line + n, sizeof line - n, "-");
+                n = strlen(line);
+                n += (size_t)snprintf(line + n, sizeof line - n, " full_copy_bytes_by_reason=");   /* bytes (not counts) of the whole-surface copies, per reason: what an optimisation can actually save */
+                { const size_t b0 = n; for (unsigned k = 1; k < 16u && n + 48u < sizeof line; k++) if (X->run.wbd_full_why_bytes[k]) n += (size_t)snprintf(line + n, sizeof line - n, "%s%s:%llu", n > b0 ? "," : "", lagfx_a64_wbd_why_name(k), (unsigned long long)X->run.wbd_full_why_bytes[k]); if (n == b0) snprintf(line + n, sizeof line - n, "-"); }
             }
             fprintf(stderr, "%s\n", line);
             LAGFX_LOG("%s", line);

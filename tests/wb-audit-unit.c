@@ -226,7 +226,7 @@ static void test_invariants(void) {
     inv_run(&ref0, 0, C_NONE); inv_run(&ref1, 1, C_NONE);
     printf("INFO: baseline-only run: copies=%llu wba fallbacks=%llu (the baseline copy of the first exec)\n", (unsigned long long)ref0.r.wb, (unsigned long long)ref0.wba_fb);
     static const struct { int cs; int expect_why[2]; bool band; } E[] = {
-        { C_CLEAR, { 7, 7 }, false }, { C_DONTCARE, { 7, 7 }, false }, { C_LOAD, { 0, 0 }, true }, { C_BLIT, { 9, 9 }, false }, { C_COMPUTE, { 11, 11 }, false },
+        { C_CLEAR, { 7, 7 }, false }, { C_DONTCARE, { 7, 7 }, false }, { C_LOAD, { 0, 0 }, true }, { C_BLIT, { 0, 0 }, true }, { C_COMPUTE, { 11, 11 }, false },   /* a blit into rows 20..25 is a band now (ms_mark_blit_dst); it was a whole-surface write (reason 9) */
         { C_RESOLVE, { 6, 10 }, false }, { C_ALIAS_DRAW, { 0, 0 }, true }, { C_ALIAS_COMPUTE, { 11, 11 }, false }, { C_MULTI, { 0, 0 }, true } };
     for (unsigned i = 0; i < sizeof E / sizeof E[0]; i++) {
         const int cs = E[i].cs;
@@ -283,9 +283,9 @@ static void predict_one(const char *name, int kind) {
     for (int k = 1; k < 16; k++) if (r.why[k]) printf(" %s=%llu", lagfx_a64_wbd_why_name((unsigned)k), (unsigned long long)r.why[k]);
     printf("\n");
     assert(r.viol == 0);
-    if (kind == 1) assert(r.down_act * 4 < r.down_eq);       /* a 4-row draw predicts a small band (the first write-back is a baseline full copy) */
+    if (kind == 1 || kind == 3) assert(r.down_act * 4 < r.down_eq);       /* a 4-row draw / a 4-row blit predicts a small band (the first write-back is a baseline full copy) */
     else assert(r.down_act >= r.down_eq * 8 / 10 || kind == 2 || kind == 3 || kind == 4);
-    if (kind == 0 || kind == 3 || kind == 4) assert(r.down_act == r.down_eq);   /* clear / blit / compute: no bounded writer: the whole surface */
+    if (kind == 0 || kind == 4) assert(r.down_act == r.down_eq);   /* clear / compute: no bounded writer: the whole surface (a blit into level 0 is bounded by its destination rows, ms_mark_blit_dst) */
     end_run(p);
 }
 

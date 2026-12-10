@@ -1138,7 +1138,7 @@ static bool ms_record_down(mgr2_t *m, VkCommandBuffer cb, msurf_t *ms, uint64_t 
         if (why != WBD_NONE) y0 = 0, y1 = ms->h, all = true;
         MRUN(m->p).wbd_rows_equiv += ms->h, MRUN(m->p).wbd_rows_actual += y1 - y0;
         if (!all) { if (y1 > y0) MRUN(m->p).wbd_bands++; else MRUN(m->p).wbd_skip_clean++; }
-        else { MRUN(m->p).wbd_full++; if (why != WBD_NONE) MRUN(m->p).wbd_full_why[why < 16u ? why : 15u]++; }
+        else { MRUN(m->p).wbd_full++; if (why != WBD_NONE) MRUN(m->p).wbd_full_why[why < 16u ? why : 15u]++, MRUN(m->p).wbd_full_why_bytes[why < 16u ? why : 15u] += full_b; }
     }
     if (!all && y1 > y0 && lagfx_a64_test_wbd_mutation) { if (lagfx_a64_test_wbd_mutation == 1) y1--; else y0++; }   /* tests only: a deliberately wrong band (one row short at the bottom / the top); the tests must notice */
     const bool real_band = wm == 1 && !all;   /* mode 2 projects the band but copies everything */
@@ -1904,6 +1904,13 @@ static bool lin_push_x(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
 static uint64_t u64at(const uint8_t *r, uint32_t o) { return lagfx_le64(r + o); }
 
 typedef struct { uint64_t x, y, z, w, h, d; uint32_t slice, level; } box_t;
+/* A blit / copy INTO the surface's image. The mirrored image is the mip-0, slice-0 2D plane, so a copy whose destination box is on level 0 / slice 0 / depth 1 writes only the rows [y, y + h) (the full width of those
+ * rows is inside the band copied); any other destination, or a box that does not fit the image, keeps the whole-surface mark. Only LAGFX_WB_DIRTY=1 looks at the band (mode 0 copies everything, mode 2 verifies it). */
+static void ms_mark_blit_dst(msurf_t *ms, const box_t *bx) {
+    if (!ms) return;
+    if (bx->level == 0 && bx->slice == 0 && bx->z == 0 && bx->d <= 1 && bx->w > 0 && bx->h > 0 && bx->y < ms->h && bx->h <= ms->h - bx->y) ms_mark_rows(ms, (uint32_t)bx->y, (uint32_t)(bx->y + bx->h));
+    else ms_mark_all(ms, WBD_W_BLIT);
+}
 
 static void rd_box(const uint8_t *r, uint32_t org, uint32_t sz, uint32_t sl_off, uint32_t lv_off, box_t *b) {
     b->x = u64at(r, org), b->y = u64at(r, org + 8), b->z = u64at(r, org + 16);
@@ -1947,7 +1954,7 @@ static bool buf_tex_copy(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b, lagfx_a64_obj
     if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!to_tex && !lin_pull_x(x, t)) return bw(BW_LIN);   /* a linear texture is read: take the buffer's current bytes first */
     lagfx_a64g_bufimg_record(x->cb, b, t, &gp, to_tex);
-    if (to_tex && t->ms) ms_mark_all(t->ms, WBD_W_BLIT);
+    if (to_tex && t->ms) ms_mark_blit_dst(t->ms, bx);
     if (!to_tex) host_barrier(x->m, x->cb), gpu_wrote(x, b);   /* image -> buffer: the host may read the buffer (flag 4 / gathers) after the fence */
     if (to_tex) lin_push_x(x, t);                       /* ... written: back into the buffer (and so the guest pages of the buffer) */
     return true;
@@ -1999,7 +2006,7 @@ static bool blit_303(lagfx_a64_rexec_t *x, const uint8_t *r) {
     if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!lin_pull_x(x, a)) return bw(BW_LIN);
     lagfx_a64g_imgimg_record(x->cb, a, b, &gp);
-    if (b->ms) ms_mark_all(b->ms, WBD_W_BLIT);
+    if (b->ms) ms_mark_blit_dst(b->ms, &d);
     lin_push_x(x, b);
     return true;
 }
