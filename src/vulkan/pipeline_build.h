@@ -127,6 +127,9 @@ typedef struct {
      * write / compare, stencil test / ops / masks / reference dynamic as well. no_color != 0: the pass has no colour attachment (one unused slot). */
     VkFormat         ds_depth_format, ds_stencil_format;
     uint8_t          dyn_state, no_color;
+    /* With dyn_state: bit 0 = polygon mode dynamic (VK_DYNAMIC_STATE_POLYGON_MODE_EXT, triangle fill mode), bit 1 = depth clamp enable dynamic (VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT, depth clip mode). The
+     * caller sets a bit only when the device enabled that feature (lagfx_vk_state::have_raster_poly_dyn / have_raster_clamp_dyn, opt-in LAGFX_RASTER_EXT=1); 0 = every existing caller unchanged. */
+    uint8_t          dyn_raster;
     const lagfx_pipeline_diag_t *diag;   /* OPTIONAL, failure bundle only (see lagfx_pipeline_diag_t) */
     /* DIAGNOSTIC-ONLY hooks of the -13 matrix (src/vulkan/pipeline_matrix.c). Zero / NULL = nothing changes: no production caller sets them and a pipeline built with them zero is
      * exactly the one built before they existed.

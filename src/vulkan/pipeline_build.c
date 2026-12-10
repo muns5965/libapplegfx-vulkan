@@ -719,7 +719,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
      * draws (the "zoom"). The draw site sets the viewport per-draw to the ACTUAL
      * render-target dims (with the Y-flip). Static vp/sc above become ignored
      * placeholders. */
-    VkDynamicState dyn_states[16] = {
+    VkDynamicState dyn_states[20] = {
         VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
     };
     uint32_t n_dyn = 2;
@@ -729,6 +729,8 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
         dyn_states[n_dyn++] = VK_DYNAMIC_STATE_FRONT_FACE;
         dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
         rsst.depthBiasEnable = VK_TRUE;   /* zero constant / slope = no bias */
+        if (desc->dyn_raster & 1u) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
+        if (desc->dyn_raster & 2u) dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
         if (desc->ds_depth_format != VK_FORMAT_UNDEFINED || desc->ds_stencil_format != VK_FORMAT_UNDEFINED) {
             dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE;
             dyn_states[n_dyn++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE;
@@ -975,7 +977,7 @@ static long pr_env_long(const char *name, long def, long lo, long hi) {
 static uint64_t pr_key(const lagfx_pipeline_desc_t *d) {
     uint64_t h = lagfx_pipeline_spv_hash(d->vertex_spv, d->vertex_spv_bytes), f = lagfx_pipeline_spv_hash(d->fragment_spv, d->fragment_spv_bytes);
     uint64_t st[12] = { d->color_format, d->n_color, d->color_formats[0], d->color_formats[1], d->color_formats[2], d->color_formats[3], d->ds_depth_format, d->ds_stencil_format,
-                        d->raster_order_access, d->topology_plus1, (uint64_t)d->no_color | ((uint64_t)d->dyn_state << 8) | ((uint64_t)d->independent_blend << 16),
+                        d->raster_order_access, d->topology_plus1, (uint64_t)d->no_color | ((uint64_t)d->dyn_state << 8) | ((uint64_t)d->independent_blend << 16) | ((uint64_t)d->dyn_raster << 24),
                         lagfx_pdesc_vtxmask(d) ^ ((uint64_t)(d->vtx_fmt_valid != 0u) << 63) };   /* the per-device vertex format mask selects the vertex module variant (USCALED fallback) */
     uint64_t k = h * 1099511628211ull ^ f;
     /* Everything else that selects the VkPipeline: blend factors / ops / write masks (slot_blend too), rasterization samples, alpha-to-coverage, sample shading, blend-constant dynamics, the vertex

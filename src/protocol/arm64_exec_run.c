@@ -175,7 +175,7 @@ typedef struct {
     /* depth / stencil attachment of the open pass (NULL / UNDEFINED = none) and the encoder state Metal keeps outside the pipeline; all of it is reset by a new pass
      * (a new Metal encoder starts from the defaults) and applied as Vulkan dynamic state before each draw */
     lagfx_a64_obj_t *dsobj; VkFormat ds_dfmt, ds_sfmt;
-    struct { lagfx_a64_dss_t dss; uint32_t sref[2]; uint32_t cull, winding; float bias[3]; float blend_color[4]; bool dirty; } es;
+    struct { lagfx_a64_dss_t dss; uint32_t sref[2]; uint32_t cull, winding, fill, clip; float bias[3]; float blend_color[4]; bool dirty; } es;
     bool wrote_storage;              /* a draw of the open pass may write storage images: pass_end adds a shader-write barrier */
     deferred_t *def; uint32_t ndef, capdef;
     lagfx_a64_cmp_t *cmp;            /* compute segments (arm64_compute.c), created by the first type 1 segment with LAGFX_ARM64_COMPUTE=1 */
@@ -925,6 +925,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     if (nslots == 1u && fmts[0] == VK_FORMAT_UNDEFINED) d.no_color = 1;   /* a depth/stencil-only pass: the one colour slot is unused */
     if (vk_core13(r->vk)) {   /* cull / front face / depth bias and the depth / stencil state are encoder state, set dynamically before each draw (see apply_encoder_state) */
         d.dyn_state = 1, d.ds_depth_format = dfm[0], d.ds_stencil_format = dfm[1];
+        d.dyn_raster = (uint8_t)((r->vk->have_raster_poly_dyn ? 1u : 0u) | (r->vk->have_raster_clamp_dyn ? 2u : 0u));   /* opt-in LAGFX_RASTER_EXT=1 and the device has it: tags 124 / 109 are applied */
     }
     if (nslots > 1u) {   /* several colour attachments (or a gap before the first): one format per slot, write mask per slot from the descriptor */
         d.n_color = (uint8_t)nslots;
@@ -1960,6 +1961,8 @@ static void apply_encoder_state(a64_run_t *r, lagfx_protocol_t *p) {
     float clamp = r->es.bias[2];
     if (clamp != 0.0f && !r->vk->have_depth_bias_clamp) { clamp = 0.0f; CNT(p).bias_clamp_dropped++; }
     vkCmdSetDepthBias(cb, r->es.bias[0], clamp, r->es.bias[1]);
+    if (r->vk->have_raster_poly_dyn) r->vk->set_polygon_mode(cb, r->es.fill == 1u ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);   /* tag 124: Metal Fill 0 / Lines 1 */
+    if (r->vk->have_raster_clamp_dyn) r->vk->set_depth_clamp(cb, r->es.clip == 1u ? VK_TRUE : VK_FALSE);   /* tag 109: Metal Clip 0 / Clamp 1 (no depth clipping, depth clamped to the viewport range) */
     if (r->dsobj) {
         const lagfx_a64_dss_t *d = &r->es.dss;
         r->vk->eds.depth_test(cb, lagfx_a64_dss_depth_test(d) ? VK_TRUE : VK_FALSE);
@@ -2556,6 +2559,44 @@ static void render_tag(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const ui
         r->region.m_sc_set = true;
         tag_done(p, tag);
         break;
+    case 118: {                              /* setScissorRects: a header, then n MTLScissorRect (32 bytes each): Apple's host takes head = size % 32 and n = (size - head) / 32. Rect 0 is the rectangle every
+                                              * draw uses unless the vertex shader writes a viewport index; one rect is exactly tag 117. More than one: rect 0 only (partial, counted) */
+        const uint32_t head = n % 32u, cnt = (n - head) / 32u;
+        if (!cnt) { CNT(p).bad_rec++; tag_unsup(p, tag); break; }
+        for (int i = 0; i < 4; i++) r->region.m_sc[i] = lagfx_le64(rec + head + 8 * i);
+        r->region.m_sc_set = true;
+        if (cnt == 1u) tag_done(p, tag); else CNT(p).scissor_multi++, tag_partial(p, tag);
+        break;
+    }
+    case 131: {                              /* setViewports: a header, then n MTLViewport (48 bytes each), head = size % 48; as 118: one viewport is exactly tag 130, several apply viewport 0 only (partial, counted) */
+        const uint32_t head = n % 48u, cnt = (n - head) / 48u;
+        if (!cnt) { CNT(p).bad_rec++; tag_unsup(p, tag); break; }
+        const uint8_t *v0 = rec + head;
+        double x = rd_f64(v0), y = rd_f64(v0 + 8), w = rd_f64(v0 + 16), h = rd_f64(v0 + 24);
+        r->region.m_vp[0] = x, r->region.m_vp[1] = y, r->region.m_vp[2] = w, r->region.m_vp[3] = h, r->region.m_vp_set = true;
+        {
+            double zn = rd_f64(v0 + 32), zf = rd_f64(v0 + 40);
+            r->region.vp_znear = zn >= 1.0 ? 1.0f : zn > 0.0 ? (float)zn : 0.0f, r->region.vp_zfar = zf >= 1.0 ? 1.0f : zf > 0.0 ? (float)zf : (zf == zf ? 0.0f : 1.0f);
+            r->region.vp_z_set = true;
+            CNT(p).viewport_depth_set++;
+        }
+        if (cnt == 1u) tag_done(p, tag); else CNT(p).viewport_multi++, tag_partial(p, tag);
+        break;
+    }
+    case 124: case 109: {                    /* setTriangleFillMode (0 fill, 1 lines) / setDepthClipMode (0 clip, 1 clamp): {mode u32, ...}. The default (0) is what every pipeline already does; a non-default mode needs the
+                                              * dynamic polygon mode / depth clamp of the device (opt-in LAGFX_RASTER_EXT=1, vk_init): without it the tag is unsupported and the draws keep fill / clip, counted */
+        if (n < 4u) { CNT(p).bad_rec++; tag_unsup(p, tag); break; }
+        uint32_t m = R32(0);
+        if (m > 1u) { CNT(p).bad_rec++; tag_unsup(p, tag); break; }
+        const bool fill = tag == 124;
+        const bool have = fill ? r->vk->have_raster_poly_dyn : r->vk->have_raster_clamp_dyn;
+        if (!have && m) { CNT(p).raster_ext_unsup++; tag_unsup(p, tag); break; }   /* not applied: the state stays at the default */
+        if (fill) r->es.fill = m, CNT(p).raster_fill_set += have ? 1u : 0u; else r->es.clip = m, CNT(p).raster_clip_set += have ? 1u : 0u;
+        r->es.dirty = true;
+        if (!have) CNT(p).raster_default_noop++;   /* mode 0 without the device feature: the default is what every pipeline does, so the draw state is exactly what was asked */
+        tag_done(p, tag);
+        break;
+    }
     case 130: {                              /* MTLViewport: originX, originY, width, height, znear, zfar as doubles */
         if (n < 48u) { CNT(p).bad_rec++; tag_unsup(p, tag); break; }
         double x = rd_f64(rec), y = rd_f64(rec + 8), w = rd_f64(rec + 16), h = rd_f64(rec + 24);
@@ -2655,7 +2696,7 @@ static bool hint_tag(uint32_t tag) { return tag == 137u || tag == 27u || tag == 
 static bool direct_tag(uint32_t tag) {
     switch (tag) {
     case 0: case 2: case 3: case 4: case 5: case 6: case 8: case 9: case 10: case 11: case 16: case 17: case 28: case 29: case 113: case 128: case 127: case 129: case 101:
-    case 137: case 27: case 134: case 135: case 24: case 25: case 22: case 23: case 133: return true;
+    case 137: case 27: case 134: case 135: case 24: case 25: case 22: case 23: case 133: case 109: case 124: case 118: case 131: return true;
     case 155: case 156: case 157: case 158: case 159: case 160: case 161: case 162: case 163: case 164: return true;
     default: return false;
     }

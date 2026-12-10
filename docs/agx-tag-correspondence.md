@@ -65,7 +65,7 @@ Summary of the table (96 tags named by the MattJackson table): Apple applies 62 
 | 106 | 0x6a | SetDepthStoreActionOptions | skips | log only | unsupported |  |
 | 107 | 0x6b | SetCullMode | applies | log only | implemented |  |
 | 108 | 0x6c | SetDepthBias | applies | log only | implemented |  |
-| 109 | 0x6d | SetDepthClipMode | applies | log only | unsupported | Apple applies setDepthClipMode; needs VK_EXT_depth_clip_enable or equivalent on the device |
+| 109 | 0x6d | SetDepthClipMode | applies | log only | opt-in (`LAGFX_RASTER_EXT=1`) | mode 0 (clip) = every pipeline already; mode 1 (clamp) = dynamic `depthClampEnable` (EDS3 + `depthClamp`), else unsupported and counted |
 | 110 | 0x6e | SetFragmentBuffers | applies | keeps state | implemented |  |
 | 111 | 0x6f | SetFragmentBufferOffset | applies | log only | implemented |  |
 | 112 | 0x70 | SetFragmentSamplerStates | applies | keeps state | implemented |  |
@@ -74,20 +74,20 @@ Summary of the table (96 tags named by the MattJackson table): Apple applies 62 
 | 115 | 0x73 | SetFrontFacingWinding | applies | log only | implemented |  |
 | 116 | 0x74 | SetRenderPipelineState | applies | log only | implemented |  |
 | 117 | 0x75 | SetScissorRect | applies | log only | implemented |  |
-| 118 | 0x76 | SetScissorRects | applies | log only | unsupported | Apple applies; multiple scissors need the multiViewport feature |
+| 118 | 0x76 | SetScissorRects | applies | log only | one rect = implemented; several = partial | head = size % 32, rects after it; rect 0 applied (as 117), the rest counted `scissor_multi` |
 | 119 | 0x77 | SetStencilRef | applies | log only | implemented |  |
 | 120 | 0x78 | SetStencilStoreAction | skips | log only | unsupported |  |
 | 121 | 0x79 | SetStencilStoreActionOptions | skips | log only | unsupported |  |
 | 122 | 0x7a | SetTesselationFactorBuffer | applies | log only | unsupported | tessellation |
 | 123 | 0x7b | SetTesselationFactorScale | applies | log only | unsupported | tessellation |
-| 124 | 0x7c | SetTriangleFillMode | applies | log only | unsupported | Apple applies setTriangleFillMode; needs fillModeNonSolid + a pipeline/dynamic polygon mode |
+| 124 | 0x7c | SetTriangleFillMode | applies | log only | opt-in (`LAGFX_RASTER_EXT=1`) | mode 0 (fill) = default; mode 1 (lines) = dynamic polygon mode (EDS3 + `fillModeNonSolid`), else unsupported and counted |
 | 125 | 0x7d | SetVertexBuffers | applies | keeps state | implemented |  |
 | 126 | 0x7e | SetVertexBufferOffset | applies | log only | implemented |  |
 | 127 | 0x7f | SetVertexSamplerStates | applies | keeps state | implemented |  |
 | 128 | 0x80 | SetVertexSamplerStatesLODClamp | applies | keeps state | implemented |  |
 | 129 | 0x81 | SetVertexTextures | applies | keeps state | implemented |  |
 | 130 | 0x82 | SetViewport | applies | log only | implemented |  |
-| 131 | 0x83 | SetViewports | applies | log only | unsupported | Apple applies; multiple viewports need the multiViewport feature |
+| 131 | 0x83 | SetViewports | applies | log only | one viewport = implemented; several = partial | head = size % 48, viewports after it; viewport 0 applied (as 130), the rest counted `viewport_multi` |
 | 132 | 0x84 | SetVisibilityResultMode | skips | log only | unsupported |  |
 | 133 | 0x85 | TextureBarrier | skips | log only | partial | Apple skips these too |
 | 134 | 0x86 | UseHeaps | applies | log only | no-op (hint) |  |
@@ -128,9 +128,9 @@ Summary of the table (96 tags named by the MattJackson table): Apple applies 62 
 
 | tags | what | what it would take | evidence the guest sends it |
 |---|---|---|---|
-| 109 | setDepthClipMode | depth clamp: `VK_EXT_depth_clip_enable` / `depthClamp` feature, per pipeline | none in the 30 logged runs (tag census, `g7-gpu-coverage-census.md`: 0 unsupported render tags) |
-| 124 | setTriangleFillMode (wireframe) | `fillModeNonSolid` + polygon mode per pipeline | none logged |
-| 118, 131 | setScissorRects, setViewports (arrays) | `multiViewport`; only one rect/viewport is applied today (tags 117 / 130) | none logged |
+| 109 | setDepthClipMode | dynamic depth clamp, opt-in `LAGFX_RASTER_EXT=1` (finding 4) | none in the 30 logged runs (tag census, `g7-gpu-coverage-census.md`: 0 unsupported render tags) |
+| 124 | setTriangleFillMode (wireframe) | dynamic polygon mode, opt-in `LAGFX_RASTER_EXT=1` (finding 4) | none logged |
+| 118, 131 | setScissorRects, setViewports (arrays) | one entry = 117 / 130; several: the first only (partial), finding 4 | none logged |
 | 122, 123 | tessellation factor buffer / scale | tessellation pipeline path | none logged |
 | 12 13 14 15 18 19 | drawPatches family | same | none logged |
 | 154 | vertex amplification (multiview) | `VK_KHR_multiview` | none logged |
@@ -203,7 +203,20 @@ Apple's `makeObject` switch and lagfx's `lagfx_a64_obj_create` agree on 1 / 19 b
    - compute tag 207 (setBufferOffset) tainted the encoder state, so a segment with it ran no dispatch at all. Now applied.
    - blit tag 307 (generateMipmaps) was counted unsupported with the wrong claim that its payload was unknown. Now executed; 2D RGBA8 chains compare equal to a CPU 2x2 average (+-1).
 2. **Done after this table:** 451 / 469 real size and alignment from the descriptor; 466-468 answered (resolution still missing, see the table row). **Next, ordered by evidence:** a resolution path for 466-468 handles (only if a guest is seen using them); compute 216 imageblock size (Apple names a visible bug without it); 205 / 210 / 217 / 218 taint vs Apple's skip-and-continue; Apple's real heap sizes (hardware measurement).
-3. **Needs a feature or a design, not a patch:** 109 depth clip, 124 wireframe, 118 / 131 multi viewport, patches, amplification, dynamic stride, heaps.
+3. **Needs a feature or a design, not a patch:** patches (tessellation), amplification, dynamic stride, heaps. 109 / 124 / 118 / 131 were done below (4).
+4. **Render gap list, decided per tag (this round; host tests on lavapipe only, nothing device-verified):**
+
+| tags | Metal call (record) | Vulkan equivalent | level reached | gating |
+|---|---|---|---|---|
+| 124 | `setTriangleFillMode:` `{u32 mode}` (0 fill, 1 lines) | `vkCmdSetPolygonModeEXT` (VK_EXT_extended_dynamic_state3) | decode + state + pipeline (dynamic state) + pixel-checked on lavapipe | opt-in `LAGFX_RASTER_EXT=1`; needs EDS3 `extendedDynamicState3PolygonMode` + `fillModeNonSolid`, enabled only when probed; otherwise mode 1 is unsupported and counted (`g7-gpu-raster: unsupported_nondefault`), mode 0 is accepted (already the default) |
+| 109 | `setDepthClipMode:` `{u32 mode}` (0 clip, 1 clamp) | `vkCmdSetDepthClampEnableEXT` (EDS3, `depthClamp`) | same | same flag; clamp draws a triangle beyond the far plane (test: z 1.5), clip does not |
+| 118 | `setScissorRects:count:` header + `MTLScissorRect[]` (head = size % 32) | `vkCmdSetScissor` (rect 0) | one rect: same path as 117; several: rect 0 only = partial | no flag; rects 1.. are used by Metal only when the vertex shader writes a viewport index, which this translator never emits (no `ViewportIndex` output), so rect 0 is what a draw uses |
+| 131 | `setViewports:count:` header + `MTLViewport[]` (head = size % 48) | `vkCmdSetViewport` (viewport 0) | as 118 | as 118 |
+| 165, 166 | `setVertexBuffers:...attributeStrides:` / `setVertexBufferOffset:attributeStride:` | dynamic vertex binding stride (`vkCmdBindVertexBuffers2`) | NOT implemented | the guest sends them only when the device reports `supportsDynamicAttributeStride`, which this device answer does not: advertising it would require the whole dynamic-stride path (the pipeline's vertex-fetch wrapper bakes the PSO stride), so it stays unsupported and unadvertised |
+| 12 13 14 15 18 19 122 123 | `drawPatches` family, tessellation factor buffer / scale | tessellation (control + evaluation shaders, or a compute pre-pass) | NOT implemented | Metal tessellation is a fixed-function stage fed by a compute-written factor buffer and a post-tessellation vertex function; the translator has no tessellation shader stages and the device is not asked for the `tessellationShader` feature. No small path exists; stays unsupported, counted |
+| 154 | `setVertexAmplificationCount:viewMappings:` | `VK_KHR_multiview` (view masks in the pipeline and render pass) | NOT implemented | needs a multiview render pass / pipeline variant and a view-index mapping in the vertex shader; the Apple host itself skips it unless the device supports it. Stays unsupported, counted |
+
+   Levels: decode = record layout read; state = kept in the encoder state; pipeline = applied through a Vulkan pipeline / dynamic state; GPU-verified = pixels compared on a real device (none yet; lavapipe only).
 
 ## How this was produced
 

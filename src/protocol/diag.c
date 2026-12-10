@@ -365,6 +365,14 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
             fprintf(stderr, "%s\n", dl);
             LAGFX_LOG("%s", dl);
         }
+        if (R->raster_fill_set || R->raster_clip_set || R->raster_ext_unsup || R->raster_default_noop || R->scissor_multi || R->viewport_multi) {
+            char rl[300];
+            snprintf(rl, sizeof rl, "g7-gpu-raster: fill_set=%llu clip_set=%llu unsupported_nondefault=%llu default_noop=%llu scissor_multi_first_only=%llu viewport_multi_first_only=%llu",
+                     (unsigned long long)R->raster_fill_set, (unsigned long long)R->raster_clip_set, (unsigned long long)R->raster_ext_unsup, (unsigned long long)R->raster_default_noop,
+                     (unsigned long long)R->scissor_multi, (unsigned long long)R->viewport_multi);
+            fprintf(stderr, "%s\n", rl);
+            LAGFX_LOG("%s", rl);
+        }
         {   /* format / usage / blend / MSAA / framebuffer-fetch ordering compat (read-only; only when something happened) */
             const __typeof__(X->fmt) *F = &X->fmt;
             uint64_t any = F->img_trimmed | F->blend_off_format | F->target_not_attachable | F->fbf_class_mismatch | F->fbf_split_draws | F->fbf_split_capped | F->fbf_split_unsupported | F->msaa_refused | F->devinfo_msaa_clamped;

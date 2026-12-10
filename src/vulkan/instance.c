@@ -854,6 +854,8 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     s->have_sample_rate_shading = feat2.features.sampleRateShading == VK_TRUE;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds_en = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .extendedDynamicState = VK_TRUE };
     bool eds_ext_on = false;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
+    bool raster_poly_on = false, raster_clamp_on = false;
     local_read_feat_t lr_en = { .sType = (VkStructureType)1000232000, .dynamicRenderingLocalRead = VK_TRUE };
     if (cubic_ext) {
         wanted_dev_exts[wanted_dev_n++] = cubic_ext;
@@ -909,6 +911,20 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
                 wanted_dev_exts[wanted_dev_n++] = "VK_EXT_extended_dynamic_state";
                 dci.enabledExtensionCount = wanted_dev_n, dci.ppEnabledExtensionNames = wanted_dev_exts;
                 eds_ext_on = true;
+            }
+        }
+        if (want_eds3 && lagfx_env_is_one("LAGFX_RASTER_EXT")) {   /* opt-in: polygon mode (fill mode, tag 124) and depth clamp (depth clip mode, tag 109) as dynamic state; only what the device offers is enabled */
+            VkPhysicalDeviceExtendedDynamicState3FeaturesEXT q3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
+            VkPhysicalDeviceFeatures2 q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q3 };
+            vkGetPhysicalDeviceFeatures2(s->phys_device, &q);
+            raster_poly_on = q3.extendedDynamicState3PolygonMode && probe2.features.fillModeNonSolid;
+            raster_clamp_on = q3.extendedDynamicState3DepthClampEnable && probe2.features.depthClamp;
+            if (raster_poly_on || raster_clamp_on) {
+                eds3_en.extendedDynamicState3PolygonMode = raster_poly_on ? VK_TRUE : VK_FALSE;
+                eds3_en.extendedDynamicState3DepthClampEnable = raster_clamp_on ? VK_TRUE : VK_FALSE;
+                feat2.features.fillModeNonSolid = raster_poly_on ? VK_TRUE : VK_FALSE;
+                feat2.features.depthClamp = raster_clamp_on ? VK_TRUE : VK_FALSE;
+                eds3_en.pNext = feat13.pNext; feat13.pNext = &eds3_en;
             }
         }
         static bool feat_printed;
@@ -1081,6 +1097,9 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
             s->eds_ext = s->have_eds && !core;
         }
     }
+    s->have_raster_poly_dyn = s->have_eds && raster_poly_on && (s->set_polygon_mode = (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(s->device, "vkCmdSetPolygonModeEXT")) != NULL;
+    s->have_raster_clamp_dyn = s->have_eds && raster_clamp_on && (s->set_depth_clamp = (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(s->device, "vkCmdSetDepthClampEnableEXT")) != NULL;
+    if (lagfx_env_is_one("LAGFX_RASTER_EXT")) LAGFX_LOG("vk_init: LAGFX_RASTER_EXT=1: dynamic polygon mode %s, dynamic depth clamp %s", s->have_raster_poly_dyn ? "ON" : "unavailable", s->have_raster_clamp_dyn ? "ON" : "unavailable");
     LAGFX_LOG("vk_init: dynamic encoder state (cull / front face / depth / stencil) %s", s->have_eds ? (s->eds_ext ? "via VK_EXT_extended_dynamic_state" : "via Vulkan 1.3 core") : "unavailable: state ignored, depth / stencil attachments refused");
     s->have_ds_resolve = false; s->create_renderpass2 = NULL;    s->have_ds_resolve = false; s->create_renderpass2 = NULL;
     if ((s->phys_props.apiVersion >= VK_API_VERSION_1_2 || dsres_ext_on) && !getenv("LAGFX_VK_NO_DS_RESOLVE")) {

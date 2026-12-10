@@ -1085,11 +1085,12 @@ static void put_dss(uint32_t ref, uint32_t pay_off, uint8_t depth_state, uint32_
 }
 static void build_ds_objects(void) {
     /* 15 vertices (float3): 0 CCW (on screen, y up) z .5 | 3 CCW z .3 | 6 CCW z .7 | 9 CW z .5 | 12 small CCW z .5 */
-    const float v[45] = { -.9f, -.9f, .5f,  .9f, -.9f, .5f,  0.f, .9f, .5f,
+    const float v[54] = { -.9f, -.9f, .5f,  .9f, -.9f, .5f,  0.f, .9f, .5f,
                           -.9f, -.9f, .3f,  .9f, -.9f, .3f,  0.f, .9f, .3f,
                           -.9f, -.9f, .7f,  .9f, -.9f, .7f,  0.f, .9f, .7f,
                           -.9f, -.9f, .5f,  0.f, .9f, .5f,  .9f, -.9f, .5f,
-                          -.3f, -.3f, .5f,  .3f, -.3f, .5f,  0.f, .3f, .5f };
+                          -.3f, -.3f, .5f,  .3f, -.3f, .5f,  0.f, .3f, .5f,
+                          -.9f, -.9f, 1.5f,  .9f, -.9f, 1.5f,  0.f, .9f, 1.5f };   /* 15: CCW, z 1.5 = beyond the far plane (depth clip mode) */
     va_write((uint64_t)VPN_VB3 << 14, v, sizeof v);
     put_buffer_object(REF_VB3, 0x500, 0x4000, VPN_VB3);
     uint8_t pl[16] = {0}; uint32_t ptag = 0xe; memcpy(pl, &ptag, 4);
@@ -1244,6 +1245,59 @@ static void test_exec_depth_stencil(void) {
 
 /* A pass whose depth attachment is a colour texture / a texture that cannot be one is counted and rendered without depth; render still completes. */
 static void b_bad_attach(void) { cb_pass_ds(REF_TEX, 2, REF_COLOR_AS_DEPTH, 2, 1.0, 0, 0, 0); cb_use_vb3(); cb_dss(DSS_LESS_W); DRAW_RED(0); DRAW_GREEN(6); }
+
+/* ---- fill mode (124), depth clip mode (109), several scissor rects / viewports (118, 131) ---- */
+static uint32_t g_rs_mode;
+static void b_fill(void)   { COLOR_PASS(0, 0, 0.0); cb_use_vb3(); { uint32_t m[2] = { g_rs_mode, 0 }; cb_cmd(124, m, 8); } DRAW_RED(0); }
+static void b_clip(void)   { COLOR_PASS(0, 0, 0.0); cb_use_vb3(); { uint32_t m[2] = { g_rs_mode, 0 }; cb_cmd(109, m, 8); } DRAW_RED(15); }
+static void b_clip_bad(void) { COLOR_PASS(0, 0, 0.0); cb_use_vb3(); { uint32_t m[2] = { 7, 0 }; cb_cmd(109, m, 8); } DRAW_RED(0); }
+static uint32_t g_rs_nrect, g_rs_head;
+static void b_scissors(void) {
+    COLOR_PASS(0, 0, 0.0); cb_use_vb3();
+    uint64_t rr[8]; memset(rr, 0xee, sizeof rr);   /* header bytes, then rects: the first is the left half, the second (when sent) the right half */
+    uint64_t *r0 = rr + g_rs_head / 8u; r0[0] = 0, r0[1] = 0, r0[2] = 8, r0[3] = RT_H;
+    if (g_rs_nrect > 1) r0[4] = 8, r0[5] = 0, r0[6] = 8, r0[7] = RT_H;
+    cb_cmd(118, rr, g_rs_head + 32u * g_rs_nrect); DRAW_RED(0);
+}
+static void b_viewports(void) {
+    COLOR_PASS(0, 0, 0.0); cb_viewport(RT_W, RT_H); cb_vbuf(REF_VB3, 0);
+    double vv[12]; memset(vv, 0, sizeof vv);   /* 48 bytes per viewport; header bytes first when g_rs_head */
+    uint8_t buf[16 + 96]; memset(buf, 0xee, sizeof buf);
+    double a[6] = { 0, 0, 8, RT_H, 0, 1 }, b[6] = { 8, 0, 8, RT_H, 0, 1 };
+    memcpy(buf + g_rs_head, a, 48); if (g_rs_nrect > 1) memcpy(buf + g_rs_head + 48, b, 48);
+    cb_cmd(131, buf, g_rs_head + 48u * g_rs_nrect); DRAW_RED(0);
+}
+static void test_exec_raster_state(void) {
+    const bool poly = g_dev->vk->have_raster_poly_dyn, clamp = g_dev->vk->have_raster_clamp_dyn;
+    uint32_t v;
+    g_rs_mode = 0; v = ds_run(b_fill, 8, 8, 8, 14);
+    assert(v == RED && g_pix2 == RED && g_R.tag_done[124] == 1 && g_R.tag_unsup[124] == 0 && g_R.raster_fill_set == (poly ? 1u : 0u) && g_R.raster_default_noop == (poly ? 0u : 1u));   /* mode 0 = fill: the default */
+    g_rs_mode = 1; v = ds_run(b_fill, 8, 8, 8, 15);
+    if (poly) assert(v == BLUE && g_pix2 == RED && g_R.tag_done[124] == 1 && g_R.raster_fill_set == 1 && g_R.raster_ext_unsup == 0);   /* lines: the inside stays empty, the bottom edge is drawn */
+    else assert(v == RED && g_R.tag_unsup[124] == 1 && g_R.tag_done[124] == 0 && g_R.raster_ext_unsup == 1);    /* not applied and said so: still filled */
+    g_rs_mode = 0; v = ds_run(b_clip, 8, 8, 0, 0);
+    assert(v == BLUE && g_R.tag_done[109] == 1 && g_R.draws == 1);   /* clip (default): a triangle beyond the far plane is not drawn */
+    g_rs_mode = 1; v = ds_run(b_clip, 8, 8, 0, 0);
+    if (clamp) assert(v == RED && g_R.tag_done[109] == 1 && g_R.raster_clip_set == 1);   /* clamp: it is drawn, depth clamped to the viewport range */
+    else assert(v == BLUE && g_R.tag_unsup[109] == 1 && g_R.raster_ext_unsup == 1);
+    v = ds_run(b_clip_bad, 8, 8, 0, 0); assert(v == RED && g_R.tag_unsup[109] == 1 && g_R.bad_rec >= 1);   /* an unknown mode is refused, state untouched */
+    puts(poly || clamp ? "PASS: fill mode and depth clip mode applied (dynamic polygon mode / depth clamp) on lavapipe" : "PASS: fill mode and depth clip mode: default accepted, non-default unsupported and counted (device without the opt-in)");
+
+    static const struct { uint32_t head, n; bool ok, partial; } sc[] = { { 0, 1, true, false }, { 8, 1, true, false }, { 0, 2, true, true }, { 16, 2, true, true } };
+    for (unsigned i = 0; i < sizeof sc / sizeof *sc; i++) {
+        g_rs_head = sc[i].head, g_rs_nrect = sc[i].n;
+        v = ds_run(b_scissors, 4, 8, 12, 8);
+        assert(v == RED && g_pix2 == BLUE);   /* rect 0 (left half) applies, the second rect is not used */
+        assert(g_R.tag_done[118] == (sc[i].partial ? 0u : 1u) && g_R.tag_partial[118] == (sc[i].partial ? 1u : 0u) && g_R.scissor_multi == (sc[i].partial ? 1u : 0u));
+        g_rs_head = sc[i].head, g_rs_nrect = sc[i].n;
+        v = ds_run(b_viewports, 4, 8, 12, 8);
+        assert(v == RED && g_pix2 == BLUE);
+        assert(g_R.tag_done[131] == (sc[i].partial ? 0u : 1u) && g_R.tag_partial[131] == (sc[i].partial ? 1u : 0u) && g_R.viewport_multi == (sc[i].partial ? 1u : 0u));
+    }
+    g_rs_head = 0, g_rs_nrect = 0; v = ds_run(b_scissors, 4, 8, 12, 8);
+    assert(v == RED && g_R.tag_unsup[118] == 1);   /* no rectangle: counted, nothing applied */
+    puts("PASS: setScissorRects / setViewports: one entry (with or without a header) = tags 117 / 130, several = the first entry only and counted as partial, none = unsupported");
+}
 static void test_exec_depth_unsupported(void) {
     uint32_t v = ds_run(b_bad_attach, 8, 8, 0, 0);
     assert(v == GREEN && g_R.ds_attach_unsupported == 1 && g_R.ds_passes == 0 && g_R.draws == 2);   /* no depth attachment: painter's order, nothing aborted */
@@ -1276,6 +1330,7 @@ int main(void) {
         test_exec_spec_fs(); test_exec_spec_fs_pso();
         test_exec_fetch();
         test_exec_depth_stencil();
+        test_exec_raster_state();
         test_exec_depth_unsupported();
         test_exec_no_resolver_and_pending();
         if (lagfx_test_validation_expect(g_dev->vk, "arm64-exec-run") != 0) { puts("FAIL: validation"); return 1; }

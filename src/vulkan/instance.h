@@ -100,6 +100,11 @@ struct lagfx_vk_state {
     /* Encoder state (cull mode, front face, depth test / write / compare, stencil test / ops) as dynamic state: Vulkan 1.3 core, or VK_EXT_extended_dynamic_state enabled on a device below 1.3
      * (same commands, same VkDynamicState values). have_eds = all seven entry points resolved; eds_ext = they came from the extension (LAGFX_VK_NO_EDS1=1 refuses the extension). */
     bool have_eds, eds_ext;
+    /* Opt-in (LAGFX_RASTER_EXT=1) per-draw rasterizer state of Metal's encoder: triangle fill mode (tag 124) as VK_EXT_extended_dynamic_state3 polygon mode (needs the fillModeNonSolid device feature) and depth clip
+     * mode (tag 109) as the dynamic depthClampEnable (needs the depthClamp device feature). Each flag is true only when the device feature AND the EDS3 feature were enabled at vkCreateDevice and the
+     * entry point resolved; false = the tag stays unsupported (counted). Off by default: no pipeline gets the extra dynamic states unless the flag is on. */
+    bool have_raster_poly_dyn, have_raster_clamp_dyn;
+    PFN_vkCmdSetPolygonModeEXT set_polygon_mode; PFN_vkCmdSetDepthClampEnableEXT set_depth_clamp;
     struct { PFN_vkCmdSetCullMode cull; PFN_vkCmdSetFrontFace front_face; PFN_vkCmdSetDepthTestEnable depth_test; PFN_vkCmdSetDepthWriteEnable depth_write;
              PFN_vkCmdSetDepthCompareOp depth_compare; PFN_vkCmdSetStencilTestEnable stencil_test; PFN_vkCmdSetStencilOp stencil_op; } eds;
     bool legacy_fetch;    /* legacy backend: input-attachment framebuffer fetch enabled; decided ONCE at init from LAGFX_VK_LEGACY_FETCH ("0" disables), never re-read per call */
