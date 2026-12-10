@@ -191,12 +191,23 @@ static bool spv_entry(const uint8_t *spv, size_t n, char *out, size_t cap) {
     return false;
 }
 
+/* Set by the default resolver for the kernel it resolved last on this thread: it has an `air.imageblock` argument (Metal imageblock memory, tag 216 sizes it). kernel_get reads it
+ * (a custom resolver leaves it 0). The translator has NO compute imageblock memory, so such a kernel is refused (explicitly, counted, logged), never run with undefined memory. */
+static _Thread_local bool t_resolved_imageblock;
+void lagfx_a64_cmp_resolver_note_imageblock(void) { t_resolved_imageblock = true; }
+bool lagfx_a64_cmp_kernel_keys_imageblock(const lagfx_stage_keys_t *k) {
+    if (!k) return false;
+    for (uint32_t i = 0; i < k->n; i++) if (!strcmp(k->key[i], "air.imageblock")) return true;
+    return false;
+}
+
 /* default resolver: ASSUMED descriptor shape (see header) */
 bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out) {
     (void)ctx;
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     struct lagfx_vk_state *vk = dev ? dev->vk : NULL;
     uint32_t e[3], len = 0, full = 0;
+    t_resolved_imageblock = false;
     if (!vk || !vk->initialized || !lagfx_a64_objects_read_entry(p, task, ref, e) || (e[0] & 0xffu) != LAGFX_A64_OBJ_SERIALIZED) return false;
     uint8_t *blob = lagfx_a64_read_payload(p, task, e, &len, &full);
     if (!blob) return false;
@@ -213,7 +224,11 @@ bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_t
                     if (!fn[k].bitcode || !fn[k].bitcode_len || fn[k].stage != LAGFX_METALLIB_STAGE_KERNEL) continue;
                     lagfx_air_module_t *m = NULL;
                     if (lagfx_air_module_open(fn[k].bitcode, fn[k].bitcode_len, &m) != LAGFX_OK || !m) continue;
-                    if (lagfx_air2spv_translate_module(m, &spv, &spv_n) == LAGFX_OK && spv && spv_n) { nab = lagfx_air_arg_bindings(m, ab, 16); if (nab > 16u) nab = 16u; found = true; }
+                    if (lagfx_air2spv_translate_module(m, &spv, &spv_n) == LAGFX_OK && spv && spv_n) {
+                        nab = lagfx_air_arg_bindings(m, ab, 16); if (nab > 16u) nab = 16u; found = true;
+                        lagfx_stage_keys_t sk;
+                        if (lagfx_air_stage_keys(m, false, &sk) && lagfx_a64_cmp_kernel_keys_imageblock(&sk)) lagfx_a64_cmp_resolver_note_imageblock();
+                    }
                     else { free(spv); spv = NULL; }
                     lagfx_air_module_free(m);
                 }
@@ -249,12 +264,22 @@ static void reject_log(uint32_t task, uint32_t ref, const char *why, int kind) {
         LAGFX_LOG("g7-gpu-compute-reject: task=%u kernel_ref=%u compute_tex=%s binding_kind=%d reason=%s (refusals so far %llu)", task, ref, lagfx_a64_cmp_tex_enabled() ? "ON" : "OFF", kind, why, (unsigned long long)total); }
 }
 
-static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref) {
+static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint32_t ib_w, uint32_t ib_h) {
     for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].task == task->id && c->kc[i].ref == ref) return &c->kc[i].k;
     if (c->kn == KCACHE) { CNTC(p, pipe_failed); return NULL; }   /* full: refused, never evicting a kernel a cached VkPipeline points at */
     kcache_t *s = &c->kc[c->kn];
     memset(s, 0, sizeof *s);
-    if (!c->resolver(c->rctx, p, task, ref, &s->k) || !s->k.spv) { CNTC(p, pipe_failed); reject_log(task->id, ref, "resolver/translate/binding-map failed (no kernel from the metallib, air2spv failure, or a resource with no Metal argument)", 0); return NULL; }
+    t_resolved_imageblock = false;
+    bool resolved = c->resolver(c->rctx, p, task, ref, &s->k) && s->k.spv;
+    if (t_resolved_imageblock) {   /* needs imageblock memory the translator cannot provide: refuse, whether or not the binding map also failed */
+        if (resolved) free(s->k.spv);
+        t_resolved_imageblock = false;
+        CNTC(p, pipe_failed); CNTC(p, pipe_imageblock);
+        char why[200]; snprintf(why, sizeof why, "kernel has an air.imageblock argument: no compute imageblock memory in the translator (tag 216 imageblock %ux%u, 0 = never set); refused, not run with undefined memory", ib_w, ib_h);
+        reject_log(task->id, ref, why, 0);
+        return NULL;
+    }
+    if (!resolved) { CNTC(p, pipe_failed); reject_log(task->id, ref, "resolver/translate/binding-map failed (no kernel from the metallib, air2spv failure, or a resource with no Metal argument)", 0); return NULL; }
     for (uint32_t i = 0; i < s->k.n_bind; i++) {   /* buffers always; images / samplers / storage images only with LAGFX_ARM64_COMPUTE_TEX=1 (checked again at every dispatch, the cache outlives the variable) */
         uint8_t kd = s->k.bind[i].kind;
         bool ok = kd == LAGFX_A64_BIND_BUFFER || (lagfx_a64_cmp_tex_enabled() && (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_SAMPLER || kd == LAGFX_A64_BIND_STORAGE_IMAGE));
@@ -312,7 +337,7 @@ static bool table_sampler(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_t
 static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_rec_t *d) {
     dctx_t *k = vctx; lagfx_a64_cmp_t *c = k->c; lagfx_protocol_t *p = k->p; struct lagfx_vk_state *vk = c->vk;
     const VkPhysicalDeviceLimits *lim = &vk->phys_props.limits;
-    lagfx_a64_cmp_kernel_t *kn = kernel_get(c, p, k->task, st->pipe_ref);
+    lagfx_a64_cmp_kernel_t *kn = kernel_get(c, p, k->task, st->pipe_ref, st->imageblock_w, st->imageblock_h);
     if (!kn) { CNTC(p, skip_no_pipe); return false; }
     if (!lagfx_a64_cmp_tex_enabled()) for (uint32_t i = 0; i < kn->n_bind; i++) if (kn->bind[i].kind != LAGFX_A64_BIND_BUFFER) { CNTC(p, skip_tex); return false; }   /* cached while the variable was set */
     uint32_t tg[3], gr[3];
@@ -427,7 +452,7 @@ void lagfx_a64_cmp_segment(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, lagfx_a64_re
 
 bool lagfx_a64_cmp_pipeline_info(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint32_t *max_threads, uint32_t *static_tg_bytes) {
     if (!c || !p || !task) return false;
-    lagfx_a64_cmp_kernel_t *kn = kernel_get(c, p, task, ref);
+    lagfx_a64_cmp_kernel_t *kn = kernel_get(c, p, task, ref, 0, 0);
     if (!kn) return false;
     uint64_t bytes = 0;
     if (!lagfx_spv_reflect_workgroup_bytes(kn->spv, kn->spv_len, NULL, 0, &bytes)) return false;   /* unsized: do not guess */

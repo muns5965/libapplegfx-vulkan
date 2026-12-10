@@ -282,6 +282,7 @@ static int cpu_tests(void) {
 #define REF_OUT 2u
 #define REF_PIPE 3u
 #define NELEM 256u
+static bool g_ib_kernel, g_rec216;   /* the injected resolver reports an imageblock kernel / the segment carries tag 216 {32,32} */
 static bool test_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out) {
     (void)ctx; (void)p; (void)task;
     if (ref != REF_PIPE) return false;
@@ -290,6 +291,7 @@ static bool test_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry
     out->n_bind = 2;
     out->bind[0] = (lagfx_a64_bind_t){ .binding = 0, .kind = LAGFX_A64_BIND_BUFFER, .metal_index = 0, .writable = 0 };
     out->bind[1] = (lagfx_a64_bind_t){ .binding = 1, .kind = LAGFX_A64_BIND_BUFFER, .metal_index = 1, .writable = 1 };
+    if (g_ib_kernel) lagfx_a64_cmp_resolver_note_imageblock();
     return true;
 }
 static void exec_compute(lagfx_protocol_t *p, uint32_t task, uint32_t len) {
@@ -315,6 +317,7 @@ static int gpu_run(const char *tag, uint32_t dispatch_tag, uint64_t tg, uint64_t
     lagfx_a64_exec_set_compute_resolver(p, test_resolver, NULL);
     g_segn = 8; rec_pipe(REF_PIPE); rec_buf(0, REF_IN, 0); rec_buf(1, REF_OUT, 0); if (taint) rec(209, NULL, 0);
     if (g_aux) { const uint8_t a[12] = { 0,0,0,0, 1,0,0,0, 2,0,0,0 }, b[12] = { 0,0,0,0, 1,0,0,0, 12,0,0,0 }; rec(204, a, 12); rec(206, b, 12); rec(206, b, 12); }
+    if (g_rec216) { const uint8_t ib[8] = { 32,0,0,0, 32,0,0,0 }; rec(216, ib, 8); }
     rec_disp(dispatch_tag, grid_arg, tg); put_seg(1);
     exec_compute(p, 1, g_segn);
     uint32_t out[NELEM]; uint64_t base = (uint64_t)(DATA_PFN0 + VPN_OUT) << 14; memcpy(out, g_mem + base, sizeof out);
@@ -323,6 +326,8 @@ static int gpu_run(const char *tag, uint32_t dispatch_tag, uint64_t tg, uint64_t
     __typeof__(p->diag2.exec.cmp) *C = &p->diag2.exec.cmp;
     printf("%s: dispatches=%llu groups=%llu skip_nonuniform=%llu skip_bad_rec=%llu bad=%u\n", tag, (unsigned long long)C->dispatches, (unsigned long long)C->groups, (unsigned long long)C->skip_nonuniform, (unsigned long long)C->skip_bad_rec, bad);
     if (bad || (expect_run && C->dispatches != 1) || (!expect_run && C->dispatches != 0) || C->skip_nonuniform != expect_nonuniform) { printf("FAIL %s\n", tag); return 1; }
+    if (g_ib_kernel && (C->pipe_imageblock != 1 || C->pipe_failed != 1 || C->pipes != 0)) { printf("FAIL %s: imageblock kernel not counted as refused (pipe_imageblock=%llu pipe_failed=%llu pipes=%llu)\n", tag, (unsigned long long)C->pipe_imageblock, (unsigned long long)C->pipe_failed, (unsigned long long)C->pipes); return 1; }
+    if (!g_ib_kernel && C->pipe_imageblock != 0) { printf("FAIL %s: pipe_imageblock counted for an ordinary kernel\n", tag); return 1; }
     pfree(p);
     return 0;
 }
@@ -362,6 +367,15 @@ static int addr_run(void) {
     return 0;
 }
 static int gpu_tests(void) {
+    {   /* pure: a kernel's argument keys name imageblock memory iff one of them is air.imageblock */
+        lagfx_stage_keys_t k; memset(&k, 0, sizeof k);
+        k.n = 2; strcpy(k.key[0], "air.buffer"); strcpy(k.key[1], "air.thread_position_in_grid");
+        CHECK(!lagfx_a64_cmp_kernel_keys_imageblock(&k));
+        strcpy(k.key[1], "air.imageblock");
+        CHECK(lagfx_a64_cmp_kernel_keys_imageblock(&k));
+        k.n = 1; CHECK(!lagfx_a64_cmp_kernel_keys_imageblock(&k));   /* only the first n keys count */
+        CHECK(!lagfx_a64_cmp_kernel_keys_imageblock(NULL));
+    }
     setenv("LAGFX_ARM64_EXEC", "1", 1); setenv("LAGFX_ARM64_COMPUTE", "1", 1);
     g_dev = make_device();
     if (!g_dev || !g_dev->vk || !g_dev->vk->initialized) { printf("SKIP: no Vulkan device\n"); return 77; }
@@ -375,6 +389,14 @@ static int gpu_tests(void) {
     rc |= gpu_run("with 204/206 tables + dispatchThreads 256/64", 202, 64, 256, true, false, 0);
     rc |= gpu_run("with 204/206 tables + tainting 207: not run", 200, 64, 4, false, true, 0);
     g_aux = false;
+    /* compute imageblock (tag 216): the size record alone does not stop a kernel that does not use imageblock memory; a kernel that does is refused and counted, never run with undefined memory */
+    g_rec216 = true;
+    rc |= gpu_run("tag 216 {32,32} + ordinary kernel: runs", 200, 64, 4, true, false, 0);
+    g_ib_kernel = true;
+    rc |= gpu_run("tag 216 {32,32} + air.imageblock kernel: refused", 200, 64, 4, false, false, 0);
+    g_rec216 = false;
+    rc |= gpu_run("air.imageblock kernel without tag 216: refused", 200, 64, 4, false, false, 0);
+    g_ib_kernel = false;
     rc |= addr_run();
     /* with the gate off the same segment is not executed */
     unsetenv("LAGFX_ARM64_COMPUTE");

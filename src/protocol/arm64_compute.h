@@ -102,7 +102,7 @@ typedef struct {
     struct { bool set; uint64_t len; } tg[LAGFX_A64_CMP_MAX_SLOTS];
     struct { bool set; uint32_t ref; } aux[2][LAGFX_A64_CMP_MAX_SLOTS];   /* [0] = tag 204 = SAMPLER table (applied to runtime sampler arguments: arm64_compute.c table_sampler; default sampler when absent), [1] = tag 206 = TEXTURE table (bound by Metal texture index; device evidence in arm64_compute.c) */
     uint32_t dispatch_type;
-    uint32_t imageblock_w, imageblock_h;   /* tag 216, 0 = never set. RECORDED ONLY: the translator has no compute imageblock memory (pipeline info 0x1cb answers length 0), so no dispatch consumes it yet */
+    uint32_t imageblock_w, imageblock_h;   /* tag 216, 0 = never set. RECORDED ONLY: the translator has no compute imageblock memory (pipeline info 0x1cb answers length 0), so no dispatch consumes it; a kernel with an air.imageblock argument is refused (cmp.pipe_imageblock) and the log line names this size */
     bool tainted;
 } lagfx_a64_cmp_state_t;
 
@@ -136,6 +136,10 @@ typedef bool (*lagfx_a64_cmp_resolver_t)(void *ctx, lagfx_protocol_t *p, const l
 struct lagfx_vk_state;
 /* spv (malloc'd; ownership moves into *out on success only) + arg metadata -> kernel record (binding map, entry). false = refused (a resource without a Metal argument, e.g. a tile kernel's
  * imageblock image; a storage image without LAGFX_ARM64_COMPUTE_TEX=1 or the device feature). Shared by the default resolver and tests. */
+/* True when a kernel's argument keys (lagfx_air_stage_keys) contain `air.imageblock`: it needs Metal imageblock memory (sized by tag 216), which the compute path does not have. The default resolver flags such a kernel and the dispatcher refuses it (counter cmp.pipe_imageblock, one g7-gpu-compute-reject line). Pure. */
+bool lagfx_a64_cmp_kernel_keys_imageblock(const lagfx_stage_keys_t *k);
+/* A resolver calls this (on the thread that called it) when the kernel it resolves needs imageblock memory: the dispatcher then refuses the kernel, even when it returned true. */
+void lagfx_a64_cmp_resolver_note_imageblock(void);
 bool lagfx_a64_cmp_kernel_finish(struct lagfx_vk_state *vk, uint8_t *spv, size_t spv_n, const lagfx_air_arg_binding_t *ab, size_t nab, lagfx_a64_cmp_kernel_t *out);
 
 /* The default resolver (ASSUMED: a compute pipeline object is a serialized descriptor naming a kernel function; see the header). */

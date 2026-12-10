@@ -695,6 +695,7 @@ typedef struct lagfx_protocol {
             struct {
                 uint64_t segments, records, rec_known, rec_assumed, rec_ignored, rec_unsupported, rec_bad, rec_aux;   /* walked / decoded from a documented layout / decoded from an ASSUMED layout / known no-ops / tags with no executor / short or malformed */
                 uint64_t pipes, pipe_failed;                           /* kernels resolved / refused (no kernel function, translate, unsupported binding kind) */
+                uint64_t pipe_imageblock;                              /* of pipe_failed: kernels with an air.imageblock argument (compute imageblock memory is not implemented) */
                 uint64_t dispatches, groups;                           /* dispatches recorded / workgroups in them */
                 uint64_t skip_no_pipe, skip_unbound, skip_unaligned, skip_local, skip_nonuniform, skip_tgmem, skip_pipe_build, skip_desc, skip_bad_rec, skip_tex;
                 uint64_t rec_cls_tag[3][64], rec_cls_over[3];          /* per inner tag (200..263) histogram of records the executor does not apply: [0] no layout / executor (UNSUPPORTED), [1] known tag, layout unknown (TAINT), [2] known tag, malformed (BAD); tags outside 200..263 in rec_cls_over */
