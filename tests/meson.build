@@ -3989,3 +3989,15 @@ if fs.is_file(meson.current_source_dir() / 'pipe-cache-header-lavapipe.c') and v
   )
   test('pipeline cache blob header identity edge cases (lavapipe)', pipe_cache_header_test, timeout : 120)
 endif
+
+# Cursor path against a mocked Vulkan (no loader, no GPU): include-style test, src/vulkan/cursor.c is compiled into it. Covers fault injection on map / flush / submit / wait / idle, layout recovery and the device-lost latch.
+if vulkan_dep.found() and fs.is_file(meson.current_source_dir() / 'android-cursor-mock.c')
+  cursor_mock_test = executable('android-cursor-mock',
+    'android-cursor-mock.c',
+    include_directories : [include_dir, include_directories('../src')],
+    dependencies : [vulkan_dep],
+    c_args : ['-DLAGFX_HAVE_VULKAN=1'],
+    build_by_default : true,
+  )
+  test('android cursor mock', cursor_mock_test)
+endif

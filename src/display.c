@@ -643,14 +643,14 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
         lagfx_device_last_cursor_show(display->device);
     const lagfx_cursor_glyph_state_t *cg =
         lagfx_device_last_cursor_glyph(display->device);
+    if (vk->cursor_sync_failed) return LAGFX_ERR_BACKEND;
     bool want_cursor = (cs && cs->visible && cg && cg->captured_len > 0);
 
     if (want_cursor && !vk->cursor_glyph_valid) {
         lagfx_status_t up_st = lagfx_vk_cursor_upload_glyph(
             vk, cg->bytes, cg->width, cg->height, cg->bytes_per_row);
         if (up_st != LAGFX_OK) {
-            LAGFX_WARN("display_submit_clear: cursor glyph upload failed (%d)",
-                       (int)up_st);
+            if (vk->cursor_sync_failed) return up_st;
             want_cursor = false;
         }
     }
@@ -701,8 +701,7 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
     vkCmdPipelineBarrier(cb, src_stage,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    const VkImageLayout prev_layout_clear = rt->layout;   /* the barrier is recorded into a buffer that is dropped if render_begin fails: the image keeps this layout */
-    rt->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const VkImageLayout prev_layout_clear = rt->layout;   /* the barrier is recorded into a buffer that is dropped if render_begin fails or nothing is submitted: the image keeps this layout until the submit succeeds */
 
     lagfx_render_color_t rcol = {
         .view = rt->view, .format = rt->format, .width = rt->width, .height = rt->height,
@@ -722,15 +721,19 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
                                          cs->x, cs->y, cs->hot_x, cs->hot_y);
     }
     lagfx_vk_render_end(vk, cb);
-    if (cursor_st != LAGFX_OK) {
+    if (cursor_st != LAGFX_OK && vk->cursor_sync_failed) {
+        rt->layout = prev_layout_clear;
         lagfx_vk_cmdbuf_free(vk, cb);
         return cursor_st;
     }
+    /* Recoverable cursor errors occur before recording any cursor draw.
+     * Submit the base clear even when the optional cursor is absent. */
 
     vr = vkEndCommandBuffer(cb);
     if (vr != VK_SUCCESS) {
         LAGFX_ERR("display_submit_clear: vkEndCommandBuffer failed (%d)",
                   (int)vr);
+        rt->layout = prev_layout_clear;
         lagfx_vk_cmdbuf_free(vk, cb);
         return LAGFX_ERR_BACKEND;
     }
@@ -740,6 +743,7 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
     vr = vkCreateFence(vk->device, &fci, NULL, &fence);
     if (vr != VK_SUCCESS) {
         LAGFX_ERR("display_submit_clear: vkCreateFence failed (%d)", (int)vr);
+        rt->layout = prev_layout_clear;
         lagfx_vk_cmdbuf_free(vk, cb);
         return LAGFX_ERR_BACKEND;
     }
@@ -750,7 +754,10 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
         .pCommandBuffers    = &cb,
     };
     vr = lagfx_vk_queue_submit(vk, &si, fence);
+    if (vr == VK_ERROR_DEVICE_LOST) vk->cursor_sync_failed = true;
+    if (vr == VK_SUCCESS) rt->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (vr != VK_SUCCESS) {
+        rt->layout = prev_layout_clear;
         LAGFX_ERR("display_submit_clear: vkQueueSubmit failed (%d)", (int)vr);
         vkDestroyFence(vk->device, fence, NULL);
         lagfx_vk_cmdbuf_free(vk, cb);
@@ -760,8 +767,8 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
     const uint64_t timeout_ns = 1ull * 1000ull * 1000ull * 1000ull;
     vr = lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE, timeout_ns);
     if (vr != VK_SUCCESS) {
-        vk->cursor_sync_failed = true;
         VkResult idle = lagfx_vk_idle_after_timeout(vk, &fence);
+        vk->cursor_sync_failed = (idle != VK_SUCCESS || vr == VK_ERROR_DEVICE_LOST || lagfx_vk_device_lost(vk));
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST)
             return LAGFX_ERR_BACKEND;
     }
@@ -1030,6 +1037,8 @@ lagfx_status_t lagfx_display_overlay_cursor(lagfx_display_t *display) {
     }
     struct lagfx_vk_state *vk = display->device->vk;
 
+    if (vk->cursor_sync_failed) return LAGFX_ERR_BACKEND;
+
     const lagfx_cursor_show_state_t  *cs =
         lagfx_device_last_cursor_show(display->device);
     const lagfx_cursor_glyph_state_t *cg =
@@ -1041,7 +1050,7 @@ lagfx_status_t lagfx_display_overlay_cursor(lagfx_display_t *display) {
         lagfx_status_t up_st = lagfx_vk_cursor_upload_glyph(
             vk, cg->bytes, cg->width, cg->height, cg->bytes_per_row);
         if (up_st != LAGFX_OK) {
-            return LAGFX_OK;   /* no glyph, nothing to draw */
+            return vk->cursor_sync_failed ? up_st : LAGFX_OK;
         }
     }
 
@@ -1085,8 +1094,7 @@ lagfx_status_t lagfx_display_overlay_cursor(lagfx_display_t *display) {
     vkCmdPipelineBarrier(cb, src_stage,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    const VkImageLayout prev_layout_overlay = rt->layout;   /* the barrier is recorded into a buffer that is dropped if render_begin fails: the image keeps this layout */
-    rt->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const VkImageLayout prev_layout_overlay = rt->layout;   /* the barrier is recorded into a buffer that is dropped if render_begin fails or nothing is submitted: the image keeps this layout until the submit succeeds */
 
     lagfx_render_color_t rcol = {
         .view = rt->view, .format = rt->format, .width = rt->width, .height = rt->height,
@@ -1102,17 +1110,21 @@ lagfx_status_t lagfx_display_overlay_cursor(lagfx_display_t *display) {
                                                     cs->x, cs->y, cs->hot_x, cs->hot_y);
     lagfx_vk_render_end(vk, cb);
     if (cursor_st != LAGFX_OK) {
+        rt->layout = prev_layout_overlay;
         lagfx_vk_cmdbuf_free(vk, cb);
-        return cursor_st;
+        /* No cursor commands were submitted: base frame remains valid. */
+        return vk->cursor_sync_failed ? cursor_st : LAGFX_OK;
     }
 
     if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
+        rt->layout = prev_layout_overlay;
         lagfx_vk_cmdbuf_free(vk, cb);
         return LAGFX_ERR_BACKEND;
     }
     VkFence fence = VK_NULL_HANDLE;
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(vk->device, &fci, NULL, &fence) != VK_SUCCESS) {
+        rt->layout = prev_layout_overlay;
         lagfx_vk_cmdbuf_free(vk, cb);
         return LAGFX_ERR_BACKEND;
     }
@@ -1122,12 +1134,14 @@ lagfx_status_t lagfx_display_overlay_cursor(lagfx_display_t *display) {
         .pCommandBuffers    = &cb,
     };
     VkResult vr = lagfx_vk_queue_submit(vk, &si, fence);
+    if (vr == VK_ERROR_DEVICE_LOST) vk->cursor_sync_failed = true;
+    if (vr == VK_SUCCESS) rt->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (vr == VK_SUCCESS) {
         vr = lagfx_vk_wait_fences(vk, 1, &fence, VK_TRUE,
                              1000ull * 1000ull * 1000ull);
         if (vr != VK_SUCCESS) {
-            vk->cursor_sync_failed = true;
             VkResult idle = lagfx_vk_idle_after_timeout(vk, &fence);
+            vk->cursor_sync_failed = (idle != VK_SUCCESS || vr == VK_ERROR_DEVICE_LOST || lagfx_vk_device_lost(vk));
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST)
                 return LAGFX_ERR_BACKEND;
         }
@@ -1188,7 +1202,8 @@ lagfx_status_t lagfx_display_submit_rendered_frame(
 
 #ifdef LAGFX_HAVE_VULKAN
     /* Cursor overlay before any readback so both scanout paths carry it. */
-    (void)lagfx_display_overlay_cursor(display);
+    lagfx_status_t overlay_st = lagfx_display_overlay_cursor(display);
+    if (overlay_st != LAGFX_OK) return overlay_st;
 
    /* Fallback path when macOS hasn't registered a scanout buffer:
       * CmdDisplaySwapMapping (opcode 0x12) not received yet. Read back
