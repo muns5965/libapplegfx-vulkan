@@ -48,9 +48,13 @@ extern uint64_t lagfx_vk_validation_msg_count;
 static uint8_t *g_mem;
 static int g_irq;
 static uint32_t g_stamps[256]; static int g_nstamps; static atomic_uint g_last_stamp;   /* every value written to the stamp cell of slot 1, in order */
+#define SURF_PFN0 64u
+static void (*g_wr_hook)(void);
 static bool rd(void *o, uint64_t gpa, uint64_t len, void *dst) { (void)o; if (gpa + len > MEM_SIZE) return false; memcpy(dst, g_mem + gpa, len); return true; }
 static bool wr(void *o, uint64_t gpa, uint64_t len, const void *src) { (void)o; if (gpa + len > MEM_SIZE) return false;
-    if (len == 4 && gpa == ((uint64_t)STAMP_PFN << 14) + 4 && g_nstamps < 256) { memcpy(&g_stamps[g_nstamps++], src, 4); atomic_store(&g_last_stamp, g_stamps[g_nstamps - 1]); } memcpy(g_mem + gpa, src, len); return true; }
+    if (len == 4 && gpa == ((uint64_t)STAMP_PFN << 14) + 4 && g_nstamps < 256) { memcpy(&g_stamps[g_nstamps++], src, 4); atomic_store(&g_last_stamp, g_stamps[g_nstamps - 1]); } memcpy(g_mem + gpa, src, len);
+    if (g_wr_hook && len >= 256 && gpa >= ((uint64_t)SURF_PFN0 << 14) && gpa < ((uint64_t)(SURF_PFN0 + 4u) << 14)) g_wr_hook();   /* fault injection: the guest CPU writes right after a chunk of a surface write-back */
+    return true; }
 static void irq(void *o, uint32_t v) { (void)o; (void)v; g_irq++; }
    /* only called under the execution lock / cq lock: one thread at a time */
 static lagfx_task_t *cb_create_task(void *o, uint64_t s, void **p) { (void)o; (void)s; (void)p; return NULL; }
@@ -90,11 +94,13 @@ static void mkdesc(uint8_t *d, uint32_t list_gpa, uint32_t fourcc, uint64_t row,
     memcpy(d, &l, 4); memcpy(d + 4, &fourcc, 4); memcpy(d + 0x18, &alloc, 8); memcpy(d + 0x20, &w, 8); memcpy(d + 0x28, &h, 8); memcpy(d + 0x30, &row, 8);
     d[0x3e] = 2; memcpy(d + 0x60, &first, 4);
 }
+static int g_desc_write_n; static void (*g_desc_write_fn)(void);
 static int g_desc_fail_n;   /* the next n descriptor lookups fail (fault injection) */
 static uint64_t g_remap_list;   /* nonzero: MAP_OK / MAP_HALF are served with this page list (the guest re-mapped the surface) */
 static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len) {
     g_get_calls++; g_last_opaque = o; if (id < 32u) g_seen_ids_mask |= 1u << id;
     if (g_desc_fail_n > 0) { g_desc_fail_n--; return false; }
+    if (g_desc_write_n > 0 && (id == MAP_OK || id == MAP_HALF) && --g_desc_write_n == 0 && g_desc_write_fn) g_desc_write_fn();   /* fault injection: the guest CPU writes at the k-th lookup of the surface's descriptor */
     uint8_t d[0x70];
     switch (id) {
     case MAP_OK: case MAP_OK2: mkdesc(d, PFN_LIST << 14, 0x42475241u, SROW, SFIRST); break;
@@ -330,7 +336,7 @@ static uint64_t guest_hash(void) { uint64_t h = 1469598103934665603ull; for (uin
 
 typedef struct {
     uint64_t trace[NSTEPS + 1];
-    uint64_t img_eq, img_act, down_eq, down_act, bands, full, cover, skip, viol, rows_eq, rows_act, why[16], wb, g1_skip, g1_bytes, g1_fb[10];
+    uint64_t img_eq, img_act, down_eq, down_act, bands, full, cover, skip, viol, rows_eq, rows_act, why[16], wb, g1_skip, g1_bytes, g1_fb[12];
 } run_t;
 
 static void capture(run_t *r, lagfx_protocol_t *p) {
@@ -478,21 +484,25 @@ static int first_diff(const run_t *a, const run_t *b) { for (int i = 0; i <= NST
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { g_fail++; if (!g_quiet) { printf("  CHECK FAILED %s:%d: %s -- ", __FILE__, __LINE__, #c); printf(__VA_ARGS__); printf("\n"); } } } while (0)
 static bool g_quiet;
-enum { FB_NO_BASELINE = 1, FB_DIRTY, FB_STALE, FB_PENDING, FB_IDENT, FB_PLANE, FB_DESC, FB_HASH, FB_GUEST };
+enum { FB_NO_BASELINE = 1, FB_DIRTY, FB_STALE, FB_PENDING, FB_IDENT, FB_PLANE, FB_DESC, FB_HASH, FB_GUEST, FB_WBD2 };
 static void sync1(lagfx_protocol_t *p, int fmt) { uint32_t refs[1] = { tgt_ref(fmt) }; lagfx_a64_res_sync_to_guest(p, 1, refs, 1); }
+static void guest_cpu_write(int fmt) { for (uint32_t y = 10; y < 14; y++) { uint8_t *rp = cur_row(fmt, false, y); for (uint32_t k = 0; k < SW * px_bytes(fmt); k++) rp[k] = rbyte(k); } }
+static uint32_t g_scen_fmt;
+static void hook_write(void) { guest_cpu_write((int)g_scen_fmt); }
+static int g_scen_wbd; static bool g_scen_start_hook;   /* scenario knobs: LAGFX_WB_DIRTY value; inject guest writes during the exec's own write-back */
 static lagfx_protocol_t *scen_start(int g1, int fmt, uint64_t seed) {
     if (g1) setenv("LAGFX_WB_G1", "1", 1); else unsetenv("LAGFX_WB_G1");
-    lagfx_protocol_t *p; setup_run(&p, 0, WB_FLAG4, seed);
+    lagfx_protocol_t *p; setup_run(&p, g_scen_wbd, WB_FLAG4, seed);
     g_stamp = 0;
+    if (g_scen_start_hook) g_wr_hook = hook_write;
     pass_exec(p, fmt, 6u | 1u, 1, true);   /* pull the guest bytes, draw, flag 4: written back inside the exec -> the G1 baseline */
+    g_wr_hook = NULL;
     return p;
 }
-static void guest_cpu_write(int fmt) { for (uint32_t y = 10; y < 14; y++) { uint8_t *rp = cur_row(fmt, false, y); for (uint32_t k = 0; k < SW * px_bytes(fmt); k++) rp[k] = rbyte(k); } }
 
 /* every scenario runs once with G1 off and once with G1 on: identical guest pages at the end (the contract), plus the exact counters of the G1 run */
-typedef struct { uint64_t hash, skip; uint64_t fb[10]; } scen_t;
-static scen_t fin(lagfx_protocol_t *p) { scen_t s; memset(&s, 0, sizeof s); s.hash = guest_hash(); s.skip = CNT(p).g1_skipped; memcpy(s.fb, CNT(p).g1_fallback, sizeof s.fb); end_run(p); return s; }
-static uint32_t g_scen_fmt;
+typedef struct { uint64_t hash, skip; uint64_t fb[12], img_eq, recheck; } scen_t;
+static scen_t fin(lagfx_protocol_t *p) { scen_t s; memset(&s, 0, sizeof s); s.hash = guest_hash(); s.skip = CNT(p).g1_skipped; s.img_eq = CNT(p).wbd_img_equiv; s.recheck = CNT(p).g1_recheck_changed; memcpy(s.fb, CNT(p).g1_fallback, sizeof s.fb); end_run(p); return s; }
 /* A: two explicit syncs of an untouched surface */
 static scen_t scen_A(int g1) { lagfx_protocol_t *p = scen_start(g1, g_scen_fmt, 1); sync1(p, g_scen_fmt); sync1(p, g_scen_fmt); return fin(p); }
 /* B: the guest CPU writes between two syncs: the explicit sync still overwrites it with the GPU image (existing contract) */
@@ -518,6 +528,18 @@ static scen_t scen_G(int g1) { lagfx_protocol_t *p = scen_start(g1, g_scen_fmt, 
 /* H: Ref reuse: the guest object is forgotten and made again; the new mirror surface has no baseline */
 static scen_t scen_H(int g1) { lagfx_protocol_t *p = scen_start(g1, g_scen_fmt, 8); sync1(p, g_scen_fmt); lagfx_a64_res_forget(p, 1, tgt_ref(g_scen_fmt)); pass_exec(p, g_scen_fmt, 6u | 1u, 1, true); sync1(p, g_scen_fmt); return fin(p); }
 
+/* I: a guest CPU write lands between the check in ms_record_down and the completion in ms_finish_down (the k-th descriptor lookup; k = 1..4 so one of them is the finish). G1 re-checks at the finish: the copy is not counted
+ * as skipped, the full copy is owed, and after the next explicit sync the guest holds exactly what the old path leaves (same as scen_B). The windows that fall before the check are plain guest_changed fallbacks. */
+static scen_t scen_I(int g1, int k) {
+    lagfx_protocol_t *p = scen_start(g1, g_scen_fmt, 2);
+    g_desc_write_n = k, g_desc_write_fn = hook_write; sync1(p, g_scen_fmt); g_desc_write_n = 0, g_desc_write_fn = NULL;
+    sync1(p, g_scen_fmt); return fin(p);
+}
+/* J: the guest CPU writes while / right after the exec's own write-back (the one that makes the baseline): the baseline must be the GPU bytes (staging), not the guest pages read back, so the next sync sees the write and overwrites it */
+static scen_t scen_J(int g1) { g_scen_start_hook = true; lagfx_protocol_t *p = scen_start(g1, g_scen_fmt, 9); g_scen_start_hook = false; sync1(p, g_scen_fmt); sync1(p, g_scen_fmt); return fin(p); }
+/* K: LAGFX_WB_DIRTY=2 (verification): G1 must not take the verification copies away */
+static scen_t scen_K(int g1) { g_scen_wbd = 2; lagfx_protocol_t *p = scen_start(g1, g_scen_fmt, 10); sync1(p, g_scen_fmt); sync1(p, g_scen_fmt); g_scen_wbd = 0; return fin(p); }
+
 static int scenarios(void) {
     int before = g_fail;
     for (int fmt = 0; fmt < 2; fmt++) {
@@ -531,6 +553,18 @@ static int scenarios(void) {
         o = scen_F(0); g = scen_F(1); CHECK(o.hash == g.hash, "F guest differs"); CHECK(g.fb[FB_PENDING] >= 1u && g.skip == 1u, "F: a copy in flight must block the skip (skipped=%llu)", (unsigned long long)g.skip);
         o = scen_G(0); g = scen_G(1); CHECK(o.hash == g.hash, "G guest differs"); CHECK(g.fb[FB_DESC] >= 1u && g.skip == 1u, "G: unreadable descriptor must keep the full copy (skipped=%llu)", (unsigned long long)g.skip);
         o = scen_H(0); g = scen_H(1); CHECK(o.hash == g.hash, "H guest differs"); CHECK(g.fb[FB_NO_BASELINE] >= 1u, "H: a re-made surface must keep the full copy (skipped=%llu)", (unsigned long long)g.skip);
+        { /* I: at least one of the injection points must be the finish of a skipped copy */
+            const scen_t ref = scen_B(0); unsigned hit = 0; scen_t gi;
+            for (int k = 1; k <= 4; k++) {
+                o = scen_I(0, k); gi = scen_I(1, k);
+                CHECK(o.hash == ref.hash && gi.hash == ref.hash, "I(k=%d): guest differs from the old path after the next sync", k);
+                if (gi.recheck) { hit++; CHECK(gi.recheck == 1u && gi.skip == 0, "I(k=%d): a write inside the window must not be counted as a skipped copy (recheck=%llu skipped=%llu)", k, (unsigned long long)gi.recheck, (unsigned long long)gi.skip); }
+                else CHECK(gi.skip <= 2u, "I(k=%d): skipped=%llu", k, (unsigned long long)gi.skip);
+            }
+            CHECK(hit >= 1u, "I: no injection point reached the finish re-check (hit=%u)", hit);
+        }
+        o = scen_J(0); g = scen_J(1); CHECK(o.hash == g.hash, "J: guest differs (a guest write during the baseline write-back was taken as the baseline)"); CHECK(g.skip == 1u && g.fb[FB_GUEST] >= 1u, "J: the first sync must keep the full copy (the guest wrote during the baseline write-back), only the second may skip (skipped=%llu guest_changed=%llu)", (unsigned long long)g.skip, (unsigned long long)g.fb[FB_GUEST]);
+        o = scen_K(0); g = scen_K(1); CHECK(o.hash == g.hash, "K guest differs"); CHECK(g.skip == 0 && g.fb[FB_WBD2] >= 2u, "K: under WB_DIRTY=2 nothing may be skipped (skipped=%llu wbd2=%llu)", (unsigned long long)g.skip, (unsigned long long)g.fb[FB_WBD2]); CHECK(o.img_eq == g.img_eq && g.img_eq > 0, "K: the verification copies were recorded differently (off=%llu on=%llu)", (unsigned long long)o.img_eq, (unsigned long long)g.img_eq);
     }
     return g_fail - before;
 }
@@ -562,11 +596,11 @@ int main(int argc, char **argv) {
     int bad = scenarios() + randomized();
     if (bad) { printf("FAIL: %d checks failed\n", bad); return 1; }
     assert(g_rand_skips > 0);   /* the random sequences really exercise the skip */
-    printf("PASS: 8 scenarios x 2 formats (untouched resync skipped; guest CPU write / tracked draw / stale_no_tracked_write / re-map with identical bytes / copy in flight / unreadable descriptor / re-made object keep the full copy and give the same guest pages as G1 off) + 36 randomized sequences with G1 on == off after every step (%llu skipped copies)\n", (unsigned long long)g_rand_skips);
+    printf("PASS: 11 scenarios x 2 formats (guest write inside the check->finish window re-checked and owed; guest write during the baseline write-back not taken as baseline; WB_DIRTY=2 keeps its verification copies; untouched resync skipped; guest CPU write / tracked draw / stale_no_tracked_write / re-map with identical bytes / copy in flight / unreadable descriptor / re-made object keep the full copy and give the same guest pages as G1 off) + 36 randomized sequences with G1 on == off after every step (%llu skipped copies)\n", (unsigned long long)g_rand_skips);
     /* 2. mutation checks: each safety condition removed must be noticed by at least one check */
     static const struct { int id; const char *name; bool equivalent; } mut[] = {
         { 2, "dirty_or_unknown", false }, { 3, "stale_no_tracked_write", false }, { 4, "copy_pending", false }, { 5, "identity", false }, { 7, "guest_hash", false },
-        { 1, "no_baseline", false }, { 6, "plane (redundant: only plane 0 ever gets a baseline)", true } };
+        { 1, "no_baseline", false }, { 8, "wbd2_bypass", false }, { 9, "finish_recheck", false }, { 10, "baseline_from_guest_pages", false }, { 6, "plane (redundant: only plane 0 ever gets a baseline)", true } };
     int undetected = 0;
     g_quiet = true;
     for (unsigned i = 0; i < sizeof mut / sizeof mut[0]; i++) {

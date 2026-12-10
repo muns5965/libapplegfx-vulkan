@@ -197,10 +197,11 @@ static int wbd_mode(void) {
 }
 int lagfx_a64_wbd_mode(void) { return wbd_mode(); }   /* perf snapshot (src/protocol/perf_snapshot.c) */
 static bool g1_on(void) { const char *e = getenv("LAGFX_WB_G1"); return e && e[0] == '1' && !e[1]; }
-int lagfx_a64_test_g1_mutation;   /* tests only (never from env / protocol input): 0 off, else one safety condition of g1_check is skipped (1 baseline, 2 dirty/dall, 3 stale, 4 pending, 5 identity, 6 plane, 7 guest hash); the tests must notice */
-enum { G1_SKIP = 0, G1_NO_BASELINE, G1_DIRTY, G1_STALE_UNTRACKED, G1_PENDING, G1_IDENTITY, G1_PLANE, G1_DESC, G1_HASH_UNREADABLE, G1_GUEST_CHANGED, G1_COUNT };
+static bool g1_recheck_on(void) { const char *e = getenv("LAGFX_WB_G1_RECHECK"); return !(e && e[0] == '0' && !e[1]); }   /* default on with G1; =0: no second hash at the finish (cheaper, the guest-write window of ms_finish_down stays) */
+int lagfx_a64_test_g1_mutation;   /* tests only (never from env / protocol input): 0 off, else one safety condition of g1_check is skipped (1 baseline, 2 dirty/dall, 3 stale, 4 pending, 5 identity, 6 plane, 7 guest hash, 8 WB_DIRTY=2 bypass, 9 finish re-check off, 10 baseline taken from the guest pages again); the tests must notice */
+enum { G1_SKIP = 0, G1_NO_BASELINE, G1_DIRTY, G1_STALE_UNTRACKED, G1_PENDING, G1_IDENTITY, G1_PLANE, G1_DESC, G1_HASH_UNREADABLE, G1_GUEST_CHANGED, G1_WBD_VERIFY, G1_COUNT };
 const char *lagfx_a64_g1_why_name(unsigned w) {
-    static const char *const nm[G1_COUNT] = { "skipped", "no_baseline", "dirty_or_unknown", "stale_no_tracked_write", "copy_pending", "identity_changed", "plane", "descriptor_unreadable", "guest_hash_unreadable", "guest_changed" };
+    static const char *const nm[G1_COUNT] = { "skipped", "no_baseline", "dirty_or_unknown", "stale_no_tracked_write", "copy_pending", "identity_changed", "plane", "descriptor_unreadable", "guest_hash_unreadable", "guest_changed", "wbd_verify_mode" };
     return w < G1_COUNT ? nm[w] : "?";
 }
 static bool wbd_skip_clean(void) { const char *e = getenv("LAGFX_WB_DIRTY_SKIP_CLEAN"); return e && e[0] == '1' && !e[1]; }
@@ -1158,11 +1159,10 @@ static bool ms_record_down(mgr2_t *m, VkCommandBuffer cb, msurf_t *ms, uint64_t 
     if (ms->down_gen == gen && ms->down_pending) return true;
     ms->down_skip = false;
     if (g1_on()) {   /* G1: nothing to copy when the guest already holds exactly the bytes a copy would write (g1_check); otherwise the unchanged paths below run */
-        const unsigned why = g1_check(m, ms);
+        /* LAGFX_WB_DIRTY=2 is the verification mode: its audit needs the real full copy of every write-back (ms_finish_down compares the staging rows outside the projected band), so G1 never skips under it */
+        const unsigned why = (wbd_mode() == 2 && lagfx_a64_test_g1_mutation != 8) ? (unsigned)G1_WBD_VERIFY : g1_check(m, ms);
         if (why == G1_SKIP) {
-            const uint64_t fb = (uint64_t)ms->w * ms->bpp * ms->h;
-            MRUN(m->p).g1_skipped++, MRUN(m->p).g1_skipped_bytes += 2u * fb;   /* the image -> staging and the staging -> guest copy of the whole surface */
-            ms->down_skip = true, ms->down_pending = true, ms->down_epoch = m->epoch, ms->down_gen = gen;
+            ms->down_skip = true, ms->down_pending = true, ms->down_epoch = m->epoch, ms->down_gen = gen;   /* counted (g1_skipped*) only when ms_finish_down completes it */
             return true;
         }
         MRUN(m->p).g1_fallback[why < G1_COUNT ? why : G1_COUNT - 1u]++;
@@ -1274,13 +1274,26 @@ static uint64_t g_rg_hashes, g_rg_hash_bytes, g_rg_blocked, g_rg_hash_failed;
 void lagfx_a64_remap_guard_stats(uint64_t out[4]) { out[0] = g_rg_hashes, out[1] = g_rg_hash_bytes, out[2] = g_rg_blocked, out[3] = g_rg_hash_failed; }   /* hashes, bytes hashed, blocked, hash failures: printed in the shutdown line g7-res-mirror (lagfx_a64_res_mirror_line) */
 void lagfx_a64_test_remap_guard_stats(uint64_t out[4]) { lagfx_a64_remap_guard_stats(out); }
 /* FNV-style hash of the surface's pixel bytes (tight rows, absent pages read as zero) in bands of at most ~1 MiB; false if a band cannot be read. */
+static uint64_t ms_hash_band(uint64_t h, const uint8_t *buf, size_t nb) {   /* one band's bytes into the running hash (the band split matters: the 8-byte loop restarts per band) */
+    size_t i = 0;
+    for (; i + 8 <= nb; i += 8) { uint64_t v; memcpy(&v, buf + i, 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
+    for (; i < nb; i++) h = (h ^ buf[i]) * 1099511628211ull;
+    return h;
+}
+static uint32_t ms_hash_rows(const msurf_t *ms, size_t rb) { uint32_t rows = (uint32_t)((1u << 20) / rb); if (!rows) rows = 1; return rows > ms->h ? ms->h : rows; }
+/* The same hash over the staging bytes (tight rows, same band split as ms_pages_hash): what a write-back of the WHOLE surface leaves in the guest pages. The staging buffer is host memory the guest cannot write. No guest access, not counted as a remap-guard hash. */
+static uint64_t ms_stage_hash(const msurf_t *ms) {
+    const size_t rb = (size_t)ms->w * ms->bpp;
+    const uint32_t rows = ms_hash_rows(ms, rb);
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t y = 0; y < ms->h; y += rows) { const uint32_t n = ms->h - y < rows ? ms->h - y : rows; h = ms_hash_band(h, (const uint8_t *)ms->stage_map + (size_t)y * rb, (size_t)n * rb); }
+    return h ? h : 1;
+}
 static bool ms_pages_hash(lagfx_protocol_t *p, const msurf_t *ms, const lagfx_guest_surface_t *gs, uint64_t *out) {
     const lagfx_shell_callbacks_t *sh = ms_shell(p);
     const size_t rb = (size_t)ms->w * ms->bpp;
     if (!sh || !rb || !ms->h) return false;
-    uint32_t rows = (uint32_t)((1u << 20) / rb);
-    if (!rows) rows = 1;
-    if (rows > ms->h) rows = ms->h;
+    const uint32_t rows = ms_hash_rows(ms, rb);
     uint8_t *buf = malloc((size_t)rows * rb);
     if (!buf) return false;
     uint64_t h = 1469598103934665603ull;
@@ -1295,9 +1308,7 @@ static bool ms_pages_hash(lagfx_protocol_t *p, const msurf_t *ms, const lagfx_gu
         g2.first_offset = (uint32_t)fo, g2.height = n;
         if (lagfx_guest_surface_xfer(sh, &g2, buf, ms->w, n, rb, false, &st) != LAGFX_OK) { ok = false; break; }
         const size_t nb = (size_t)n * rb;
-        size_t i = 0;
-        for (; i + 8 <= nb; i += 8) { uint64_t v; memcpy(&v, buf + i, 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
-        for (; i < nb; i++) h = (h ^ buf[i]) * 1099511628211ull;
+        h = ms_hash_band(h, buf, nb);
         g_rg_hash_bytes += nb;
     }
     free(buf);
@@ -1373,6 +1384,15 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     } else ms->id_pend = 0;   /* the descriptor names the pages the mirror was taken from again (or never changed) */
     if (ms->down_skip) {   /* G1: the copy was not recorded; the identity checks above held, so the guest pages stay as they are */
         ms->down_skip = false, ms->vchk = false;
+        /* Re-check at the instant of completion (LAGFX_WB_G1_RECHECK=0 turns it off): the pages were hashed in ms_record_down; a guest write between that hash and here is not overwritten by G1 (the full copy would have
+         * overwritten it). It is not lost for good either: the baseline still names the GPU bytes, so the next check sees the difference. Here the difference is turned into the owed full copy of the old path instead
+         * (ms_owe: baseline dropped, whole surface dirty), so the GPU image is paid to the guest at the next display command exactly as a copy that failed would be. Costs a second read of the surface per skipped copy. */
+        if (g1_recheck_on() && lagfx_a64_test_g1_mutation != 9) {
+            uint64_t h;
+            if (ms->plane != 0 || !ms_pages_hash(p, ms, &gs, &h) || h != ms->g1_hash) { MRUN(p).g1_recheck_changed++; ms_owe(p, ms); return 0; }
+        }
+        const uint64_t fb = (uint64_t)ms->w * ms->bpp * ms->h;
+        MRUN(p).g1_skipped++, MRUN(p).g1_skipped_bytes += 2u * fb;   /* the image -> staging and the staging -> guest copy of the whole surface: counted here, after every check of the finish held */
         MRUN(p).mapped_written_back++;
         ms->guest_stale = false, ms->wb_retries = 0, ms->owed = false;
         return 1;
@@ -1417,9 +1437,14 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     }
     if (lagfx_wbv_enabled()) ms_wb_verify(p, ms, &gs);
     if (ms->rb && lagfx_rb_enabled()) lagfx_rb_finish(vk_of(p), &ms->rb, ms_shell(p), &gs, ms->stage_map, ms->img, ms->mapping, ms_ident(ms), gen, (uint64_t)p->diag2.disp.op_swap);
-    if (g1_on() && ms->plane == 0 && ms->id_set) {   /* G1 baseline: what the guest pages hold right after this write-back */
-        uint64_t h;
-        if (ms_pages_hash(p, ms, &gs, &h)) ms->g1_hash = h, ms->g1_wgen = ms->wgen, ms->g1_img = ms->img, ms->g1_ident = ms_ident(ms), ms->g1_valid = true;
+    if (g1_on() && ms->plane == 0 && ms->id_set) {   /* G1 baseline: the bytes this write-back put into the guest pages */
+        /* taken from the STAGING bytes just written (host memory the guest cannot touch), not from the guest pages read back: a guest write during or right after the write-back would otherwise become the baseline and a later
+         * check would see "unchanged" for pages that do not hold the GPU bytes. Valid only for a whole-surface copy that wrote every page (a band copy leaves other rows to the guest; an unmapped page that was skipped reads as zero) */
+        uint64_t h = 0;
+        bool ok = false;
+        if (lagfx_a64_test_g1_mutation == 10) ok = ms_pages_hash(p, ms, &gs, &h);   /* tests only: the former baseline (guest pages read back) */
+        else if (ms->down_all && st.pages_skipped == 0) h = ms_stage_hash(ms), ok = true;
+        if (ok) ms->g1_hash = h, ms->g1_wgen = ms->wgen, ms->g1_img = ms->img, ms->g1_ident = ms_ident(ms), ms->g1_valid = true;
         else ms->g1_valid = false;
     }
     ms->guest_stale = false;
