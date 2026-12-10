@@ -2510,9 +2510,10 @@ static uint32_t cs_load(xlate_ctx_t *c, int csv) {
  * k*S .. k*S+S-1, S = the device subgroup size, a multiple of W), so a logical group is W consecutive LocalInvocationIndex values (tests/air2spv-simd-semantics-lavapipe.c
  * MEASURES this on the device it runs on: Vulkan's text does not promise it); shuffle_down / _up past the logical group's end never read another group (the lane keeps its
  * own data, MSL 6.10.2); a simd_shuffle / _xor index outside [0, W) is not a valid lane id (MSL) and wraps inside the logical group. 0 = native (unchanged output).
- * NOT emulated (not provable from lane arithmetic): simdgroup_barrier (OpControlBarrier at Subgroup scope covers the whole wide subgroup, a superset of the logical group), and every
- * operation that depends on which lanes are ACTIVE (ballot / vote / reductions / prefix sums / broadcast_first / is_first / quad ops): those have no translation at all
- * (see lagfx_air2spv_last_unsupported_simd) and a kernel using one is not built. */
+ * NOT emulated (not provable from lane arithmetic): simdgroup_barrier (OpControlBarrier at Subgroup scope covers the whole wide subgroup, a superset of the logical group). The
+ * reductions, scans, simd_broadcast and the quad reductions / scans / shuffles have their own handlers further down (docs/air-translation-matrix.md, host- or oracle-tested). What
+ * still has NO translation is the set that needs the real AIR spelling of an active-lane result (simd_ballot / _all / _any / _is_first / _active_threads_mask / _broadcast_first,
+ * quad_all / _any; "blocked-needs-capture" in that matrix): see lagfx_air2spv_last_unsupported_simd; a kernel using one is not built. */
 static _Thread_local uint32_t t_simd_emul;
 
 void lagfx_air2spv_set_simd_emulation(uint32_t width) { t_simd_emul = width; }
@@ -2530,8 +2531,8 @@ void lagfx_air2spv_set_imageblock_unformatted(uint32_t rt_mask) { t_imageblock_u
 static _Thread_local uint32_t t_imageblock_swz;
 void lagfx_air2spv_set_imageblock_rgba8_swizzled(uint32_t rt_mask) { t_imageblock_swz = rt_mask; }
 static bool cs_imageblock_swz(uint32_t rt) { return rt < 32u && ((t_imageblock_swz >> rt) & 1u) != 0u; }
-/* SIMD-group / quad-group operations the translator has no implementation for (everything under air.simd* / air.quad* that is not one of the shuffles or queries above:
- * simd_sum / _min / _max / _prefix_*, simd_ballot / _all / _any, simd_broadcast*, simd_is_first, quad_*, rotate, simdgroup_matrix, async copies, ...). Such a call was
+/* SIMD-group / quad-group operations the translator has no implementation for (everything under air.simd* / air.quad* that none of the handlers below translates: the
+ * active-lane family simd_ballot / _all / _any / _is_first / _active_threads_mask / _broadcast_first, quad_all / _any, rotate, simdgroup_matrix, async copies, ...). Such a call was
  * dropped and its result became an OpUndef that downstream code stored silently. It is now counted, named, and makes a COMPUTE translation fail (no stub exists for a
  * kernel). Graphics stages keep their behaviour (the module still builds) but the count is exported. Per translation (thread-local) and process-wide. */
 static _Thread_local struct { uint32_t n; char first[80]; } t_unsup_simd;
