@@ -2676,14 +2676,14 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
     }
     if (s->type == 4u && r->defer_exec) return;                  /* this exec is thrown away: its replies are written by the re-run */
     if (s->type == 4u || (s->type == 1u && lagfx_a64_cmp_enabled())) r->committed = true;   /* effects outside the mirror: from here no deferral */
-    if (s->type == 4u) {                                        /* Information: the InfoDecoder records (tags 450..464 = 0x1c2..0x1d0) get their replies written into the guest's buffer */
+    if (s->type == 4u) {                                        /* Information: the InfoDecoder records (tags 450..469 = 0x1c2..0x1d5; 465 is outside Apple's host and gets no reply) get their replies written into the guest's buffer */
         uint32_t hl = s->prot_skipped ? 24u : 8u, have_i = avail > hl ? avail - hl : 0;
         uint64_t lim = s->body_len < have_i ? s->body_len : have_i, q = 0; uint32_t guard = 0;
         CNT(p).seg_info++;
         while (q + 8u <= lim && guard++ < LAGFX_EXEC_MAX_INNER) {
             uint32_t tag = lagfx_le32(buf + hl + q), sz = lagfx_le32(buf + hl + q + 4);
             if (sz < 8u || q + sz > lim) break;
-            if (tag >= 0x1c2u && tag <= 0x1d0u) {
+            if (tag >= 0x1c2u && tag <= 0x1d5u) {
                 int rc = lagfx_info_dispatch_a64(p, task, tag, buf + hl + q + 8u, sz - 8u);
                 if (rc > 0) CNT(p).info_replied++; else if (rc == 0) CNT(p).info_noreply++; else CNT(p).info_failed++;
             } else {

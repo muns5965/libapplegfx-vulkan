@@ -65,14 +65,27 @@
 #include "common/le.h"
 #include "common/log.h"
 #include "protocol/xlate_guard.h"
+#include "protocol/heap_tex_size.h"
+#include "vulkan/instance.h"
 
 #include <string.h>
+
+/* The opaque handle answered for tags 466..468 (kind 1 render pipeline, 2 compute pipeline, 3 depth-stencil state): kind << 56 | task id << 32 | ref. Never 0 (kind >= 1). */
+uint64_t lagfx_info_state_id(uint32_t kind, uint32_t task_id, uint32_t ref) { return (uint64_t)(kind & 0xffu) << 56 | (uint64_t)(task_id & 0xffffffu) << 32 | ref; }
+bool lagfx_info_state_id_decode(uint64_t id, uint32_t *kind, uint32_t *task_id, uint32_t *ref) {
+    uint32_t k = (uint32_t)(id >> 56);
+    if (k < 1u || k > 3u) return false;
+    if (kind) *kind = k;
+    if (task_id) *task_id = (uint32_t)(id >> 32) & 0xffffffu;
+    if (ref) *ref = (uint32_t)id;
+    return true;
+}
 
 typedef struct { uint32_t ref, buffer_id; uint64_t reply_offset; size_t reply_size; uint8_t reply[32]; const char *opname; } info_reply_t;
 
 /* Decode one Info record and build its reply (shared by the x86 path and the ARM64 path: the record layout is the same, only the resolution of
  * buffer_id differs). false = nothing to reply (no-reply opcode, body too small, opcode out of range). */
-static bool info_build(uint32_t inner_opcode, const uint8_t *body, size_t body_len, info_reply_t *o) {
+static bool info_build(uint32_t inner_opcode, const uint8_t *body, size_t body_len, struct lagfx_vk_state *vk, uint32_t task_id, info_reply_t *o) {
     uint32_t   ref          = 0;
     uint32_t   buffer_id    = 0;
     uint64_t   reply_offset = 0;
@@ -110,26 +123,44 @@ static bool info_build(uint32_t inner_opcode, const uint8_t *body, size_t body_l
         break;
 
     case 0x1c3u:
-        /* RE: info-decoder-opcodes.md §0x1c3 — HeapTextureDescriptorSizeAndAlign
-         * body=0x2c (32B descriptor + u32 buffer_id at +0x20 + u64 reply_offset @ +0x24).
-         * reply=0x10 = MTLSizeAndAlign { NSUInteger size; NSUInteger align; }.
-         * Defaulting to 4096/4096 (one page). // TODO: verify against
-         * kext expectations — kext may compute against texture descriptor. */
-        if (body_len >= 0x2cu) {
+    case 0x1d5u: {
+        /* 0x1c3 (tag 451) and 0x1d5 (tag 469): how big a texture of this description is in a heap. Layout (Apple's host, pvg_metal.m info()): the texture descriptor
+         * (451: v1, 469: v2) first, then {u32 buffer ref, u64 reply offset}: 451 at +0x20 / +0x24 (body 0x2c), 469 at +0x28 / +0x2c (body 0x34). Reply 0x10 =
+         * MTLSizeAndAlign { u64 size; u64 align; } computed from the description (heap_tex_size.h: device memory requirements, formula without a device). */
+        const bool v2 = inner_opcode == 0x1d5u;
+        const size_t at = v2 ? 0x28u : 0x20u;
+        lagfx_heap_tex_desc_t d;
+        if (body_len >= at + 12u && (v2 ? lagfx_heap_tex_decode_v2(body, body_len, &d) : lagfx_heap_tex_decode_v1(body, body_len, &d))) {
+            uint64_t sz, al;
+            lagfx_heap_tex_size_align(&d, vk, &sz, &al, NULL);
             ref          = 0;  /* no resource ref in this opcode */
-            buffer_id    = lagfx_le32(body + 0x20);
-            reply_offset = lagfx_le64(body + 0x24);
+            buffer_id    = lagfx_le32(body + at);
+            reply_offset = lagfx_le64(body + at + 4u);
             have_triplet = true;
             reply_size   = 0x10u;
-            opname       = "0x1c3 HeapTextureSizeAndAlign";
-            /* MTLSizeAndAlign { NSUInteger size; NSUInteger align; }.
-             * NSUInteger is u64 on x86_64 macOS — the original
-             * pre-refactor implementation wrote only the low 16 bits
-             * of each field, which happens to round-trip 4096 = 0x1000
-             * but would lose any value > 0xffff. Writing the full
-             * 8-byte field is correct AND more defensive. */
-            lagfx_put_le64(reply + 0x00, 4096u);
-            lagfx_put_le64(reply + 0x08, 4096u);
+            opname       = v2 ? "0x1d5 HeapTextureSizeAndAlignV2" : "0x1c3 HeapTextureSizeAndAlign";
+            lagfx_put_le64(reply + 0x00, sz);
+            lagfx_put_le64(reply + 0x08, al);
+        }
+        break;
+    }
+
+    case 0x1d2u:
+    case 0x1d3u:
+    case 0x1d4u:
+        /* tags 466 / 467 / 468: gpuResourceID of a render pipeline / compute pipeline / depth-stencil state. Record {u32 ref, u32 buffer_id, u64 reply_offset} (0x10), reply
+         * 0x10 = {u64 MTLResourceID, u64 resource index} (Apple's host, pvg_metal.m info()). The id is lagfx's own opaque handle for (kind, task, ref) -- see
+         * lagfx_info_state_id -- and the index is the ref. NOTHING in lagfx resolves such an id yet (no indirect command buffer / function table / argument-buffer
+         * dereference of pipeline ids), so a guest that stores it for the GPU to use gets a stable, unique but unresolved handle. */
+        if (body_len >= 16u) {
+            ref          = lagfx_le32(body + 0);
+            buffer_id    = lagfx_le32(body + 4);
+            reply_offset = lagfx_le64(body + 8);
+            have_triplet = true;
+            reply_size   = 0x10u;
+            opname       = inner_opcode == 0x1d2u ? "0x1d2 RenderPipelineStateResourceID" : inner_opcode == 0x1d3u ? "0x1d3 ComputePipelineStateResourceID" : "0x1d4 DepthStencilStateResourceID";
+            lagfx_put_le64(reply + 0x00, lagfx_info_state_id(inner_opcode - 0x1d1u, task_id, ref));
+            lagfx_put_le64(reply + 0x08, ref);
         }
         break;
 
@@ -339,7 +370,7 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
      * pre-refactor ops_cmdbuf.c (af87e8c~1 .. b652199~1). See
      * info-decoder-opcodes.md per-opcode sections for field offsets. */
     info_reply_t ir;
-    if (!info_build(inner_opcode, body, body_len, &ir)) return;
+    if (!info_build(inner_opcode, body, body_len, dev->vk, task ? task->id : 0u, &ir)) return;
     uint32_t ref = ir.ref, buffer_id = ir.buffer_id; uint64_t reply_offset = ir.reply_offset; size_t reply_size = ir.reply_size;
     const uint8_t *reply = ir.reply; const char *opname = ir.opname;
     /* Resolve buffer_id against outer resource_table */
@@ -410,7 +441,7 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
 int lagfx_info_dispatch_a64(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t inner_opcode, const uint8_t *body, size_t body_len) {
     if (!p || !task || !body) return -1;
     info_reply_t ir;
-    if (!info_build(inner_opcode, body, body_len, &ir)) return 0;   /* no-reply opcode or too small a body: nothing to answer */
+    if (!info_build(inner_opcode, body, body_len, ((lagfx_device_t *)p->dev)->vk, task->id, &ir)) return 0;   /* no-reply opcode or too small a body: nothing to answer */
     if (!task->lists_set || !task->objects_addr || (task->objects_len && ((uint64_t)ir.buffer_id + 1u) * 12u > task->objects_len)) {
         LAGFX_WARN("info_reply(arm64): %s buffer_id=%u has no object table entry (lists_set=%d)", ir.opname, ir.buffer_id, (int)task->lists_set);
         return -1;

@@ -4012,3 +4012,14 @@ if fs.is_file(meson.current_source_dir() / 'display-cursor-fault-unit.c') and vu
   )
   test('display frame under injected submit faults (clear / overlay, cursor visible) (unit, lavapipe)', display_cursor_fault_test)
 endif
+
+# Heap texture size / alignment for information tags 451 / 469: descriptor decoders, formula, lavapipe memory requirements.
+if fs.is_file(meson.current_source_dir() / 'heap-tex-size-unit.c') and vulkan_dep.found()
+  heap_tex_size_test = executable('heap-tex-size-unit',
+    'heap-tex-size-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('heap texture size and alignment (unit, lavapipe)', heap_tex_size_test, timeout : 60)
+endif

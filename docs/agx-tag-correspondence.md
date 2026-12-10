@@ -180,15 +180,15 @@ cheap and safe they are, not by evidence of use.
 | tag | name | Apple host | current ARM64 | note |
 |---|---|---|---|---|
 | 450 (0x1c2) | ComputePipelineStateInfo | applies: 3 x u64 + flag byte | implemented; byte layout identical (u32 fields at +0 / +8 / +0x10 are the low halves of Apple's u64s) | fixed values 1024 / 32 / 0, not the real kernel's |
-| 451 (0x1c3) | heap texture size and alignment (descriptor v1) | applies: real `heapTextureSizeAndAlign` of the descriptor | **constant 4096 / 4096** (a TODO in the source) | wrong for any texture bigger than a page; see findings |
-| **469** | heap texture size and alignment (descriptor **v2**) | applies | **not handled** (tag range is 450..464) | newer macOS only |
+| 451 (0x1c3) | heap texture size and alignment (descriptor v1) | applies: real `heapTextureSizeAndAlign` of the descriptor | **implemented**: the memory requirements of a temporary VkImage of the descriptor (`src/protocol/heap_tex_size.c`), a packed-level formula without a device or for a format the device refuses; alignment >= 4096, size a multiple of it | not Apple's number (needs Apple hardware to measure); lagfx has no heaps, the guest only needs a size / alignment to lay its heap out. Was a constant 4096 / 4096 |
+| **469** (0x1d5) | heap texture size and alignment (descriptor **v2**) | applies | **implemented** like 451 with the v2 descriptor (ref at +0x28, offset at +0x2c) | newer macOS; tested host-side only |
 | 457 (0x1c9) | RenderPipelineStateInfo | applies | implemented | |
 | 460 (0x1cc) | ObjectUniqueIdentifier | applies | implemented | |
 | 461-464 | buffer / texture / heap / sampler host resource info | applies (gpu address / resource id + index) | implemented | |
-| **466, 467, 468** | render / compute / depth-stencil state `gpuResourceID` | applies (id + resource index) | **not handled** (outside 450..464) | argument-buffer (bindless) clients of macOS 14+ |
+| **466, 467, 468** (0x1d2..0x1d4) | render / compute / depth-stencil state `gpuResourceID` | applies (id + resource index) | **reply only, NOT complete**: `{u64 handle, u64 index = ref}`, handle = kind << 56 \| task << 32 \| ref (`lagfx_info_state_id`, invertible, never 0) | nothing in lagfx resolves such a handle (no indirect command buffer, function table or argument-buffer dereference of pipeline ids); a guest that hands it to the GPU gets an unresolved id |
 | 452, 453, 456 | rate map info, copy rate-map parameters, map physical to screen | skips | implemented (third-party derivation) | |
 
-Tags outside 450..464 are counted `info_unknown` and answered with nothing.
+Tags outside 450..469 are counted `info_unknown` and answered with nothing; 465 is inside the range but is no command in Apple's host (no reply, counted `info_noreply`).
 
 ## Object table entry types (`{type | size << 8, addr lo, addr hi}`)
 
@@ -202,8 +202,7 @@ Apple's `makeObject` switch and lagfx's `lagfx_a64_obj_create` agree on 1 / 19 b
    - draw tags 0x1c (28) and 0x1d (29), the "_2" forms of 0x0a / 0x0b, were counted unsupported and their draws dropped. Now decoded and drawn.
    - compute tag 207 (setBufferOffset) tainted the encoder state, so a segment with it ran no dispatch at all. Now applied.
    - blit tag 307 (generateMipmaps) was counted unsupported with the wrong claim that its payload was unknown. Now executed; 2D RGBA8 chains compare equal to a CPU 2x2 average (+-1).
-2. **Next, ordered by evidence:** 451 heap size/alignment constant 4096 (a real size is needed once a guest uses heap textures: capture the descriptor and the size an Apple host returns);
-   469 and 466-468 (macOS 14+, needed for C-013); compute 216 imageblock size (Apple names a visible bug without it); 205 / 210 / 217 / 218 taint vs Apple's skip-and-continue.
+2. **Done after this table:** 451 / 469 real size and alignment from the descriptor; 466-468 answered (resolution still missing, see the table row). **Next, ordered by evidence:** a resolution path for 466-468 handles (only if a guest is seen using them); compute 216 imageblock size (Apple names a visible bug without it); 205 / 210 / 217 / 218 taint vs Apple's skip-and-continue; Apple's real heap sizes (hardware measurement).
 3. **Needs a feature or a design, not a patch:** 109 depth clip, 124 wireframe, 118 / 131 multi viewport, patches, amplification, dynamic stride, heaps.
 
 ## How this was produced

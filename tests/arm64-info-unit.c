@@ -139,6 +139,42 @@ int main(void) {
     /* buffer type 19 with a 0x20 length: a 0x1c reply at 0 fits, at 8 does not */
     assert(lagfx_info_dispatch_a64(p, t, 450, body(b, 10, 13, 0), 16) == 1 && rd32(((uint64_t)(DATA_VPN + 1) << 14) + 8) == 32u);
     assert(lagfx_info_dispatch_a64(p, t, 450, body(b, 10, 13, 8), 16) == -1);
+
+    /* tags 466 / 467 / 468: {ref, buffer, offset} -> {u64 id, u64 index}; the id decodes to (kind, task, ref), kinds 1 / 2 / 3, never 0 */
+    for (uint32_t k = 1; k <= 3; k++) {
+        uint64_t o = 0x100u * k;
+        assert(lagfx_info_dispatch_a64(p, t, 465 + k, body(b, 10 + k, 11, o), 16) == 1);
+        uint64_t id, idx; memcpy(&id, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + o, 8); memcpy(&idx, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + o + 8, 8);
+        uint32_t kind, task, ref;
+        assert(id != 0 && lagfx_info_state_id_decode(id, &kind, &task, &ref) && kind == k && task == 1u && ref == 10u + k && idx == 10u + k);
+    }
+    assert(!lagfx_info_state_id_decode(0, NULL, NULL, NULL) && !lagfx_info_state_id_decode(4ull << 56, NULL, NULL, NULL));
+    assert(lagfx_info_state_id(1, 1, 7) != lagfx_info_state_id(2, 1, 7) && lagfx_info_state_id(1, 1, 7) != lagfx_info_state_id(1, 2, 7) && lagfx_info_state_id(1, 1, 7) != lagfx_info_state_id(1, 1, 8));
+    assert(lagfx_info_dispatch_a64(p, t, 466, body(b, 10, 11, 0), 8) == 0);                  /* short body: nothing */
+    assert(lagfx_info_dispatch_a64(p, t, 466, body(b, 10, 11, 0x1000 - 8), 16) == -1);     /* reply straddles the buffer end */
+    assert(lagfx_info_dispatch_a64(p, t, 465, body(b, 10, 11, 0), 16) == 0);                 /* 465 is nothing in Apple's host either */
+
+    /* tags 451 / 469 without a device: the formula. 64x64 RGBA8 (MTLPixelFormat 70), 1 level: 16 KiB; v1 at body+0, ref at 0x20, offset at 0x24 */
+    {
+        uint8_t r1[0x2c]; memset(r1, 0, sizeof r1);
+        r1[0] = 2; r1[2] = 70; uint32_t w = 64, h = 64, one = 1; memcpy(r1 + 4, &w, 4); memcpy(r1 + 8, &h, 4); memcpy(r1 + 12, &one, 4); r1[16] = 1; r1[20] = 1;
+        uint32_t bref = 11; uint64_t boff = 0x200; memcpy(r1 + 0x20, &bref, 4); memcpy(r1 + 0x24, &boff, 8);
+        assert(lagfx_info_dispatch_a64(p, t, 451, r1, sizeof r1) == 1);
+        uint64_t sz, al; memcpy(&sz, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x200, 8); memcpy(&al, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x208, 8);
+        assert(sz == 64u * 64u * 4u && al == 4096u);
+        w = h = 256; memcpy(r1 + 4, &w, 4); memcpy(r1 + 8, &h, 4); r1[16] = 3;                      /* 256x256, 3 levels: 256K + 64K + 16K */
+        assert(lagfx_info_dispatch_a64(p, t, 451, r1, sizeof r1) == 1);
+        memcpy(&sz, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x200, 8);
+        assert(sz == (256u * 256u + 128u * 128u + 64u * 64u) * 4u);
+        assert(lagfx_info_dispatch_a64(p, t, 451, r1, 0x2b) == 0);                                  /* body shorter than descriptor + ref + offset */
+        /* v2 (tag 469): format at 1..2, usage @3, w @7, h @11, depth @15, mips @19, samples @21, layers @23; ref at 0x28, offset at 0x2c (body 0x34) */
+        uint8_t r2[0x34]; memset(r2, 0, sizeof r2);
+        r2[0] = 2; r2[1] = 70; w = 100; h = 50; memcpy(r2 + 7, &w, 4); memcpy(r2 + 11, &h, 4); memcpy(r2 + 15, &one, 4); r2[19] = 1; r2[23] = 2;   /* 100x50 x2 layers */
+        memcpy(r2 + 0x28, &bref, 4); boff = 0x300; memcpy(r2 + 0x2c, &boff, 8);
+        assert(lagfx_info_dispatch_a64(p, t, 469, r2, sizeof r2) == 1);
+        memcpy(&sz, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x300, 8); memcpy(&al, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x308, 8);
+        assert(sz == 40960u && al == 4096u);                                                        /* 100*50*4*2 = 40000, rounded up to the 4096 alignment */
+    }
     /* task without an object table, NULL arguments */
     lagfx_task_entry_t z = *t; z.lists_set = false;
     assert(lagfx_info_dispatch_a64(p, &z, 450, body(b, 10, 11, 0), 16) == -1);

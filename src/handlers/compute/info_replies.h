@@ -63,8 +63,12 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
                           const lagfx_task_entry_t *task,
                           lagfx_info_translate_fn translate);
 
-/* ARM64 exec information segment: ONE record (inner_opcode 0x1c2..0x1d0 = guest tag 450..464). 1 = reply written, 0 = nothing to answer (no-reply opcode / short body),
+/* ARM64 exec information segment: ONE record (inner_opcode 0x1c2..0x1d5 = guest tag 450..469). 1 = reply written, 0 = nothing to answer (no-reply opcode / short body),
  * -1 = a reply was due but could not be written (buffer_id not a buffer object, out of range, unmapped). */
+/* tags 466 / 467 / 468 (render / compute / depth-stencil state gpuResourceID): lagfx's opaque handle for (kind 1..3, task id (24 bits), ref), and its inverse (false: not a handle of ours). */
+uint64_t lagfx_info_state_id(uint32_t kind, uint32_t task_id, uint32_t ref);
+bool lagfx_info_state_id_decode(uint64_t id, uint32_t *kind, uint32_t *task_id, uint32_t *ref);
+
 int lagfx_info_dispatch_a64(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t inner_opcode, const uint8_t *body, size_t body_len);
 
 #endif /* LAGFX_HANDLERS_COMPUTE_INFO_REPLIES_H */
