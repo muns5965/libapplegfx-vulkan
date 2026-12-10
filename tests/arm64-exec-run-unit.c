@@ -1254,7 +1254,7 @@ static void b_clip_bad(void) { COLOR_PASS(0, 0, 0.0); cb_use_vb3(); { uint32_t m
 static uint32_t g_rs_nrect, g_rs_head;
 static void b_scissors(void) {
     COLOR_PASS(0, 0, 0.0); cb_use_vb3();
-    uint64_t rr[8]; memset(rr, 0xee, sizeof rr);   /* header bytes, then rects: the first is the left half, the second (when sent) the right half */
+    uint64_t rr[12]; memset(rr, 0xee, sizeof rr);   /* header bytes, then rects: the first is the left half, the second (when sent) the right half */
     uint64_t *r0 = rr + g_rs_head / 8u; r0[0] = 0, r0[1] = 0, r0[2] = 8, r0[3] = RT_H;
     if (g_rs_nrect > 1) r0[4] = 8, r0[5] = 0, r0[6] = 8, r0[7] = RT_H;
     cb_cmd(118, rr, g_rs_head + 32u * g_rs_nrect); DRAW_RED(0);
