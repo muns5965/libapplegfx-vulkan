@@ -769,6 +769,8 @@ typedef struct lagfx_protocol {
     /* ARM64 exec resource mirror (src/protocol/arm64_resources.c); NULL until the first LAGFX_ARM64_EXEC=1 exec. Freed by
      * lagfx_protocol_free / lagfx_protocol_reset through lagfx_a64_res_destroy. */
     void     *a64_res;
+    /* registry of the gpuResourceID handles answered for tags 466..468 (src/protocol/state_ids.c); NULL until the first one. Freed by lagfx_protocol_free / reset. */
+    void     *a64_state_ids;
     /* compute channels (bit = chan_id) whose next command is HELD in the ring (read pointer not advanced) because an exec is still in flight on the GPU:
      * channel_compute_dispatcher_redrain_held() runs them once it finished. Never set unless LAGFX_ARM64_EXEC=1 in arm64 mode. */
     uint32_t  a64_held_chan_mask;

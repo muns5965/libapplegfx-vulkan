@@ -66,6 +66,7 @@
 #include "common/log.h"
 #include "protocol/xlate_guard.h"
 #include "protocol/heap_tex_size.h"
+#include "protocol/state_ids.h"
 #include "vulkan/instance.h"
 
 #include <string.h>
@@ -467,6 +468,8 @@ int lagfx_info_dispatch_a64(lagfx_protocol_t *p, const lagfx_task_entry_t *task,
         LAGFX_WARN("info_reply(arm64): %s write to task address 0x%llx failed", ir.opname, (unsigned long long)((page << 14) + ir.reply_offset));
         return -1;
     }
+    if (inner_opcode >= 0x1d2u && inner_opcode <= 0x1d4u)   /* tags 466..468: remember the handle just written, so a dereference can tell it from a forged / stale one (state_ids.h) */
+        (void)lagfx_state_ids_issue(p, task, inner_opcode - 0x1d1u, ir.ref, lagfx_le64(ir.reply));
     static unsigned shown;
     if (shown++ < 16u)
         LAGFX_LOG("info_reply(arm64): %s ref=%u buffer_id=%u offset=0x%llx %zuB written", ir.opname, ir.ref, ir.buffer_id, (unsigned long long)ir.reply_offset, ir.reply_size);

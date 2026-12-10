@@ -6,6 +6,7 @@
 #include "protocol/state.h"
 #include "protocol/arm64_exec_decode.h"
 #include "handlers/compute/info_replies.h"
+#include "protocol/state_ids.h"
 #include "device.h"
 #include <assert.h>
 #include <stdio.h>
@@ -174,6 +175,67 @@ int main(void) {
         assert(lagfx_info_dispatch_a64(p, t, 469, r2, sizeof r2) == 1);
         memcpy(&sz, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x300, 8); memcpy(&al, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x308, 8);
         assert(sz == 40960u && al == 4096u);                                                        /* 100*50*4*2 = 40000, rounded up to the 4096 alignment */
+    }
+    /* handle registry (state_ids.c): ids answered for 466 / 467 / 468 resolve only while the pipeline object they were issued for is unchanged and its task lives */
+    {
+        uint64_t ids[3], got; uint32_t kind, tk, rf; lagfx_sid_stats_t st;
+        obj(20, 7, 0x100, 0x5000); obj(21, 7, 0x100, 0x5100); obj(22, 7, 0x40, 0x5200);   /* serialized objects: render pipeline, compute pipeline, depth-stencil state */
+        for (uint32_t k = 1; k <= 3; k++) {
+            assert(lagfx_info_dispatch_a64(p, t, 465 + k, body(b, 19 + k, 11, 0x400u + 0x10u * k), 16) == 1);
+            memcpy(&ids[k - 1], g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x400u + 0x10u * k, 8);
+            assert(ids[k - 1] == lagfx_info_state_id(k, 1, 19 + k));
+        }
+        for (uint32_t k = 1; k <= 3; k++) {
+            kind = tk = rf = 0;
+            assert(lagfx_state_ids_resolve(p, ids[k - 1], k, &kind, &tk, &rf) == LAGFX_SID_OK && kind == k && tk == 1u && rf == 19 + k);   /* kind, task and ref come back */
+            assert(lagfx_state_ids_resolve(p, ids[k - 1], 0, NULL, NULL, NULL) == LAGFX_SID_OK);                                           /* any kind */
+            assert(lagfx_state_ids_resolve(p, ids[k - 1], k % 3 + 1, NULL, NULL, NULL) == LAGFX_SID_KIND_MISMATCH);                         /* the wrong kind */
+        }
+        lagfx_state_ids_stats(p, &st); assert(st.issued == 3 && st.live == 3 && st.resolved == 6 && st.rej_kind == 3);
+        /* forged / never issued: not ours, a kind that was not issued for the ref, a ref / task never answered */
+        assert(lagfx_state_ids_resolve(p, 0, 0, NULL, NULL, NULL) == LAGFX_SID_NOT_HANDLE);
+        assert(lagfx_state_ids_resolve(p, 4ull << 56 | 1ull << 32 | 20u, 0, NULL, NULL, NULL) == LAGFX_SID_NOT_HANDLE);
+        assert(lagfx_state_ids_resolve(p, lagfx_info_state_id(2, 1, 20), 0, NULL, NULL, NULL) == LAGFX_SID_UNKNOWN);          /* ref 20 was issued as kind 1 only */
+        assert(lagfx_state_ids_resolve(p, lagfx_info_state_id(1, 1, 23), 1, NULL, NULL, NULL) == LAGFX_SID_UNKNOWN);          /* a ref nobody asked about */
+        assert(lagfx_state_ids_resolve(p, lagfx_info_state_id(1, 2, 20), 1, NULL, NULL, NULL) == LAGFX_SID_UNKNOWN);          /* the same ref of another task */
+        /* direct issue: an id that does not name (kind, task, ref) is refused, nothing is recorded */
+        assert(!lagfx_state_ids_issue(p, t, 1, 20, lagfx_info_state_id(2, 1, 20)) && !lagfx_state_ids_issue(p, t, 1, 20, lagfx_info_state_id(1, 2, 20)) && !lagfx_state_ids_issue(p, t, 1, 20, lagfx_info_state_id(1, 1, 21)));
+        lagfx_state_ids_stats(p, &st); assert(st.live == 3);
+        /* a reply for a ref that is no serialized object is still written (the guest gets its handle) but is not registered, so it never resolves */
+        assert(lagfx_info_dispatch_a64(p, t, 466, body(b, 11, 11, 0x500), 16) == 1);
+        memcpy(&got, g_mem + ((uint64_t)(DATA_PFN0 + DATA_VPN) << 14) + 0x500, 8);
+        assert(got == lagfx_info_state_id(1, 1, 11) && lagfx_state_ids_resolve(p, got, 1, NULL, NULL, NULL) == LAGFX_SID_UNKNOWN);
+        lagfx_state_ids_stats(p, &st); assert(st.issue_unregistered == 7 && st.live == 3 && st.rej_unknown == 4 && st.rej_not_handle == 2);
+        /* stale: the guest rewrote the entry (a new pipeline at the same ref) / released the ref / put another kind of object there */
+        obj(20, 7, 0x100, 0x5300);
+        assert(lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_STALE);
+        assert(lagfx_state_ids_resolve(p, ids[1], 2, NULL, NULL, NULL) == LAGFX_SID_OK);   /* the neighbours are untouched */
+        obj(21, 0, 0, 0);
+        assert(lagfx_state_ids_resolve(p, ids[1], 2, NULL, NULL, NULL) == LAGFX_SID_STALE);
+        obj(22, 1, 0x40, HDR_VA);
+        assert(lagfx_state_ids_resolve(p, ids[2], 3, NULL, NULL, NULL) == LAGFX_SID_STALE);
+        /* the id is the same for the same (kind, task, ref): asking again after the rewrite refreshes the snapshot and the handle resolves again */
+        assert(lagfx_info_dispatch_a64(p, t, 466, body(b, 20, 11, 0x600), 16) == 1);
+        assert(lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_OK);
+        /* a ref past the table / an unreadable table: not resolvable (the entry cannot be read), the registry does not crash */
+        lagfx_task_entry_t *lt = lagfx_protocol_find_task(p, 1u);
+        lt->objects_len = 20u * 12u;   /* ref 20 is now out of the list */
+        assert(lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_UNREADABLE);
+        lt->objects_len = 64u * 12u;
+        assert(lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_OK);
+        /* the task is torn down without the registry hearing of it (a stale slot): TASK_GONE; then the drop removes the handles */
+        lt->live = false;
+        assert(lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_TASK_GONE);
+        lt->live = true;
+        assert(lagfx_state_ids_drop_task(p, 2u) == 0 && lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_OK);   /* another task's drop leaves them */
+        lagfx_state_ids_stats(p, &st); uint32_t live_before = st.live;
+        assert(lagfx_state_ids_drop_task(p, 1u) == live_before && live_before >= 1u);
+        assert(lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_UNKNOWN);
+        lagfx_state_ids_stats(p, &st); assert(st.live == 0 && st.dropped == live_before);
+        /* a protocol that never issued one: nothing resolves; free is safe twice */
+        lagfx_state_ids_free(p); lagfx_state_ids_free(p);
+        assert(lagfx_state_ids_resolve(p, ids[0], 1, NULL, NULL, NULL) == LAGFX_SID_UNKNOWN);
+        printf("PASS: gpuResourceID handle registry (issue, kind / task / forgery / stale / torn-down rejection)\n");
     }
     /* task without an object table, NULL arguments */
     lagfx_task_entry_t z = *t; z.lists_set = false;
