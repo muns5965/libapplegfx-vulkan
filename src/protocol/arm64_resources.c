@@ -166,6 +166,7 @@ typedef struct lagfx_a64_msurf {
     uint32_t wcause;   /* write-back audit (wb_audit.h): LAGFX_PERF_WBC_* bits of what touched the surface since its last successful write-back; always maintained, behaviour-neutral */
     /* G1 (LAGFX_WB_G1=1, default off; docs/g1-writeback-findings.md): what the guest pages held right after the last successful write-back, to prove a later copy would write the same bytes */
     bool g1_valid, down_skip; uint64_t g1_hash, g1_wgen, g1_ident; VkImage g1_img;
+    uint8_t *wsh; bool wsh_ok;   /* LAGFX_WB_DIRTY_DIFF=1 (with LAGFX_WB_DIRTY=1): the bytes the last successful write-back left in the guest pages; valid only while no pull / remap / failed copy happened since (ms_wsh_drop) */
     uint8_t *shadow; bool vchk, vfull; uint32_t vy0, vy1;   /* LAGFX_WB_DIRTY=2 only: copy of the staging bytes before this copy and the band it is checked against */
 } msurf_t;
 #define MS_PLANE_RGB541 3u   /* msurf_t.plane / lagfx_guest_surface_t.plane: BOTH planes of a '422f' surface as one RGB image (Metal pixel format 541, opt-in; see the block above ms_desc_541) */
@@ -196,6 +197,8 @@ static int wbd_mode(void) {
     return e && (e[0] == '1' || e[0] == '2') && !e[1] ? e[0] - '0' : 0;
 }
 int lagfx_a64_wbd_mode(void) { return wbd_mode(); }   /* perf snapshot (src/protocol/perf_snapshot.c) */
+/* opt-in (default off, only with LAGFX_WB_DIRTY=1, never with G1): a full staging -> guest copy writes only the row runs whose bytes differ from what the last write-back left in the guest pages */
+static bool wbd_diff_on(void) { const char *e = getenv("LAGFX_WB_DIRTY_DIFF"); return e && e[0] == '1' && !e[1] && wbd_mode() == 1; }
 static bool g1_on(void) { const char *e = getenv("LAGFX_WB_G1"); return e && e[0] == '1' && !e[1]; }
 static bool g1_recheck_on(void) { const char *e = getenv("LAGFX_WB_G1_RECHECK"); return !(e && e[0] == '0' && !e[1]); }   /* default on with G1; =0: no second hash at the finish (cheaper, the guest-write window of ms_finish_down stays) */
 int lagfx_a64_test_g1_mutation;   /* tests only (never from env / protocol input): 0 off, else one safety condition of g1_check is skipped (1 baseline, 2 dirty/dall, 3 stale, 4 pending, 5 identity, 6 plane, 7 guest hash, 8 WB_DIRTY=2 bypass, 9 finish re-check off, 10 baseline taken from the guest pages again); the tests must notice */
@@ -219,6 +222,7 @@ static unsigned wbd_why_cause(unsigned why) {   /* the write-back audit cause of
 static void ms_mark_all(msurf_t *ms, unsigned why) {
     if (!ms || ms->plane == MS_PLANE_RGB541) return;
     { const unsigned wc = wbd_why_cause(why); if (wc != ~0u) ms->wcause |= 1u << wc; }
+    if (why == WBD_BASELINE || why == WBD_REMAP || why == WBD_FAILED || why == WBD_UNDO) ms->wsh_ok = false;   /* nothing is known about the guest pages any more */
     if (!ms->dall) ms->dall = true, ms->dall_why = (uint8_t)why;
 }
 static void ms_mark_rows(msurf_t *ms, uint32_t y0, uint32_t y1) {
@@ -464,7 +468,7 @@ static void msurf_unref(struct lagfx_vk_state *vk, msurf_t *ms) {
     if (ms->img_mem) vkFreeMemory(vk->device, ms->img_mem, NULL);
     free_buf(vk, ms->stage, ms->stage_mem);
     lagfx_rb_slot_free(vk, &ms->rb);
-    free(ms->p541_y); free(ms->p541_c); free(ms->shadow);
+    free(ms->p541_y); free(ms->p541_c); free(ms->shadow); free(ms->wsh);
     free(ms);
 }
 
@@ -1096,6 +1100,7 @@ static bool ms_pull(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t 
     ms->id_pl = gs.page_list_gpa, ms->id_alloc = gs.alloc, ms->id_first = gs.first_offset, ms->id_np = gs.npages, ms->id_row = gs.row_bytes, ms->id_hash = ms_list_hash(p, &gs), ms->id_set = true, ms->id_pend = 0;
     ms->owed = false;   /* the guest's newer pixels replace whatever the GPU owed */
     ms_baseline(ms);    /* staging, image and guest agree on every row now */
+    if (lagfx_a64_test_wbd_mutation != 4) ms->wsh_ok = false;   /* (mutation 4, tests only: no invalidation) the guest may have changed any row: the next full copy writes everything and takes a new baseline */
     ms->wcause = 1u << LAGFX_PERF_WBC_UPLOAD_RT;   /* write-back audit: whatever the GPU did before is superseded by the guest's bytes; a later writer of this exec adds its own bit */
     return true;
 }
@@ -1187,7 +1192,7 @@ static bool ms_record_down(mgr2_t *m, VkCommandBuffer cb, msurf_t *ms, uint64_t 
         if (!all) { if (y1 > y0) MRUN(m->p).wbd_bands++; else MRUN(m->p).wbd_skip_clean++; }
         else { MRUN(m->p).wbd_full++; if (why != WBD_NONE) MRUN(m->p).wbd_full_why[why < 16u ? why : 15u]++, MRUN(m->p).wbd_full_why_bytes[why < 16u ? why : 15u] += full_b; }
     }
-    if (!all && y1 > y0 && lagfx_a64_test_wbd_mutation) { if (lagfx_a64_test_wbd_mutation == 1) y1--; else y0++; }   /* tests only: a deliberately wrong band (one row short at the bottom / the top); the tests must notice */
+    if (!all && y1 > y0 && (lagfx_a64_test_wbd_mutation == 1 || lagfx_a64_test_wbd_mutation == 2)) { if (lagfx_a64_test_wbd_mutation == 1) y1--; else y0++; }   /* tests only: a deliberately wrong band (one row short at the bottom / the top); the tests must notice */
     const bool real_band = wm == 1 && !all;   /* mode 2 projects the band but copies everything */
     const uint64_t band_b = (uint64_t)(y1 - y0) * row_b;
     barrier(cb);
@@ -1415,10 +1420,33 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     wb_readbench(ms);
     lagfx_guest_surface_xfer_stats_t st;
     memset(&st, 0, sizeof st);
-    const lagfx_status_t xs = ms->down_all ? lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st)
+    const bool diff = wbd_diff_on() && !g1_on() && ms->plane == 0;
+    const size_t rbytes = (size_t)ms->w * ms->bpp;
+    lagfx_status_t xs;
+    if (diff && ms->down_all && ms->wsh_ok && ms->wsh) {   /* only the row runs that differ from what the guest pages already hold (rows closer than 8 are merged: one call per run) */
+        uint64_t changed = 0; uint32_t y = 0; xs = LAGFX_OK;
+        while (y < ms->h && xs == LAGFX_OK) {
+            if (!memcmp(ms->wsh + y * rbytes, ms->stage_map + y * rbytes, rbytes)) { y++; continue; }
+            uint32_t ye = y + 1, gap = 0;
+            for (uint32_t z = ye; z < ms->h && gap < 8u; z++) { if (memcmp(ms->wsh + z * rbytes, ms->stage_map + z * rbytes, rbytes)) ye = z + 1, gap = 0; else gap++; }
+            lagfx_guest_surface_xfer_stats_t rs;
+            memset(&rs, 0, sizeof rs);
+            xs = lagfx_guest_surface_xfer_rows(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, rbytes, y, lagfx_a64_test_wbd_mutation == 3 && ye - y > 1 ? ye - 1 : ye, true, &rs);   /* mutation 3 (tests only): the last row of every run is left out */
+            st.bytes += rs.bytes, st.pages_skipped += rs.pages_skipped, st.chunks_skipped += rs.chunks_skipped;
+            changed += ye - y; y = ye;
+        }
+        if (xs == LAGFX_OK) { MRUN(p).wbd_diff_copies++, MRUN(p).wbd_diff_rows_total += ms->h, MRUN(p).wbd_diff_rows_written += changed, MRUN(p).wbd_diff_bytes_saved += (uint64_t)(ms->h - changed) * rbytes; }
+    } else xs = ms->down_all ? lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st)
                                            : lagfx_guest_surface_xfer_rows(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, ms->down_y0, ms->down_y1, true, &st);
     if (xs != LAGFX_OK) { MRUN(p).mapped_no_desc++; ms_owe(p, ms); return 0; }
     MRUN(p).mapped_written_back++, MRUN(p).mapped_bytes_down += st.bytes, MRUN(p).mapped_pages_skipped += st.pages_skipped;
+    if (diff) {   /* what the guest pages hold now: the whole staging after a full copy, the band's rows after a band copy; unknown (dropped) after a copy that skipped an unmapped page */
+        const size_t full_n = (size_t)ms->h * rbytes;
+        if (st.pages_skipped == 0 && (ms->wsh || (ms->wsh = malloc(full_n)))) {
+            if (ms->down_all) memcpy(ms->wsh, ms->stage_map, full_n), ms->wsh_ok = true;
+            else if (ms->wsh_ok && ms->down_y1 > ms->down_y0) memcpy(ms->wsh + ms->down_y0 * rbytes, ms->stage_map + ms->down_y0 * rbytes, (size_t)(ms->down_y1 - ms->down_y0) * rbytes);
+        } else ms->wsh_ok = false;
+    }
     MRUN(p).wbd_down_equiv += (uint64_t)ms->w * ms->bpp * ms->h, MRUN(p).wbd_down_actual += wbd_mode() == 2 ? (uint64_t)(ms->vy1 - ms->vy0) * ms->w * ms->bpp : st.bytes;
     /* the guest has every row the recorded copy covered: those rows no longer differ */
     if (ms->down_all) ms_baseline(ms);

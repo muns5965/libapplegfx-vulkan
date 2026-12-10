@@ -328,7 +328,7 @@ static uint64_t guest_hash(void) { uint64_t h = 1469598103934665603ull; for (uin
 
 typedef struct {
     uint64_t trace[NSTEPS + 1];
-    uint64_t img_eq, img_act, down_eq, down_act, bands, full, cover, skip, viol, rows_eq, rows_act, why[16], wb;
+    uint64_t img_eq, img_act, down_eq, down_act, bands, full, cover, skip, viol, rows_eq, rows_act, why[16], wb, dcopies, drows_t, drows_w, dsaved;
 } run_t;
 
 static void capture(run_t *r, lagfx_protocol_t *p) {
@@ -336,6 +336,7 @@ static void capture(run_t *r, lagfx_protocol_t *p) {
     r->bands = CNT(p).wbd_bands, r->full = CNT(p).wbd_full, r->cover = CNT(p).wbd_full_cover, r->skip = CNT(p).wbd_skip_clean, r->viol = CNT(p).wbd_violations;
     r->rows_eq = CNT(p).wbd_rows_equiv, r->rows_act = CNT(p).wbd_rows_actual, r->wb = CNT(p).mapped_written_back;
     memcpy(r->why, CNT(p).wbd_full_why, sizeof r->why);
+    r->dcopies = CNT(p).wbd_diff_copies, r->drows_t = CNT(p).wbd_diff_rows_total, r->drows_w = CNT(p).wbd_diff_rows_written, r->dsaved = CNT(p).wbd_diff_bytes_saved;
 }
 
 /* random guest bytes without half-float NaN / Inf (bit 14 of every odd byte cleared): an image round trip need not keep NaN payloads, and that is not what this test is about */
@@ -432,6 +433,7 @@ static void blit303_exec(lagfx_protocol_t *p, int fmt, uint32_t flags, uint32_t 
 }
 
 /* one randomized sequence; the same (seed, fmt, wbmode) must give the same guest-visible trace for every LAGFX_WB_DIRTY */
+static bool g_final_pull;   /* DIFF passes: a guest CPU write that no exec announced is overwritten by the full write-back and kept by a row diff (the documented difference); the sequence ends with an announcing exec so the traces are comparable */
 static void do_run(run_t *out, int wbd, int fmt, int wbmode, uint64_t seed, int mutation) {
     lagfx_protocol_t *p;
     setup_run(&p, wbd, wbmode, seed);
@@ -462,6 +464,7 @@ static void do_run(run_t *out, int wbd, int fmt, int wbmode, uint64_t seed, int 
         out->trace[step] = guest_hash();
         if (getenv("WBD_TRACE")) fprintf(stderr, "wbd=%d fmt=%d wbmode=%d step %d op %u sc=%d [%llu %llu %llu %llu] hash %016llx\n", wbd, fmt, wbmode, step, op, g_sc_set, (unsigned long long)g_sc[0], (unsigned long long)g_sc[1], (unsigned long long)g_sc[2], (unsigned long long)g_sc[3], (unsigned long long)out->trace[step]);
     }
+    if (g_final_pull && need_pull) { rnd_region(SH, false); pass_exec(p, fmt, wf | 1u, 1, true); }
     lagfx_a64_res_display_swap(p);
     out->trace[NSTEPS] = guest_hash();
     capture(out, p);
@@ -610,6 +613,46 @@ int main(int argc, char **argv) {
         assert(diffs > 0 && viols > 0);
     }
     printf("PASS: mutation check: a band one row too short is detected (guest bytes differ in mode 1, rows-outside-band violation in mode 2)\n");
+
+    /* 2b. LAGFX_WB_DIRTY_DIFF=1 (with mode 1): the full copies write only rows that differ from what the last write-back left in the guest; guest bytes identical to the full write-back, rows really skipped */
+    { uint64_t tot_rows = 0, tot_w = 0, tot_saved = 0, copies = 0;
+      g_final_pull = true;
+      for (int fmt = 0; fmt < 2; fmt++) for (int wbmode = 0; wbmode < 3; wbmode++) for (uint64_t seed = 1; seed <= 6; seed++) {
+          unsetenv("LAGFX_WB_DIRTY_DIFF");
+          do_run(&r0, 0, fmt, wbmode, seed, 0);
+          setenv("LAGFX_WB_DIRTY_DIFF", "1", 1);
+          do_run(&r1, 1, fmt, wbmode, seed, 0);
+          do_run(&r2, 2, fmt, wbmode, seed, 0);   /* the switch has no effect in mode 2 (verify only) */
+          unsetenv("LAGFX_WB_DIRTY_DIFF");
+          int d1 = first_diff(&r0, &r1), d2 = first_diff(&r0, &r2);
+          if (d1 >= 0 || d2 >= 0) printf("DIFF MISMATCH fmt=%d wbmode=%d seed=%llu: step %d / %d\n", fmt, wbmode, (unsigned long long)seed, d1, d2);
+          assert(d1 < 0 && d2 < 0);
+          assert(r1.viol == 0 && r2.viol == 0 && r2.dcopies == 0);
+          assert(r1.drows_w <= r1.drows_t);
+          tot_rows += r1.drows_t, tot_w += r1.drows_w, tot_saved += r1.dsaved, copies += r1.dcopies;
+      }
+      unsetenv("LAGFX_WB_DIRTY_DIFF");
+      do_run(&r1, 1, 0, 1, 1, 0);
+      assert(r1.dcopies == 0);   /* off by default: no diff copy, no counters */
+      printf("INFO: LAGFX_WB_DIRTY_DIFF=1 over these sequences: %llu diff copies, %llu of %llu rows written (%.1f%%), %llu bytes not written\n", (unsigned long long)copies, (unsigned long long)tot_w, (unsigned long long)tot_rows, tot_rows ? 100.0 * (double)tot_w / (double)tot_rows : 0.0, (unsigned long long)tot_saved);
+      assert(copies > 0 && tot_w < tot_rows && tot_saved > 0);
+      /* mutation: the last row of every run left out (3) / no invalidation after a pull (4) must change the guest bytes of some sequence */
+      for (int mut = 3; mut <= 4; mut++) {
+          unsigned diffs = 0, n = 0;
+          for (int fmt = 0; fmt < 2; fmt++) for (int wbmode = 0; wbmode < 3; wbmode++) for (uint64_t seed = 1; seed <= 24; seed++) {
+              unsetenv("LAGFX_WB_DIRTY_DIFF");
+              do_run(&r0, 0, fmt, wbmode, seed, 0);
+              setenv("LAGFX_WB_DIRTY_DIFF", "1", 1);
+              do_run(&r1, 1, fmt, wbmode, seed, mut);
+              unsetenv("LAGFX_WB_DIRTY_DIFF");
+              if (first_diff(&r0, &r1) >= 0) diffs++;
+              n++;
+          }
+          printf("INFO: diff mutation %d (%s): %u of %u sequences differ from the full write-back\n", mut, mut == 3 ? "last row of each run missing" : "no invalidation after a pull", diffs, n);
+          assert(diffs > 0);
+      }
+      g_final_pull = false;
+      printf("PASS: LAGFX_WB_DIRTY_DIFF=1: guest bytes identical to the full write-back on every sequence, unchanged rows skipped, both diff mutations detected\n"); }
 
     /* 3. a writer the tracking cannot see: mode 1 loses its rows, mode 2 reports it */
     { uint64_t h0, h1, h2; uint8_t pr; scen(&r0, 0, 0, &h0, &pr); scen(&r1, 1, 0, &h1, &pr); scen(&r2, 2, 0, &h2, &pr);

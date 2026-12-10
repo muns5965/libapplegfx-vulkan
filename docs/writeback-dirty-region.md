@@ -185,3 +185,15 @@ on the lavapipe harness (64x80 BGRA surface, flag-4 write-back, random guest byt
 
 Fallback accounting is also asserted: `wbd_full_why[reason]` rises by exactly one (modes 1 and 2) and the audit's `full_fallbacks` rises by exactly one in EVERY mode (including mode 0), while the
 band cases add none.
+
+## 10. LAGFX_WB_DIRTY_DIFF=1 (opt-in, default off, only with LAGFX_WB_DIRTY=1)
+
+Why: a Y700 run (20261211-001843-269) showed mode 1 saving 0%: 319 of 336 write-backs were render passes whose scissors together cover every row (wbd_full_cover), so the hull is the whole surface, yet only 13.4% of rows differed from the previous copy (g7_wb_audit: 29,369 of 218,895 rows). Scissor / viewport / load action are already used; a tighter hull would need vertex-shader bounds, which are not known cheaply.
+
+What: the surface keeps a copy (wsh) of the bytes the last successful write-back left in the guest pages. A full staging -> guest copy compares staging with it row by row and writes only the row runs that differ (gaps of fewer than 8 rows are merged). It saves staging -> guest bytes only; image -> staging stays a full copy. Cost: one memcmp of the surface and one memcpy into wsh per write-back.
+
+Valid only while nothing else touched the guest pages: dropped at a pull (guest CPU data), a remap, a failed write-back, an undo; never set from a copy that skipped an unmapped page; not combined with G1; mode 2 ignores it. Counters (g7-gpu-sync line): wbd_diff_copies, wbd_diff_rows_total, wbd_diff_rows_written, wbd_diff_bytes_saved.
+
+Documented difference (as the band of 4.4): a guest CPU write the exec list did not announce, to a row whose GPU bytes did not change, survives; the full write-back would overwrite it.
+
+Tests: tests/wb-dirty-unit.c section 2b (guest bytes identical to mode 0, rows really skipped, mutations 3 "last row of a run missing" and 4 "no invalidation after a pull" detected).
