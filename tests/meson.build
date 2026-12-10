@@ -4001,3 +4001,14 @@ if vulkan_dep.found() and fs.is_file(meson.current_source_dir() / 'android-curso
   )
   test('android cursor mock', cursor_mock_test)
 endif
+
+# display.c frame preservation under injected submit faults (real clear/overlay paths with a visible cursor; lavapipe).
+if fs.is_file(meson.current_source_dir() / 'display-cursor-fault-unit.c') and vulkan_dep.found()
+  display_cursor_fault_test = executable('display-cursor-fault-unit',
+    'display-cursor-fault-unit.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('display frame under injected submit faults (clear / overlay, cursor visible) (unit, lavapipe)', display_cursor_fault_test)
+endif
