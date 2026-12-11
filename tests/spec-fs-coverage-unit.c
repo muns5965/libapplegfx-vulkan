@@ -3,6 +3,7 @@
 #include "protocol/spec_fs.h"
 #include "spec-fs-y700-cfgs.h"
 #include "spec-fs-s26-cfgs.h"
+#include "spec-fs-y700b-cfgs.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -27,6 +28,7 @@ static int check_set(const char *tag, const char *const *cfgs, unsigned n, const
 }
 int main(void) {
     int bad = check_set("y700", k_y700_cfgs, (unsigned)(sizeof k_y700_cfgs / sizeof *k_y700_cfgs), k_y700_rejected, (unsigned)(sizeof k_y700_rejected / sizeof *k_y700_rejected));
+    bad += check_set("y700b", k_y700b_cfgs, (unsigned)(sizeof k_y700b_cfgs / sizeof *k_y700b_cfgs), k_y700b_rejected, (unsigned)(sizeof k_y700b_rejected / sizeof *k_y700b_rejected));
     bad += check_set("s26", k_s26_cfgs, (unsigned)(sizeof k_s26_cfgs / sizeof *k_s26_cfgs), k_s26_rejected, (unsigned)(sizeof k_s26_rejected / sizeof *k_s26_rejected));
     puts(bad ? "FAIL spec-fs-coverage" : "PASS spec-fs-coverage");
     return bad != 0;
