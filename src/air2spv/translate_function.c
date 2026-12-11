@@ -13434,7 +13434,7 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
         goto fail;
     }
     if (t_narrow64 && t_narrow_unsafe) {   /* genuine 64-bit data on a device without shaderInt64: refuse rather than truncate */
-        LAGFX_WARN("air2spv: module not translated: 64-bit data (%s) cannot be narrowed to 32 bits on a device without shaderInt64", t_narrow_reason);
+        LAGFX_WARN("air2spv: narrowing to 32 bits refused on a device without shaderInt64: 64-bit data (%s); this attempt is abandoned, the module translator then retries with the 64-bit integers lowered to word pairs (a final failure is reported as 'cannot be narrowed or lowered')", t_narrow_reason);
         st = LAGFX_ERR_PROTOCOL;
         goto fail;
     }
