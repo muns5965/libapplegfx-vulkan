@@ -8,7 +8,7 @@
 
 int main(void) {
     int fails = 0;
-    if (lagfx_specfs_n() != 33) { printf("FAIL table has %u entries, expected 33\n", lagfx_specfs_n()); return 1; }
+    if (lagfx_specfs_n() != 40) { printf("FAIL table has %u entries, expected 40\n", lagfx_specfs_n()); return 1; }
     for (unsigned i = 1; i <= lagfx_specfs_n(); i++) {
         const lagfx_specfs_t *e = lagfx_specfs_entry(i);
         uint32_t caps = 0;
