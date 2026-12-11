@@ -28,7 +28,7 @@ So 1172/1182 differ only in unmasked bytes (the observation holds: the last 3-4 
 Table 40 -> 42 entries, 38 distinct modules (slot limit 48 unchanged). Masks, matching code and fallback logic untouched.
 
 ## Consequence for the run (unverified)
-With y01/y02, 3 of the 5 lost draws would have found a module; the 2 draws of K-B (pass 2230/2231, draw 19, full-screen target) would still be skipped. Passes 2230/2231 are late in the run; the lagfx log has no timestamps, so a link to the late stagnation/black screen (runner ~422 / ~445 s) is not established and not claimed. No device run with the new table exists.
+Integrator note: y02 (line 516) is NOT integrated (only 2 non-trivial comparisons; kept on branch agent/a5d commit 81e696b for later with stronger evidence). With y01 alone, 2 of the 5 lost draws would find a module (K-C, lines 1174/1184); with y01/y02 it would be 3; the 2 draws of K-B (pass 2230/2231, draw 19, full-screen target) would still be skipped. Passes 2230/2231 are late in the run; the lagfx log has no timestamps, so a link to the late stagnation/black screen (runner ~422 / ~445 s) is not established and not claimed. No device run with the new table exists.
 
 ## Tests
 `spec-fs-coverage-unit` gets the Y700 set (`tests/spec-fs-y700b-cfgs.h`: 3 accepted raw configs must match, the 2 K-B configs must not, plus single-byte flips); `spec-fs-caps-unit` expects 42 entries and no Int64.
