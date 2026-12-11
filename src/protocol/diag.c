@@ -376,6 +376,13 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
             fprintf(stderr, "%s\n", rl);
             LAGFX_LOG("%s", rl);
         }
+        if (R->vbs_tags || R->vbs_bad) {
+            char rl[300];
+            snprintf(rl, sizeof rl, "g7-gpu-vbstride: tags=%llu slots=%llu bad=%llu draws_stride_equal=%llu draws_stride_differs=%llu draws_pipeline_stride_unknown=%llu (tags 165/166: buffer and offset applied, stride compared only)",
+                     (unsigned long long)R->vbs_tags, (unsigned long long)R->vbs_slots, (unsigned long long)R->vbs_bad, (unsigned long long)R->vbs_draws_equal, (unsigned long long)R->vbs_draws_diff, (unsigned long long)R->vbs_draws_unknown);
+            fprintf(stderr, "%s\n", rl);
+            LAGFX_LOG("%s", rl);
+        }
         {   /* format / usage / blend / MSAA / framebuffer-fetch ordering compat (read-only; only when something happened) */
             const __typeof__(X->fmt) *F = &X->fmt;
             uint64_t any = F->img_trimmed | F->blend_off_format | F->target_not_attachable | F->fbf_class_mismatch | F->fbf_split_draws | F->fbf_split_capped | F->fbf_split_unsupported | F->msaa_refused | F->devinfo_msaa_clamped;

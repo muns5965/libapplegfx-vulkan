@@ -487,6 +487,52 @@ static void test_exec_vbuf_ref_offset(void) {
     puts("PASS: common binding record (tag 125): Ref swap and Offset change decide the pixels (A big / B offset 32 / C other buffer / A again)");
 }
 
+/* Tags 165 / 166 (vertex buffers WITH stride; the layout is Apple's host: 165 = {index, count}, then {ref u32, offset u64, stride u64} each; 166 = {index u32, offset u64, stride u64}).
+ * The buffer and the offset are applied exactly like 125 / 126 (same pixels as the plain record); the stride only gets compared with the pipeline's (8 here): equal / differs / counted, and a
+ * later plain 125 forgets the stride. Malformed records are counted and refused. */
+static void cb_vbuf_stride(uint32_t ref, uint64_t off, uint64_t stride) { uint8_t r[28]; uint32_t idx = 0, cnt = 1; memcpy(r, &idx, 4); memcpy(r + 4, &cnt, 4); memcpy(r + 8, &ref, 4); memcpy(r + 12, &off, 8); memcpy(r + 20, &stride, 8); cb_cmd(165, r, 28); }
+static void cb_vbuf_off_stride(uint32_t idx, uint64_t off, uint64_t stride) { uint8_t r[20]; memcpy(r, &idx, 4); memcpy(r + 4, &off, 8); memcpy(r + 12, &stride, 8); cb_cmd(166, r, 20); }
+static void test_exec_vbuf_stride_tags(void) {
+    setenv("LAGFX_ARM64_EXEC", "1", 1);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    lagfx_task_entry_t *t = def_task(p, 1);
+    build_objects();
+    const float vb2[6] = { 0.1f, -0.8f, 0.9f, -0.8f, 0.9f, 0.8f };   /* offset 32 of REF_VB: right half */
+    va_write(((uint64_t)VPN_VB << 14) + 32, vb2, sizeof vb2);
+    lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    static const double g[4] = { 0, 1, 0, 1 }; uint32_t w, h;
+    uint8_t B[RT_W * RT_H * 4], S1[RT_W * RT_H * 4], S2[RT_W * RT_H * 4], S3[RT_W * RT_H * 4], S4[RT_W * RT_H * 4];
+    bind_draw(p, t, REF_VB, 32, B);                                                                   /* the plain record: reference picture */
+    __typeof__(p->diag2.exec.run) *R = &p->diag2.exec.run;
+    assert(R->vbs_tags == 0 && R->tag_done[165] == 0 && R->tag_unsup[165] == 0);
+    cb_reset(); cb_pass(REF_TEX, 2, g); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf_stride(REF_VB, 32, 8); cb_draw(0, 3);       /* 165, stride = the pipeline's */
+    exec(p, 1, cb_finish(), true);
+    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, S1, sizeof S1, &w, &h) && w == RT_W && h == RT_H);
+    assert(!memcmp(B, S1, sizeof B));
+    assert(R->tag_partial[165] == 1 && R->tag_unsup[165] == 0 && R->vbs_tags == 1 && R->vbs_slots == 1 && R->vbs_draws_equal == 1 && R->vbs_draws_diff == 0 && R->vbs_draws_unknown == 0);
+    cb_reset(); cb_pass(REF_TEX, 2, g); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf_stride(REF_VB, 32, 12); cb_draw(0, 3);      /* 165, a different stride: counted, the pipeline's stride is used */
+    exec(p, 1, cb_finish(), true);
+    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, S2, sizeof S2, &w, &h) && w == RT_W && h == RT_H);
+    assert(!memcmp(B, S2, sizeof B));
+    assert(R->vbs_tags == 2 && R->vbs_draws_equal == 1 && R->vbs_draws_diff == 1);
+    cb_reset(); cb_pass(REF_TEX, 2, g); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_vbuf_off_stride(0, 32, 8); cb_draw(0, 3);   /* 166 moves the offset of the bound buffer */
+    exec(p, 1, cb_finish(), true);
+    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, S3, sizeof S3, &w, &h) && w == RT_W && h == RT_H);
+    assert(!memcmp(B, S3, sizeof B));
+    assert(R->tag_partial[166] == 1 && R->vbs_tags == 3 && R->vbs_draws_equal == 2);
+    cb_reset(); cb_pass(REF_TEX, 2, g); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf_stride(REF_VB, 32, 12); cb_vbuf(REF_VB, 32); cb_draw(0, 3);   /* a plain 125 afterwards forgets the stride */
+    exec(p, 1, cb_finish(), true);
+    assert(lagfx_a64_exec_readback_texture(p, t, REF_TEX, S4, sizeof S4, &w, &h) && w == RT_W && h == RT_H);
+    assert(!memcmp(B, S4, sizeof B));
+    assert(R->vbs_draws_diff == 1 && R->vbs_draws_equal == 2);   /* unchanged: this draw carried no stride */
+    { uint8_t shortrec[4] = {0}; cb_reset(); cb_pass(REF_TEX, 2, g); cb_cmd(165, shortrec, 4); cb_cmd(166, shortrec, 4);   /* malformed: refused and counted */
+      uint8_t big[8] = { 0, 0, 0, 0, 40, 0, 0, 0 }; cb_cmd(165, big, 8);                                                   /* count 40 > 31 */
+      exec(p, 1, cb_finish(), true); }
+    assert(R->vbs_bad == 3 && R->tag_unsup[165] == 2 && R->tag_unsup[166] == 1);
+    lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); unmk(p);
+    puts("PASS: tags 165 / 166 (vertex buffers with stride): buffer and offset applied as 125 / 126 on final pixels, stride compared with the pipeline's and counted, malformed records refused");
+}
+
 static void test_exec_render(void) {
     setenv("LAGFX_ARM64_EXEC", "1", 1);
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
@@ -1322,6 +1368,7 @@ int main(void) {
         test_exec_disabled();
         test_exec_render();
         test_exec_vbuf_ref_offset();
+        test_exec_vbuf_stride_tags();
         test_exec_blend();
         test_exec_mrt();
         test_exec_fail_cache();

@@ -157,7 +157,7 @@ typedef struct {
     const lagfx_task_entry_t *task;  /* the exec's task */
     bool dispatching, consumed;      /* inside lagfx_render_inner_dispatch for a tag of this module */
     lagfx_translate_render_state_t rs;   /* the existing render encoder: begin / bind / draw / end of the open pass */
-    struct { lagfx_a64_obj_t *b; uint64_t off; } vb[A64_MAX_VB];
+    struct { lagfx_a64_obj_t *b; uint64_t off; uint64_t stride; bool has_stride; } vb[A64_MAX_VB];   /* has_stride: bound by tag 165 / 166 (the guest's own attribute stride), cleared by 125 */
     struct { lagfx_a64_obj_t *b; uint64_t off; } fb[A64_MAX_FB];   /* fragment buffers (tags 110/111) */
     lagfx_a64_obj_t *ftex[A64_MAX_FB];                             /* fragment textures (114): mirror textures, GENERAL layout */
     a64_samp_t *fsamp[A64_MAX_FSAMP];                              /* fragment samplers (112) */
@@ -2000,6 +2000,17 @@ static bool vb_last_vertex(const lagfx_a64_draw_t *d, uint64_t index_start, cons
     return true;
 }
 static void vb_range_diag(a64_run_t *r, const lagfx_a64_draw_t *d, uint64_t index_start, const lagfx_a64_obj_t *ib, uint32_t isz) {
+    if (r->pipe && r->pipe->src.desc.n_vtx_inputs) {   /* tags 165 / 166: does the guest's own stride for the vertex slot agree with the stride the pipeline was built with? (counted only; the draw is not changed) */
+        const uint32_t s0 = r->pipe->src.vertex_buffer_index;
+        if (s0 < A64_MAX_VB && r->vb[s0].has_stride) {
+            if (!r->pipe->src.desc.vtx_stride) CNT(r->p).vbs_draws_unknown++;
+            else if (r->vb[s0].stride == (uint64_t)r->pipe->src.desc.vtx_stride) CNT(r->p).vbs_draws_equal++;
+            else {
+                static unsigned n_dyn; CNT(r->p).vbs_draws_diff++;
+                if (n_dyn++ < 4u) LAGFX_WARN("g7-vb-stride: guest stride %llu differs from the pipeline stride %u (pipe_ref=%u slot=%u); the pipeline's stride is used", (unsigned long long)r->vb[s0].stride, (unsigned)r->pipe->src.desc.vtx_stride, r->pipe->ref, s0);
+            }
+        }
+    }
     if (!r->pipe || !r->pipe->src.desc.n_vtx_inputs || !r->pipe->src.desc.vtx_stride) return;
     const lagfx_pipeline_desc_t *pd = &r->pipe->src.desc;
     const uint32_t vs = r->pipe->src.vertex_buffer_index;
@@ -2474,7 +2485,7 @@ static void render_tag(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const ui
             if (tag == 125 && index + i < A64_MAX_VB) r->vbmiss[index + i].ref = bref, r->vbmiss[index + i].why = b ? 3u : bwhy, r->vbmiss[index + i].type = e3[0] & 0xffu;
             else if (tag == 110 && index + i < A64_MAX_FB) r->fbmiss[index + i].ref = bref, r->fbmiss[index + i].why = b ? 3u : bwhy, r->fbmiss[index + i].type = e3[0] & 0xffu;
             uint64_t off = lagfx_le64(rec + 12 + i * 12);
-            if (tag == 125) r->vb[index + i].b = b, r->vb[index + i].off = off;
+            if (tag == 125) r->vb[index + i].b = b, r->vb[index + i].off = off, r->vb[index + i].has_stride = false, r->vb[index + i].stride = 0;
             else if (index + i < A64_MAX_FB) r->fb[index + i].b = b, r->fb[index + i].off = off;
         }
         tag_done(p, tag);
@@ -2487,6 +2498,34 @@ static void render_tag(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const ui
             if (tag == 126 && idx < A64_MAX_VB) r->vb[idx].off = lagfx_le64(rec + 4);
             if (tag == 111 && idx < A64_MAX_FB) r->fb[idx].off = lagfx_le64(rec + 4);
             tag_done(p, tag);
+        }
+        break;
+    case 165: {                              /* setVertexBuffers:offsets:attributeStrides:withRange: {index u32, count u32}, then count x {ref u32, offset u64, stride u64} (20 bytes each, packed; Apple's host pvg_metal.m: count <= 31, size >= 8 + 20 * count) */
+        if (n < 8u) { CNT(p).bad_rec++; CNT(p).vbs_bad++; tag_unsup(p, tag); break; }
+        uint32_t index = R32(0), count = R32(4);
+        if (count > 31u || (uint64_t)n < 8u + 20ull * count) { CNT(p).bad_rec++; CNT(p).vbs_bad++; tag_unsup(p, tag); break; }
+        for (uint32_t i = 0; i < count && index + i < A64_MAX_VB; i++) {
+            uint32_t bref = R32(8 + i * 20);
+            lagfx_a64_obj_t *b = lagfx_a64_res_object(r->x, bref);
+            uint32_t bwhy = b ? (b->kind != LAGFX_A64_BUFFER ? 2u : 3u) : 1u, e3[3] = { 0, 0, 0 };
+            if (b && b->kind != LAGFX_A64_BUFFER) b = NULL;
+            if (!b) (void)lagfx_a64_objects_read_entry(p, r->task, bref, e3);
+            r->vbmiss[index + i].ref = bref, r->vbmiss[index + i].why = b ? 3u : bwhy, r->vbmiss[index + i].type = e3[0] & 0xffu;
+            r->vb[index + i].b = b, r->vb[index + i].off = lagfx_le64(rec + 12 + i * 20);
+            r->vb[index + i].stride = lagfx_le64(rec + 20 + i * 20), r->vb[index + i].has_stride = true;
+            CNT(p).vbs_slots++;
+        }
+        CNT(p).vbs_tags++;
+        tag_partial(p, tag);                 /* the buffer and offset are applied exactly; the stride is only compared with the pipeline's (vbs_draws_*), it does not change the vertex fetch */
+        break;
+    }
+    case 166:                                /* setVertexBufferOffset:attributeStride:atIndex: {index u32, offset u64, stride u64} */
+        if (n < 20u) { CNT(p).bad_rec++; CNT(p).vbs_bad++; tag_unsup(p, tag); break; }
+        {
+            uint32_t idx = R32(0);
+            if (idx < A64_MAX_VB) r->vb[idx].off = lagfx_le64(rec + 4), r->vb[idx].stride = lagfx_le64(rec + 12), r->vb[idx].has_stride = true, CNT(p).vbs_slots++;
+            CNT(p).vbs_tags++;
+            tag_partial(p, tag);
         }
         break;
     case 114: case 112: case 129: case 127: {   /* {index, count}, refs: fragment (114 / 112) and vertex (129 / 127) textures / samplers */
@@ -2697,7 +2736,7 @@ static bool direct_tag(uint32_t tag) {
     switch (tag) {
     case 0: case 2: case 3: case 4: case 5: case 6: case 8: case 9: case 10: case 11: case 16: case 17: case 28: case 29: case 113: case 128: case 127: case 129: case 101:
     case 137: case 27: case 134: case 135: case 24: case 25: case 22: case 23: case 133: case 109: case 124: case 118: case 131: return true;
-    case 155: case 156: case 157: case 158: case 159: case 160: case 161: case 162: case 163: case 164: return true;
+    case 155: case 156: case 157: case 158: case 159: case 160: case 161: case 162: case 163: case 164: case 165: case 166: return true;
     default: return false;
     }
 }
