@@ -20,6 +20,7 @@
 #include "../vulkan/sampler_cache.h"
 #include "display_diag.h"
 #include "gap_diag.h"
+#include "../dispatchers/ring_common.h"
 #include "gamma_diag.h"
 #include "arm64_exec_decode.h"
 #include "handlers/compute/task_translate.h"
@@ -27,6 +28,7 @@
 #include "../air2spv/msaa_air_scan.h"
 #include "../common/log.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -110,6 +112,32 @@ void lagfx_diag_cmd(lagfx_protocol_t *p, int src, uint32_t chan, uint32_t rp, co
 
 void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final);
 
+/* g7-ring-state: is the silence the guest's or the host's? Per channel 1..4 the FIFO read/write pointers (pending = bytes the guest queued that the host has not consumed),
+ * plus what could make the host hold a command (barrier / pipeline-build / exec-resource hold), the GPU fault flag and the interrupt count. Logging only, read-only.
+ * Printed once at the end of the run and, while the guest has been silent for 20 s, at most 6 times (one per stats interval). */
+static void lagfx_diag_ring_state(lagfx_protocol_t *p, uint64_t age_cmd_ms, bool final) {
+    static _Atomic unsigned printed;
+    if (!final) {
+        if (age_cmd_ms < 20000ull) return;
+        if (atomic_fetch_add(&printed, 1u) >= 6u) return;
+    }
+    char ln[600]; size_t o = 0;
+    o += (size_t)snprintf(ln, sizeof ln, "g7-ring-state: %s last_command_age_ms=%llu", final ? "final" : "silent", (unsigned long long)age_cmd_ms);
+    for (uint32_t ch = 1; ch <= 4u && o + 90 < sizeof ln; ch++) {
+        uint64_t dg = 0, pg = 0; uint32_t wp = 0, rp = 0;
+        if (lagfx_ring_fifo_descriptor_read(p, ch, &dg, &wp, &rp, &pg))
+            o += (size_t)snprintf(ln + o, sizeof ln - o, " ch%u[rp=0x%x wp=0x%x pending=0x%x]", ch, rp, wp, (unsigned)(wp - rp));
+        else
+            o += (size_t)snprintf(ln + o, sizeof ln - o, " ch%u[no_descriptor]", ch);
+    }
+    snprintf(ln + o, sizeof ln - o, " held_chan_mask=0x%x pipe_wait_mask=0x%x pipe_inflight=%u res_pending=%d gpu_faulted=%d irq_raised=%llu unknown_opcodes=%llu holds_total=%llu pipe_wait_timeouts=%llu",
+             (unsigned)p->a64_held_chan_mask, (unsigned)p->a64_pipe_wait_mask, (unsigned)lagfx_a64_exec_pipe_inflight(p), (int)lagfx_a64_res_is_pending(p),
+             (int)lagfx_arm64_gpu_faulted(p), (unsigned long long)p->diag2.irq_raised, (unsigned long long)p->unknown_opcode_count,
+             (unsigned long long)p->diag2.exec.run.held, (unsigned long long)p->diag2.exec.run.pipe_wait_timeouts);
+    fprintf(stderr, "%s\n", ln);
+    LAGFX_LOG("%s", ln);
+}
+
 void lagfx_diag_mmio(lagfx_protocol_t *p, bool is_write) {
     if (!p) return;
     /* two vCPU threads can arrive here: relaxed atomics keep the counts honest */
@@ -160,6 +188,7 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
         }
     }
     uint64_t age_cmd = p->diag2.last_cmd_ns ? (t - p->diag2.last_cmd_ns) / 1000000ull : 0;
+    if (p->diag2.last_cmd_ns) lagfx_diag_ring_state(p, age_cmd, final);
     snprintf(line, sizeof line,
              "g7-gpu: t=+%llus mmio_reads=%llu mmio_writes=%llu root_commands=%llu compute_commands=%llu display_commands=%llu unknown_commands=%llu "
              "exec20=%llu exec43_45=%llu display_submits=%llu display_submit_no_object=%llu display_submit_index_ignored=%llu display_submit_rendered=%llu "
