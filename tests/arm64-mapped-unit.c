@@ -23,6 +23,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -1113,6 +1114,30 @@ int main(void) {
         memcpy(&c, old, 4); assert(c == 0x5a5a5a5au); }
       free(old); }
     printf("PASS: mapping id reused after its task was dropped: no stale GPU image, new image seeded from the guest pages\n");
+
+    /* (3f) BOUNDED swap-copy wait: a display-swap copy whose fence never signals (hook 13) used to hold every exec channel for ever (res_poll answered PENDING on each
+     * timeout, only exec fences had the 30 s hard limit). Now, after the hard limit, it enters the GPU FAULT path: holds released, copy parked (leaked, never freed),
+     * the write-back NOT reported as done and still owed. Runs last: the manager stays faulted afterwards. */
+    { const uint32_t res[1][2] = { { REF_M1, 2 } };
+      setenv("LAGFX_ARM64_MAPPED_WRITEBACK", "swap", 1); setenv("LAGFX_GPU_HARD_TIMEOUT_MS", "150", 1); lagfx_arm64_test_set_hard_ms(p, 150);
+      printf("INFO: swap hard limit via %s\n", p->a64cq ? "completion queue" : "env (no queue)");
+      assert(!p->a64cq || lagfx_arm64_cq_hard_limit_ms(p) == 150);
+      uint64_t fl = CNT(p).swap_flushed, wbx = CNT(p).mapped_written_back, sf = CNT(p).swap_fault;
+      surf_fill(SENT);
+      run_exec(p, 360, REF_M1, 2, blue, false, res, 1, true);
+      lagfx_a64_test_hook = 13;
+      assert(lagfx_a64_res_display_swap(p) == 0 && lagfx_a64_res_is_pending(p));
+      assert(lagfx_a64_res_poll(p, 0) == LAGFX_A64_PENDING && CNT(p).swap_fault == sf);      /* inside the limit: still just pending */
+      struct timespec ts = { 0, 250 * 1000000L }; nanosleep(&ts, NULL);
+      assert(lagfx_a64_res_poll(p, 0) == LAGFX_A64_FAILED);                                   /* past the limit: FAULT, no longer PENDING (callers stop holding) */
+      assert(CNT(p).swap_fault == sf + 1 && (!p->a64cq || lagfx_arm64_gpu_faulted(p)));
+      assert(lagfx_a64_res_poll(p, 0) == LAGFX_A64_FAILED && CNT(p).swap_fault == sf + 1);    /* handled once */
+      assert(lagfx_a64_res_is_pending(p) && lagfx_a64_res_busy(p));                           /* copy parked, resources not released */
+      assert(CNT(p).swap_flushed == fl && CNT(p).mapped_written_back == wbx && *surf_px(32, 40) == 0xabababab);   /* not reported / not written */
+      lagfx_a64_test_hook = 0;
+      assert(lagfx_a64_res_poll(p, 2000) == LAGFX_A64_FAILED && CNT(p).swap_flushed == fl);   /* even a late signal does not pay a faulted copy */
+      unsetenv("LAGFX_GPU_HARD_TIMEOUT_MS"); unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK"); }
+    printf("PASS: a swap copy whose fence never signals enters GPU FAULT after the hard limit: holds released, copy parked, write-back not reported\n");
 
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     assert(lagfx_vk_validation_msg_count == 0);
