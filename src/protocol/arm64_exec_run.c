@@ -87,6 +87,10 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #define A64_MAX_FSAMP 16u
 #define A64_PIPE_CACHE 64u   /* was 8: one entry per (formats, topology | variant); the Y700 log has pipelines with 22 specialized fragment modules, which with 8 entries evicted each other (and the cached build failure of the original, which was then rebuilt and failed again) */
 #define A64_SPEC_RT 255u   /* fv[].spec of a runtime-specialized fragment module (the pre-built table has far fewer entries) */
+/* A64_FS_VARIANTS: the fragment-variant slots of ONE pipeline object (pre-built table modules, runtime-specialized modules, unnormalized-sampler / msfetch rewrites share them; each slot owns its VkShaderModule).
+ * It is NOT the limit of the process-wide SPIR-V cache of runtime-specialized modules (spec_rt.h: LAGFX_SPECRT_MAX_ENTRIES = 24 entries / LAGFX_SPECRT_MAX_BYTES = 1 MiB, shared by every pipeline). The two are independent:
+ * the cache evicting an entry never frees a slot (a config whose SPIR-V was evicted is translated again, its identity is found in its slot), and a full pipeline (49th distinct module identity) is counted
+ * spec_variant_full and its draw is skipped, whatever the cache holds. Neither limit is raised by the other. */
 #define A64_FS_VARIANTS 48u   /* variant index 1..48 lives in key bits 4..9 of the cache key (uint16_t topo; 6 bits hold up to 63). Was 15 (uint8_t key): one Y700 pipeline (PSO 38) needs 22 distinct specialized modules */
 #define A64_GATHER_MAX (8ull << 20)
 /* Gather limits per exec. A64_GATHER_CACHE bounds the number of private copies (each is one of the exec's MAX_TMP=64 scratch slots, which blit tail staging also
@@ -1595,9 +1599,11 @@ static uint32_t spec_rt_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *p
     if (pp->nfv >= A64_FS_VARIANTS) { CNT(p).spec_variant_full++; return 0; }
     uint8_t *spv = NULL; size_t sz = 0;
     if (pp->src.spec_fs(&pp->src, p, cfg, LAGFX_SPECFS_CFG_BYTES, &rid, &spv, &sz) != 1 || !spv) { CNT(p).spec_rt_failed++; free(spv); return 0; }
-    if (!lagfx_a64_conform_spec_bindings(spv, sz, pp->src.bind, pp->src.n_bind)) { CNT(p).spec_rt_failed++; LAGFX_WARN("g7-spec-rt: pipeline_ref=%u: the specialized module's resources differ from the original's: not used", pp->ref); free(spv); return 0; }
+    /* the slot is taken BEFORE the module is checked: every refusal below leaves it as a failed slot (rc -1, no module), so the next draw with this module identity finds it in the loop above and neither
+     * fetches the SPIR-V, re-checks it nor logs again (a refused module used to be fetched, checked and warned about on every draw) */
     const uint32_t slot = pp->nfv++;
     pp->fv[slot].vmask = pp->fv[slot].fmask = pp->fv[slot].swmask = 0, pp->fv[slot].ms = 0, pp->fv[slot].spec = A64_SPEC_RT, pp->fv[slot].rid = rid, pp->fv[slot].rc = -1, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
+    if (!lagfx_a64_conform_spec_bindings(spv, sz, pp->src.bind, pp->src.n_bind)) { CNT(p).spec_rt_failed++; LAGFX_WARN("g7-spec-rt: pipeline_ref=%u: the specialized module's resources differ from the original's: not used", pp->ref); free(spv); return 0; }
     uint32_t caps = 0; const bool okc = lagfx_spv_required_caps_ex(spv, sz, &caps);
     if (!okc || (caps & ~r->vk->caps_enabled)) { CNT(p).spec_cap_rejected++; LAGFX_WARN("g7-spec-rt: pipeline_ref=%u: the specialized module needs a device capability that is not enabled (caps 0x%x): not used", pp->ref, caps); free(spv); return 0; }
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = (const uint32_t *)(const void *)spv };
