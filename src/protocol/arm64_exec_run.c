@@ -2038,6 +2038,24 @@ static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     lagfx_vk_render_target_t ext = { .width = r->rt_w, .height = r->rt_h };   /* set_region only needs the extent */
     r->region.metal = true, r->region.lim_dim = (float)(r->vk->phys_props.limits.maxViewportDimensions[0] < r->vk->phys_props.limits.maxViewportDimensions[1] ? r->vk->phys_props.limits.maxViewportDimensions[0] : r->vk->phys_props.limits.maxViewportDimensions[1]),
         r->region.lim_lo = r->vk->phys_props.limits.viewportBoundsRange[0], r->region.lim_hi = r->vk->phys_props.limits.viewportBoundsRange[1];
+    {   /* one line per DISTINCT (target size, guest viewport, guest scissor) combination, first draw only, at most 32 lines per run: shows which effective regions the guest really drew with
+         * (a half-size region in the upper-left of a full-size target is visible here), without a per-draw log. Read-only; nothing is changed. */
+        static struct { uint32_t tw, th, vs, ss; float vp[4]; uint32_t sc[4]; } seen[32]; static unsigned nseen;
+        uint32_t k_sc[4]; for (int i = 0; i < 4; i++) k_sc[i] = r->region.m_sc_set ? (uint32_t)(r->region.m_sc[i] > 0xffffffffull ? 0xffffffffull : r->region.m_sc[i]) : 0u;
+        unsigned f = 0; for (; f < nseen; f++) {
+            if (seen[f].tw == r->rt_w && seen[f].th == r->rt_h && seen[f].vs == (r->region.m_vp_set ? 1u : 0u) && seen[f].ss == (r->region.m_sc_set ? 1u : 0u)
+                && (!r->region.m_vp_set || (seen[f].vp[0] == (float)r->region.m_vp[0] && seen[f].vp[1] == (float)r->region.m_vp[1] && seen[f].vp[2] == (float)r->region.m_vp[2] && seen[f].vp[3] == (float)r->region.m_vp[3]))
+                && (!r->region.m_sc_set || !memcmp(seen[f].sc, k_sc, sizeof k_sc))) break;
+        }
+        if (f == nseen && nseen < 32u) {
+            seen[nseen].tw = r->rt_w, seen[nseen].th = r->rt_h, seen[nseen].vs = r->region.m_vp_set ? 1u : 0u, seen[nseen].ss = r->region.m_sc_set ? 1u : 0u;
+            for (int i = 0; i < 4; i++) seen[nseen].vp[i] = r->region.m_vp_set ? (float)r->region.m_vp[i] : 0.0f, seen[nseen].sc[i] = k_sc[i];
+            nseen++;
+            LAGFX_LOG("g7-draw-region: #%u first draw with target=%ux%u guest_vp_set=%u vp=(%g,%g,%gx%g) guest_sc_set=%u sc=(%u,%u,%ux%u) pass=%llu swap_events=%llu pipe=%u (unset = the whole target is used)", nseen, r->rt_w, r->rt_h,
+                      r->region.m_vp_set ? 1u : 0u, r->region.m_vp_set ? r->region.m_vp[0] : 0.0, r->region.m_vp_set ? r->region.m_vp[1] : 0.0, r->region.m_vp_set ? r->region.m_vp[2] : 0.0, r->region.m_vp_set ? r->region.m_vp[3] : 0.0,
+                      r->region.m_sc_set ? 1u : 0u, k_sc[0], k_sc[1], k_sc[2], k_sc[3], (unsigned long long)CNT(p).passes, (unsigned long long)p->diag2.exec.run.swap_events, r->pipe ? r->pipe->ref : r->pipe_req_ref);
+        }
+    }
     {   /* Metal viewport / scissor as recorded (fractional, partly outside the target allowed); a viewport that draws nothing in Metal either (viewport_empty_metal) or one Vulkan cannot express (viewport_inexpressible) draws nothing here (S05) */
         const lagfx_vp_status_t vps = lagfx_vk_cmd_set_region(lagfx_a64_res_cmdbuf(r->x), &ext, &r->region);
         {   /* dirty-row write-back: the scissor bounds every fragment of this draw (the rows below are the ones lagfx_vk_cmd_set_region just recorded); anything but a drawable viewport marks every row */
