@@ -3716,6 +3716,17 @@ if fs.is_file(meson.current_source_dir() / 'viewport-scissor-pixels-lavapipe.c')
   test('offset/partial/oversize/empty viewport + scissor pixels vs Metal-definition expectation (lavapipe)', viewport_scissor_pixels_test, timeout : 60)
 endif
 
+# Boundary behaviour near a window corner (sampler outside the image per format vs Metal's documented clamp_to_zero / border values; rasteriser ties; scissor across a barrier).
+if fs.is_file(meson.current_source_dir() / 'corner-boundary-lavapipe.c') and vulkan_dep.found()
+  corner_boundary_test = executable('corner-boundary-lavapipe',
+    'corner-boundary-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('corner boundary: sampler outside the image + raster ties + scissor across a barrier vs Metal definition (lavapipe)', corner_boundary_test, timeout : 60)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulkan_dep.found()
   auto_legacy_select_test = executable('auto-legacy-select-unit', 'auto-legacy-select-unit.c',
     include_directories : [include_dir, internal_include_dir],
