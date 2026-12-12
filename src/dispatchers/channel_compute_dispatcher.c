@@ -100,6 +100,9 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
                     uint32_t tid = slot >> 1;
                     lagfx_task_entry_t *t = lagfx_protocol_find_task(p, tid);
                     if (t && t->live) t->active_objects.count = 0;
+                    /* Henge removes the task's whole object dictionary: every object the host built for it is rebuilt from guest memory on next use. The objects are matched
+                     * by {task, ref} and the table entry only, so without this a task re-created with the same layout (0x20 -> 0x38 -> 0x44) was handed the old task's objects. */
+                    lagfx_a64_exec_drop_task(p, tid);
                     LAGFX_LOG("compute: 0x20 drop-task-cache ch=%u stamp=0x%08x slot=%u task=%u live=%d",
                               (unsigned)p->current_chan_id, hdr->stamp, slot, tid, (t && t->live) ? 1 : 0);
                 } else {

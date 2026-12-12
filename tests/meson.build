@@ -2876,6 +2876,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_fi
   test('pso ref survives failed PSO resolution (unit, lavapipe)', pso_ref_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
 endif
 
+# Compute 0x20 {task slot} drops the task's object cache (Henge pvg_metal.m removeObjectForKey): a re-created task must not be handed the old task's objects. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-task-drop-unit.c') and vulkan_dep.found()
+  task_drop_test = executable('arm64-task-drop-unit',
+    'arm64-task-drop-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 compute 0x20 drops the task object cache (unit, lavapipe)', task_drop_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
+
 # ARM64 render compatibility: framebuffer-fetch ordering fallback (split draws), format/usage/blend injected-limit cases, MSAA texture refusal counter. Includes arm64-exec-run-unit.c as its harness.
 if fs.is_file(meson.current_source_dir() / 'arm64-render-compat-unit.c') and vulkan_dep.found()
   rc_test = executable('arm64-render-compat-unit',
