@@ -24,6 +24,7 @@ air2spv_sources = files(
    'constexpr_sampler.c',
    'ce_cast.c',
     'translate_function.c',
+    'air_spec.c',
     'spv_undef_report.c',
     'spv_dce.c',
     'spv_normalize.c',

@@ -206,6 +206,10 @@ struct lagfx_air_module {
      * to module->functions[] during a post-parse pass. */
     lagfx_symtab_entry_t *symtab_entries;
     uint32_t              num_symtab_entries;
+
+    /* Specialized replacement bodies (lagfx_air_module_set_body_override): body_override[fn_idx] != NULL makes lagfx_air_function_body_open() hand out a copy of
+     * that body instead of decoding the function from the bitstream. Allocated on first use (num_functions entries), owned by the module. */
+    struct lagfx_air_function_body **body_override;
 };
 
 /* === Arena management ============================================ */
@@ -1837,6 +1841,10 @@ lagfx_air_module_free(lagfx_air_module_t *module) {
     if (!module) return;
     free(module->blockinfo);
     free(module->globalvar_info);
+    if (module->body_override) {
+        for (uint32_t i = 0; i < module->num_functions; i++) lagfx_air_function_body_free(module->body_override[i]);
+        free(module->body_override);
+    }
     arena_free(&module->arena);
     free(module);
 }
@@ -1862,6 +1870,7 @@ struct lagfx_air_function_body {
     lagfx_arena_t arena;
     uint32_t      num_blocks;
     lagfx_air_inst_t *instructions;
+    uint32_t      instructions_off;   /* arena offset of `instructions` (set when parsing is complete; body_clone / the builder re-derive the pointer from it) */
     uint32_t      num_instructions;
     /* Function-local CONSTANTS_BLOCK contents. LLVM stores constants
      * that are referenced only from within this function as a nested
@@ -1918,6 +1927,23 @@ static lagfx_air_inst_code_t classify_inst(uint32_t raw) {
     }
 }
 
+/* Deep copy of a body (arena bytes + offsets are position independent; the pointers are re-derived). NULL on OOM. */
+static lagfx_air_function_body_t *body_clone(const lagfx_air_function_body_t *src) {
+    lagfx_air_function_body_t *b = (lagfx_air_function_body_t *)calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    if (!arena_init(&b->arena, src->arena.used + 16u)) { free(b); return NULL; }
+    memcpy(b->arena.base, src->arena.base, src->arena.used);
+    b->arena.used = src->arena.used;
+    b->num_blocks = src->num_blocks;
+    b->num_instructions = src->num_instructions;
+    b->local_constants_off = src->local_constants_off;
+    b->num_local_constants = src->num_local_constants;
+    b->instructions_off = src->instructions_off;
+    b->instructions = b->instructions_off ? (lagfx_air_inst_t *)(b->arena.base + b->instructions_off) : NULL;
+    for (uint32_t i = 0; i < b->num_instructions; i++) b->instructions[i].ops = b->instructions[i].ops_off ? (const uint64_t *)(b->arena.base + b->instructions[i].ops_off) : NULL;
+    return b;
+}
+
 lagfx_status_t
 lagfx_air_function_body_open(const lagfx_air_module_t   *module,
                               uint32_t                   fn_idx,
@@ -1928,6 +1954,12 @@ lagfx_air_function_body_open(const lagfx_air_module_t   *module,
     const lagfx_air_function_t *fn = &module->functions[fn_idx];
     if (fn->is_proto || fn->body_offset == 0u || fn->body_length == 0u) {
         return LAGFX_ERR_INVALID_ARG;
+    }
+    if (module->body_override && module->body_override[fn_idx]) {   /* a specialized replacement: every consumer sees it instead of the decoded function */
+        lagfx_air_function_body_t *cl = body_clone(module->body_override[fn_idx]);
+        if (!cl) return LAGFX_ERR_OUT_OF_MEMORY;
+        *out_body = cl;
+        return LAGFX_OK;
     }
 
     /* Allocate body + arena. */
@@ -2186,6 +2218,7 @@ lagfx_air_function_body_open(const lagfx_air_module_t   *module,
                               : NULL;
     }
 
+    body->instructions_off = insts_off;
     LAGFX_TRACE("function_body: fn[%u] decoded %u instructions (%u basic blocks)",
                 fn_idx, body->num_instructions, body->num_blocks);
     *out_body = body;
@@ -2232,4 +2265,53 @@ lagfx_air_function_body_payload_ptr(const lagfx_air_function_body_t *body,
     if (!body || offset == 0u) return NULL;
     if (offset >= body->arena.used) return NULL;
     return (const void *)(body->arena.base + offset);
+}
+
+/* === Specialized replacement bodies ================================ */
+
+lagfx_status_t
+lagfx_air_function_body_build_from(const lagfx_air_function_body_t *src,
+                                   const lagfx_air_inst_t *insts, uint32_t n_insts,
+                                   uint32_t num_blocks,
+                                   lagfx_air_function_body_t **out_body) {
+    if (!src || !out_body || (n_insts && !insts)) return LAGFX_ERR_INVALID_ARG;
+    *out_body = NULL;
+    lagfx_air_function_body_t *b = body_clone(src);   /* keeps the local constants and their payload arrays at their offsets */
+    if (!b) return LAGFX_ERR_OUT_OF_MEMORY;
+    uint32_t io = arena_reserve(&b->arena, sizeof(lagfx_air_inst_t) * (size_t)(n_insts ? n_insts : 1u));
+    if (!io) { lagfx_air_function_body_free(b); return LAGFX_ERR_OUT_OF_MEMORY; }
+    for (uint32_t i = 0; i < n_insts; i++) {
+        uint32_t oo = 0;
+        if (insts[i].num_ops) {
+            oo = arena_reserve(&b->arena, sizeof(uint64_t) * (size_t)insts[i].num_ops);
+            if (!oo) { lagfx_air_function_body_free(b); return LAGFX_ERR_OUT_OF_MEMORY; }
+            memcpy(b->arena.base + oo, insts[i].ops, sizeof(uint64_t) * (size_t)insts[i].num_ops);
+        }
+        lagfx_air_inst_t *d = (lagfx_air_inst_t *)(b->arena.base + io) + i;   /* re-derived: the arena may have moved */
+        d->code = insts[i].code; d->raw_code = insts[i].raw_code; d->num_ops = insts[i].num_ops; d->ops_off = oo;
+        d->ops = NULL;
+    }
+    b->instructions_off = io;
+    b->instructions = (lagfx_air_inst_t *)(b->arena.base + io);
+    b->num_instructions = n_insts;
+    b->num_blocks = num_blocks;
+    for (uint32_t i = 0; i < n_insts; i++) b->instructions[i].ops = b->instructions[i].ops_off ? (const uint64_t *)(b->arena.base + b->instructions[i].ops_off) : NULL;
+    *out_body = b;
+    return LAGFX_OK;
+}
+
+lagfx_status_t
+lagfx_air_module_set_body_override(lagfx_air_module_t *module, uint32_t fn_idx, lagfx_air_function_body_t *body) {
+    if (!module || !body || fn_idx >= module->num_functions) { lagfx_air_function_body_free(body); return LAGFX_ERR_INVALID_ARG; }
+    if (!module->body_override) {
+        module->body_override = (lagfx_air_function_body_t **)calloc(module->num_functions ? module->num_functions : 1u, sizeof(*module->body_override));
+        if (!module->body_override) { lagfx_air_function_body_free(body); return LAGFX_ERR_OUT_OF_MEMORY; }
+    }
+    lagfx_air_function_body_free(module->body_override[fn_idx]);
+    module->body_override[fn_idx] = body;
+    return LAGFX_OK;
+}
+
+bool lagfx_air_module_has_body_override(const lagfx_air_module_t *module, uint32_t fn_idx) {
+    return module && module->body_override && fn_idx < module->num_functions && module->body_override[fn_idx];
 }

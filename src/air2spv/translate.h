@@ -70,6 +70,14 @@ bool lagfx_air_stage_keys(const lagfx_air_module_t *m, bool outputs, lagfx_stage
 /* Process-wide stage-linker counters (fragment modules translated with a typed vs_out). */
 void lagfx_air2spv_link_totals(lagfx_stage_link_totals_t *out);
 
+/* Index of the module's entry function (the first non-static-init function with a body; (uint32_t)-1 if none) and the per-argument metadata of the entry point
+ * (kind: 1 buffer / 2 texture / 3 sampler / 0 other; loc: air.location_index, -1 if none). Used by the config-driven specializer (air_spec.h). */
+uint32_t lagfx_air_entry_function(const lagfx_air_module_t *m);
+bool lagfx_air_entry_arg_meta(const lagfx_air_module_t *m, uint32_t arg_idx, int *kind, int *loc);
+/* While set (per thread), lagfx_air2spv_translate_module_ex never falls back to the reference stub (a flat colour): a failed translation is an error. For callers that
+ * translate a SPECIALIZED module and must keep the original on failure. */
+void lagfx_air2spv_set_no_stub_fallback(int on);
+
 /* Like lagfx_air2spv_translate_module; for a FRAGMENT module `vs_out` (the
  * paired vertex module's output keys) drives the stage-in Locations. */
 lagfx_status_t

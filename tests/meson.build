@@ -2156,6 +2156,35 @@ if fs.is_file(meson.current_source_dir() / 'spec-fs-coverage-unit.c')
   test('spec_fs table covers the Y700 configs exactly (unit)', sfv_test)
 endif
 
+# runtime config-driven specialization of the A2Xghfc uber fragment function (AIR-level constant propagation of the Buffer0 config; pure CPU on the captured AIR)
+if fs.is_file(meson.current_source_dir() / 'air-spec-unit.c')
+  asp_test = executable('air-spec-unit', 'air-spec-unit.c',
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep], build_by_default : true)
+  test('runtime specialization of A2Xghfc, captured and non-table configs (unit)', asp_test, timeout : 300)
+endif
+if fs.is_file(meson.current_source_dir() / 'spec-rt-cache-unit.c')
+  src_test = executable('spec-rt-cache-unit', 'spec-rt-cache-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, dependency('threads')], build_by_default : true)
+  test('runtime specialization cache, mask LRU bounds copies (unit)', src_test)
+endif
+if fs.is_file(meson.current_source_dir() / 'spec-rt-conform-unit.c')
+  src2_test = executable('spec-rt-conform-unit', 'spec-rt-conform-unit.c',
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep], build_by_default : true)
+  test('runtime specialization, resource contract of the specialized module (unit)', src2_test)
+endif
+# pixel equivalence of runtime-specialized modules against the original uber module (lavapipe; needs the examples, python3, a Vulkan device): table config, K-A, K-C, K-B
+if fs.is_file(meson.current_source_dir() / 'spec-rt-pixel-equiv.sh') and vulkan_dep.found() and find_program('python3', required : false).found()
+  test('runtime specialization, pixel equivalence with the original module (lavapipe)', find_program('sh'),
+    args : [files('spec-rt-pixel-equiv.sh'), meson.global_build_root() / 'examples' / 'air-pair-translate', meson.global_build_root() / 'examples' / 'spv-pixel-equiv',
+            meson.current_source_dir() / 'fixtures', meson.project_source_root() / 'tools' / 'spec-config' / 'spv-match-ia-bindings.py'],
+    timeout : 300)
+endif
+
 # capture blob dedup under forced key collisions (bytes are compared, not trusted by the key)
 if fs.is_file(meson.current_source_dir() / 'capture-dedup-collision-unit.c') and vulkan_dep.found()
   cdc_test = executable('capture-dedup-collision-unit', 'capture-dedup-collision-unit.c',

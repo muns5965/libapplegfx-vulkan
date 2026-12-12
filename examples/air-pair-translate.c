@@ -9,10 +9,13 @@
  * (kind, stages, input-attachment index) plus every set+binding that carries two incompatible descriptor types. Used to produce before/after tables of a translator
  * change on a captured pair (the bundle directories of the pipeline-failure dumps hold vs.bc / fs.bc).
  *
- *   usage: air-pair-translate <vs.air.bc> <fs.air.bc> <out-prefix>
+ *   usage: air-pair-translate <vs.air.bc> <fs.air.bc> <out-prefix> [--spec <52-byte config hex>]
+ *   --spec: the fragment function is first specialized for that Buffer0 config (air_spec.h; the runtime pass) and the result printed; with the specialization the module
+ *           is translated with no stub fallback.
  *   exit:  0 = translated, no collision; 1 = translate / I/O failure; 3 = translated but the table has a collision (the SPIR-V is still written)
  */
 #include "air/bitcode_reader.h"
+#include "air2spv/air_spec.h"
 #include "air2spv/binding_alloc.h"
 #include "air2spv/spv_reflect.h"
 #include "air2spv/translate.h"
@@ -68,7 +71,9 @@ static int table(const char *label, const uint8_t *spv, size_t n, lagfx_spv_bind
 int main(int argc, char **argv) {
     { const char *k = getenv("LAGFX_KEEP_UNUSED_BUFFER_ARGS"); if (k && k[0] == '1') lagfx_air2spv_set_keep_unused_buffer_args(1); }
     { const char *k = getenv("LAGFX_NARROW_INT64"); if (k && k[0] == '1') lagfx_air2spv_set_narrow_int64(1); }   /* the product's Int64 narrowing (arm64_pipeline.c) for a device without shaderInt64: used by tools/spec-config */
-    if (argc != 4) { fprintf(stderr, "usage: %s <vs.air.bc> <fs.air.bc> <out-prefix>\n", argv[0]); return 2; }
+    const char *spec_hex = NULL;
+    if (argc == 6 && !strcmp(argv[4], "--spec")) { spec_hex = argv[5]; argc = 4; }
+    if (argc != 4) { fprintf(stderr, "usage: %s <vs.air.bc> <fs.air.bc> <out-prefix> [--spec <52-byte config hex>]\n", argv[0]); return 2; }
     size_t vn = 0, fn = 0;
     uint8_t *vbc = slurp(argv[1], &vn), *fbc = slurp(argv[2], &fn);
     if (!vbc || !fbc) { fprintf(stderr, "error: cannot read the inputs\n"); return 1; }
@@ -77,6 +82,18 @@ int main(int argc, char **argv) {
     memset(&k, 0, sizeof k);
     if (lagfx_air_module_open(vbc, vn, &vm) != LAGFX_OK || lagfx_air_module_open(fbc, fn, &fm) != LAGFX_OK) { fprintf(stderr, "error: module open\n"); return 1; }
     if (!lagfx_air_stage_keys(vm, true, &k)) memset(&k, 0, sizeof k);
+    if (spec_hex) {
+        uint8_t cfg[LAGFX_AIR_SPEC_MAX_CFG]; size_t cl = strlen(spec_hex) / 2u;
+        if (cl == 0 || cl > sizeof cfg) { fprintf(stderr, "error: bad config hex\n"); return 2; }
+        for (size_t i = 0; i < cl; i++) { unsigned v; if (sscanf(spec_hex + 2 * i, "%2x", &v) != 1) { fprintf(stderr, "error: bad config hex\n"); return 2; } cfg[i] = (uint8_t)v; }
+        lagfx_air_spec_info_t si;
+        lagfx_status_t ss = lagfx_air_specialize_buffer(fm, 0, cfg, (uint32_t)cl, &si);
+        char mh[2 * LAGFX_AIR_SPEC_MAX_CFG + 1]; for (size_t i = 0; i < cl; i++) snprintf(mh + 2 * i, 3, "%02x", si.mask[i]);
+        printf("spec: status %d changed %d insts %u -> %u blocks %u -> %u br %u switch %u phi %u cfg_loads %u mask %s%s%s\n", (int)ss, (int)si.changed, si.insts_in, si.insts_out, si.blocks_in, si.blocks_out,
+               si.br_decided, si.switch_decided, si.phis_replaced, si.cfg_loads, mh, ss != LAGFX_OK ? " why " : "", ss != LAGFX_OK ? si.why : "");
+        if (ss != LAGFX_OK) return 1;
+        lagfx_air2spv_set_no_stub_fallback(1);
+    }
     uint8_t *vs = NULL, *fs = NULL;
     size_t vsn = 0, fsn = 0;
     if (lagfx_air2spv_translate_module_ex(vm, NULL, &vs, &vsn) != LAGFX_OK || lagfx_air2spv_translate_module_ex(fm, &k, &fs, &fsn) != LAGFX_OK) { fprintf(stderr, "error: translate\n"); return 1; }

@@ -401,7 +401,8 @@ int main(int argc, char **argv) {
                 uint32_t chg, dis; stats(&sc, &o[0][0], k, &chg, &dis);
                 uint32_t chg1, dis1; stats(&sc, &o[1][1], k, &chg1, &dis1);
                 char hx[40] = ""; for (size_t q = 0; q < bpp(sc.fmt[k]); q++) snprintf(hx + q * 2, 3, "%02x", o[0][0].px[k][((size_t)(H / 2) * W + W / 2) * bpp(sc.fmt[k]) + q]);
-                printf("%-5u %-4d c%u      | output stats           | A: %u/%u px changed vs initial, %u differ from px0; B: %u changed, %u differ from px0; A centre px %s\n", seed, profile, k, chg, W * H, dis, chg1, dis1, hx);
+                char hy[40] = ""; for (size_t q = 0; q < bpp(sc.fmt[k]); q++) snprintf(hy + q * 2, 3, "%02x", o[1][1].px[k][((size_t)(H / 2) * W + W / 2) * bpp(sc.fmt[k]) + q]);
+                printf("%-5u %-4d c%u      | output stats           | A: %u/%u px changed vs initial, %u differ from px0; B: %u changed, %u differ from px0; A centre px %s; B centre px %s\n", seed, profile, k, chg, W * H, dis, chg1, dis1, hx, hy);
                 for (int c = 0; c < 5; c++) {
                     cmp_t r = compare(&sc, cs[c].x, cs[c].y, k);
                     printf("%-5u %-4d c%u fmt%-3d| %-22s | %-9u %-8u %-9.6g %u/%-5u %u/%-5u | %s\n", seed, profile, k, (int)sc.fmt[k], cs[c].name, r.bit_px, r.total, r.maxd, r.nan_a, r.nan_b, r.inf_a, r.inf_b, r.bit_px ? "DIFFERENT" : "identical");

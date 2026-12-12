@@ -391,6 +391,35 @@ static uint32_t pick_body_fn(const lagfx_air_module_t *m) {
     return body_fn;
 }
 
+uint32_t lagfx_air_entry_function(const lagfx_air_module_t *m) { return m ? pick_body_fn(m) : (uint32_t)-1; }
+
+/* Per-argument metadata of the entry point: *kind 1 buffer / 2 texture / 3 sampler / 0 other, *loc = air.location_index (-1 if none). false: no metadata for arg_idx. */
+bool lagfx_air_entry_arg_meta(const lagfx_air_module_t *m, uint32_t arg_idx, int *kind, int *loc) {
+    if (!m) return false;
+    const lagfx_air_metadata_t *named = lagfx_air_module_named_metadata(m, "air.vertex");
+    if (!named) named = lagfx_air_module_named_metadata(m, "air.fragment");
+    if (!named) named = lagfx_air_module_named_metadata(m, "air.kernel");
+    if (!named || named->num_operands < 1u) return false;
+    const lagfx_air_metadata_t *ep = md_record(m, named->operands[0]);
+    if (!ep || ep->kind != LAGFX_AIR_MD_NODE || ep->num_operands < 3u || ep->operands[2] == 0u) return false;
+    const lagfx_air_metadata_t *args = md_record(m, ep->operands[2] - 1u);
+    if (!args || args->kind != LAGFX_AIR_MD_NODE || arg_idx >= args->num_operands || args->operands[arg_idx] == 0u) return false;
+    const lagfx_air_metadata_t *arg = md_record(m, args->operands[arg_idx] - 1u);
+    if (!arg || arg->kind != LAGFX_AIR_MD_NODE) return false;
+    int k = 0; int64_t l = -1;
+    for (uint32_t j = 0; j < arg->num_operands; j++) {
+        if (arg->operands[j] == 0u) continue;
+        const char *str = md_string(m, arg->operands[j] - 1u);
+        if (!str) continue;
+        if (!strcmp(str, "air.buffer")) k = k ? k : 1;
+        else if (!strcmp(str, "air.texture")) k = k ? k : 2;
+        else if (!strcmp(str, "air.sampler")) k = k ? k : 3;
+        else if (!strcmp(str, "air.location_index") && j + 1u < arg->num_operands && arg->operands[j + 1u]) l = md_value_int(m, md_record(m, arg->operands[j + 1u] - 1u));
+    }
+    *kind = k; *loc = (l >= 0 && l < 0x7fff) ? (int)l : -1;
+    return true;
+}
+
 /* Shape of the Output variable the vertex translator declares for a member of AIR type `ty` (mirrors vertex_output_type_spv_idx + iface_var_type in
  * translate_function.c: a float/half member or a float/half vector is a float32 scalar/vector, a 32-bit integer vector keeps its type, any other member type
  * falls back to float4). Only 2..4 lanes are modelled for vectors. */
@@ -459,6 +488,9 @@ lagfx_air2spv_translate_module(const lagfx_air_module_t *m,
 
 static lagfx_undef_totals_t g_undef_totals;
 void lagfx_air2spv_undef_totals(lagfx_undef_totals_t *out) { if (out) *out = g_undef_totals; }
+
+static _Thread_local int t_no_stub;
+void lagfx_air2spv_set_no_stub_fallback(int on) { t_no_stub = on ? 1 : 0; }
 
 lagfx_status_t
 lagfx_air2spv_translate_module_ex(const lagfx_air_module_t *m,
@@ -543,10 +575,12 @@ lagfx_air2spv_translate_module_ex(const lagfx_air_module_t *m,
                 LAGFX_WARN("air2spv: translate_function refused (st=%d): 64-bit data (%s) cannot be narrowed; no stub fallback", (int)bst, lagfx_air2spv_last_narrow_refusal());
                 return LAGFX_ERR_PROTOCOL;
             }
+            if (t_no_stub) { LAGFX_WARN("air2spv: translate_function failed (st=%d); no reference-stub fallback requested", (int)bst); return LAGFX_ERR_PROTOCOL; }
             LAGFX_WARN("air2spv: translate_function failed (st=%d); falling back",
                        (int)bst);
         }
     }
+    if (t_no_stub) return LAGFX_ERR_PROTOCOL;   /* the caller must not get a flat-colour stand-in for a shader it asked to specialize */
 
     switch (stage) {
         case LAGFX_TRANS_STAGE_VERTEX:

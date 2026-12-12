@@ -398,6 +398,17 @@ const lagfx_air_constant_t *lagfx_air_function_body_local_constants(
 const void *lagfx_air_function_body_payload_ptr(
     const lagfx_air_function_body_t *body, uint32_t offset);
 
+/* === Specialized replacement bodies ================================
+ *
+ * A pass that rewrites a function's instruction stream (src/air2spv/air_spec.c) builds a body from a decoded one: lagfx_air_function_body_build_from() copies `src` (its
+ * function-local constants and their payload arrays stay at the same offsets / value ids) and replaces the instruction list by `insts` (the operand arrays are copied; the
+ * caller keeps ownership of its own). lagfx_air_module_set_body_override() then makes lagfx_air_function_body_open(module, fn_idx) return a copy of that body instead of
+ * decoding the function; the module owns `body` from the call on (also on error: it is freed). */
+lagfx_status_t lagfx_air_function_body_build_from(const lagfx_air_function_body_t *src, const lagfx_air_inst_t *insts, uint32_t n_insts, uint32_t num_blocks,
+                                                  lagfx_air_function_body_t **out_body);
+lagfx_status_t lagfx_air_module_set_body_override(lagfx_air_module_t *module, uint32_t fn_idx, lagfx_air_function_body_t *body);
+bool lagfx_air_module_has_body_override(const lagfx_air_module_t *module, uint32_t fn_idx);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
