@@ -3202,6 +3202,18 @@ surface_4k_test = executable('surface-4k-unit',
 )
 test('guest surface 1080p / 4K decode + transfer (BGRA8, RGBA16F, padding)', surface_4k_test)
 
+# Design prototype (docs/zero-copy-plan-2026-12.md section 3, NOT product code): write-back destination = imported guest pages must leave the guest's pages byte-identical to the current
+# staging + xfer_rows path (lavapipe only; exit 77 = skipped when the device lacks VK_EXT_external_memory_host). Says nothing about Adreno / Turnip.
+if vulkan_dep.found()
+  extmem_proto_test = executable('extmem-wb-dest-proto-lavapipe',
+    'extmem-wb-dest-proto-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('extmem prototype, imported write-back destination == staging path (lavapipe, design only)', extmem_proto_test, timeout : 120)
+endif
+
 # x86 shared-state page announces the display's own mode (4K), not a fixed 1920x1080 (CPU only, mock shell).
 display_ss_size_test = executable('display-shared-state-size-unit',
   'display-shared-state-size-unit.c',
