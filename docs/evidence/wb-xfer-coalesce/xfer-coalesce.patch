@@ -1,0 +1,79 @@
+diff --git a/src/vulkan/surface_writeback.c b/src/vulkan/surface_writeback.c
+index 8772675..9e8d985 100644
+--- a/src/vulkan/surface_writeback.c
++++ b/src/vulkan/surface_writeback.c
+@@ -93,6 +93,27 @@ lagfx_status_t lagfx_guest_surface_xfer_rows(const lagfx_shell_callbacks_t *shel
+     lagfx_status_t res = LAGFX_ERR_BACKEND;
+     if (!LAGFX_SUB_CALL(LAGFX_SUB_GMEM, shell->read_memory(shell->opaque, s->page_list_gpa, (uint64_t)s->npages * 4u, pages))) goto out;
+     const uint64_t total = (uint64_t)s->npages << LAGFX_SURF_PAGE_SHIFT;
++    /* Consecutive chunks that are contiguous in guest-physical space AND in `buf` (a tight surface whose pages sit next to each other in guest RAM: the usual case for a large allocation) are moved with ONE
++     * shell call per run instead of one per 16 KiB page (a 1080p RGhA surface: ~1012 calls -> a few). The bytes, their order and the stats are those of the one-call-per-chunk loop: a run whose call fails is
++     * replayed chunk by chunk with exactly that loop's accounting (the shell may refuse a span that crosses a RAM block / region edge although each page alone is fine), so no chunk is lost or zeroed that the old
++     * loop would have moved. Runs are capped (LAGFX_XFER_RUN_CHUNKS chunks) so a replay stays cheap. */
++    enum { LAGFX_XFER_RUN_CHUNKS = 512 };
++    struct { uint64_t gpa, n; uint8_t *p; uint32_t nc; uint32_t clen[LAGFX_XFER_RUN_CHUNKS]; uint32_t cpg[LAGFX_XFER_RUN_CHUNKS]; } *run = malloc(sizeof *run);
++    if (!run) { res = LAGFX_ERR_OUT_OF_MEMORY; goto out; }
++    run->nc = 0;
++#define XFER_CHUNK_ONE(gpa_, c_, p_, pg_) do { \
++        bool ok1_ = to_guest ? shell->write_memory(shell->opaque, (gpa_), (c_), (p_)) : LAGFX_SUB_CALL(LAGFX_SUB_GMEM, shell->read_memory(shell->opaque, (gpa_), (c_), (p_))); \
++        if (ok1_) st->bytes += (c_); \
++        else { if (!to_guest) memset((p_), 0, (size_t)(c_)); st->chunks_skipped++; if ((pg_) < s->npages && !bad[(pg_)]) bad[(pg_)] = 1, st->pages_skipped++; else if ((pg_) >= s->npages) st->pages_skipped++; } \
++    } while (0)
++#define XFER_FLUSH() do { \
++        if (run->nc) { \
++            bool okr_ = run->nc == 1 ? false : (to_guest ? shell->write_memory(shell->opaque, run->gpa, run->n, run->p) : LAGFX_SUB_CALL(LAGFX_SUB_GMEM, shell->read_memory(shell->opaque, run->gpa, run->n, run->p))); \
++            if (okr_) st->bytes += run->n; \
++            else { uint64_t g_ = run->gpa; uint8_t *q_ = run->p; for (uint32_t k_ = 0; k_ < run->nc; k_++) { XFER_CHUNK_ONE(g_, (uint64_t)run->clen[k_], q_, (uint64_t)run->cpg[k_]); g_ += run->clen[k_]; q_ += run->clen[k_]; } } \
++            run->nc = 0; \
++        } \
++    } while (0)
+     for (uint32_t y = y0; y < y1; y++) {
+         uint64_t off = (uint64_t)s->first_offset + (uint64_t)y * s->row_bytes, n = (uint64_t)w * s->bpp;
+         uint8_t *p = buf + (size_t)y * stride;
+@@ -104,10 +125,11 @@ lagfx_status_t lagfx_guest_surface_xfer_rows(const lagfx_shell_callbacks_t *shel
+             ok = ok && (ent & 1u);
+             if (ok) {
+                 uint64_t gpa = ((uint64_t)(ent & ~1u) << 12) + o;
+-                ok = to_guest ? shell->write_memory(shell->opaque, gpa, c, p) : LAGFX_SUB_CALL(LAGFX_SUB_GMEM, shell->read_memory(shell->opaque, gpa, c, p));
+-            }
+-            if (ok) st->bytes += c;
+-            else {
++                if (run->nc && (gpa != run->gpa + run->n || p != run->p + run->n || run->nc >= LAGFX_XFER_RUN_CHUNKS)) XFER_FLUSH();
++                if (!run->nc) run->gpa = gpa, run->p = p, run->n = 0;
++                run->clen[run->nc] = (uint32_t)c, run->cpg[run->nc] = (uint32_t)pg, run->nc++, run->n += c;
++            } else {
++                XFER_FLUSH();   /* a skipped chunk ends the run: the calls stay in the old order */
+                 if (!to_guest) memset(p, 0, (size_t)c);
+                 st->chunks_skipped++;
+                 if (pg < s->npages && !bad[pg]) bad[pg] = 1, st->pages_skipped++;
+@@ -116,6 +138,10 @@ lagfx_status_t lagfx_guest_surface_xfer_rows(const lagfx_shell_callbacks_t *shel
+             p += c; off += c; n -= c;
+         }
+     }
++    XFER_FLUSH();
++#undef XFER_FLUSH
++#undef XFER_CHUNK_ONE
++    free(run);
+     res = LAGFX_OK;
+ out:
+     free(pages); free(bad);
+diff --git a/tests/meson.build b/tests/meson.build
+index 16a1684..750551a 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -3202,6 +3202,15 @@ surface_4k_test = executable('surface-4k-unit',
+ )
+ test('guest surface 1080p / 4K decode + transfer (BGRA8, RGBA16F, padding)', surface_4k_test)
+ 
++# lagfx_guest_surface_xfer_rows: contiguous-run coalescing == the one-call-per-chunk loop (random layouts, failing shell spans, missing pages); --bench for numbers (CPU only).
++wb_xfer_coalesce_test = executable('wb-xfer-coalesce-unit',
++  'wb-xfer-coalesce-unit.c',
++  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
++  dependencies : [libapplegfx_vulkan_dep],
++  build_by_default : true,
++)
++test('guest surface xfer: run coalescing equals per-chunk transfer (random layouts)', wb_xfer_coalesce_test)
++
+ # x86 shared-state page announces the display's own mode (4K), not a fixed 1920x1080 (CPU only, mock shell).
+ display_ss_size_test = executable('display-shared-state-size-unit',
+   'display-shared-state-size-unit.c',
