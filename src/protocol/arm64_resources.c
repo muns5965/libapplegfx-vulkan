@@ -592,9 +592,11 @@ const lagfx_a64_stats_t *lagfx_a64_res_stats(lagfx_protocol_t *p) {
 
 /* An object leaves the table (replaced entry, 0x25, task teardown): its Vulkan objects may still be referenced by the command buffer being recorded or by
  * a submission whose fence has not signalled, so they are parked and destroyed only after that fence signalled (exec_finish / destroy). */
+static void ms_pay_last(mgr2_t *m, struct lagfx_vk_state *vk, lagfx_a64_obj_t *o);
 static void obj_release(mgr2_t *m, struct lagfx_vk_state *vk, lagfx_a64_obj_t *o) {
     if (!o) return;
     OT(m).obj_destroyed++; if (OT(m).obj_live) OT(m).obj_live--;
+    ms_pay_last(m, vk, o);   /* the last object over a surface the GPU rendered into and the guest was not told (owed): the frame goes to the guest pages before the mirror goes */
     if (BUSY(m)) {
         OT(m).obj_deferred++;
         if (m->ndead == m->capdead) {
@@ -612,9 +614,15 @@ static void obj_release(mgr2_t *m, struct lagfx_vk_state *vk, lagfx_a64_obj_t *o
 }
 static void dead_flush(mgr2_t *m, struct lagfx_vk_state *vk) {
     if (BUSY(m)) return;
-    for (uint32_t i = 0; i < m->ndead; i++) { obj_free_m(m, vk, m->dead[i]); m->st.destroyed++; }
-    m->ndead = 0;
-    limbo_retry(m, vk);
+    uint32_t i = 0;
+    for (; i < m->ndead; i++) {
+        ms_pay_last(m, vk, m->dead[i]);   /* released while an exec was in flight: the exec's result is owed now */
+        if (BUSY(m)) break;               /* the copy did not finish in the bounded wait: nothing it touches is freed */
+        obj_free_m(m, vk, m->dead[i]); m->st.destroyed++;
+    }
+    if (i < m->ndead) memmove(m->dead, m->dead + i, (m->ndead - i) * sizeof *m->dead);
+    m->ndead -= i;
+    if (!BUSY(m)) limbo_retry(m, vk);
 }
 
 static bool is_tex3d(const lagfx_a64_obj_t *o) { return o->img_type == VK_IMAGE_TYPE_3D; }
@@ -2551,6 +2559,25 @@ lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t wait_ms) {
 
 bool lagfx_a64_res_is_pending(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; return m && (m->pending || m->sw_fence); }
 bool lagfx_a64_res_swap_parked(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; return m && m->sw_fence != VK_NULL_HANDLE; }
+
+/* The last object over a mapped surface is going away while the surface still owes the guest the GPU's frame (=swap mode: flag 2 renders only mark it owed; a failed write-back owes it again).
+ * Apple's host has no such debt: the texture is a view of the guest's pages, so removing the object (0x25 / task teardown) leaves the rendered frame where the shell reads it. Here the image and
+ * its staging buffer are freed with the last object, so the frame is written first (one image -> staging copy, bounded wait, then the same finish as every other write-back). Not written
+ * (copy not finished, descriptor unreadable): the object is parked / freed as before, nothing is claimed. */
+static void ms_pay_last(mgr2_t *m, struct lagfx_vk_state *vk, lagfx_a64_obj_t *o) {
+    msurf_t *ms = o ? o->ms : NULL;
+    if (!ms || ms->refs != 1u || !ms->owed || !ms->host_valid || ms->plane == MS_PLANE_RGB541 || BUSY(m) || !m->p) return;
+    VkCommandBuffer cb;
+    if (!cb_begin(vk, &cb)) return;
+    m->epoch++;
+    const uint64_t gen = ++m->down_gen_seq;
+    const bool rec = ms_record_down(m, cb, ms, gen);
+    barrier(cb);
+    const bool ok = rec && vkEndCommandBuffer(cb) == VK_SUCCESS && submit_wait(vk, m, &cb) == LAGFX_A64_DONE;
+    if (cb) lagfx_vk_cmdbuf_free(vk, cb);
+    if (!ok) { if (ms->down_pending && ms->down_gen == gen) ms->down_pending = false; return; }   /* a timed-out copy is parked by submit_wait (BUSY): the caller keeps the object */
+    ms_finish_down(m->p, ms, gen);
+}
 
 uint32_t lagfx_a64_res_sync_to_guest(lagfx_protocol_t *p, uint32_t task, const uint32_t *refs, uint32_t n) {
     mgr2_t *m = p ? p->a64_res : NULL;
