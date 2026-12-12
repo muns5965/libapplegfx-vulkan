@@ -115,7 +115,6 @@ static void surf_lists(void) {
     l2[0] = ((PFN_SURF0 + 0u) << 2) | 1u; l2[1] = ((PFN_SURF0 + 1u) << 2);     /* page 1: not present */
 }
 /* byte offset of pixel (x, y) in the surface's page run */
-static uint8_t *half_px(uint32_t x, uint32_t y) { return surf_page(0) + SFIRST + (uint64_t)y * HROW + x * 8u; }
 static uint32_t *surf_px(uint32_t x, uint32_t y) { return (uint32_t *)(surf_page(0) + SFIRST + (uint64_t)y * SROW + x * 4u); }
 
 static int g_disp_cmds; static uint32_t g_disp_px;   /* display_command callbacks, and the guest pixel when the shell is told */
@@ -297,40 +296,7 @@ static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, 
     return true;
 }
 
-/* 0x34 invalidate {task, count, {ref, host invalid, host valid, guest invalid, guest valid}} */
-static void invalidate(lagfx_protocol_t *p, uint32_t stamp, uint32_t ref, uint8_t host_inv, uint8_t host_val, uint8_t guest_inv, uint8_t guest_val) {
-    uint8_t b[20] = {0}; uint32_t task = 1, cnt = 1;
-    memcpy(b, &task, 4); memcpy(b + 4, &cnt, 4); memcpy(b + 8, &ref, 4);
-    b[12] = host_inv; b[13] = host_val; b[14] = guest_inv; b[15] = guest_val;
-    submit(p, 0x34, stamp, (const uint32_t *)b, 5);
-}
-static void synchronize(lagfx_protocol_t *p, uint32_t stamp, uint32_t ref) {
-    uint32_t w[3] = { 1, 1, ref };
-    submit(p, 0x35, stamp, w, 3);
-}
-
-
 /* ---- binary16 reference (IEEE 754): independent of the library, used by the colour tests ---- */
-static uint16_t ref_half_from(float f, bool rtz) {
-    uint32_t b; memcpy(&b, &f, 4);
-    uint32_t sign = (b >> 16) & 0x8000u, e = (b >> 23) & 0xffu, m = b & 0x7fffffu;
-    if (e == 0xffu) return (uint16_t)(sign | 0x7c00u | (m ? 0x200u : 0u));
-    int32_t he = (int32_t)e - 127 + 15;
-    if (he >= 31) return (uint16_t)(sign | (rtz ? 0x7bffu : 0x7c00u));
-    uint32_t mant, shift;
-    if (he <= 0) { if (he < -10) return (uint16_t)sign; mant = m | 0x800000u; shift = (uint32_t)(14 - he); he = 0; }
-    else { mant = m; shift = 13; }
-    uint32_t q = mant >> shift, rem = mant & ((1u << shift) - 1u), half = 1u << (shift - 1u);
-    uint32_t out = he == 0 ? q : ((uint32_t)he << 10) | q;
-    if (!rtz && (rem > half || (rem == half && (out & 1u)))) out++;   /* carries into the exponent (and to Inf) correctly */
-    return (uint16_t)(sign | out);
-}
-static uint16_t ref_half_rne(float f) { return ref_half_from(f, false); }
-static uint16_t ref_half_rtz(float f) { return ref_half_from(f, true); }
-static bool ref_half_exact(float f) { return ref_half_rne(f) == ref_half_rtz(f); }
-static float ref_srgb_encode(float v) { return v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f; }
-static float ref_srgb_decode(float v) { return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
-
 #define CNT(p) ((p)->diag2.exec.run)
 
 
@@ -383,6 +349,19 @@ int main(void) {
     assert(*surf_px(32, 40) == BLUE && g_snap_px == BLUE);                     /* when the stamp finally went out, the frame was in the guest pages */
     assert(!lagfx_a64_res_is_pending(p));
     printf("PASS: a swap whose copy is parked publishes its stamp only after the frame is in the guest pages\n");
+
+    /* (3) the guest removes the only object over the surface (0x25 {task, ref}) after the exec rendered into it and before the swap. In Apple's host the render already lives in the
+     * guest's pages (the texture is a view of them) and removing the object touches nothing, so the swap shows the frame. Here the surface mirror (image + owed write-back) went with its last
+     * object: the frame was thrown away and the swap showed the pages as they were before the render. */
+    surf_fill(SENT);
+    run_exec(p, 120, REF_M1, 2, k_blue, false, res, 1, true);
+    assert(cell(1) == 120 && *surf_px(32, 40) == 0xabababab && (lagfx_a64_res_display_note(p, MAP_OK) & LAGFX_A64_DSP_GPU));
+    { uint32_t w[2] = { 1, REF_M1 }; submit(p, 0x25, 121, w, 2); }
+    swap_to(p, 122, MAP_OK);
+    assert(cell(1) == 122);
+    printf("INFO: after object removal + swap the guest pixel is 0x%08x (BLUE = 0x%08x, sentinel 0xabababab)\n", *surf_px(32, 40), BLUE);
+    assert(*surf_px(32, 40) == BLUE);                                          /* FAILS BEFORE THE FIX */
+    printf("PASS: the frame an owed surface held reaches the guest even when its last object was removed before the swap\n");
 
     lagfx_arm64_cq_shutdown(p, 0);
     lagfx_a64_exec_free(p);
