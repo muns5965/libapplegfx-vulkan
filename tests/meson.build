@@ -1587,6 +1587,17 @@ if fs.is_file(meson.current_source_dir() / 'stamp-policy-unit.c')
   test('stamp completion contract (unit)', sp_test)
 endif
 
+# Stamp-cell write failure: pins the guest-visible outcome when shell.write_memory refuses the stamp cell (IRQ + pending bit still set, cell unchanged; later stamp publishes). Host unit test.
+if fs.is_file(meson.current_source_dir() / 'stamp-write-fail-unit.c')
+  swf_test = executable('stamp-write-fail-unit',
+    'stamp-write-fail-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('stamp write failure (unit)', swf_test)
+endif
+
 # Hold ledger: time spent inside the library per call site (counters, slow-call lines + cap, 10 s summary window, formatter, overhead).
 if fs.is_file(meson.current_source_dir() / 'arm64-hold-unit.c')
   hold_test = executable('arm64-hold-unit',
