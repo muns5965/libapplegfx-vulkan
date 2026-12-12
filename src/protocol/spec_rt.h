@@ -8,6 +8,9 @@
  * Bounds: at most LAGFX_SPECRT_MAX_ENTRIES entries and LAGFX_SPECRT_MAX_BYTES of SPIR-V in total (one module is 7-14 KB, the 75 KB source module is not stored); least recently
  * used entries are evicted first. A SPIR-V larger than the byte cap is not stored. The cache holds copies only: no pointer to a pipeline, task or Vulkan object, so it is safe
  * across pipeline / task drop and re-creation (a guest task drop frees the pipeline objects, not these bytes); it is guarded by one mutex.
+ * These two limits belong to this PROCESS-WIDE cache only. They are NOT the per-pipeline limit of 48 fragment-variant slots (A64_FS_VARIANTS, arm64_exec_run.c): a slot owns its VkShaderModule and is never freed by an
+ * eviction here; an entry evicted here makes the next draw of that config translate again (the cache is how a slot's module identity is looked up), it does not make the pipeline use another slot; a pipeline with 48 slots
+ * in use refuses a 49th module identity (counter spec_variant_full, draw skipped) however empty this cache is.
  * LAGFX_SPEC_RT=0 turns runtime specialization off (the only switch; default on: it only ever acts on a draw whose original pipeline failed).
  * SPDX-License-Identifier: MIT */
 #ifndef LAGFX_SPEC_RT_H

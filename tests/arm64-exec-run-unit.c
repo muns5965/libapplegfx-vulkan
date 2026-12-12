@@ -322,14 +322,14 @@ static int g_bundle_spv;   /* resolver: hand out the SPIR-V (exec-failure bundle
 static int g_quar_spv;     /* resolver: hand out the SPIR-V of exactly the modules it picked (arm64-quarantine-unit.c: the quarantine key is the SPIR-V hash pair, so REF_PIPE and REF_PIPE2 differ) */
 static void rel(void *u) { (void)u; g_released++; }
 /* runtime specialization (spec_fs callback of the pipeline source): a mock that decides by the first config byte. 0x10 / 0x11 -> module 1, 0x12 -> module 2 (same bytes, another identity),
- * 0x13 -> declined, 0x14 -> failed, 0x15 -> a module whose resources are not in the pipeline's table */
+ * 0x13 -> declined, 0x14 -> failed, 0x40 and above -> module identity = the byte (same bytes) */
 static int g_rt_calls, g_rt_spv_calls;
 static int mock_spec_fs(const lagfx_a64_pipeline_src_t *src, lagfx_protocol_t *p, const uint8_t *cfg, uint32_t len, uint64_t *rid, uint8_t **spv, size_t *sz) {
     (void)src; (void)p; (void)len;
     g_rt_calls++;
     if (cfg[0] == 0x13) return 0;
     if (cfg[0] == 0x14) return -1;
-    *rid = cfg[0] == 0x12 ? 2u : 1u;
+    *rid = cfg[0] >= 0x40 ? cfg[0] : cfg[0] == 0x12 ? 2u : 1u;   /* 0x40.. : one module identity per value (the 48-slot test) */
     if (spv) { g_rt_spv_calls++; *spv = malloc(sizeof k_fs_half_spv); memcpy(*spv, k_fs_half_spv, sizeof k_fs_half_spv); *sz = sizeof k_fs_half_spv; }
     return 1;
 }
@@ -1019,7 +1019,19 @@ static void test_exec_spec_rt(void) {
     spec_scenario(tab, 1, 0x1111, 1, 4, (const uint8_t (*)[52])s, zo, 1);
     assert(g_sR.draws == 0 && g_sR.spec_rt_built == 0 && g_rt_calls == 0);
     unsetenv("LAGFX_SPEC_FS");
-    puts("PASS: runtime specialization: only after the original failed, one slot per module identity, table match first, declined / failed counted and skipped, LAGFX_SPEC_RT=0 / LAGFX_SPEC_FS=0 off");
+    /* 7. the per-pipeline limit of 48 fragment-variant slots (A64_FS_VARIANTS) is NOT the SPIR-V cache's limit (24 entries / 1 MiB, spec_rt.h; the mock here does not use that cache at all): the 49th and 50th
+     * distinct module identity of one pipeline object are skipped and counted spec_variant_full (draws_skipped, never a failed build), a config that already owns a slot is still served, and nothing is rebuilt */
+    {   static uint8_t sq[51][52]; static uint64_t z51[51];
+        for (int i = 0; i < 50; i++) sq[i][0] = (uint8_t)(0x40 + i);
+        sq[50][0] = 0x40;
+        g_rt_spv_calls = 0;
+        spec_scenario(tab, 1, 0x1111, 1, 4, (const uint8_t (*)[52])sq, z51, 51);
+        assert(g_sR.spec_rt_built == 48 && g_sR.spec_draws == 49 && g_sR.draws == 49);   /* 48 slots + the repeat of the first config */
+        assert(g_sR.spec_variant_full == 2 && g_sR.draws_skipped == 2);                  /* identities 49 and 50 */
+        assert(g_sR.spec_rt_hit == 1 && g_sR.spec_rt_failed == 0 && g_sR.spec_build_failed == 0);
+        assert(g_rt_spv_calls == 48);                                                     /* the SPIR-V is only asked for when a slot is made: not for the full pipeline's refusals */
+    }
+    puts("PASS: runtime specialization: only after the original failed, one slot per module identity, table match first, declined / failed counted and skipped, LAGFX_SPEC_RT=0 / LAGFX_SPEC_FS=0 off, the 49th identity of a pipeline is spec_variant_full");
 }
 
 static void test_exec_fetch(void) {

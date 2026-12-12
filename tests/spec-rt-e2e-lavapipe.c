@@ -283,7 +283,7 @@ static void expect(const char *what, cnt_t d, uint64_t draws, uint64_t skipped, 
 static void same(const char *what, const img_t *got, const img_t *want, unsigned ulps) {
     double md; unsigned n = diff_px(got, want, &md), mu = max_ulp(got, want);
     CHECK(mu <= ulps, "%s: %u half values differ from the original module's output (max %u half-float steps, max abs diff %g; allowed %u steps)", what, n, mu, md, ulps);
-    printf("  %s: %u of %u half values differ, max %u half-float step(s), max abs diff %g\n", what, n, RT_W * RT_H * 8u, mu, md);
+    if (mu || getenv("E2E_VERBOSE")) printf("  %s: %u of %u half values differ, max %u half-float step(s), max abs diff %g\n", what, n, RT_W * RT_H * 8u, mu, md);
 }
 #define DRAW(which, what, tol, nd, nskip, nspec, ntab, nbuilt, nhit) do { a = snap(p); g_rng = 12345; draw_cfg(p, cfg[which], &got); expect(what, delta(snap(p), a), nd, nskip, nspec, ntab, nbuilt, nhit); same(what, &got, &ref[which], tol); } while (0)
 #define K_B_ULPS 1u   /* the documented K-B deviation: one half-float step (2^-11 relative; tests/spec-rt-pixel-equiv.sh) */
@@ -372,6 +372,30 @@ int main(void) {
         g_tamper = 0; a = snap(p); g_rng = 12345; draw_cfg(p, cfg[C_KA], &got);
         CHECK(delta(snap(p), a).draws == 0, "a refused module is not retried on the same pipeline object");
         printf("PASS: a non-conforming specialized module: draw skipped, counted once, remembered (no per-draw work)\n");
+        lagfx_a64_exec_drop_task(p, 1); unmk(p);
+    }
+
+    /* 5. TWO SEPARATE LIMITS: the process-wide SPIR-V cache holds LAGFX_SPECRT_MAX_ENTRIES (24) entries, one pipeline object has A64_FS_VARIANTS (48) fragment-variant slots. 26 distinct configs (K-C with its masked byte 0
+     * set to 0x01..0x14 and 0x16..0x1b, none in the product table): the cache evicts, the slots (which own the VkShaderModules) do not; a config whose SPIR-V was evicted is translated again for its identity and found in its slot,
+     * not given a second one */
+    {   enum { NX = 26 };
+        static uint8_t xc[NX][52]; static img_t xref[NX];
+        for (int i = 0; i < NX; i++) { unhex(K_C, xc[i]); xc[i][0] = (uint8_t)(i < 20 ? i + 1 : i + 2);   /* 0x15 is K-C itself */ CHECK(!lagfx_specfs_match(xc[i]), "premise: config %d is in the table", i); }
+        g_refuse = 0; lagfx_specrt_clear();
+        lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE); setup_task(p);
+        for (int i = 0; i < NX; i++) { g_rng = 12345; draw_cfg(p, xc[i], &xref[i]); }
+        lagfx_a64_exec_drop_task(p, 1); unmk(p);
+        g_refuse = 1; lagfx_specrt_clear();
+        p = mk(LAGFX_PROTO_ARM64_VMAPPLE); setup_task(p);
+        cnt_t a;
+        for (int i = 0; i < NX; i++) { a = snap(p); g_rng = 12345; draw_cfg(p, xc[i], &got); expect("26 distinct configs", delta(snap(p), a), 1, 0, 1, 0, 1, 0); same("config", &got, &xref[i], 0); }
+        unsigned n; uint64_t ev; size_t by; lagfx_specrt_stats(&n, &by, &ev);
+        CHECK(n == LAGFX_SPECRT_MAX_ENTRIES && ev == NX - LAGFX_SPECRT_MAX_ENTRIES && by <= LAGFX_SPECRT_MAX_BYTES, "cache after 26 configs: %u entries, %llu evicted, %zu bytes", n, (unsigned long long)ev, by);
+        CHECK(snap(p).spec_variant_full == 0 && snap(p).spec_rt_built == NX, "slots: %llu built", (unsigned long long)snap(p).spec_rt_built);
+        a = snap(p); g_rng = 12345; draw_cfg(p, xc[0], &got);   /* the first config: its SPIR-V was evicted, its slot was not */
+        expect("config 0 after its cache entry was evicted", delta(snap(p), a), 1, 0, 1, 0, 0, 1); same("config 0 again", &got, &xref[0], 0);
+        lagfx_specrt_stats(&n, NULL, &ev); CHECK(n == LAGFX_SPECRT_MAX_ENTRIES, "cache entries %u", n);
+        printf("PASS: 26 distinct configs: the 24-entry SPIR-V cache evicted %llu, no variant slot was lost or duplicated (26 of 48 used), the evicted config still maps to its slot\n", (unsigned long long)ev);
         lagfx_a64_exec_drop_task(p, 1); unmk(p);
     }
     g_refuse = 0;
