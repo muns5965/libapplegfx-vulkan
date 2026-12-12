@@ -40,7 +40,9 @@
 #define TOP_PFN    17u
 #define LEAF_PFN   18u
 #define DATA_PFN0  32u
+#ifndef NVPN
 #define NVPN       24u
+#endif
 
 static uint8_t *g_mem;
 static bool rd(void *o, uint64_t gpa, uint64_t len, void *dst) { (void)o; if (gpa + len > MEM_SIZE) return false; memcpy(dst, g_mem + gpa, len); return true; }

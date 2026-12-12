@@ -4108,3 +4108,15 @@ if fs.is_file(meson.current_source_dir() / 'heap-tex-size-unit.c') and vulkan_de
   )
   test('heap texture size and alignment (unit, lavapipe)', heap_tex_size_test, timeout : 60)
 endif
+
+# END-TO-END host test of the runtime-specialization glue (real lagfx_a64_pipeline_resolve -> spec_fs_cb -> pipeline build -> draw), lavapipe only
+if fs.is_file(meson.current_source_dir() / 'spec-rt-e2e-lavapipe.c') and vulkan_dep.found()
+  spec_rt_e2e_test = executable('spec-rt-e2e-lavapipe',
+    'spec-rt-e2e-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('runtime specialization end to end: real resolve -> spec_fs_cb -> pipeline -> draw (lavapipe)', spec_rt_e2e_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
