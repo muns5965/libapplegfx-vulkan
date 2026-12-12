@@ -101,6 +101,8 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p);
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p);
 /* While set, an exec never defers for an async build: it builds synchronously (the bound on a deferred command's wait ran out). The drain sets it around ONE dispatch. */
 void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on);
+/* The display swap being dispatched left its write-back copy parked (the frame is not in the guest pages yet): the swap's stamp is held until that copy was paid (or the GPU FAULTed), like the stamp of a pending exec. No-op without a parked copy / completion queue. */
+void lagfx_a64_exec_hold_swap_stamp(lagfx_protocol_t *p);
 
 /* LAGFX_PIPE_CHAN_HOLD=1 (default OFF, only meaningful with LAGFX_PIPE_ASYNC=1): a channel whose command waits for a pipeline build holds ONLY itself (and execs of other channels that share a
  * resource of the same task with it and are younger); other channels keep executing. chan_wait_held: channel ch's deferred command still has to wait (its own build is queued / running,

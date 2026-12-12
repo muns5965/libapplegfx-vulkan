@@ -68,6 +68,7 @@ void lagfx_a64_res_blit_segment(lagfx_a64_rexec_t *x, const uint8_t *body, uint3
 lagfx_a64_status_t lagfx_a64_res_end(lagfx_a64_rexec_t *x) { (void)x; return LAGFX_A64_FAILED; }
 lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t w) { (void)p; (void)w; return LAGFX_A64_DONE; }
 bool lagfx_a64_res_is_pending(lagfx_protocol_t *p) { (void)p; return false; }
+bool lagfx_a64_res_swap_parked(lagfx_protocol_t *p) { (void)p; return false; }
 bool lagfx_a64_test_hung_untracked(lagfx_protocol_t *p) { (void)p; return false; }
 uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_test_hung_release(lagfx_protocol_t *p) { (void)p; }
@@ -2549,6 +2550,7 @@ lagfx_a64_status_t lagfx_a64_res_poll(lagfx_protocol_t *p, uint32_t wait_ms) {
 }
 
 bool lagfx_a64_res_is_pending(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; return m && (m->pending || m->sw_fence); }
+bool lagfx_a64_res_swap_parked(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; return m && m->sw_fence != VK_NULL_HANDLE; }
 
 uint32_t lagfx_a64_res_sync_to_guest(lagfx_protocol_t *p, uint32_t task, const uint32_t *refs, uint32_t n) {
     mgr2_t *m = p ? p->a64_res : NULL;

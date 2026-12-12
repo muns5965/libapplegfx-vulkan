@@ -303,6 +303,7 @@ void lagfx_a64_test_ms_force_pending(lagfx_protocol_t *p, uint32_t mapping);  /*
 void              lagfx_a64_res_life_log(lagfx_protocol_t *p);   /* LAGFX_RES_LIFE=1: g7-res-life lines (writer / reader / upload / download history per texture object) */
 uint32_t          lagfx_a64_res_display_swap(lagfx_protocol_t *p);   /* LAGFX_ARM64_MAPPED_WRITEBACK=swap: pay the owed mapped surfaces (before a display command is forwarded) */
 bool              lagfx_a64_res_is_pending(lagfx_protocol_t *p);
+bool              lagfx_a64_res_swap_parked(lagfx_protocol_t *p);   /* a display-swap write-back copy was submitted and its fence has not been seen signalled: the guest pages do not hold that frame yet */
 uint32_t          lagfx_a64_res_present_idle(lagfx_protocol_t *p);   /* from the shell's completion timer: pays surfaces still owed to the guest (the last frame before the guest goes quiet); never waits; LAGFX_PRESENT_IDLE=0 off */
 bool              lagfx_a64_res_owed_or_parked(lagfx_protocol_t *p);   /* a mapped surface is owed to the guest or a swap copy is parked */
 /* Classifies the surface a display swap names (call after lagfx_a64_res_display_swap, before the command is forwarded). Returns a mask of LAGFX_A64_DSP_*; no side effects. */

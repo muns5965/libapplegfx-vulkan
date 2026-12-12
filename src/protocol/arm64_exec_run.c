@@ -47,6 +47,7 @@ void lagfx_a64_exec_free(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { (void)p; return 0; }
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on) { (void)p; (void)on; }
+void lagfx_a64_exec_hold_swap_stamp(lagfx_protocol_t *p) { (void)p; }
 bool lagfx_a64_exec_chan_hold_enabled(void) { return false; }
 bool lagfx_a64_exec_chan_wait_held(lagfx_protocol_t *p, uint32_t ch) { (void)p; (void)ch; return false; }
 void lagfx_a64_exec_chan_wait_clear(lagfx_protocol_t *p, uint32_t ch) { (void)p; (void)ch; }
@@ -2868,6 +2869,20 @@ static bool pending_wait(void *opaque, uint64_t timeout_ns, bool *failed) {
     return true;
 }
 static void pending_release(void *opaque) { (void)opaque; }   /* nothing to free: teardown (lagfx_a64_exec_free) owns the exec */
+/* The completion queue's view of a display-swap write-back copy that was still running when the swap was dispatched: paid (the frame is in the guest pages) or not. */
+static bool swap_copy_wait(void *opaque, uint64_t timeout_ns, bool *failed) {
+    lagfx_protocol_t *p = opaque;
+    if (!lagfx_a64_res_swap_parked(p)) return true;
+    lagfx_a64_status_t st = lagfx_a64_res_poll(p, (uint32_t)(timeout_ns / 1000000ull));
+    if (st == LAGFX_A64_FAILED) { if (failed) *failed = true; return true; }   /* faulted copy: the stamp completes as failed, in order */
+    return !lagfx_a64_res_swap_parked(p);
+}
+void lagfx_a64_exec_hold_swap_stamp(lagfx_protocol_t *p) {
+    if (!lagfx_a64_res_swap_parked(p)) return;
+    lagfx_arm64_gpu_work_t w = { p, swap_copy_wait, pending_release };
+    (void)lagfx_arm64_submit_add_work(lagfx_arm64_submit_current(p), &w);   /* no queue: the caller owns the stamp (as for a pending exec) */
+}
+
 
 /* The per-exec pipeline sequence (every change of pipeline / pass / fetch in draw order), printed when an exec did not complete: fence never signalled
  * (PENDING) or the wait failed (DEVICE_LOST etc.). `why` names the path. nlog_dropped = changes beyond the 24-entry table. */

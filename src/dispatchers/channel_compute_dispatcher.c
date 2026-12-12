@@ -124,6 +124,7 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
                                dev && dev->shell_ext.display_command && hdr->payload, dseen);
                 p->diag2.display_submits++;
                 lagfx_a64_res_display_swap(p);   /* =swap mode: the owed display surfaces reach the guest before the shell looks */
+                lagfx_a64_exec_hold_swap_stamp(p);   /* a copy that did not finish in the bounded wait: the swap's stamp waits for it */
                 lagfx_a64_display_count(p, hdr);
                 if (dev && dev->shell_ext.display_command && hdr->payload) {
                     dev->shell_ext.display_command(dev->desc.shell.opaque, p->current_chan_id,
