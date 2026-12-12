@@ -10,6 +10,8 @@
 #include "../air2spv/constexpr_sampler.h"
 #include "../air2spv/spv_reflect.h"
 #include "../air2spv/translate.h"
+#include "../air2spv/air_spec.h"
+#include "spec_rt.h"
 #include "../air2spv/binding_alloc.h"
 #include "../common/le.h"
 #include "../common/log.h"
@@ -486,6 +488,81 @@ int lagfx_a64_map_stage_bindings(const uint8_t *spv, size_t len, int st, const l
     return LAGFX_A64_MAP_OK;
 }
 
+/* A runtime-specialized fragment module must present the SAME resource contract as the original module the pipeline's layout / descriptor writes were made for. The binding number of
+ * an input attachment has no meaning (it is identified by InputAttachmentIndex, see lagfx_a64_fbfetch_check), so those are renumbered to the original's number for the same colour
+ * attachment; every other resource must already carry the original's binding number and kind. false = some resource of the module is not in the original's table (the module is not
+ * used). Rewrites `spv` in place (module already offset by the fragment binding base). */
+bool lagfx_a64_conform_spec_bindings(uint8_t *spv, size_t len, const lagfx_a64_bind_t *bind, uint32_t nb) {
+    if (!spv || len < 20u || (len & 3u)) return false;
+    uint32_t *sw = (uint32_t *)(void *)spv;   /* the caller's buffer is a malloc'ed SPIR-V: word aligned */
+    const size_t nw = len / 4u;
+    struct { uint32_t id, ia, bpos; bool has_ia, has_b; } v[64]; unsigned nv = 0;
+    for (size_t i = 5; i < nw;) {
+        const uint32_t op = sw[i] & 0xffffu, n = sw[i] >> 16;
+        if (!n || i + n > nw) return false;
+        if (op == 71u && n >= 4u && (sw[i + 2] == 43u || sw[i + 2] == 33u)) {   /* OpDecorate id InputAttachmentIndex / Binding */
+            unsigned k = 0; while (k < nv && v[k].id != sw[i + 1]) k++;
+            if (k == nv) { if (nv == 64u) return false; v[nv].id = sw[i + 1], v[nv].has_ia = v[nv].has_b = false, nv++; }
+            if (sw[i + 2] == 43u) v[k].ia = sw[i + 3], v[k].has_ia = true; else v[k].bpos = (uint32_t)(i + 3), v[k].has_b = true;
+        }
+        i += n;
+    }
+    for (unsigned k = 0; k < nv; k++) {
+        if (!v[k].has_ia || !v[k].has_b) continue;
+        unsigned j = 0; while (j < nb && !(bind[j].kind == LAGFX_A64_BIND_INPUT && bind[j].stage == 1u && bind[j].metal_index == (int16_t)v[k].ia)) j++;
+        if (j == nb) return false;   /* reads an attachment the original did not */
+        sw[v[k].bpos] = bind[j].binding;
+    }
+    lagfx_spv_binding_t tmp[LAGFX_A64_MAX_REFLECT];
+    const size_t nt = lagfx_spv_reflect_bindings(spv, len, tmp, LAGFX_A64_MAX_REFLECT);
+    if (nt > LAGFX_A64_MAX_REFLECT) return false;
+    for (size_t t = 0; t < nt; t++) {
+        if (tmp[t].set != 0u) return false;
+        unsigned j = 0; while (j < nb && !(bind[j].binding == tmp[t].binding && bind[j].kind == (uint8_t)tmp[t].kind && bind[j].stage == 1u)) j++;
+        if (j == nb) return false;
+    }
+    return true;
+}
+
+/* Runtime specialization of a fragment function (arm64_exec_run.h spec_fs; pure CPU): AIR-level constant propagation of the Buffer0 config (air_spec.c), translated with the same
+ * settings as the original (vs_keys, demote, narrow, fragment binding base). Cached process-wide by (shader pair + translator settings, the config bytes the module depends on).
+ * Fails closed: a specialization that cannot be translated yields no module (the caller keeps the existing behaviour); the reference-stub fallback of the translator is off here.
+ * Returns 1 = module (*rid its identity; *spv, when asked, a malloc'ed copy), 0 = nothing to fold / not applicable, -1 = failed. Declined and failed results are cached per exact config. */
+int lagfx_a64_spec_fs_build(const uint8_t *bc, size_t bc_len, const lagfx_stage_keys_t *vkeys, uint32_t fbase, uint64_t vs_hash, uint64_t fs_hash, bool demote, bool narrow,
+                            const uint8_t *cfg, uint32_t len, uint64_t *rid, uint8_t **spv, size_t *sz) {
+    if (!bc || !bc_len || !cfg || !len || len > LAGFX_AIR_SPEC_MAX_CFG) return 0;
+    const uint64_t ctxk[4] = { vs_hash, fs_hash, (uint64_t)demote | (uint64_t)narrow << 1 | (uint64_t)(vkeys ? vkeys->typed : 0) << 2 | (uint64_t)fbase << 8, len };
+    const uint64_t ctx = lagfx_specrt_hash(ctxk, sizeof ctxk);
+    lagfx_specrt_hit_t hit;
+    if (lagfx_specrt_find(ctx, cfg, len, &hit, spv)) {
+        if (hit.status != 1) return hit.status;
+        if (rid) *rid = hit.spv_hash;
+        if (sz) *sz = hit.spv_bytes;
+        return spv && !*spv ? -1 : 1;
+    }
+    uint8_t *out = NULL; size_t osz = 0; int st = -1; uint8_t mask[LAGFX_SPECRT_CFG_MAX]; memset(mask, 0, sizeof mask);
+    lagfx_air_module_t *m = NULL; lagfx_air_spec_info_t info;
+    if (lagfx_air_module_open(bc, bc_len, &m) != LAGFX_OK || !m) goto done;
+    memset(&info, 0, sizeof info);
+    const lagfx_status_t ss = lagfx_air_specialize_buffer(m, 0, cfg, len, &info);
+    if (ss != LAGFX_OK || !info.changed) { st = ss == LAGFX_OK ? 0 : -1; goto done; }   /* nothing to fold / not understood: the module is untouched, not used */
+    memcpy(mask, info.mask, sizeof mask);
+    lagfx_air2spv_set_discard_demote(demote), lagfx_air2spv_set_narrow_int64(narrow ? 1 : 0), lagfx_air2spv_set_no_stub_fallback(1);
+    const lagfx_status_t ts = lagfx_air2spv_translate_module_ex(m, vkeys, &out, &osz);
+    lagfx_air2spv_set_no_stub_fallback(0);
+    if (ts != LAGFX_OK || !out || !osz || (osz & 3u)) { free(out); out = NULL; goto done; }
+    lagfx_spv_offset_bindings(out, osz, fbase);
+    st = 1;
+done:
+    lagfx_air_module_free(m);
+    if (st != 1) { lagfx_specrt_put(ctx, cfg, len, NULL, st, NULL, 0); free(out); return st; }
+    (void)lagfx_specrt_put(ctx, cfg, len, mask, 1, out, osz);   /* false = over the byte cap: still usable now, rebuilt on the next draw */
+    if (rid) *rid = lagfx_specrt_hash(out, osz);
+    if (sz) *sz = osz;
+    if (spv) *spv = out; else free(out);
+    return 1;
+}
+
 /* ---- the resolver (Vulkan) ---- */
 
 #ifndef LAGFX_HAVE_VULKAN
@@ -519,6 +596,8 @@ typedef struct {
     lagfx_pipeline_diag_t diag;              /* failure bundle inputs (only filled when the bundle option is on: pipeline_bundle.h) */
     uint8_t *vbc, *fbc;                      /* copies of the AIR bitcode, same condition (owned) */
     char vfn[96], ffn[96], origin[96];
+    uint8_t *sbc; size_t sbc_len;            /* the fragment AIR kept for runtime specialization (spec_fs; only for a large fragment module that has a buffer-0 argument; owned) */
+    lagfx_stage_keys_t vkeys; uint32_t fbase; uint64_t vs_hash, fs_hash;   /* what the fragment translation was made with (stage-in linking, the fragment binding base) */
 } pres_t;
 
 static void pres_release(void *u) {
@@ -528,6 +607,7 @@ static void pres_release(void *u) {
     if (r->dsl) vkDestroyDescriptorSetLayout(r->dev, r->dsl, NULL);
     if (r->vs) vkDestroyShaderModule(r->dev, r->vs, NULL);
     if (r->fs) vkDestroyShaderModule(r->dev, r->fs, NULL);
+    free(r->sbc);
     free(r->vspv); free(r->fspv); free(r->vbc); free(r->fbc);
     free(r);
 }
@@ -613,6 +693,16 @@ static bool translate(lagfx_protocol_t *p, const lagfx_metallib_function_t *f, c
     /* OPT-IN (LAGFX_SPV_SSA=1..4, default OFF: nothing below runs and the module is the translator's, byte for byte): Function variables -> SSA, see src/vulkan/spv_ssa.h. A failure keeps the original. */
     if (lagfx_spv_ssa_env_mode()) lagfx_spv_ssa_apply_env(spv, sz, keys_out ? "vertex" : "fragment");
     return true;
+}
+
+#define SPECRT_MIN_FS_SPV 65536u   /* only a fragment module the Adreno driver may refuse (the A2Xghfc uber module is 286 KB) is worth keeping the AIR for */
+static int spec_fs_cb(const lagfx_a64_pipeline_src_t *src, lagfx_protocol_t *p, const uint8_t *cfg, uint32_t len, uint64_t *rid, uint8_t **spv, size_t *sz) {
+    pres_t *r = src ? src->user : NULL;
+    if (!r || !r->sbc) return 0;
+    lagfx_device_t *dv = (lagfx_device_t *)p->dev;
+    const bool demote = dv && dv->vk && (dv->vk->caps_enabled & LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_DEMOTE));
+    const bool narrow = dv && dv->vk && !(dv->vk->caps_enabled & LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_INT64)) && !(getenv("LAGFX_NO_INT64_NARROW") && !strcmp(getenv("LAGFX_NO_INT64_NARROW"), "1"));
+    return lagfx_a64_spec_fs_build(r->sbc, r->sbc_len, &r->vkeys, r->fbase, r->vs_hash, r->fs_hash, demote, narrow, cfg, len, rid, spv, sz);
 }
 
 bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, const uint32_t entry[3], lagfx_a64_pipeline_src_t *out) {
@@ -718,7 +808,8 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
     }
 
     /* descriptor bindings: fragment bindings move to a range disjoint from the vertex module's (as the x86 draw path does), then the merged set-0 layout */
-    lagfx_spv_offset_bindings(fspv, fsz, lagfx_a64_frag_base(vspv, vsz));
+    const uint32_t fbase = lagfx_a64_frag_base(vspv, vsz);
+    lagfx_spv_offset_bindings(fspv, fsz, fbase);
     const uint8_t *blobs[2] = { vspv, fspv };
     const size_t lens[2] = { vsz, fsz };
     r = calloc(1, sizeof *r);
@@ -786,6 +877,15 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
         out->desc.diag = &r->diag;
     }
     r->vspv = vspv, r->vsz = vsz, r->fspv = fspv, r->fsz = fsz;
+    if (fsz >= SPECRT_MIN_FS_SPV && lagfx_specrt_enabled()) {   /* a large fragment module with a buffer-0 argument may be refused by the driver: keep its AIR so it can be specialized to a draw's config (spec_fs_cb) */
+        bool b0 = false;
+        for (size_t k = 0; k < nfab; k++) if (fab[k].kind == 1 && fab[k].metal_index == 0) b0 = true;
+        if (b0 && (r->sbc = malloc(ff->bitcode_len)) != NULL) {
+            memcpy(r->sbc, ff->bitcode, ff->bitcode_len);
+            r->sbc_len = ff->bitcode_len, r->vkeys = vkeys, r->fbase = fbase, r->vs_hash = out->vs_hash, r->fs_hash = out->fs_hash;
+            out->spec_fs = spec_fs_cb;
+        }
+    }
     vspv = fspv = NULL;
     out->blob_hash = lagfx_a64_hash64(blob, blen);
     out->release = pres_release, out->user = r;

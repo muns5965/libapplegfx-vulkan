@@ -37,6 +37,7 @@ lagfx_sources += files(
   'draw_diag.c',
   'spec_fs.c',        # pre-built AIR-specialized A2Xghfc fragment modules (fallback when the original pipeline cannot be built)
   'spec_fs_data.c',
+  'spec_rt.c',        # process-wide bounded LRU cache of runtime-specialized fragment modules
   'cfg_capture.c',    # bounded per-draw diagnostics (G7_DRAW_DIAG)
   'diag.c',         # command diagnostics (logging + counters only)
   'gap_diag.c',     # idle-gap diagnostics (default on): gap detector, op 0x0009 line, first swaps / pass / draw after a gap

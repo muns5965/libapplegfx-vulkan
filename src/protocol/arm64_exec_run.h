@@ -46,7 +46,7 @@ typedef struct {
     uint64_t cxs_raw;   /* the raw i64 sampler word of the AIR (air2spv/constexpr_sampler.h) */
     uint8_t ia_class;   /* BIND_INPUT: numeric class the shader reads the attachment as (lagfx_spv_binding_t::sampled_class: 0 float, 1 uint, 2 sint) */
 } lagfx_a64_bind_t;   /* one set-0 binding of a resolved pipeline */
-typedef struct {
+typedef struct lagfx_a64_pipeline_src {
     lagfx_pipeline_desc_t desc;
     /* Resources of set 0 (all zero = the pipeline has none: desc.layout is the empty layout). Each: the Vulkan binding, its kind, the stage whose Metal
      * table feeds it (0 vertex buffers table = tag 125, 1 fragment tables = tags 110/114/112) and the Metal index into that table. */
@@ -61,6 +61,10 @@ typedef struct {
     struct lagfx_a64_tile_pipe *tile;   /* non-NULL = a tile pipeline (descriptor tag 0x33, arm64_tile.c): none of the graphics fields above is used, draws are ignored while it is bound */
     void (*release)(void *user);    /* optional, called when the pipeline object dies (shader modules etc. belong to the resolver) */
     void *user;
+    /* optional (NULL = the fragment function is not eligible): RUNTIME specialization of the fragment function for the 52-byte (cfg_len) config of fragment buffer 0 (air_spec.h, spec_rt.h).
+     * The resolver keeps the fragment AIR for it. Returns 1 = a module exists (*rid = its identity; when spv != NULL, *spv = a malloc'ed SPIR-V with the same bindings as the original
+     * fragment module, *sz its bytes), 0 = not applicable / nothing to fold, -1 = failed. Called only after the original pipeline could not be built. */
+    int (*spec_fs)(const struct lagfx_a64_pipeline_src *src, lagfx_protocol_t *p, const uint8_t *cfg, uint32_t cfg_len, uint64_t *rid, uint8_t **spv, size_t *sz);
 } lagfx_a64_pipeline_src_t;
 
 typedef bool (*lagfx_a64_pipeline_resolver_t)(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref,

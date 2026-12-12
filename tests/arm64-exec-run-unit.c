@@ -319,6 +319,18 @@ static int g_uber;   /* resolver: label the pipeline as the Uber pair (AIR hashe
 static int g_bundle_spv;   /* resolver: hand out the SPIR-V (exec-failure bundle test) */
 static int g_quar_spv;     /* resolver: hand out the SPIR-V of exactly the modules it picked (arm64-quarantine-unit.c: the quarantine key is the SPIR-V hash pair, so REF_PIPE and REF_PIPE2 differ) */
 static void rel(void *u) { (void)u; g_released++; }
+/* runtime specialization (spec_fs callback of the pipeline source): a mock that decides by the first config byte. 0x10 / 0x11 -> module 1, 0x12 -> module 2 (same bytes, another identity),
+ * 0x13 -> declined, 0x14 -> failed, 0x15 -> a module whose resources are not in the pipeline's table */
+static int g_rt_calls, g_rt_spv_calls;
+static int mock_spec_fs(const lagfx_a64_pipeline_src_t *src, lagfx_protocol_t *p, const uint8_t *cfg, uint32_t len, uint64_t *rid, uint8_t **spv, size_t *sz) {
+    (void)src; (void)p; (void)len;
+    g_rt_calls++;
+    if (cfg[0] == 0x13) return 0;
+    if (cfg[0] == 0x14) return -1;
+    *rid = cfg[0] == 0x12 ? 2u : 1u;
+    if (spv) { g_rt_spv_calls++; *spv = malloc(sizeof k_fs_half_spv); memcpy(*spv, k_fs_half_spv, sizeof k_fs_half_spv); *sz = sizeof k_fs_half_spv; }
+    return 1;
+}
 static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, uint32_t ref, const uint32_t e[3], lagfx_a64_pipeline_src_t *out) {
     (void)c; (void)t; (void)e;
     struct lagfx_vk_state *vk = ((lagfx_device_t *)p->dev)->vk;
@@ -412,6 +424,7 @@ static bool resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, 
         out->vs_hash = 0x1111; out->fs_hash = g_spec == 2 ? 0x3333 : 0x2222; if (g_spec == 3) out->desc.air_vs_hash32 = 0xb3ff20dfu, out->desc.air_fs_hash32 = 0xa08c83bfu; snprintf(out->fs_name, sizeof out->fs_name, "A2Xghfc");
     }
     if (g_uber && ref == REF_PIPE) out->desc.air_vs_hash32 = 0xb3ff20dfu, out->desc.air_fs_hash32 = 0xa08c83bfu;
+    if (g_spec == 4 && ref == REF_PIPE) out->spec_fs = mock_spec_fs;
     out->release = rel;
     return true;
 }
@@ -964,6 +977,49 @@ static void test_exec_spec_fs_pso(void) {
     puts("PASS: spec_fs on one pipeline object: A->B->C->A reuses slots, unmasked bytes ignored / masked byte decides / one module = one slot, original success never specializes, other VS / 16th slot / bad buffer range / LAGFX_SKIP_UBER keep the failure");
 }
 
+
+/* RUNTIME specialization (arm64_exec_run.c spec_rt_variant): used only after the original pipeline failed, for a config the pre-built table has no entry for (or another pair); one slot per
+ * module identity; declined / failed results keep the skipped draw (counted); LAGFX_SPEC_RT=0 and LAGFX_SPEC_FS=0 turn it off; a table match is never answered by the runtime path. */
+static void test_exec_spec_rt(void) {
+    uint8_t A[52], z[8] = { 0 };
+    for (int i = 0; i < 52; i++) A[i] = (uint8_t)(i * 7 + 3);
+    static lagfx_specfs_t tab[1]; spec_ent(&tab[0], "unit", A, 1);
+    uint8_t s[6][52]; for (int i = 0; i < 6; i++) memset(s[i], 0, 52);
+    const uint64_t zo[8] = { 0 };
+    (void)z;
+    /* 1. original fails, the table has no such config: 0x10, 0x11 (one module), 0x10 again, 0x12 (second module) */
+    s[0][0] = 0x10, s[1][0] = 0x11, s[2][0] = 0x10, s[3][0] = 0x12;
+    g_rt_calls = g_rt_spv_calls = 0;
+    spec_scenario(tab, 1, 0x1111, 1, 4, (const uint8_t (*)[52])s, zo, 4);
+    assert(g_sR.draws == 4 && g_sR.spec_draws == 4 && g_sR.spec_rt_built == 2 && g_sR.spec_rt_hit == 2 && g_sR.spec_rt_declined == 0 && g_sR.spec_rt_failed == 0 && g_sR.spec_built == 0);
+    assert(g_rt_spv_calls == 2);   /* the SPIR-V is only asked for when a slot has to be made */
+    /* 2. declined / failed: the draw stays skipped and is counted */
+    s[0][0] = 0x13, s[1][0] = 0x14;
+    spec_scenario(tab, 1, 0x1111, 1, 4, (const uint8_t (*)[52])s, zo, 2);
+    assert(g_sR.draws == 0 && g_sR.draws_skipped == 2 && g_sR.spec_rt_declined == 1 && g_sR.spec_rt_failed == 1 && g_sR.spec_rt_built == 0);
+    /* 3. the table wins: its config is answered by the pre-built module, the runtime callback is not consulted */
+    memcpy(s[0], A, 52); g_rt_calls = 0;
+    spec_scenario(tab, 1, 0x1111, 1, 4, (const uint8_t (*)[52])s, zo, 1);
+    assert(g_sR.draws == 1 && g_sR.spec_built == 1 && g_sR.spec_rt_built == 0 && g_rt_calls == 0);
+    /* 4. a pair the table was not built for: the runtime path still works (and the pair miss is counted) */
+    s[0][0] = 0x10;
+    spec_scenario(tab, 1, 0x9999, 1, 4, (const uint8_t (*)[52])s, zo, 1);
+    assert(g_sR.draws == 1 && g_sR.spec_rt_built == 1 && g_sR.spec_pair_miss == 1);
+    /* 5. the original builds fine: never specialized */
+    g_rt_calls = 0;
+    spec_scenario(tab, 1, 0x1111, 0, 4, (const uint8_t (*)[52])s, zo, 1);
+    assert(g_sR.draws == 1 && g_sR.spec_rt_built == 0 && g_rt_calls == 0);
+    /* 6. switches */
+    setenv("LAGFX_SPEC_RT", "0", 1); g_rt_calls = 0;
+    spec_scenario(tab, 1, 0x1111, 1, 4, (const uint8_t (*)[52])s, zo, 1);
+    assert(g_sR.draws == 0 && g_sR.draws_skipped == 1 && g_sR.spec_rt_built == 0 && g_rt_calls == 0);
+    unsetenv("LAGFX_SPEC_RT"); setenv("LAGFX_SPEC_FS", "0", 1);
+    spec_scenario(tab, 1, 0x1111, 1, 4, (const uint8_t (*)[52])s, zo, 1);
+    assert(g_sR.draws == 0 && g_sR.spec_rt_built == 0 && g_rt_calls == 0);
+    unsetenv("LAGFX_SPEC_FS");
+    puts("PASS: runtime specialization: only after the original failed, one slot per module identity, table match first, declined / failed counted and skipped, LAGFX_SPEC_RT=0 / LAGFX_SPEC_FS=0 off");
+}
+
 static void test_exec_fetch(void) {
     if (!lagfx_vk_fetch_capable(g_dev->vk)) {   /* LAGFX_VK_NO_LOCAL_READ=1 run: the draw is refused and counted, the clear survives */
         setenv("LAGFX_ARM64_EXEC", "1", 1);
@@ -1374,7 +1430,7 @@ int main(void) {
         test_exec_fail_cache();
         test_exec_fail_bundle_built_desc();
         test_exec_skip_uber();
-        test_exec_spec_fs(); test_exec_spec_fs_pso();
+        test_exec_spec_fs(); test_exec_spec_fs_pso(); test_exec_spec_rt();
         test_exec_fetch();
         test_exec_depth_stencil();
         test_exec_raster_state();

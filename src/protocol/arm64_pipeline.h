@@ -121,6 +121,10 @@ bool lagfx_a64_payload_hash(lagfx_protocol_t *p, const lagfx_task_entry_t *task,
 enum { LAGFX_A64_MAP_OK = 0, LAGFX_A64_MAP_FAIL, LAGFX_A64_MAP_VERTEX_RES, LAGFX_A64_MAP_FBFETCH };
 int lagfx_a64_map_stage_bindings(const uint8_t *spv, size_t len, int stage, const lagfx_air_arg_binding_t *ab, size_t nab, bool have_local_read, bool have_storage_img_write,
                                  lagfx_a64_bind_t *bind, uint32_t *n_bind, int *fbf_why);
+bool lagfx_a64_conform_spec_bindings(uint8_t *spv, size_t len, const lagfx_a64_bind_t *bind, uint32_t n_bind);   /* a runtime-specialized fragment module against the original's binding table (see the definition) */
+/* Runtime specialization of a fragment function for a Buffer0 config (pure CPU, cached in spec_rt.h): 1 = module, 0 = nothing to fold, -1 = failed (see the definition). */
+int lagfx_a64_spec_fs_build(const uint8_t *bc, size_t bc_len, const lagfx_stage_keys_t *vkeys, uint32_t fbase, uint64_t vs_hash, uint64_t fs_hash, bool demote, bool narrow,
+                            const uint8_t *cfg, uint32_t len, uint64_t *rid, uint8_t **spv, size_t *sz);
 /* The pipeline resolver the executor installs by default (ARM64 mode, LAGFX_ARM64_EXEC=1): decodes the guest's serialized pipeline, loads its function
  * libraries from guest memory, translates AIR -> SPIR-V (air2spv, the translator the x86 draw path uses; no external tools), reflects vertex inputs and
  * descriptor bindings (+ Metal indices from Apple's arg metadata), builds the shader modules and the set-0 layout. False = unresolved (counted by

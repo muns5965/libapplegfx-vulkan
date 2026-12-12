@@ -4,6 +4,7 @@
 #include "../vulkan/draw_acct.h"
 #include "protocol/color_load_op.h"
 #include "spec_fs.h"
+#include "spec_rt.h"
 #include "arm64_exec_run.h"
 #include "../air2spv/spv_reflect.h"
 #include "../air2spv/spv_storage_swizzle.h"
@@ -85,6 +86,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #define A64_MAX_FB    32u
 #define A64_MAX_FSAMP 16u
 #define A64_PIPE_CACHE 64u   /* was 8: one entry per (formats, topology | variant); the Y700 log has pipelines with 22 specialized fragment modules, which with 8 entries evicted each other (and the cached build failure of the original, which was then rebuilt and failed again) */
+#define A64_SPEC_RT 255u   /* fv[].spec of a runtime-specialized fragment module (the pre-built table has far fewer entries) */
 #define A64_FS_VARIANTS 48u   /* variant index 1..48 lives in key bits 4..9 of the cache key (uint16_t topo; 6 bits hold up to 63). Was 15 (uint8_t key): one Y700 pipeline (PSO 38) needs 22 distinct specialized modules */
 #define A64_GATHER_MAX (8ull << 20)
 /* Gather limits per exec. A64_GATHER_CACHE bounds the number of private copies (each is one of the exec's MAX_TMP=64 scratch slots, which blit tail staging also
@@ -118,7 +120,7 @@ typedef struct {
     uint32_t ncache;
     /* Shader variants for draws that bind an unnormalized-coordinates sampler (spv_unnorm.c): keyed by the set of unnormalized sampler slots of the vertex / fragment table. rc 0 = the shader never
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
-    struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; uint8_t spec; } fv[A64_FS_VARIANTS];   /* spec: 1 + index into lagfx_specfs_table (a pre-built specialized fragment module, spec_fs.h), 0 = an unnormalized-sampler / msfetch variant */   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
+    struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; uint8_t spec; uint64_t rid; } fv[A64_FS_VARIANTS];   /* spec: A64_SPEC_RT = a RUNTIME-specialized module (identity rid = its SPIR-V hash, spec_rt.h); otherwise 1 + index into lagfx_specfs_table (a pre-built specialized fragment module, spec_fs.h), 0 = an unnormalized-sampler / msfetch variant */   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
     uint32_t ref;
     uint8_t tfail;   /* transient build failures (host / device memory) seen for this object: retried up to A64_TRANSIENT_RETRIES times, then cached like any other failure */
     uint8_t uber_skipped;   /* LAGFX_SKIP_UBER: this object was counted once in uber_skip_pipes */
@@ -993,8 +995,9 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         if ((key >> 4) && (key >> 4) - 1u < pp->nfv) { const uint32_t vi = (key >> 4) - 1u; ix.has_var = 1u, ix.vmask = pp->fv[vi].vmask, ix.fmask = pp->fv[vi].fmask, ix.swmask = pp->fv[vi].swmask, ix.ms = pp->fv[vi].ms; }
         d.ident_extra = lagfx_pipeline_spv_hash(&ix, sizeof ix);
         if ((key >> 4) && (key >> 4) - 1u < pp->nfv && pp->fv[(key >> 4) - 1u].spec) {   /* a pre-built specialized module: its identity is its table entry and its SPIR-V content, not the (all-zero) unnormalized-sampler masks; ident_extra of every other variant is unchanged */
-            const lagfx_specfs_t *se = lagfx_specfs_entry(pp->fv[(key >> 4) - 1u].spec);
-            struct { uint64_t base, spv; uint32_t spec, bytes; } sx2 = { d.ident_extra, se ? lagfx_pipeline_spv_hash(se->spv, se->spv_bytes) : 0, pp->fv[(key >> 4) - 1u].spec, se ? (uint32_t)se->spv_bytes : 0 };
+            const bool rt = pp->fv[(key >> 4) - 1u].spec == A64_SPEC_RT;   /* runtime-specialized: its identity is the hash of its SPIR-V (rid) */
+            const lagfx_specfs_t *se = rt ? NULL : lagfx_specfs_entry(pp->fv[(key >> 4) - 1u].spec);
+            struct { uint64_t base, spv; uint32_t spec, bytes; } sx2 = { d.ident_extra, rt ? pp->fv[(key >> 4) - 1u].rid : se ? lagfx_pipeline_spv_hash(se->spv, se->spv_bytes) : 0, pp->fv[(key >> 4) - 1u].spec, se ? (uint32_t)se->spv_bytes : 0 };
             d.ident_extra = lagfx_pipeline_spv_hash(&sx2, sizeof sx2);
         }
         if (quar_skip(r, p, pp, &d, qmode, qkh, &qd)) { r->pf_refuse = PF_QUARANTINE; return VK_NULL_HANDLE; }
@@ -1581,26 +1584,60 @@ static void spec_cfg_note(const a64_pipe_t *pp, const uint8_t cfg[LAGFX_SPECFS_C
     LAGFX_WARN("g7-spec-cfg: pso=%u cfg=%s result=%s", pp->ref, hex, matched ? "matched" : "nomatch");
 }
 
+/* RUNTIME specialization (air_spec.h): for a config the pre-built table does not cover (or a pipeline pair it was not built for). One more variant slot of the pipeline, identified by the
+ * hash of its SPIR-V; the SPIR-V itself comes from the process-wide bounded cache (spec_rt.h), so the slot, not the cache, owns the VkShaderModule. 0 = not applicable (counted). */
+static uint32_t spec_rt_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp, const uint8_t cfg[LAGFX_SPECFS_CFG_BYTES]) {
+    uint64_t rid = 0;
+    const int rc = pp->src.spec_fs(&pp->src, p, cfg, LAGFX_SPECFS_CFG_BYTES, &rid, NULL, NULL);
+    if (rc == 0) { CNT(p).spec_rt_declined++; return 0; }
+    if (rc < 0) { CNT(p).spec_rt_failed++; return 0; }
+    for (uint32_t i = 0; i < pp->nfv; i++) if (pp->fv[i].spec == A64_SPEC_RT && pp->fv[i].rid == rid) { if (pp->fv[i].rc < 0) return 0u; CNT(p).spec_rt_hit++; return i + 1u; }
+    if (pp->nfv >= A64_FS_VARIANTS) { CNT(p).spec_variant_full++; return 0; }
+    uint8_t *spv = NULL; size_t sz = 0;
+    if (pp->src.spec_fs(&pp->src, p, cfg, LAGFX_SPECFS_CFG_BYTES, &rid, &spv, &sz) != 1 || !spv) { CNT(p).spec_rt_failed++; free(spv); return 0; }
+    if (!lagfx_a64_conform_spec_bindings(spv, sz, pp->src.bind, pp->src.n_bind)) { CNT(p).spec_rt_failed++; LAGFX_WARN("g7-spec-rt: pipeline_ref=%u: the specialized module's resources differ from the original's: not used", pp->ref); free(spv); return 0; }
+    const uint32_t slot = pp->nfv++;
+    pp->fv[slot].vmask = pp->fv[slot].fmask = pp->fv[slot].swmask = 0, pp->fv[slot].ms = 0, pp->fv[slot].spec = A64_SPEC_RT, pp->fv[slot].rid = rid, pp->fv[slot].rc = -1, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
+    uint32_t caps = 0; const bool okc = lagfx_spv_required_caps_ex(spv, sz, &caps);
+    if (!okc || (caps & ~r->vk->caps_enabled)) { CNT(p).spec_cap_rejected++; LAGFX_WARN("g7-spec-rt: pipeline_ref=%u: the specialized module needs a device capability that is not enabled (caps 0x%x): not used", pp->ref, caps); free(spv); return 0; }
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = (const uint32_t *)(const void *)spv };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    const VkResult vr = vkCreateShaderModule(r->vk->device, &ci, NULL, &mod);
+    free(spv);
+    if (vr != VK_SUCCESS) { CNT(p).spec_rt_failed++; CNT(p).spec_module_failed++; return 0; }
+    pp->fv[slot].fm = mod, pp->fv[slot].rc = 1;
+    CNT(p).spec_rt_built++;
+    LAGFX_WARN("g7-spec-rt: pipeline_ref=%u uses a runtime-specialized fragment module (%zu bytes, id %016llx) for a config the pre-built table does not cover, because the original pipeline could not be built", pp->ref, sz, (unsigned long long)rid);
+    return slot + 1u;
+}
+
 static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) {
-    if (!lagfx_specfs_enabled() || !lagfx_specfs_n()) return 0;
-    if (!lagfx_specfs_pair_known(pp->src.vs_hash, pp->src.fs_hash)) { if (pp->src.fs_name[0] && strstr(pp->src.fs_name, "A2Xghfc")) CNT(p).spec_pair_miss++; return 0; }   /* counted only for the uber fragment function itself (another VS / another build of it) */
+    const bool tab_on = lagfx_specfs_enabled() && lagfx_specfs_n();
+    const bool rt_on = pp->src.spec_fs && lagfx_specrt_enabled();
+    if (!tab_on && !rt_on) return 0;
+    const bool tab = tab_on && lagfx_specfs_pair_known(pp->src.vs_hash, pp->src.fs_hash);
+    if (tab_on && !tab && pp->src.fs_name[0] && strstr(pp->src.fs_name, "A2Xghfc")) CNT(p).spec_pair_miss++;   /* counted only for the uber fragment function itself (another VS / another build of it) */
+    if (!tab && !rt_on) return 0;
     /* the resource contract the module was verified against: fragment buffer 0 = SPIR-V binding 16 (see tools/spec-config, ledger 348) */
     bool c0 = false;
-    for (uint32_t i = 0; i < pp->src.n_bind; i++) { const lagfx_a64_bind_t *b = &pp->src.bind[i]; if (b->kind == LAGFX_A64_BIND_BUFFER && b->stage == 1u && b->binding == 16u && b->metal_index == 0) c0 = true; }
+    for (uint32_t i = 0; i < pp->src.n_bind; i++) { const lagfx_a64_bind_t *b = &pp->src.bind[i]; if (b->kind == LAGFX_A64_BIND_BUFFER && b->stage == 1u && (tab ? b->binding == 16u : 1) && b->metal_index == 0) c0 = true; }
     const lagfx_a64_obj_t *o = A64_MAX_FB > 0 ? r->fb[0].b : NULL; const uint64_t off = r->fb[0].off;
     uint8_t cfg[LAGFX_SPECFS_CFG_BYTES];
     if (!c0 || !o || off > o->length || LAGFX_SPECFS_CFG_BYTES > o->length - off) { CNT(p).spec_cfg_unread++; return 0; }
     if (!o->map || !o->host_valid || o->gpu_dirty) { CNT(p).spec_cfg_dirty++; return 0; }   /* not the bytes the GPU will read, or the GPU wrote the buffer: never specialize on a guess */
     memcpy(cfg, o->map + off, sizeof cfg);
-    const unsigned me = lagfx_specfs_match(cfg);
-    spec_cfg_note(pp, cfg, me != 0);
-    if (!me) { CNT(p).spec_cfg_nomatch++; return 0; }
+    const unsigned me = tab ? lagfx_specfs_match(cfg) : 0;
+    if (tab) spec_cfg_note(pp, cfg, me != 0);
+    if (!me) {
+        if (tab) CNT(p).spec_cfg_nomatch++;
+        return rt_on ? spec_rt_variant(r, p, pp, cfg) : 0;   /* no pre-built key: specialize at run time */
+    }
     const unsigned m = lagfx_specfs_entry(me)->canon;   /* the slot is keyed by the module (entries with identical SPIR-V share it) */
     for (uint32_t i = 0; i < pp->nfv; i++) if (pp->fv[i].spec == m) { if (pp->fv[i].rc < 0) return 0u; CNT(p).spec_variant_hit++; return i + 1u; }
     if (pp->nfv >= A64_FS_VARIANTS) { CNT(p).spec_variant_full++; return 0; }   /* the pipeline key holds a 6-bit variant index (1..48 = slot + 1): counted apart from a real build failure */
     const lagfx_specfs_t *e = lagfx_specfs_entry(m);
     const uint32_t slot = pp->nfv++;
-    pp->fv[slot].vmask = pp->fv[slot].fmask = pp->fv[slot].swmask = 0, pp->fv[slot].ms = 0, pp->fv[slot].spec = (uint8_t)m, pp->fv[slot].rc = -1, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
+    pp->fv[slot].vmask = pp->fv[slot].fmask = pp->fv[slot].swmask = 0, pp->fv[slot].ms = 0, pp->fv[slot].spec = (uint8_t)m, pp->fv[slot].rid = 0, pp->fv[slot].rc = -1, pp->fv[slot].vm = pp->fv[slot].fm = VK_NULL_HANDLE;
     uint32_t caps = 0; const bool okc = lagfx_spv_required_caps_ex(e->spv, e->spv_bytes, &caps);
     if (!okc || (caps & ~r->vk->caps_enabled)) { CNT(p).spec_cap_rejected++; LAGFX_WARN("g7-spec-fs: module %s needs a device capability that is not enabled (caps 0x%x): not used", e->name, caps); return 0; }
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = e->spv_bytes, .pCode = e->spv };
