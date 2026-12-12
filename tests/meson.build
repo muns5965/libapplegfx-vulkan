@@ -3693,6 +3693,17 @@ if fs.is_file(meson.current_source_dir() / 'compute-surface-visibility-unit.c') 
   test('compute-written mapped surface becomes owed and reaches the guest (lavapipe)', csv_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
 
+# Display swap (op 0x08) through the dispatcher, =swap write-back: guest memory vs the swap stamp, and a swap after the surface's last object was removed (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'swap-stamp-order-unit.c') and vulkan_dep.found()
+  sso_test = executable('swap-stamp-order-unit',
+    'swap-stamp-order-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('display swap: frame in the guest pages before the swap stamp (lavapipe)', sso_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'air-compute-kernel-unit.c') and vulkan_dep.found()
   air_compute_kernel_test = executable('air-compute-kernel-unit', 'air-compute-kernel-unit.c',
     include_directories : [include_dir, internal_include_dir],
