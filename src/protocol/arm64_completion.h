@@ -144,6 +144,9 @@ void lagfx_arm64_cq_stats(lagfx_protocol_t *p, lagfx_arm64_cq_stats_t *out);
 bool lagfx_arm64_gpu_faulted(lagfx_protocol_t *p);
 /* The effective hard limit in ms (0 = off). Default 30000 unless LAGFX_GPU_HARD_TIMEOUT_MS says otherwise. */
 uint64_t lagfx_arm64_cq_hard_limit_ms(lagfx_protocol_t *p);
+/* Enter GPU FAULT from outside the queue (a parked swap copy hit the hard limit). No-op when already faulted or the queue is off. Counted as a hard timeout only when it newly entered. */
+void lagfx_arm64_gpu_fault(lagfx_protocol_t *p, const char *why);
+void lagfx_arm64_test_set_hard_ms(lagfx_protocol_t *p, uint64_t ms);   /* tests only */
 /* Wait up to timeout_ms for outstanding work, release everything, free the queue. No stamps are written. Safe on NULL / queue off. */
 void lagfx_arm64_cq_shutdown(lagfx_protocol_t *p, uint32_t timeout_ms);
 

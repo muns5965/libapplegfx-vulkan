@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "arm64_hold.h"
+#include "arm64_completion.h"
 #include <pthread.h>
 #include "vulkan/render_pass.h"
 #include "arm64_resources.h"
@@ -118,6 +119,8 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     VkFence *hung; uint32_t nhung, caphung; bool hung_untracked;   /* fences of one-shot submits (object creation, sync_to_guest, readback) whose bounded wait TIMED OUT: the work may still run on the objects it touched, so nothing is freed until they signalled (hung_busy probes) */
     VkFence failf[8]; uint32_t nfailf;   /* fences of execs whose wait FAILED (res_end / res_poll): never destroyed while the work may still run; destroyed by lagfx_a64_res_destroy only once the queue was proven idle (or the driver reported the device lost). More than 8 stay leaked */
     uint64_t sw_gen;   /* write-back generation of the parked swap copy */
+    uint64_t sw_t0;    /* CLOCK_MONOTONIC ns when the parked swap copy was submitted (hard-timeout start) */
+    bool sw_dead;      /* the parked swap copy exceeded the GPU hard timeout: FAULT entered, nothing it touches is freed/reused, never reported as written back */
     uint64_t ms_gen_seq;   /* creation generations of mapped surfaces (write-back audit) */
     uint64_t idle_last_ns;   /* CLOCK_MONOTONIC ns of the last idle flush attempt (lagfx_a64_res_present_idle rate limit) */
     VkCommandBuffer sw_cb; VkFence sw_fence; struct lagfx_a64_msurf *sw_sel[256]; uint32_t sw_n;   /* a display-swap write-back whose GPU copy has not been seen finished: its images / staging buffers are in use */
@@ -128,7 +131,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     struct { uint32_t task, ref, entry[3]; uint32_t why; } fail[128]; uint32_t nfail;   /* memo of the newest failed creations (ring), keyed by (task, ref, entry): lagfx_a64_res_diagnose */
 } mgr2_t;
 int lagfx_a64_test_wbd_mutation;   /* tests only (never from env / protocol input): 0 off, 1 the dirty-row band loses its last row, 2 its first row (mutation check of tests/wb-dirty-unit.c) */
-int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = the next swap fence check reports a timeout without looking, 3 = the next exec submit fails, 4 = the next mapped write-back finish finds the descriptor unreadable, 5 = the next exec fence wait (res_end) fails (device lost), 6 = the next res_poll fence check fails, 7 = the next exec fence wait (res_end) times out and stays timed out (hook becomes 10) until the test sets it back to 0 or to 6, 8 = the next sync_to_guest submit fails, 9 = the next sync_to_guest wait is not DONE. Plain global, default 0, set by tests only (never from env or protocol input) */
+int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = the next swap fence check reports a timeout without looking, 3 = the next exec submit fails, 4 = the next mapped write-back finish finds the descriptor unreadable, 5 = the next exec fence wait (res_end) fails (device lost), 6 = the next res_poll fence check fails, 7 = the next exec fence wait (res_end) times out and stays timed out (hook becomes 10) until the test sets it back to 0 or to 6, 8 = the next sync_to_guest submit fails, 9 = the next sync_to_guest wait is not DONE, 13 = the swap copy fence never signals (stays until the test resets it). Plain global, default 0, set by tests only (never from env or protocol input) */
 #define MRUN(p) ((p)->diag2.exec.run)
 /* mapped_unsupported with its site (g7-gpu-run mapped_unsup_site[k]: 0 descriptor does not decode, 1 re-made size/format (find), 2 same (bind), 3 payload unreadable, 4 id > 32 bit, 5 too large, 6 table full, 7 alloc, 8 create_image, 9 usage, 10 alloc ms, 11 ms init) */
 #define MAPUNS(p, k) do { MRUN(p).mapped_unsupported++; MRUN(p).mapped_unsup_site[(k)]++; } while (0)
@@ -2623,13 +2626,34 @@ static void swap_done(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *vk)
     m->sw_fence = VK_NULL_HANDLE, m->sw_cb = VK_NULL_HANDLE, m->sw_n = 0;
     dead_flush(m, vk);
 }
+/* Hard limit for a parked swap copy: the same one the exec fences obey (completion queue: LAGFX_GPU_HARD_TIMEOUT_MS, default 30000, 0 = off). */
+static uint64_t sw_hard_ms(lagfx_protocol_t *p) {
+    if (p->a64cq) return lagfx_arm64_cq_hard_limit_ms(p);
+    const char *t = getenv("LAGFX_GPU_HARD_TIMEOUT_MS");
+    return t && *t ? strtoull(t, NULL, 10) : 30000ull;
+}
+/* The swap copy's fence never signalled within the hard limit (and the device did not report lost): same FAULT as an exec timeout. Fence, cmdbuf, images and staging
+ * stay parked (leaked: the GPU may still write them); the surfaces stay owed (NOT written back, never counted as flushed). */
+static void swap_fault(lagfx_protocol_t *p, mgr2_t *m) {
+    m->sw_dead = true;
+    MRUN(p).swap_fault++;
+    for (uint32_t i = 0; i < m->sw_n; i++) if (m->sw_sel[i]) m->sw_sel[i]->down_pending = false, m->sw_sel[i]->owed = true;   /* the staging bytes are not ours to write: the debt stays */
+    LAGFX_ERR("arm64 res: display-swap copy fence did not signal within %llu ms: GPU FAULT, copy parked (leaked), write-back not done", (unsigned long long)sw_hard_ms(p));
+    lagfx_arm64_gpu_fault(p, "swap copy hard timeout");   /* no-op when already in FAULT (an exec timeout / device lost got there first) */
+}
 static lagfx_a64_status_t swap_poll(lagfx_protocol_t *p, mgr2_t *m, uint32_t wait_ms) {
     struct lagfx_vk_state *vk = vk_of(p);
     if (!m->sw_fence || !vk) return LAGFX_A64_DONE;
+    if (m->sw_dead) return LAGFX_A64_FAILED;   /* faulted: stays parked, releases every hold (callers only hold on PENDING) */
     if (lagfx_a64_test_hook == 2) { lagfx_a64_test_hook = 0; return LAGFX_A64_PENDING; }
-    lagfx_vk_wait_result_t r = fence_wait(vk, m->sw_fence, wait_ms);
+    lagfx_vk_wait_result_t r = lagfx_a64_test_hook == 13 ? LAGFX_VK_WAIT_TIMEOUT : fence_wait(vk, m->sw_fence, wait_ms);   /* 13: test, the swap fence never signals */
     if (r == LAGFX_VK_WAIT_OK) { swap_done(p, m, vk); return LAGFX_A64_DONE; }
-    return r == LAGFX_VK_WAIT_TIMEOUT ? LAGFX_A64_PENDING : LAGFX_A64_FAILED;   /* FAILED: device lost; everything stays parked (leaked) */
+    if (r == LAGFX_VK_WAIT_TIMEOUT) {
+        const uint64_t lim = sw_hard_ms(p);
+        if (lim && up_now_ns() - m->sw_t0 >= lim * 1000000ull) { swap_fault(p, m); return LAGFX_A64_FAILED; }
+        return LAGFX_A64_PENDING;
+    }
+    return LAGFX_A64_FAILED;   /* FAILED: device lost; everything stays parked (leaked) */
 }
 
 /* A display command is about to reach the shell: write every owed mapped surface to the guest first (one copy per surface, however many execs drew into it).
@@ -2666,7 +2690,7 @@ static uint32_t display_swap_impl(lagfx_protocol_t *p, bool idle, uint32_t wait_
     if (lagfx_a64_test_hook == 1) lagfx_a64_test_hook = 0;
     if (!sub) { for (uint32_t i = 0; i < ns; i++) { if (sel[i]->down_pending && sel[i]->down_gen == gen) MRUN(p).wb_down_pending_cleared_on_fail++; sel[i]->down_pending = false; ms_owe(p, sel[i]); } lagfx_vk_cmdbuf_free(vk, cb); MRUN(p).swap_deferred += ns; return 0; }
     memcpy(m->sw_sel, sel, ns * sizeof *sel);
-    m->sw_n = ns, m->sw_cb = cb, m->sw_fence = f, m->sw_gen = gen;
+    m->sw_n = ns, m->sw_cb = cb, m->sw_fence = f, m->sw_gen = gen, m->sw_t0 = up_now_ns(), m->sw_dead = false;
     uint64_t f0 = MRUN(p).swap_flushed;
     swap_poll(p, m, wait_ms);   /* done: paid now; timeout: stays parked (sw_fence set) and is finished by the next poll / swap */
     if (m->sw_fence) MRUN(p).swap_deferred += ns;

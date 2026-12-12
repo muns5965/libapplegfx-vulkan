@@ -380,6 +380,16 @@ bool lagfx_arm64_gpu_faulted(lagfx_protocol_t *p) {
     return f;
 }
 
+/* tests only: change the hard limit of an enabled queue (the env knob is read once at enable) */
+void lagfx_arm64_test_set_hard_ms(lagfx_protocol_t *p, uint64_t ms) { if (lagfx_protocol_is_valid(p) && p->a64cq) p->a64cq->hard_ns = ms * 1000000ull; }
+
+void lagfx_arm64_gpu_fault(lagfx_protocol_t *p, const char *why) {
+    if (!lagfx_protocol_is_valid(p) || !p->a64cq) return;
+    pthread_mutex_lock(&p->a64cq->lock);
+    if (!p->a64cq->fault) { p->a64cq->st.hard_timeouts++; enter_fault(p->a64cq, why); }
+    pthread_mutex_unlock(&p->a64cq->lock);
+}
+
 static void drain_work(cq_work_t *w, uint64_t deadline_ns) {
     if (!w->w.wait) return;
     uint64_t now = now_ns();
