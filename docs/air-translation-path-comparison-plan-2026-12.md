@@ -1,6 +1,6 @@
 # Comparing the Apple stage-3 fixtures through lagfx's REAL AIR translation path, plan and prototype, December 2026
 
-Status: investigation + a host-verified harness prototype. No product code (`src/`) was changed. Lavapipe (llvmpipe) only; no Android, Adreno or Mali run. No macOS tool was run and nothing was downloaded.
+Status: investigation + a host-verified harness prototype; section 10 (added later in December 2026) is the tier-R implementation that runs in one CI workflow (macOS compile -> Linux comparison). No product code (`src/`) was changed. Lavapipe (llvmpipe) only; no Android, Adreno or Mali run. No macOS tool was run and nothing was downloaded.
 Marks: `[verified]` = run on this host (Linux, llvmpipe, `llvm-as`, `spirv-val`), `[source-says]` = read in code, `[I]` = inferred, `[not checked]` = not run / not read.
 Apple data: the one iPad16,1 / iPadOS 27.3 run in `tests/fixtures/metal-ref/a17pro-ipados27.3/`. Background: `docs/metal-fixtures-product-path-comparison-2026-12.md` (section 3: every shader there is a hand-written SPIR-V stand-in).
 
@@ -117,3 +117,44 @@ Source: Henge `ios/RefTest/App/Shaders/s3_*.metal.txt` (read-only). Status colum
 * [not checked] Any other driver than llvmpipe; any Android run.
 * Blockers: no macOS runner access from here (AIR for the real shaders); translator gaps 1-3 (product code, not touched); Henge licensing for committing the artifact.
 * Cleanup: the scratch build directory `/tmp/air6-build` and `/tmp/air6-scratch` were created for this work and removed at the end.
+
+## 10. Tier R implementation: macOS compile and Linux comparison in ONE workflow run (December 2026)
+
+Why one run: the person who reads the result cannot download CI artifacts, so the Apple-compiled metallibs are handed from a macOS job to a Linux job inside the same run (`actions/upload-artifact` + `actions/download-artifact`) and the Linux job prints the complete result (`gh run view --log`). Nothing compiled is committed to either repository.
+
+Pieces `[source-says]`, written and host-checked here, NOT run on macOS:
+
+| piece | where | what |
+|---|---|---|
+| macOS job | Henge `.github/workflows/air-compile-compare.yml` job `compile`, script `tools/air-compile-compare.sh` | records `sw_vers`, `xcodebuild -version`, SDK versions, `xcrun --find metal`, `xcrun metal --version` (macosx and, if installed, iphoneos); for each MIT-headed `s3_*.metal.txt`: sha256 must equal `source_sha256` of the fixture manifest (else not compiled), then `xcrun -sdk macosx metal -c -std=metal3.0 -fno-fast-math` (+ `-DS3F_PRIMID=1` for `s3_fbf_primid`, the one macro the harness sets, `S3Harness.swift:49`), text AIR (`metal -S -emit-llvm`, fallback `llvm-dis`), `metallib`; an iphoneos variant with `-mios-version-min` when the SDK exists. A shader that does not compile is a row in `status.tsv`, not a failed job. The five stock shaders (other licence header) are never read. If `s3_fbf` fails (integer `[[color(n)]]` input under the macOS target is itself a result) a PROBE copy without the `[[color(n)]]`-input functions is compiled as `probe_s3_fbf` (labelled, not the Apple source) so the remaining functions still reach the translator. |
+| fast-math check | `air-fastmath.txt` | flags on floating-point instructions, `@air.fast_*` intrinsics, `air.compile.fast_math*` metadata, per file; verdict `FAST-MATH-IN-AIR yes/no` (the captured macOS fixture of section 4 carries `fast_math_enable`) |
+| Linux job | same workflow, job `compare` (`needs: compile`) | clones lagfx at input `lagfx_sha` (must contain `tests/metal-ref-airref.h`), apt deps of `ci.yml`, builds only the `metal-ref-*-lavapipe` targets, runs them with `LAGFX_AIRREF_DIR=<downloaded artifact>`, prints the table, runs the mutation check, uploads `air-compare-results` |
+| harness | `tests/metal-ref-airref.h`, included by `tests/metal-ref-airpath-lavapipe.c` | below |
+
+### 10.1 What the test does with the artifact
+
+`LAGFX_AIRREF_DIR` = directory with `<variant>.<macos|ios>.metallib` (variants `s3_fill s3_cover s3_blend s3_sample s3_fbf s3_fbf_primid probe_s3_fbf`). Not set: every R row is `NOT-RUN`, the exit stays 0, local runs and the two registered meson tests are unchanged in behaviour.
+
+1. Inventory (translator level, no device state): per function of every metallib: container extract (`lagfx_metallib_extract_functions`), bitcode open, the REAL `lagfx_air2spv_translate_module_ex` (fragment functions with the vertex keys of their partner function), `spirv-val --target-env vulkan1.3`, a SPIR-V scan (SubpassData with float / integer sampled type, PrimitiveId, Flat decorations, OpUndef reach). The first translator line (from lagfx's own log, captured through `LAGFX_LOG_FILE`) or the first `spirv-val` line is printed.
+2. Pixel runs for the functions that translated AND validated, through the REAL `lagfx_a64_pipeline_resolve` + executor, compared with the Apple `.bin` under the manifest tolerance by the same `mr_case` code (documented / observed-hardware / undefined as in the other `metal-ref-*` tests; undefined cases are never read): `t4loadstore` (4 cases, `s3_fill`), `t1blend` (79 cases, `s3_blend`: `s3b_vertex` + `s3b_fragment`, two pipelines, blend colour, vertex buffers 0 and 1), `t5fbfetch` (6 cases, `s3_fbf`, `s3_fbf_primid`). The resolver takes the first function of each stage of a library, so a two-function MTLB is made of the REAL Apple bitcode of the two named functions (the bitcode is untouched).
+3. Sampling and texture view/read (`s3s_kernel`, `s3r_fragment`): inventory only. The Apple t3sample data comes from a compute dispatch; the render executor of this test has no kernel dispatch (`arm64_compute.c` is a separate path), so no pixel / buffer comparison is claimed.
+4. Loader self-check without any artifact: `tests/fixtures/{default,triangle,real_vtmts_compute_s23}.metallib` are genuinely Apple-produced; extract + bitcode open must succeed for every function (else the test FAILS), translation of them is reported as information (`INFO-REFUSED`, not a gap of the s3 comparison).
+
+Columns stay separate in every row: S (SPIR-V stand-in), H (hand-written AIR), HA (hand VS + Apple-compiled FS capture), R (Apple-compiled AIR of the real `s3_*` sources). The Linux job also prints the S-column results of the existing `metal-ref-blend / fbfetch / sampling / views / clearls / ringcover` tests next to it; there is no H column for blend, sampling or views (no hand-written AIR exists for them).
+
+Verdicts of a row: `SAME` / `DIFFERS-documented` / `DIFFERS-observed` / `NOT-COMPARED-undefined` (pixel rows), `OK` / `KNOWN-GAP` (translation rows), `NOT-RUN` (artifact or function absent), `FAIL` (harness error). `KNOWN-GAP` = the translator, validator or resolver refuses a real Apple function; the line carries the first error. Default: exit 0. `LAGFX_AIRPATH_REQUIRE=1`: every KNOWN-GAP row and every R pixel difference fails the run. An R pixel DIFFERENCE is reported as a finding (`R finding` line, `DIFFERS-*` row) and fails only with that variable or under mutation. Tolerances are the manifest's, never loosened. The old `LAGFX_AIRPATH_REQUIRE_INT_FBF=1` (hand-written AIR gap check) is kept.
+
+Output: the log ends with `TABLE|col|category|case|verdict|detail` rows (one line per case), a `TABLE-SUMMARY` line, and the same rows go to `LAGFX_AIRPATH_TABLE_FILE` (the workflow uploads it). Further env: `LAGFX_SPIRV_VAL` (validator binary), `LAGFX_LOG_FILE` (where the translator log goes; a per-pid file under `/tmp` by default).
+
+Sensitivity: `LAGFX_TEST_MUTATION=1` changes the block colour (loadstore), the source factor of blend configuration 4, and drops the last triangle of the fbfetch prims draw; every column that ran must then differ, the exit must be 1. The workflow asserts the exit and that no R `t4loadstore` row still matches. A fault injected into the Apple AIR itself was not attempted (bitcode editing is not available on the host).
+
+### 10.2 Verified on this host `[verified]` (Linux, llvmpipe, spirv-val; no macOS)
+
+* Builds with the repo's meson setup; skip mode (no artifact): PASS, exit 0; the two registered tests pass / expected-fail as before; mutation exit 1.
+* Loader self-check on the three Apple-produced fixtures: default.metallib 5 functions, triangle.metallib 2, real_vtmts_compute_s23.metallib 1 all extracted and opened; of their 8 functions 6 translate and validate, the two `Blit*_A8` kernels are rejected by spirv-val ("Expected Coordinate to be int scalar or vector"), which is an unrelated translator finding printed as `INFO-REFUSED`.
+* The artifact code path (inventory, gating, rewrap, resolver, executor, comparison, table, mutation) was exercised with a FAKE artifact made on the host from the hand-written AIR (`s3_fill` from `s3fill_*`, `s3_fbf` from `s3f_*`, a `s3_blend` made from the fill shaders): the `s3_fill` R rows are SAME (4/4) and the mutation makes them DIFFERS; the `s3_fbf` functions are reported `KNOWN-GAP` with the spirv-val line (the same gaps as section 6); the fake `s3_blend` reaches the resolver and the executor and the case is reported `KNOWN-GAP` with the counters (the fill shaders do not match the blend draw) and the remaining cases `NOT-RUN`. The workflow's Linux step was run locally against that fake directory.
+* The macOS script was run against a fake `xcrun` shim (logic only: sha check, per-SDK loop, failure rows, probe, fast-math scan, never exits non-zero). This says nothing about Apple's tools.
+
+### 10.3 Only CI can verify `[not checked]`
+
+Every Apple toolchain command and flag on the runner, whether the `xcode-27` runner has the Metal toolchain / iphoneos SDK, the real AIR of the `s3_*` sources and what the translator makes of it (all R rows except `s3_fill`'s shape), the real blend and fbfetch pixel runs (the code was only exercised with the fake artifact above: vertex buffer binding at index 1, flat float4 stage-in, integer attachments), whether fast-math is absent from the produced AIR, the macOS-vs-iOS AIR difference. If a pixel run does not complete, the row says so with the resolver counters and the first WARN/ERR line of lagfx's log and the later cases of that category are `NOT-RUN` (same cause); fixing that is the next iteration, not a silent skip.
