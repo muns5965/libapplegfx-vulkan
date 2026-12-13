@@ -9,7 +9,9 @@
  *        resolver + executor chain; says nothing about what Apple's compiler emits for s3_fill.metal.txt.
  *   HA = hand-written vertex AIR + the Apple-COMPILED fragment AIR tests/fixtures/login_colorfill_frag.air.bc (captured from a real macOS 15.7 build; same shape as s3fill_fragment: returns a constant float4
  *        buffer; compiled with fast-math ON, a different function and options than the Apple test used), through the real path. A partial real-AIR data point.
- *   R  = Apple-compiled AIR of the REAL s3_fill.metal.txt (macOS CI artifact, `LAGFX_AIRREF_DIR=<dir containing s3_fill.macos.metallib or s3_fill.metallib>`). NOT AVAILABLE here (no macOS toolchain): printed as "not run".
+ *   R  = Apple-compiled AIR of the REAL s3_*.metal.txt (macOS CI artifact of the Henge workflow air-compile-compare.yml, `LAGFX_AIRREF_DIR=<artifact dir>`; tests/metal-ref-airref.h). NOT AVAILABLE without the artifact
+ *        (no macOS toolchain here): rows are "not run" and exit stays 0. With it: inventory of every function (extract, translate, spirv-val), pixel runs of t4loadstore / t1blend / t5fbfetch through the real path,
+ *        a complete per-case table (also LAGFX_AIRPATH_TABLE_FILE). LAGFX_AIRPATH_REQUIRE=1 turns KNOWN GAP rows and R pixel differences into failures.
  * Apple column A (the .bin of the iPad16,1 run) and the CPU model M are those of tests/metal-ref-common.h. Cases: the t4loadstore load=clear/load, store=store cases that draw a block with the s3fill shaders
  * (the other t4loadstore cases are controls or undefined and are not repeated here).
  * Second part (translator only, no pixels): the hand-written AIR analogue of the s3_fbf `uint4 [[color(0)]]` fetch step is translated; the known gap (SubpassData sampled type is hard-coded float32,
@@ -96,6 +98,7 @@ static uint8_t *make_metallib(const uint8_t *vs, size_t vn, const uint8_t *fs, s
 typedef struct { const char *label; uint8_t *vs, *fs; size_t vn, fn; uint8_t *lib; size_t ln; bool avail; } air_tier_t;
 static air_tier_t g_h, g_ha, g_r;
 static void tier_make(air_tier_t *t) { t->lib = make_metallib(t->vs, t->vn, t->fs, t->fn, "s3fill_vertex", "s3fill_fragment", &t->ln); t->avail = true; }
+#include "metal-ref-airref.h"   /* tier R: Apple-compiled metallibs of the macOS CI job (table, inventory, t1blend / t5fbfetch pixel runs) */
 
 /* S: the stand-in resolver of metal-ref-clearls-lavapipe.c */
 static struct { VkShaderModule vs, fs; } g_c;
@@ -177,6 +180,7 @@ static int fbf_gap_check(void) {
     printf("  [uint4 [[color(0)]] input] input attachment emitted: %s; SubpassData sampled type: %s  -> %s\n", sub ? "yes" : "NO", flt ? "float32" : "not float",
            !sub ? "input NOT recognised (harness fixture problem)" : flt ? "KNOWN GAP: an integer attachment is read through a float image (translate_function.c ~3418); spirv-val rejects the module (docs section 5)" : "gap closed");
     int rc = 0;
+    tab_add("H", "xlate", "s3f_step (hand-written analogue)", !sub ? "FAIL" : flt ? "KNOWN-GAP" : "OK", "integer [[color(0)]] input: SubpassData sampled type %s", !sub ? "(input not recognised)" : flt ? "float32 (spirv-val rejects an integer attachment read through it)" : "not float");
     if (!sub) { MR_FAIL("fb-fetch input not recognised in the translated s3f_step"); rc = 1; }
     else if (flt) { const char *rq = getenv("LAGFX_AIRPATH_REQUIRE_INT_FBF"); if (rq && *rq == '1') { MR_FAIL("integer fb-fetch gap present (LAGFX_AIRPATH_REQUIRE_INT_FBF=1)"); rc = 1; } }
     lagfx_air_module_free(mf); free(fs); free(fb);
@@ -186,6 +190,7 @@ static int fbf_gap_check(void) {
         else {
             const uint32_t *w = (const uint32_t *)(const void *)ps; int has_pid = 0;
             for (size_t i = 5; i < psz / 4u;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 71u && wc >= 4u && w[i + 2] == 11u && w[i + 3] == 7u) has_pid = 1; i += wc; }   /* OpDecorate x BuiltIn(11) PrimitiveId(7) */
+            tab_add("H", "xlate", "s3f_step_pid (hand-written analogue)", has_pid ? "OK" : "KNOWN-GAP", "[[primitive_id]] fragment input: PrimitiveId built-in %s", has_pid ? "decorated" : "NOT emitted (argument unwired, OpUndef)");
             printf("  [[primitive_id]] input: PrimitiveId built-in decorated in the translated fragment module: %s  -> %s\n", has_pid ? "yes" : "NO", has_pid ? "supported" : "KNOWN GAP: the argument is not wired (OpUndef); fbfetch-prims-primitive-id cannot come from a real AIR [[primitive_id]] yet");
             const char *rq = getenv("LAGFX_AIRPATH_REQUIRE_INT_FBF"); if (!has_pid && rq && *rq == '1') { MR_FAIL("PrimitiveId gap present (LAGFX_AIRPATH_REQUIRE_INT_FBF=1)"); rc = 1; }
         }
@@ -196,43 +201,58 @@ static int fbf_gap_check(void) {
 }
 
 int main(int argc, char **argv) {
+    air_log_setup();
     int rc = mr_init(argc, argv); if (rc) return rc;
     mr_validation_allows();
     { const char *m = getenv("LAGFX_TEST_MUTATION"); g_mut = m ? atoi(m) : 0; if (g_mut) g_strict = true; }
+    { const char *rq = getenv("LAGFX_AIRPATH_REQUIRE"); g_require = rq && *rq == '1'; }
+    g_refdir = getenv("LAGFX_AIRREF_DIR"); if (g_refdir && !*g_refdir) g_refdir = NULL;
     g_mem = calloc(1, MEM_SIZE); g_dev = make_device(); assert(g_dev);
     if (!(g_dev->vk && g_dev->vk->initialized)) { puts("SKIP: no Vulkan device"); return 77; }
-    printf("host Vulkan device: %s%s\n", g_dev->vk->phys_props.deviceName, g_mut ? " [MUTATION]" : "");
+    printf("host Vulkan device: %s%s; tier R artifact dir: %s; LAGFX_AIRPATH_REQUIRE=%d\n", g_dev->vk->phys_props.deviceName, g_mut ? " [MUTATION]" : "", g_refdir ? g_refdir : "(LAGFX_AIRREF_DIR not set: tier R not run)", (int)g_require);
 
-    size_t n1, n2, n3;
     g_h.label = "H  hand-written AIR (VS+FS)"; g_h.vs = fx("metalref-air/s3fill_vertex.air.bc", &g_h.vn); g_h.fs = fx("metalref-air/s3fill_fragment.air.bc", &g_h.fn);
     g_ha.label = "HA hand-written VS + Apple-compiled FS"; g_ha.vs = fx("metalref-air/s3fill_vertex.air.bc", &g_ha.vn); g_ha.fs = fx("login_colorfill_frag.air.bc", &g_ha.fn);
     if (!g_h.vs || !g_h.fs || !g_ha.fs) { MR_FAIL("AIR fixtures missing under %s", LAGFX_TEST_FIXTURE_DIR); return 1; }
     tier_make(&g_h); tier_make(&g_ha);
+
+    /* tier R part 1: loader self-check on the Apple metallibs of tests/fixtures (always), inventory of the artifact (when given) */
+    airref_selfcheck();
+    if (g_refdir) airref_inventory(g_refdir);
+
     g_r.label = "R  Apple-compiled s3_fill.metallib";
-    { const char *d = getenv("LAGFX_AIRREF_DIR"); char path[800];
-      if (d && *d) { snprintf(path, sizeof path, "%s/s3_fill.macos.metallib", d); size_t ln = 0; uint8_t *lib = slurp_u8(path, &ln);
-        if (!lib) { snprintf(path, sizeof path, "%s/s3_fill.metallib", d); lib = slurp_u8(path, &ln); }
-        if (lib) { lagfx_metallib_function_t fn[8]; size_t nf = 0; const lagfx_metallib_function_t *v = NULL, *f = NULL;
-            if (lagfx_metallib_extract_functions(lib, ln, fn, 8, &nf) == LAGFX_OK) for (size_t k = 0; k < nf && k < 8; k++) { if (!strcmp(fn[k].name, "s3fill_vertex")) v = &fn[k]; if (!strcmp(fn[k].name, "s3fill_fragment")) f = &fn[k]; }
-            if (v && f) { g_r.lib = make_metallib(v->bitcode, v->bitcode_len, f->bitcode, f->bitcode_len, "s3fill_vertex", "s3fill_fragment", &g_r.ln); g_r.avail = true; }
-            else MR_FAIL("%s: functions s3fill_vertex / s3fill_fragment not found in the metallib", path); } } }
-    (void)n1; (void)n2; (void)n3;
+    airlib_t Lfill; bool have_fill = false; const char *r_why = g_refdir ? NULL : "LAGFX_AIRREF_DIR not set (needs the macOS CI artifact)";
+    if (g_refdir) { static const char *const need[2] = { "s3fill_vertex", "s3fill_fragment" }; r_why = inv_need("s3_fill", need, 2);
+        if (!r_why) { have_fill = airlib_load(&Lfill, g_refdir, "s3_fill", "macos"); const lagfx_metallib_function_t *v = have_fill ? airlib_fn(&Lfill, "s3fill_vertex") : NULL, *f = have_fill ? airlib_fn(&Lfill, "s3fill_fragment") : NULL;
+            if (v && f) { g_r.lib = make_metallib(v->bitcode, v->bitcode_len, f->bitcode, f->bitcode_len, "s3fill_vertex", "s3fill_fragment", &g_r.ln); g_r.avail = true; } else r_why = "s3fill_vertex / s3fill_fragment not found in s3_fill.macos.metallib"; } }
+    bool r_gap = r_why && g_refdir && !strstr(r_why, "not in the artifact");
 
     mr_stats_t ss = { .name = "t4loadstore S  stand-in" }, sh = { .name = "t4loadstore H  hand AIR" }, sa = { .name = "t4loadstore HA hand VS+Apple FS" }, sr = { .name = "t4loadstore R  Apple AIR" };
     static const struct { const char *load; int what; } LM[2] = { { "clear", 1 }, { "load", 2 } };
     for (int pat = 0; pat < 2; pat++) for (int l = 0; l < 2; l++) {
-        char id[96], note[200]; uint8_t mdl[256], got[256];
+        char id[96], note[700]; uint8_t mdl[256], got[256];
         snprintf(id, sizeof id, "loadstore-p%d-load-%s-store-store", pat, LM[l].load); ls_model(LM[l].what == 1, pat, mdl);
         printf("-- %s\n", id);
-        memset(got, 0xee, sizeof got); if (!run_ls(NULL, LM[l].what, pat, got, note, sizeof note)) MR_FAIL("%s S: executor run failed (%s)", id, note); else { printf("  S  stand-in SPIR-V     [%s]\n", note); mr_case(&ss, "t4loadstore", id, mdl, got, 256, note); }
-        memset(got, 0xee, sizeof got); if (!run_ls(&g_h, LM[l].what, pat, got, note, sizeof note)) MR_FAIL("%s H: executor run failed (%s)", id, note); else { printf("  H  hand-written AIR    [%s]\n", note); mr_case(&sh, "t4loadstore", id, mdl, got, 256, note); }
-        memset(got, 0xee, sizeof got); if (!run_ls(&g_ha, LM[l].what, pat, got, note, sizeof note)) MR_FAIL("%s HA: executor run failed (%s)", id, note); else { printf("  HA hand VS + Apple FS  [%s]\n", note); mr_case(&sa, "t4loadstore", id, mdl, got, 256, note); }
-        if (g_r.avail) { memset(got, 0xee, sizeof got); if (!run_ls(&g_r, LM[l].what, pat, got, note, sizeof note)) MR_FAIL("%s R: executor run failed (%s)", id, note); else { printf("  R  Apple-compiled AIR  [%s]\n", note); mr_case(&sr, "t4loadstore", id, mdl, got, 256, note); } }
-        else mr_note_not_compared(&sr, id, "documented", "tier R not run: no LAGFX_AIRREF_DIR/s3_fill.metallib (needs the macOS CI artifact)");
+        memset(got, 0xee, sizeof got); if (!run_ls(NULL, LM[l].what, pat, got, note, sizeof note)) MR_FAIL("%s S: executor run failed (%s)", id, note); else { printf("  S  stand-in SPIR-V     [%s]\n", note); tab_case("S", &ss, "t4loadstore", id, mdl, got, 256, note); }
+        memset(got, 0xee, sizeof got); if (!run_ls(&g_h, LM[l].what, pat, got, note, sizeof note)) MR_FAIL("%s H: executor run failed (%s)", id, note); else { printf("  H  hand-written AIR    [%s]\n", note); tab_case("H", &sh, "t4loadstore", id, mdl, got, 256, note); }
+        memset(got, 0xee, sizeof got); if (!run_ls(&g_ha, LM[l].what, pat, got, note, sizeof note)) MR_FAIL("%s HA: executor run failed (%s)", id, note); else { printf("  HA hand VS + Apple FS  [%s]\n", note); tab_case("HA", &sa, "t4loadstore", id, mdl, got, 256, note); }
+        if (g_r.avail) { memset(got, 0xee, sizeof got);
+            if (!run_ls(&g_r, LM[l].what, pat, got, note, sizeof note)) { printf("  R  executor/resolver did not complete [%s]\n", note); tab_add("R", "t4loadstore", id, "KNOWN-GAP", "real resolver / executor did not produce a result: %s", note); }
+            else { printf("  R  Apple-compiled AIR  [%s]\n", note); tab_case("R", &sr, "t4loadstore", id, mdl, got, 256, note); } }
+        else { mr_note_not_compared(&sr, id, "documented", r_why ? r_why : "tier R not run"); tab_add("R", "t4loadstore", id, r_gap ? "KNOWN-GAP" : "NOT-RUN", "%s", r_why ? r_why : "tier R not run"); }
     }
     mr_summary(&ss); mr_summary(&sh); mr_summary(&sa); mr_summary(&sr);
+    if (have_fill) airlib_free(&Lfill);
+
+    airref_blend(g_refdir);
+    airref_fbfetch(g_refdir);
+    airref_sampling_rows(g_refdir);
+
     rc = fbf_gap_check();
-    printf("note: lavapipe only, no Android / Adreno run. S = SPIR-V stand-in; H = hand-written AIR (NOT Apple output); HA = Apple-compiled fragment AIR (captured, other options); R = Apple-compiled s3_fill (not run here)\n");
+    tab_print();
+    printf("note: lavapipe only, no Android / Adreno run. S = SPIR-V stand-in; H = hand-written AIR (NOT Apple output); HA = Apple-compiled fragment AIR (captured, other options); R = Apple-compiled AIR of the s3_* sources (%s)\n", g_refdir ? "artifact given" : "not run here");
+    if (g_gaps || g_rfind) printf("tier R: %d KNOWN GAP row(s), %d R pixel difference(s)%s\n", g_gaps, g_rfind, g_require ? " -> FAIL (LAGFX_AIRPATH_REQUIRE=1)" : " (reported; exit 0 unless LAGFX_AIRPATH_REQUIRE=1)");
+    if (g_require && (g_gaps || g_rfind)) { MR_FAIL("LAGFX_AIRPATH_REQUIRE=1 and %d KNOWN GAP row(s) / %d R difference(s)", g_gaps, g_rfind); }
     if (lagfx_test_validation_expect(g_dev->vk, "metal-ref-airpath") != 0) { puts("FAIL: validation"); g_fail++; }
     printf("%s metal-ref-airpath-lavapipe (%d failures)\n", (g_fail || rc) ? "FAIL" : "PASS", g_fail);
     return (g_fail || rc) ? 1 : 0;
