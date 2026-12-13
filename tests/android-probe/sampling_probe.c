@@ -10,6 +10,8 @@
  *                 (no stubs are needed: log.h is header-only); see docs/android-sampling-probe-2026-12.md.
  * Usage: sampling_probe [-o outdir] [-d index | -n name-substring] [-l] [-M] [-t] [-m mutation]
  *   -t also prints every result file as an sbp-bin: hex line and the tables as sbp-case: / sbp-info: lines, for a launcher that only captures stdout (unpack_log.py rebuilds the directory)
+ *   -V vkprobe-only: dlopen libvulkan, create an instance, print every physical device with driver identity, the three relevant extension/feature flags and the full extension list, then exit 0
+ *      (no VkDevice, no files). First minimal run on a new device: `./sampling_probe -V`.
  * Exit: 0 = ran (differences are RESULTS, not errors); 1 = hard error; 77 = no Vulkan / no device.
  * What it is not: the result of one driver build on one device; a "different" value is a finding, not proof of a driver bug. SPDX-License-Identifier: MIT */
 #define VK_NO_PROTOTYPES
@@ -94,7 +96,7 @@ typedef struct {
 } devinfo_t;
 static devinfo_t DI;
 static VkInstance inst; static VkPhysicalDevice pd; static VkPhysicalDeviceMemoryProperties mp;
-static uint32_t g_qf; static int g_mut, g_forcemap, g_text; static const char *g_variant = ""; static char g_outdir[900] = "sampling-probe-out"; static int g_nfail;
+static uint32_t g_qf; static int g_mut, g_forcemap, g_text, g_vkonly; static const char *g_variant = ""; static char g_outdir[900] = "sampling-probe-out"; static int g_nfail;
 #define L(h, n) ((n) = (PFN_##n)h(NULL, #n))
 
 static int has_ext(const char *n) { for (uint32_t i = 0; i < DI.next; i++) if (!strcmp(DI.exts[i], n)) return 1; return 0; }
@@ -331,9 +333,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-l")) list_only = 1;
         else if (!strcmp(argv[i], "-M")) g_forcemap = 1;
         else if (!strcmp(argv[i], "-t")) g_text = 1;
-        else { printf("usage: %s [-o outdir] [-d index | -n name-substring] [-l] [-M] [-t] [-m mutation(1=A8 view without swizzle, 2=all border setups as clampToZero)]\n", argv[0]); return 1; }
+        else if (!strcmp(argv[i], "-V")) g_vkonly = 1;
+        else { printf("usage: %s [-V] [-o outdir] [-d index | -n name-substring] [-l] [-M] [-t] [-m mutation(1=A8 view without swizzle, 2=all border setups as clampToZero)]\n", argv[0]); return 1; }
     }
-    void *h = dlopen("libvulkan.so", RTLD_NOW); if (!h) h = dlopen("libvulkan.so.1", RTLD_NOW);
+    void *h = dlopen("libvulkan.so", RTLD_NOW); const char *e1 = h ? NULL : dlerror(); if (!h) h = dlopen("libvulkan.so.1", RTLD_NOW);
+    if (g_vkonly) printf("vkprobe: dlopen(libvulkan.so) %s%s%s\n", h ? "ok" : "FAILED", e1 ? ": " : "", e1 ? e1 : "");
     if (!h) { printf("SKIP: no libvulkan (%s)\n", dlerror()); return 77; }
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr"); if (!vkGetInstanceProcAddr) { printf("SKIP: no vkGetInstanceProcAddr\n"); return 77; }
     vkCreateInstance = (PFN_vkCreateInstance)vkGetInstanceProcAddr(NULL, "vkCreateInstance"); vkEnumerateInstanceVersion = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
@@ -357,6 +361,17 @@ int main(int argc, char **argv) {
         VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion), VK_VERSION_PATCH(p.apiVersion), p.driverVersion);
         if (pick < 0 && ((want_idx >= 0 && (int)i == want_idx) || (want_name && strstr(p.deviceName, want_name)))) pick = (int)i; }
     if (list_only) return 0;
+    if (g_vkonly) {   /* vkprobe-only: enumerate, print driver identity and the full extension list, create no VkDevice, write no file; exit 0 when a device exists */
+        printf("vkprobe: instance version %u.%u.%u, %u physical device(s)\n", VK_VERSION_MAJOR(iv), VK_VERSION_MINOR(iv), VK_VERSION_PATCH(iv), np);
+        for (uint32_t i = 0; i < np; i++) { pd = pds[i]; memset(&DI, 0, sizeof DI); query_device();
+            printf("vkprobe: device %u: name '%s' vendor 0x%04x device 0x%x type %d api %u.%u.%u driverVersion 0x%08x\n", i, DI.name, DI.vendor, DI.device, DI.type, VK_VERSION_MAJOR(DI.apiVersion),
+                VK_VERSION_MINOR(DI.apiVersion), VK_VERSION_PATCH(DI.apiVersion), DI.driverVersion);
+            if (DI.have_drvprops) printf("vkprobe: device %u: driverName '%s' driverID %d driverInfo '%s' conformance %u.%u.%u.%u\n", i, DI.driverName, (int)DI.driverId, DI.driverInfo, DI.conf.major, DI.conf.minor, DI.conf.subminor, DI.conf.patch);
+            else printf("vkprobe: device %u: driver properties unavailable (no VK_KHR_driver_properties, api < 1.2)\n", i);
+            printf("vkprobe: device %u: VK_EXT_border_color_swizzle=%d VK_EXT_custom_border_color=%d borderColorSwizzle=%d borderColorSwizzleFromImage=%d customBorderColors=%d\n", i, DI.ext_swz, DI.ext_custom, DI.f_bcs, DI.f_bcs_img, DI.f_cbc);
+            printf("vkprobe: device %u: %u extensions:", i, DI.next); for (uint32_t k = 0; k < DI.next; k++) printf(" %s", DI.exts[k]); printf("\n"); }
+        printf("vkprobe: done\n"); return 0;
+    }
     if (pick < 0 && want_idx < 0 && !want_name) pick = 0;
     if (pick < 0) { printf("SKIP: requested device not found\n"); return 77; }
     pd = pds[pick]; if (mkpath(g_outdir)) { printf("cannot create %s: %s\n", g_outdir, strerror(errno)); if (!g_text) return 1; }

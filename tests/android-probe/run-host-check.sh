@@ -18,4 +18,8 @@ cmp -s "$W/a/base/stage3/t3sample/sample-a8unorm-linear-addr3-outside.bin" "$W/b
 "$W/sp_a" -o "$W/m1" -m 1 >/dev/null 2>&1; chk "mutation 1 (A8 view without swizzle) differs from Apple in 8 cases" "$(diffs --src s=$W/m1/base)" "8 "
 "$W/sp_a" -o "$W/m2" -m 2 >/dev/null 2>&1; chk "mutation 2 (all borders as clampToZero) differs in 12 cases" "$(diffs --src s=$W/m2/base)" "12 "
 python3 -I $P/unpack_log.py "$W/a.log" "$W/u" >/dev/null; chk "text mode round trip" "$(diff -r "$W/u/base/stage3" "$W/a/base/stage3" >/dev/null 2>&1; echo $?)" 0
+(cd "$W" && mkdir -p vk && cd vk && "$W/sp_a" -V > ../vk.log 2>&1; echo $? > ../vk.rc; ls | wc -l > ../vk.nfiles)
+chk "vkprobe-only (-V) exit code" "$(cat "$W/vk.rc")" 0
+chk "vkprobe-only prints 'vkprobe: done' and a device line" "$(grep -c '^vkprobe: done$\|^vkprobe: device 0: name' "$W/vk.log")" 2
+chk "vkprobe-only writes no file" "$(cat "$W/vk.nfiles")" 0
 echo "workdir $W"; exit $rc
