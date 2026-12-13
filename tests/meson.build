@@ -3727,6 +3727,25 @@ if fs.is_file(meson.current_source_dir() / 'corner-boundary-lavapipe.c') and vul
   test('corner boundary: sampler outside the image + raster ties + scissor across a barrier vs Metal definition (lavapipe)', corner_boundary_test, timeout : 60)
 endif
 
+# Apple GPU reference data (one iPad16,1 / iPadOS 27.3 run, tests/fixtures/metal-ref) vs the same sampler setup on lavapipe through lagfx's decoder: A8/R8/RG8/R16F/RGBA8 x nearest/linear x
+# clampToZero + 3 border colours, 650 sample points. Observed-hardware differences are REPORTED (fail only with LAGFX_METALREF_STRICT=1); a documented-class difference fails. The two
+# MUTATION rows (A8 view without its swizzle; border colour field forced to 0) run strict and must fail: they show the comparison is sensitive. Not an Adreno result.
+if fs.is_file(meson.current_source_dir() / 'metal-ref-sampling-lavapipe.c') and fs.is_dir(meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3/stage3') and vulkan_dep.found()
+  metal_ref_sampling_test = executable('metal-ref-sampling-lavapipe',
+    'metal-ref-sampling-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  metal_ref_fixture = meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'
+  test('Apple A17 Pro reference vs lavapipe through lagfx (sampling, address modes, border colours per format; report-only for observed-hardware)', metal_ref_sampling_test,
+    args : [metal_ref_fixture], timeout : 60)
+  foreach mut : ['1', '2']
+    test('Apple reference sampling vs lavapipe MUTATION ' + mut + ' must fail', metal_ref_sampling_test,
+      args : [metal_ref_fixture], env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, timeout : 60)
+  endforeach
+endif
+
 if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulkan_dep.found()
   auto_legacy_select_test = executable('auto-legacy-select-unit', 'auto-legacy-select-unit.c',
     include_directories : [include_dir, internal_include_dir],
