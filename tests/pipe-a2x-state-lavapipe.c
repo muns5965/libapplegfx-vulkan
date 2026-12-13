@@ -143,6 +143,9 @@ static int spirv_val(const char *path, const char *env) {
     return system(cmd) == 0 ? 1 : 0;
 }
 
+static char mbuf[60000]; static size_t mn; static unsigned mlines;
+static void emit(void *u, const char *l) { (void)u; mlines++; mn += (size_t)snprintf(mbuf + mn, sizeof mbuf - mn, "%s\n", l); }
+
 int main(void) {
     char tmpl[] = "/tmp/pipe-a2x-XXXXXX";
     if (!mkdtemp(tmpl)) { printf("mkdtemp failed\n"); return 1; }
@@ -221,8 +224,6 @@ int main(void) {
         if (vk->have_independent_blend && vk->have_raster_order) CHECK(orig_built, "the exact -13 state (RT 44/97, independentBlend, rasterization-order flag) builds on the host");
 
         /* the -13 matrix on the real module, no override */
-        static char mbuf[60000]; static size_t mn; static unsigned mlines;
-        void emit(void *u, const char *l) { (void)u; mlines++; mn += (size_t)snprintf(mbuf + mn, sizeof mbuf - mn, "%s\n", l); }
         lagfx_matrix_env_t env = { .have_local_read = vk->have_local_read, .have_raster_order = vk->have_raster_order, .max_color_att = vk->phys_props.limits.maxColorAttachments,
                                    .max_per_stage_input_att = vk->phys_props.limits.maxPerStageDescriptorInputAttachments, .emit = emit };
         lagfx_matrix_result_t mr; lagfx_pipeline_matrix_run(dev, &base, b->dsl, b->n_dsl, &env, &mr);

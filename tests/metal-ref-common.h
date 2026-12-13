@@ -153,7 +153,7 @@ static void mr_case(mr_stats_t *st, const char *dir, const char *id, const uint8
         size_t es = !strcmp(r.elem, "u8") ? 1 : !strcmp(r.elem, "f16") ? 2 : 4; size_t i = cl.first;
         printf("    first differing element #%zu (%s): Apple ", i, r.elem);
         for (int col = 0; col < 3; col++) {
-            const uint8_t *src = col == 0 ? ap : col == 1 ? model : got; if (col == 1) printf(" | model "); if (col == 2) printf(" | lagfx ");
+            const uint8_t *src = col == 0 ? (const uint8_t *)ap : col == 1 ? (const uint8_t *)model : (const uint8_t *)got; if (col == 1) printf(" | model "); if (col == 2) printf(" | lagfx ");
             if (!src) { printf("-"); continue; }
             for (size_t b = 0; b < es; b++) printf("%02x", src[i * es + (es - 1 - b)]);
         }
