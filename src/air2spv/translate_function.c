@@ -665,6 +665,9 @@ static _Thread_local bool t_narrow_unsafe;     /* genuine 64-bit data seen while
  * LAGFX_ALLOW_GEP_ADDR_LOSS=1 restores the old behaviour (translate with the wrong address, loud log). */
 static _Thread_local struct { uint32_t n; char first[96]; } t_gep_lost;
 static void gep_addr_lost(const char *why) { if (!t_gep_lost.n) snprintf(t_gep_lost.first, sizeof t_gep_lost.first, "%s", why); t_gep_lost.n++; }
+/* air.read_texture_2d calls whose operand layout was not recognised (neither iOS-style `(tex, coord, ...)` nor macOS-style `(tex, sampler, coord, ...)`): the module is refused, a fetch with an
+ * undefined coordinate is never emitted. */
+static _Thread_local struct { uint32_t n; char first[96]; } t_readtex_layout;
 static _Thread_local char t_narrow_reason[64]; /* first reason */
 static void narrow_unsafe(const char *why) { if (!t_narrow_unsafe) snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why); t_narrow_unsafe = true; }
 void lagfx_air2spv_restore_narrow_refusal(const char *why) { snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why ? why : ""); t_narrow_unsafe = why && why[0]; }
@@ -3698,6 +3701,32 @@ static uint32_t call_return_air_type(const xlate_ctx_t *c,
         return LAGFX_AIR_TYPE_NONE;
     }
     return (uint32_t)ts[fn_ty_idx].op[1];          /* return-type index (may be 0) */
+}
+
+/* Type of argument `a` of a call: the DECLARED parameter type of the call's function type (explicit-type slot), else the type of the operand value. LAGFX_AIR_TYPE_NONE when unknown. */
+static uint32_t call_arg_air_type(xlate_ctx_t *c, const lagfx_air_inst_t *inst, uint32_t callee_slot_idx, uint32_t a, uint32_t next_val_id) {
+    uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+    if (inst->num_ops > 2u && ((uint32_t)inst->ops[1] & 0x8000u)) {
+        const uint32_t fnty = (uint32_t)inst->ops[2u + (((uint32_t)inst->ops[1] & (1u << 17)) ? 1u : 0u)];
+        if (fnty < nt && ts[fnty].kind == LAGFX_AIR_TYPE_FUNCTION && ts[fnty].num_op > 2u + a) return (uint32_t)ts[fnty].op[2u + a];   /* op[0] varargs, op[1] return, op[2 + k] parameter k */
+    }
+    if (inst->num_ops > callee_slot_idx + 1u + a) return value_air_type_idx(c, resolve_relative((uint32_t)inst->ops[callee_slot_idx + 1u + a], next_val_id));
+    return LAGFX_AIR_TYPE_NONE;
+}
+/* integer scalar or vector of integers (a texel coordinate) */
+static bool air_type_is_int_coord(const lagfx_air_type_t *ts, uint32_t nt, uint32_t t) {
+    if (t >= nt) return false;
+    if (ts[t].kind == LAGFX_AIR_TYPE_INTEGER) return true;
+    return ts[t].kind == LAGFX_AIR_TYPE_VECTOR && ts[t].num_op >= 2u && ts[t].op[1] < nt && ts[ts[t].op[1]].kind == LAGFX_AIR_TYPE_INTEGER;
+}
+/* air.read_texture_2d operand layout: 1 = iOS style (tex, coord, ...), 2 = macOS style (tex, sampler, coord, ...), -1 = not recognised. */
+static int read_tex_coord_arg(xlate_ctx_t *c, const lagfx_air_inst_t *inst, uint32_t callee_slot_idx, uint32_t next_val_id) {
+    uint32_t nt = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &nt);
+    uint32_t t0 = call_arg_air_type(c, inst, callee_slot_idx, 0u, next_val_id), t1 = call_arg_air_type(c, inst, callee_slot_idx, 1u, next_val_id);
+    if (t0 >= nt || ts[t0].kind != LAGFX_AIR_TYPE_POINTER || t1 >= nt) return -1;
+    if (air_type_is_int_coord(ts, nt, t1)) return 1;
+    if (ts[t1].kind == LAGFX_AIR_TYPE_POINTER && air_type_is_int_coord(ts, nt, call_arg_air_type(c, inst, callee_slot_idx, 2u, next_val_id))) return 2;
+    return -1;
 }
 
 /* True iff the AIR type-index denotes void (or is unresolvable). */
@@ -7884,9 +7913,19 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
      * aren't realized host-side). */
     if (strncmp(fn_name, "air.read_texture_2d", 19u) == 0 &&
         result_value_id != 0u) {
+        /* Two operand layouts exist, told apart by the TYPES of the arguments (declared call signature), not by a fixed shift:
+         *   iOS SDK   (tex, <N x iN> coord, i32 lod, i32 flags)                                   -> coordinate = argument 1
+         *   macOS SDK (tex, sampler, <N x iN> coord, <N x i32> offset, i32 lod, i32 flags)        -> coordinate = argument 2; the sampler (`air.get_read_sampler()` or a
+         *             sampler pointer) is not needed by OpImageFetch. Offset / lod / flags are not used (Lod 0, as before).
+         * Anything else is refused (module not translated), never an OpUndef coordinate. */
         uint32_t tex_slot   = callee_slot_idx + 1u;
-        uint32_t coord_slot = callee_slot_idx + 2u;
-        if (inst->num_ops > coord_slot) {
+        int      coord_arg  = read_tex_coord_arg(c, inst, callee_slot_idx, next_val_id);
+        uint32_t coord_slot = callee_slot_idx + 2u + (coord_arg == 2 ? 1u : 0u);
+        if (coord_arg < 0) {
+            char why[96]; snprintf(why, sizeof why, "%s: arg 1 is neither an integer coordinate nor a sampler followed by one", fn_name);
+            if (!t_readtex_layout.n) snprintf(t_readtex_layout.first, sizeof t_readtex_layout.first, "%s", why);
+            t_readtex_layout.n++;
+        } else if (inst->num_ops > coord_slot) {
             uint32_t tex_var = resolve_value_spv(c,
                 resolve_relative((uint32_t)inst->ops[tex_slot], next_val_id));
             /* Same resource-var validity contract as the sample handler. */
@@ -13334,7 +13373,7 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     *out_size_bytes = 0u;
 
     xlate_ctx_t c = {0};
-    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; t_gep_lost.n = 0; t_gep_lost.first[0] = 0; nr_reset();
+    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; t_gep_lost.n = 0; t_gep_lost.first[0] = 0; t_readtex_layout.n = 0; t_readtex_layout.first[0] = 0; nr_reset();
     t_unsup_simd.n = 0; t_unsup_simd.first[0] = 0;
     t_unsup_tg.n = 0; t_unsup_tg.first[0] = 0;
     t_unsup_atomic.n = 0; t_unsup_atomic.first[0] = 0; t_unsup_atomic.first_reason = 0;
@@ -13443,6 +13482,11 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
         bool allow = al && strcmp(al, "1") == 0;   /* exactly "1": a diagnostic switch that gives up address correctness is never enabled by "true" / "yes" / "2" */
         LAGFX_WARN("air2spv: %u GEP address(es) not expressible (first: %s)%s", t_gep_lost.n, t_gep_lost.first, allow ? " -- LAGFX_ALLOW_GEP_ADDR_LOSS: translated with a WRONG address" : ": module not translated");
         if (!allow) { st = LAGFX_ERR_PROTOCOL; goto fail; }
+    }
+    if (t_readtex_layout.n) {   /* air.read_texture_2d with an operand layout that is neither known form: the coordinate would be a guess (was: OpUndef -> spirv-val "Expected Coordinate to be int scalar or vector") */
+        LAGFX_WARN("air2spv: module not translated: %u air.read_texture_2d call(s) with an unrecognised operand layout (first: %s)", t_readtex_layout.n, t_readtex_layout.first);
+        st = LAGFX_ERR_PROTOCOL;
+        goto fail;
     }
     if (t_unsup_atomic.n) {   /* an atomic that was not translated is never dropped (its result would be an undefined value and its store lost): the module is not built */
         __atomic_add_fetch(&g_atomic_tot.modules, 1u, __ATOMIC_RELAXED);

@@ -2426,6 +2426,19 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-atomic-spv-unit.c')
     workdir : meson.current_source_dir() / '..')
 endif
 
+# air.read_texture_2d operand layouts (iOS: tex, coord, lod, flags / macOS: tex, sampler, coord, offset, lod, flags): hand-written fixtures + the real default.metallib Blit*_A8 kernels translate and validate; an unrecognised layout is refused.
+if fs.is_file(meson.current_source_dir() / 'air2spv-readtex-layout-unit.c')
+  air2spv_readtex_layout_test = executable('air2spv-readtex-layout-unit',
+    'air2spv-readtex-layout-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv read_texture_2d operand layouts (iOS + macOS) translate and validate', air2spv_readtex_layout_test,
+    workdir : meson.current_source_dir() / '..')
+endif
+
 # The same sampling options executed on a Vulkan 1.3 device (lavapipe): mip-mapped texture, explicit level / bias / constant offset compared with the expected texel. Skips (77) without a device.
 if fs.is_file(meson.current_source_dir() / 'air2spv-texture-sample-lavapipe.c') and vulkan_dep.found()
   air2spv_tso_vk_test = executable('air2spv-texture-sample-lavapipe',

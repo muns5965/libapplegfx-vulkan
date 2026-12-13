@@ -66,6 +66,9 @@ static const case_t cases[] = {
     { "tex_run_biasvar.air.bc", ref_l1 },
     { "tex_run_offset.air.bc", ref_off },
     { "tex_run_offsetlvl.air.bc", ref_offl1 },
+    /* tex.read(uint2(position.xy)) at lod 0: both operand layouts of air.read_texture_2d (iOS: tex, coord, lod, flags / macOS: tex, sampler, coord, offset, lod, flags) must fetch texel (x, y) of level 0 */
+    { "metalref-air-repro/readtex_run_ios.air.bc",   ref_l0 },
+    { "metalref-air-repro/readtex_run_macos.air.bc", ref_l0 },
 };
 
 static VkPhysicalDevice g_pd; static VkDevice g_dev; static VkQueue g_q;
