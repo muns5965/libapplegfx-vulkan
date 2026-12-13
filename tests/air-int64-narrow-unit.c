@@ -6,6 +6,7 @@
 #include "air2spv/translate.h"
 #include "air2spv/translate_function.h"
 #include "vulkan/caps.h"
+#include <unistd.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
