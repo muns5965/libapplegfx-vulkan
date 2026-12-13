@@ -93,3 +93,48 @@ R4. Provenance unknown / needs owner statement.
 4. The Henge side: whether Henge's GPL-2.0-or-later licensing note (not read) treats RefTest's byte copies of AGPL-headed files; owner of Henge (muns5965) [not established].
 5. A live read of the parent's default branch headers and LICENSE (gh api to MattJackson/... was denied in this session; local `mj/main` is from 2026-09-06) [gh api / git].
 6. Whether a license notice exists in other private repos of the owner (mos-qemu, which loads this library per CLAUDE.md) [not established].
+
+## 8. Addendum (2026-12-13): does the Henge Android APK contain output of the AGPL-headed shader files?
+
+Scope: build-file trace only. No CI artifact was downloaded (downloads are blocked in this sandbox; not worked around). Not legal advice; no recommendation.
+
+### 8.1 What the workflow builds [file, henge `.github/workflows/android-g7lagfx.yml`]
+- Pin: `LAGFX_SHA: f280fbcbb99f00315fa1a7ee7c75f6fedc6d8b25`, `LAGFX_REPO: https://github.com/muns5965/libapplegfx-vulkan` (lines 61-62); the step checks out and asserts `rev-parse HEAD` equals the pin. Artifact `henge-g7-lagfx-test-apk` (upload step, line 371). Runner `ubuntu-24.04`.
+- Meson command (line 114): `meson setup ../build-lagfx --cross-file ../android-arm64.ini -Dtests=false -Dc_args=-DLAGFX_NO_PROCESS`, then `ninja`. The only project option passed is `tests=false`; `meson_options.txt` defines only `tests` and `fuzz`, so there is no shader/catalog option [file]. No `tools/*.sh` in Henge contains a lagfx `meson setup` call [file grep].
+- The workflow finds `libapplegfx-vulkan.a` and passes it as `LAGFX_A` to `tools/lagfx-clone-build.sh`, which links it into the runner (`ui_runner_vm_clone`, copied to `libg7cloneboot*.so` in jniLibs) via `EXTRA_LIBS ... $A` [file]. The library is linked statically into the runner, not shipped as its own `.so`.
+
+### 8.2 Is the shader catalog part of that library? [file, lagfx at f280fbc]
+- `src/meson.build:22` does `subdir('shaders')` unconditionally; `src/shaders/meson.build` does `lagfx_sources += files('catalog.c')` and `lagfx_sources += [catalog_embedded]`; the top-level `both_libraries('applegfx-vulkan', lagfx_sources, ...)` builds from that list. Nothing excludes the shader subdir and `-Dtests=false` does not affect it.
+- `catalog.c` has `#include "catalog_embedded.inc"` and a static `.rodata` table of 10 blobs named `{blit,clear,composite_over,cursor,color_fill}.{vert,frag}`. `lagfx_device_new` calls `lagfx_device_register_shader_catalog` (src/device.c:462-463), so the object is referenced and pulled from the archive at link time; runtime lookups are in `src/vulkan/pipeline.c` (clear ~389, cursor ~1054) and `src/vulkan/composite.c:19`.
+- `git diff --stat f280fbc merge-cursor -- src/shaders src/meson.build meson.build` is empty, so the same holds for the current branch tip [git].
+
+### 8.3 Which blobs get embedded [file]
+- Embedded: the GLSL-derived `spv/<name>.<vert|frag>.spv` set. Per blob, `src/shaders/meson.build` does either (a) if `glslangValidator` is on PATH, `custom_target` running `glslangValidator -V` on `glsl/<name>.{vert,frag}` (the AGPL-headed GLSL twins) at build time, or (b) `configure_file(copy: true)` of the committed `src/shaders/spv/*.spv`. `embed_spirv.py` (MIT header) turns the chosen set into `catalog_embedded.inc`.
+- Not embedded: the 10 `src/shaders/spv-apple/*.spv` (from the MSL via `compile_msl.sh`) are only copied into the build dir for `tests/apple-stock-shaders.c`; neither `catalog.c` nor `embed_spirv.py` references them, and tests are off in this build. The `.metal` files are not compiled in any CI path here (MSL to AIR needs macOS).
+- Whether the `ubuntu-24.04` runner had `glslangValidator` on PATH: the workflow installs only `cmake` and `pkg-config`; the preinstalled image contents were not checked and CI logs are unavailable [not established]. So which of (a)/(b) ran is [not established].
+- Both branches trace to the AGPL-headed GLSL: (a) compiles those files; (b) uses blobs that commit 7706064 describes as "real SPIR-V output from glslangValidator -V against the updated GLSL twins (regenerated on a Linux host with glslang 15.0.0)" [git]; `cursor.vert.spv` was regenerated in feac1af [git]. That the committed blobs match the current GLSL byte for byte was not re-verified (no glslang here) [not established].
+
+### 8.4 Blobs tracked in git, and who generated them [git]
+- `git ls-files`: 10 blobs in `src/shaders/spv`, 10 in `src/shaders/spv-apple`, all tracked; present at the pin.
+- `spv/`: 3ada855 (2026-04-20, Matthew Jackson; first as stubs from MIT-headed `generate_stub_spirv.py`), 7706064 (2026-04-20, Matthew Jackson, glslang 15.0.0), feac1af (2026-11-28, Claude, `cursor.vert.spv` only).
+- `spv-apple/`: 23babcc (2026-04-20, Matthew Jackson, Apple-AIR pipeline), 8ebf858 (2026-04-23, Matthew Jackson, regenerated). Built from the MSL; not embedded.
+- The blobs carry no license text of their own; the adjacent statements are the AGPL headers of their sources (section 2) and the MIT headers of the generator scripts [file].
+
+### 8.5 Conclusion, with limits
+- [file/git] By the build files, the static library linked into the Henge runner includes `catalog.c` and an embedded `catalog_embedded.inc` of ten SPIR-V blobs that are compiled forms of, or committed outputs generated from, the AGPL-headed `src/shaders/glsl/*` files. The MSL files themselves are not compiled into the CI library, and the MSL-derived `spv-apple` blobs are not embedded.
+- [not established] The final bytes in the APK: which branch (a/b) ran, and that the catalog survives in each `libg7cloneboot*.so` (expected from the reference chain, but no binary was inspected). Whether all runner variants (`-net`, `-tu`, `-net_tu`, built from the same `.a`) contain it is also not established.
+- [file] The workflow does not reference Henge's `ios/RefTest/App/Shaders/*.metal.txt` copies (iOS RefTest only).
+
+### 8.6 Command a person can run on the downloaded artifact (not run here)
+```
+mkdir -p /tmp/apk-x && cd /tmp/apk-x
+unzip -q henge-g7-lagfx-test-apk.zip          # artifact zip -> the .apk
+unzip -q *.apk 'lib/arm64-v8a/*'
+for f in lib/arm64-v8a/libg7cloneboot*.so; do
+  echo "== $f"
+  llvm-readelf -s "$f" | grep -i catalog | head          # may be empty: hidden/stripped
+  LC_ALL=C grep -c -a -P '\x03\x02\x23\x07' "$f"           # SPIR-V magic 0x07230203 (LE), candidate count
+  strings -a "$f" | grep -E "shader not in catalog|(blit|clear|composite_over|cursor|color_fill)\.(vert|frag)"
+done
+```
+The blob-name strings and the "shader not in catalog" log text are C string literals in `catalog.c`, so they are the decisive hits. For an exact match, build the ten blobs from the pinned tree with `glslangValidator -V src/shaders/glsl/<n>.<ext>` (or take `src/shaders/spv/*.spv`) and `grep -c -a -F` a distinctive 64-byte slice of each against the `.so`. The not-stripped binaries are in the separate artifact from the workflow step at line 342 if searching stripped files is hard.
