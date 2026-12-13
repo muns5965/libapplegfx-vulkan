@@ -121,6 +121,7 @@ typedef struct {
     int not_compared;                               /* undefined cases (never read) and cases this path cannot run (reason printed) */
     int model_ok, model_bad, model_none;            /* M reproduces the manifest's expected_sha256 / does not / the manifest has none (undefined) */
     int model_vs_apple_differs;                     /* informational: M differs from A under the manifest tolerance (the Apple harness' own mismatch count) */
+    int bitexact;                                   /* of `same`: L is bit-identical to A (the rest differ by less than the manifest tolerance) */
 } mr_stats_t;
 static void mr_note_not_compared(mr_stats_t *st, const char *id, const char *cls, const char *why) { st->not_compared++; printf("%-44s %-17s NOT-COMPARED  %s\n", id, cls, why); }
 
@@ -145,6 +146,7 @@ static void mr_case(mr_stats_t *st, const char *dir, const char *id, const uint8
     if (!mr_compare(ap, got, nb, r.elem, r.tol, &cl)) { MR_FAIL("%s: bad element/tolerance spec %s/%s", id, r.elem, r.tol); free(ap); return; }
     if (model) { mr_compare(ap, model, nb, r.elem, r.tol, &cm); if (cm.ndiff) st->model_vs_apple_differs++; }
     st->compared++; bool same = cl.ndiff == 0; bool doc = !strcmp(r.cls, "documented");
+    if (same && cl.maxd == 0) st->bitexact++;
     if (same) st->same++; else if (doc) st->differs_doc++; else st->differs_obs++;
     printf("%-44s %-17s tol=%-7s A=%s M=%s(%s) L=%s  L~A: %zu/%zu max %.4g%s%s  %s\n", id, r.cls, r.tol, ma, mm, mflag, ml, cl.ndiff, cl.n, cl.maxd, model && cm.ndiff ? "  (M~A differs: " : "", model && cm.ndiff ? "yes)" : "", same ? "SAME" : "DIFFERS");
     if (!same) {
@@ -181,8 +183,8 @@ static void mr_case_nc(mr_stats_t *st, const char *dir, const char *id, const ui
     free(ap);
 }
 static void mr_summary(const mr_stats_t *st) {
-    printf("CATEGORY %-34s compared %3d (same %3d, differs %3d [documented %d, observed-hardware %d]) not-compared %3d | model==manifest %d, model!=manifest %d, no manifest hash %d | model differs from Apple %d\n",
-           st->name, st->compared, st->same, st->differs_doc + st->differs_obs, st->differs_doc, st->differs_obs, st->not_compared, st->model_ok, st->model_bad, st->model_none, st->model_vs_apple_differs);
+    printf("CATEGORY %-34s compared %3d (same %3d [bit-identical %d], differs %3d [documented %d, observed-hardware %d]) not-compared %3d | model==manifest %d, model!=manifest %d, no manifest hash %d | model differs from Apple %d\n",
+           st->name, st->compared, st->same, st->bitexact, st->differs_doc + st->differs_obs, st->differs_doc, st->differs_obs, st->not_compared, st->model_ok, st->model_bad, st->model_none, st->model_vs_apple_differs);
 }
 static int mr_init(int argc, char **argv) {
     const char *root = argc > 1 ? argv[1] : getenv("LAGFX_METALREF_DIR");

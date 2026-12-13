@@ -1,0 +1,23 @@
+; SPDX-License-Identifier: MIT
+; Stand-in for s3b_fragment / s3fill_fragment: out = the flat per-vertex colour
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %icol %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %icol Location 0
+               OpDecorate %icol Flat
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+       %pi4 = OpTypePointer Input %v4
+       %po4 = OpTypePointer Output %v4
+       %icol = OpVariable %pi4 Input
+        %out = OpVariable %po4 Output
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %c = OpLoad %v4 %icol
+               OpStore %out %c
+               OpReturn
+               OpFunctionEnd

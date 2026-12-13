@@ -3751,7 +3751,7 @@ endif
 # fail, observed-hardware differences are reported (fail only with LAGFX_METALREF_STRICT=1), undefined cases are never compared. Not an Android / Adreno result.
 if fs.is_dir(meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3/stage3') and vulkan_dep.found()
   metal_ref_fixture2 = meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'
-  foreach mr : ['fbfetch', 'views']
+  foreach mr : ['fbfetch', 'views', 'blend']
     if fs.is_file(meson.current_source_dir() / 'metal-ref-' + mr + '-lavapipe.c')
       mr_exe = executable('metal-ref-' + mr + '-lavapipe', 'metal-ref-' + mr + '-lavapipe.c',
         include_directories : [include_dir, internal_include_dir],

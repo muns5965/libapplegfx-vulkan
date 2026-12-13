@@ -35,7 +35,7 @@ static void mr_put_tex(uint32_t ref, uint32_t vpn, uint32_t fmt, uint32_t w, uin
 /* vertex / index style buffer object */
 static void mr_put_buf(uint32_t ref, uint32_t vpn, const void *data, uint32_t n) {
     va_write((uint64_t)vpn << 14, data, n);
-    uint8_t h[16] = {0}; uint64_t len = 0x4000; memcpy(h, &len, 8); memcpy(h + 8, &vpn, 4);
+    uint8_t h[16] = {0}; uint64_t len = n > 0x4000u ? n : 0x4000u; memcpy(h, &len, 8); memcpy(h + 8, &vpn, 4);
     va_write(VA_PAY + ref * 0x100u, h, 16);
     entry(ref, LAGFX_A64_OBJ_BUFFER, 16, VA_PAY + ref * 0x100u);
 }
