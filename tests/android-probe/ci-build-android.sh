@@ -54,12 +54,12 @@ $CC $CFLAGS -w -DPROBE_LAGFX -DLAGFX_HAVE_VULKAN -Iinclude -Isrc -o "$OUT/sampli
 verify() {  # $1 = file
   local f=$1 hdr dyn ntc
   file "$f" | tee -a "$OUT/file.txt"
-  file "$f" | grep -q 'ELF 64-bit LSB' || fail "$f: not an ELF64 LSB file"
-  file "$f" | grep -q 'ARM aarch64' || fail "$f: not AArch64"
+  _f=$(file "$f"); case "$_f" in *"ELF 64-bit LSB"*) ;; *) fail "$f: not an ELF64 LSB file";; esac
+  case "$_f" in *"ARM aarch64"*) ;; *) fail "$f: not AArch64";; esac
   hdr=$("$RE" -h "$f"); echo "$hdr" | grep -Eq 'Machine: +AArch64' || fail "$f: readelf Machine is not AArch64"
   echo "$hdr" | grep -Eq 'Type: +DYN' || fail "$f: not PIE (ELF type is not DYN)"
-  { "$RE" -p .interp "$f"; file "$f"; } 2>&1 | grep -q "$INTERP" || fail "$f: program interpreter is not $INTERP"
-  "$RE" -n "$f" | grep -q 'Build ID' || fail "$f: no build-id note"
+  _o=$({ "$RE" -p .interp "$f"; file "$f"; } 2>&1 || true); case "$_o" in *"$INTERP"*) ;; *) fail "$f: program interpreter is not $INTERP";; esac
+  _n=$("$RE" -n "$f"); case "$_n" in *"Build ID"*) ;; *) fail "$f: no build-id note";; esac
   dyn=$("$RE" -d "$f"); echo "$dyn" | grep -i 'NEEDED' > "$OUT/needed.tmp" || true; { echo "DT_NEEDED of $f:"; cat "$OUT/needed.tmp"; } >> "$OUT/file.txt"
   if grep -qi 'vulkan' "$OUT/needed.tmp"; then fail "$f: has a link-time dependency on libvulkan ($(tr '\n' ' ' < "$OUT/needed.tmp"))"; fi
   ntc=$(sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p' "$OUT/needed.tmp" | grep -Evx "$NEEDED_OK" || true)
