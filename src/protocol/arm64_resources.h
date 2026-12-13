@@ -69,6 +69,7 @@ typedef struct {
     uint64_t linear_made, linear_unsupported, linear_resync;   /* type 8/9 linear textures mirrored (device image only) / that could not be */
     uint64_t obj_slots, obj_table_full;   /* object table size in slots (holes of released objects are reused) / creations refused because all 4096 slots were live */
     uint64_t limbo_parked, limbo_reclaimed, limbo_leaked; uint32_t limbo_live;   /* objects kept whole because their framebuffers could not be proven idle: parked / later freed / leaked (shutdown or OOM) */
+    uint64_t root_changed, root_wb_refused;   /* objects rebuilt because their task's root_page_pfn changed (CmdDefineHostTask redefine) / guest write-backs of an object built under another root, refused */
     uint64_t payload_repoints;          /* buffers whose payload vpage changed under an unchanged table entry (re-pointed in place) */
     uint64_t created, destroyed, deferred_frees;   /* mirror objects built / destroyed; frees parked until the in-flight fence signalled */
     uint64_t blit_rej_why[16];   /* rejected blit commands by reason (BW_*: other short obj_a obj_b kind box pitch fit lin overlap format ms scratch range) */
@@ -90,6 +91,7 @@ enum { LAGFX_A64_BUFFER = 1, LAGFX_A64_TEXTURE = 2 };
 
 struct lagfx_a64_obj {
     uint32_t task, ref, entry[3];
+    uint64_t root_pfn;                  /* the task's root_page_pfn when the object was built: another one later = the task was re-defined into another address space (a redefine to the SAME pfn is not noticed) */
     int      kind;
     uint64_t gen;                       /* unique per creation (a replaced object is a new one): cache keys of the Render executor include it */
     bool     leak;                      /* creation hit a GPU timeout: never freed */

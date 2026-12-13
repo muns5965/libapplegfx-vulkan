@@ -672,8 +672,14 @@ static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_
 }
 
 static _Atomic uint64_t g_dl_bytes;   /* bytes guest_download wrote into guest pages (hold ledger: f_wb / x_finish bytes) */
+/* An object built under another root_page_pfn than its task has now belongs to the OLD address space: its bytes must never be written into the new one (counted, first lines logged). */
+static void root_note(const char *what, const lagfx_a64_obj_t *o, uint64_t now) {
+    static uint32_t lines;
+    if (lines++ < 8u) LAGFX_WARN("arm64 res: task=%u ref=%u %s: object built under root_pfn=0x%llx, task root is now 0x%llx (first 8 events logged)", o->task, o->ref, what, (unsigned long long)o->root_pfn, (unsigned long long)now);
+}
 static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
     if (!o->has_pages) return;
+    if (o->root_pfn != t->root_page_pfn) { m->st.root_wb_refused++; root_note("write-back refused", o, t->root_page_pfn); return; }
     for (uint64_t off = 0; off < o->length; off += 0x4000u)
         if (!lagfx_arm64_task_write(p, t, (o->vpage << 14) + off, o->map + off, 0x4000u)) m->st.unmapped_pages++;
     m->st.downloads++;
@@ -1581,7 +1587,7 @@ static lagfx_a64_obj_t *obj_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk
     m->mk_why = 0;
     lagfx_a64_obj_t *o = calloc(1, sizeof *o);
     if (!o) return NULL;
-    o->task = t->id, o->ref = ref, memcpy(o->entry, e, 12);
+    o->task = t->id, o->ref = ref, o->root_pfn = t->root_page_pfn, memcpy(o->entry, e, 12);
     if (type == 1 || type == 19) {
         uint8_t h[16];
         if (!lagfx_arm64_task_read(p, t, at, h, 16)) goto bad;
@@ -1775,6 +1781,13 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
     uint32_t slot = m->n, reused = 0;
     for (uint32_t i = 0; i < m->n; i++)
         if (m->objs[i] && m->objs[i]->task == t->id && m->objs[i]->ref == ref) { slot = i; break; }
+    if (slot < m->n && m->objs[slot]->root_pfn != t->root_page_pfn) {   /* the task was re-defined into another address space (0x38 on a live task): never reuse, rebuild from the new root; the old object is retired like a replaced one (deferred while the GPU may use it) and its bytes are never written to the new root (guest_download) */
+        m->st.root_changed++; root_note("rebuilt", m->objs[slot], t->root_page_pfn);
+        OT(m).obj_rel_replaced++;
+        obj_release(m, vk, m->objs[slot]);
+        m->objs[slot] = NULL;
+        slot = m->n;   /* the hole is found (and reused) below */
+    }
     if (slot < m->n) {
         lagfx_a64_obj_t *o = m->objs[slot];
         if (!memcmp(o->entry, e, 12)) {
