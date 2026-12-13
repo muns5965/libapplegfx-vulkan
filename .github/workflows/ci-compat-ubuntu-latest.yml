@@ -23,7 +23,7 @@ name: CI compat (ubuntu-latest)
 
 on:
   push:
-    branches: [main, research/android-memory-correctness]
+    branches: [main, research/android-memory-correctness, research/ci-compat]
   pull_request:
     branches: [main]
   workflow_dispatch:
