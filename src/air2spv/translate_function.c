@@ -337,7 +337,9 @@ typedef struct {
      * It becomes an input attachment (OpTypeImage Dim=SubpassData, InputAttachmentIndex n); arg_rt_var[i] is its UniformConstant variable (0 = not one). */
     uint32_t                  arg_rt_var[LAGFX_MAX_VERTEX_ARGS];
     uint8_t                   arg_rt_idx[LAGFX_MAX_VERTEX_ARGS];
-    uint32_t                  id_subpass_t, id_subpass_ptr, id_subpass_zero;
+    uint32_t                  id_subpass_t[3], id_subpass_ptr[3], id_subpass_zero;   /* SubpassData image type / pointer per texel class (0 float, 1 uint, 2 sint) */
+    bool                      subpass_cap;       /* OpCapability InputAttachment emitted */
+    bool                      geometry_cap;      /* OpCapability Geometry emitted (fragment PrimitiveId) */
     /* Compute stage. arg_cs_kind[i]: the thread-position attribute argument i stands for (lagfx_cs_arg_kind_t); arg_is_imageblock[i]: an `air.imageblock` argument
      * (a tile function's implicit imageblock; has no SPIR-V object). Builtin Input variables are created on first use (cs_input_var) and the OpEntryPoint is written
      * when the body is done, so its interface list is complete. LocalSize is not fixed in AIR (Metal picks it at dispatch): the workgroup size is the
@@ -668,6 +670,10 @@ static void gep_addr_lost(const char *why) { if (!t_gep_lost.n) snprintf(t_gep_l
 /* air.read_texture_2d calls whose operand layout was not recognised (neither iOS-style `(tex, coord, ...)` nor macOS-style `(tex, sampler, coord, ...)`): the module is refused, a fetch with an
  * undefined coordinate is never emitted. */
 static _Thread_local struct { uint32_t n; char first[96]; } t_readtex_layout;
+/* Stage-interface members the translator cannot represent faithfully (e.g. a vertex output member of a 16/64-bit scalar integer type): the module is refused, the member is never
+ * re-typed as float4 / replaced by an undefined value. */
+static _Thread_local struct { uint32_t n; char first[128]; } t_iface_refuse;
+static void iface_refuse(const char *why) { if (!t_iface_refuse.n) snprintf(t_iface_refuse.first, sizeof t_iface_refuse.first, "%s", why); t_iface_refuse.n++; }
 static _Thread_local char t_narrow_reason[64]; /* first reason */
 static void narrow_unsafe(const char *why) { if (!t_narrow_unsafe) snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why); t_narrow_unsafe = true; }
 void lagfx_air2spv_restore_narrow_refusal(const char *why) { snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why ? why : ""); t_narrow_unsafe = why && why[0]; }
@@ -1067,6 +1073,14 @@ static uint32_t vertex_output_type_spv_idx(xlate_ctx_t *c, uint32_t idx) {
                     lagfx_air_type_kind_t k = ts[mty].kind;
                     if (k == LAGFX_AIR_TYPE_FLOAT || k == LAGFX_AIR_TYPE_VECTOR)
                         return emit_air_type(c, mty);
+                    /* A scalar integer member keeps its own type: typing it float4 made the OpCompositeExtract / OpStore of the member invalid (real Apple s3f_vtx_prims,
+                     * `uint tag`). Only 32-bit is representable on the interface (no Int8/Int16/Int64 capability is declared for it): anything else is refused. */
+                    if (k == LAGFX_AIR_TYPE_INTEGER) {
+                        if (ts[mty].num_op >= 1u && ts[mty].op[0] == 32u)
+                            return emit_air_type(c, mty);
+                        char why[128]; snprintf(why, sizeof why, "vertex output member %u is a %u-bit integer (only 32-bit integer varyings are representable)", (unsigned)idx, ts[mty].num_op >= 1u ? (unsigned)ts[mty].op[0] : 0u);
+                        iface_refuse(why);
+                    }
                 }
             }
         }
@@ -1612,6 +1626,41 @@ static uint32_t value_air_type_idx(xlate_ctx_t *c, uint32_t value_id);
  * attributes → ATTR. Vfx: a buffer pointer → SKIP.) */
 typedef enum { LAGFX_VARG_VID, LAGFX_VARG_ATTR, LAGFX_VARG_SKIP } lagfx_varg_kind_t;
 
+/* A fragment argument that is a USER stage-in of integer type (`flat uint tag` of a struct member / argument): its Metal link key is a user key (not empty, not an "air.*" builtin such as
+ * air.primitive_id / air.sample_id, which have an empty key), it is only known with the paired vertex module's keys (iface_own_in). Representable: 32-bit scalar integer. Any other integer width
+ * of a user stage-in is refused (iface_refuse), never read as undefined. */
+static bool frag_arg_is_int_stagein(const xlate_ctx_t *c, uint32_t i) {
+    const lagfx_stage_keys_t *own = c->iface_own_in;
+    if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n || i >= c->num_args) return false;
+    if (!own->key[i][0] || strncmp(own->key[i], "air.", 4u) == 0) return false;
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    uint32_t ty = c->arg_air_type_ids[i];
+    if (ty >= n || ts[ty].kind != LAGFX_AIR_TYPE_INTEGER) return false;
+    if (ts[ty].num_op >= 1u && ts[ty].op[0] == 32u) return true;
+    char why[128]; snprintf(why, sizeof why, "fragment stage-in argument %u is a %u-bit integer (only 32-bit integer stage-in is representable)", (unsigned)i, ts[ty].num_op >= 1u ? (unsigned)ts[ty].op[0] : 0u);
+    iface_refuse(why);
+    return false;
+}
+
+/* A fragment `[[primitive_id]]` argument (key "air.primitive_id"): BuiltIn PrimitiveId, a Flat 32-bit uint Input. Needs the paired keys like every keyed argument. A non-32-bit-integer one is refused. */
+static bool frag_arg_is_primitive_id(const xlate_ctx_t *c, uint32_t i) {
+    const lagfx_stage_keys_t *own = c->iface_own_in;
+    if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n || i >= c->num_args || strcmp(own->key[i], "air.primitive_id") != 0) return false;
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    uint32_t ty = c->arg_air_type_ids[i];
+    if (ty < n && ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == 32u) return true;
+    iface_refuse("fragment [[primitive_id]] argument is not a 32-bit integer");
+    return false;
+}
+
+/* integer scalar / integer vector AIR type (an interface variable of it must be Flat in a fragment shader) */
+static bool air_type_is_int_iface(const xlate_ctx_t *c, uint32_t ty) {
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    if (ty >= n) return false;
+    if (ts[ty].kind == LAGFX_AIR_TYPE_INTEGER) return true;
+    return ts[ty].kind == LAGFX_AIR_TYPE_VECTOR && ts[ty].num_op >= 2u && ts[ty].op[1] < n && ts[ts[ty].op[1]].kind == LAGFX_AIR_TYPE_INTEGER;
+}
+
 static lagfx_varg_kind_t vertex_arg_kind(const xlate_ctx_t *c, uint32_t arg_idx) {
     if (arg_idx >= c->num_args) return LAGFX_VARG_SKIP;
     uint32_t ty = c->arg_air_type_ids[arg_idx];
@@ -1620,11 +1669,10 @@ static lagfx_varg_kind_t vertex_arg_kind(const xlate_ctx_t *c, uint32_t arg_idx)
     if (ty >= n) return LAGFX_VARG_SKIP;
     switch (ts[ty].kind) {
         case LAGFX_AIR_TYPE_INTEGER:
-            /* Only the vertex stage maps an integer scalar arg to the
-             * BuiltIn VertexIndex. A fragment integer input would need a
-             * Flat-decorated Location input (not modelled yet) → SKIP. */
-            return (c->stage == LAGFX_XLATE_STAGE_VERTEX)
-                       ? LAGFX_VARG_VID : LAGFX_VARG_SKIP;
+            /* The vertex stage maps an integer scalar arg to the BuiltIn VertexIndex. A fragment integer arg is a Flat Location input when it is a user
+             * stage-in (frag_arg_is_int_stagein); the other fragment integer args (air.primitive_id, ...) are not modelled here. */
+            if (c->stage == LAGFX_XLATE_STAGE_VERTEX) return LAGFX_VARG_VID;
+            return (frag_arg_is_int_stagein(c, arg_idx) || frag_arg_is_primitive_id(c, arg_idx)) ? LAGFX_VARG_ATTR : LAGFX_VARG_SKIP;
         case LAGFX_AIR_TYPE_FLOAT:
         case LAGFX_AIR_TYPE_VECTOR:  return LAGFX_VARG_ATTR;
         default:                     return LAGFX_VARG_SKIP;
@@ -2306,6 +2354,20 @@ static uint32_t emit_type_arrayed_block_ptr(xlate_ctx_t *c, uint32_t pointee_ty)
 /* A fragment arg that is Metal's [[position]] (window-space FragCoord) — only
  * known when the module's per-arg keys were supplied. */
 /* The colour attachment index when fragment arg i is a framebuffer-fetch input ("air.render_target:<n>" key), else -1. */
+/* Texel class of the framebuffer-fetch ([[color(n)]] read) argument `i`: 0 = float / half lanes, 1 = unsigned 32-bit integer lanes, 2 = signed 32-bit integer lanes (from the argument's
+ * air.arg_type_name, "uint4" / "int4": AIR integers carry no signedness and Vulkan needs the input attachment's sampled type to match the attachment format). An integer attachment of any
+ * other shape (not 4 x 32-bit, unknown signedness) is refused -- it is never read through a float image. */
+static int frag_rt_class(xlate_ctx_t *c, uint32_t i) {
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    uint32_t ty = c->arg_air_type_ids[i];
+    if (ty >= n || ts[ty].kind != LAGFX_AIR_TYPE_VECTOR || ts[ty].num_op < 2u || ts[ty].op[1] >= n) return 0;
+    const lagfx_air_type_t *e = &ts[ts[ty].op[1]];
+    if (e->kind != LAGFX_AIR_TYPE_INTEGER) return 0;
+    int k = (ts[ty].op[0] == 4u && e->num_op >= 1u && e->op[0] == 32u) ? lagfx_air_arg_scalar_class(c->m, i) : 0;
+    if (!k) { char why[128]; snprintf(why, sizeof why, "framebuffer-fetch argument %u: only 4 x 32-bit uint / int attachments are representable", (unsigned)i); iface_refuse(why); }
+    return k;
+}
+
 static int frag_arg_rt_index(const xlate_ctx_t *c, uint32_t i) {
     const lagfx_stage_keys_t *own = c->iface_own_in;
     if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n) return -1;
@@ -3135,6 +3197,15 @@ static void emit_prologue(xlate_ctx_t *c) {
                     continue;
                 }
             }
+            /* [[primitive_id]] is the PrimitiveId built-in (Flat; fragment use needs Capability Geometry), not a varying. The capability is emitted with the variable. */
+            if (frag_arg_is_primitive_id(c, i)) {
+                uint32_t bops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_BUILTIN, LAGFX_SPV_BUILTIN_PRIMITIVE_ID };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, bops, 3);
+                uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2);
+                loc--;
+                continue;
+            }
             if (vso && own && i < own->n && own->key[i][0]) {
                 bool hit = false;
                 for (uint32_t k = 0; k < vso->n; k++)
@@ -3148,6 +3219,11 @@ static void emit_prologue(xlate_ctx_t *c) {
             uint32_t ops[] = { c->arg_input_var_ids[i],
                                 LAGFX_SPV_DECORATION_LOCATION, use };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, ops, 3);
+            /* Flat: Metal's `air.flat` (a [[flat]] varying of any type) and, always, an integer Input (Vulkan: VUID-StandaloneSpirv-Flat-04744). A BuiltIn input never gets here (continue above). */
+            if (air_type_is_int_iface(c, c->arg_air_type_ids[i]) || (own && i < own->n && own->flat[i] && own->key[i][0] && strncmp(own->key[i], "air.", 4u) != 0)) {
+                uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2);
+            }
         }
     }
 }
@@ -3404,6 +3480,11 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_VARIABLE, var_ops, 4);
                 continue;
             }
+            if (frag_arg_is_primitive_id(c, i) && !c->geometry_cap) {   /* BuiltIn PrimitiveId in a fragment shader: SPIR-V requires Capability Geometry */
+                uint32_t cap[] = { 2u /* Geometry */ };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap, 1);
+                c->geometry_cap = true;
+            }
             uint32_t pt_ops[] = { ptr_id, LAGFX_SPV_STORAGE_INPUT, elem_spv };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_POINTER, pt_ops, 3);
             uint32_t var_ops[] = { ptr_id, c->arg_input_var_ids[i],
@@ -3414,17 +3495,22 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
         emit_arg_resource_vars(c, n_fa);
         for (uint32_t i = 0; i < n_fa; i++) {
             if (!c->arg_rt_var[i]) continue;
-            if (!c->id_subpass_t) {
+            const int rc_ = frag_rt_class(c, i);   /* the image's sampled type follows the attachment's texel class: an integer attachment is NOT read through a float image */
+            if (!c->subpass_cap) {
                 uint32_t cap[] = { 40u /* InputAttachment */ };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap, 1);
-                c->id_subpass_t = lagfx_spv_builder_alloc_id(c->b);
-                uint32_t io[] = { c->id_subpass_t, emit_type_float32(c), 6u /* SubpassData */, 0u, 0u, 0u, 2u /* Sampled=2 */, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
+                c->subpass_cap = true;
+            }
+            if (!c->id_subpass_t[rc_]) {
+                c->id_subpass_t[rc_] = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t samp = rc_ == 0 ? emit_type_float32(c) : emit_type_int_w(c, 32u, rc_ == 2 ? 1u : 0u);
+                uint32_t io[] = { c->id_subpass_t[rc_], samp, 6u /* SubpassData */, 0u, 0u, 0u, 2u /* Sampled=2 */, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_IMAGE, io, 8);
-                c->id_subpass_ptr = lagfx_spv_builder_alloc_id(c->b);
-                uint32_t po[] = { c->id_subpass_ptr, LAGFX_SPV_STORAGE_UNIFORM_CONSTANT, c->id_subpass_t };
+                c->id_subpass_ptr[rc_] = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t po[] = { c->id_subpass_ptr[rc_], LAGFX_SPV_STORAGE_UNIFORM_CONSTANT, c->id_subpass_t[rc_] };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_POINTER, po, 3);
             }
-            uint32_t vo[] = { c->id_subpass_ptr, c->arg_rt_var[i], LAGFX_SPV_STORAGE_UNIFORM_CONSTANT };
+            uint32_t vo[] = { c->id_subpass_ptr[rc_], c->arg_rt_var[i], LAGFX_SPV_STORAGE_UNIFORM_CONSTANT };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_VARIABLE, vo, 3);
         }
         {   /* the (0,0) read coordinate: an int2 null constant, declared before any function */
@@ -3649,11 +3735,19 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
         for (uint32_t i = 0; i < n_va; i++) {   /* framebuffer fetch: read the attachment's current value at this pixel */
             if (!c->arg_rt_var[i]) continue;
             uint32_t img = lagfx_spv_builder_alloc_id(c->b);
-            uint32_t lo[] = { c->id_subpass_t, img, c->arg_rt_var[i] };
+            const int rc_ = frag_rt_class(c, i);
+            uint32_t lo[] = { c->id_subpass_t[rc_], img, c->arg_rt_var[i] };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, lo, 3);
             uint32_t v = lagfx_spv_builder_alloc_id(c->b);
-            uint32_t ro[] = { emit_type_vec4_f(c), v, img, c->id_subpass_zero };
+            uint32_t rty = rc_ == 0 ? emit_type_vec4_f(c) : emit_type_vec(c, emit_type_int_w(c, 32u, rc_ == 2 ? 1u : 0u), 4u);
+            uint32_t ro[] = { rty, v, img, c->id_subpass_zero };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_IMAGE_READ, ro, 4);
+            if (rc_ == 2) {   /* the value's AIR type is the signless 4 x i32 (SPIR-V uint): bit-preserving reinterpretation of the signed read */
+                uint32_t bc = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t bo[] = { emit_air_type(c, c->arg_air_type_ids[i]), bc, v };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BITCAST, bo, 3);
+                v = bc;
+            }
             v = iface_narrow(c, c->arg_air_type_ids[i], v);   /* half4 arg: float4 -> half4 */
             c->arg_spv_ids[i] = v;
             bind_value_spv(c, c->arg_id_base + i, v);
@@ -6313,6 +6407,7 @@ void lagfx_air2spv_unlowered_reset(void) {
     atomic_flag_clear_explicit(&g_uc_lock, memory_order_release);
 }
 uint64_t lagfx_air2spv_unlowered_refused(void) { return atomic_load(&g_uc_refused); }
+bool lagfx_air2spv_last_iface_refused(void) { return t_iface_refuse.n != 0u; }
 bool lagfx_air2spv_last_unlowered_refused(void) { return t_unlowered_refused; }
 uint32_t lagfx_air2spv_last_unlowered(char *first_name, size_t cap) {
     if (first_name && cap) snprintf(first_name, cap, "%s", t_unlowered.n ? t_unlowered.first : "");
@@ -13377,7 +13472,7 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     *out_size_bytes = 0u;
 
     xlate_ctx_t c = {0};
-    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; t_gep_lost.n = 0; t_gep_lost.first[0] = 0; t_readtex_layout.n = 0; t_readtex_layout.first[0] = 0; nr_reset();
+    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; t_gep_lost.n = 0; t_gep_lost.first[0] = 0; t_readtex_layout.n = 0; t_readtex_layout.first[0] = 0; t_iface_refuse.n = 0; t_iface_refuse.first[0] = 0; nr_reset();
     t_unsup_simd.n = 0; t_unsup_simd.first[0] = 0;
     t_unsup_tg.n = 0; t_unsup_tg.first[0] = 0;
     t_unsup_atomic.n = 0; t_unsup_atomic.first[0] = 0; t_unsup_atomic.first_reason = 0;
@@ -13489,6 +13584,11 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     }
     if (t_readtex_layout.n) {   /* air.read_texture_2d with an operand layout that is neither known form: the coordinate would be a guess (was: OpUndef -> spirv-val "Expected Coordinate to be int scalar or vector") */
         LAGFX_WARN("air2spv: module not translated: %u air.read_texture_2d call(s) with an unrecognised operand layout (first: %s)", t_readtex_layout.n, t_readtex_layout.first);
+        st = LAGFX_ERR_PROTOCOL;
+        goto fail;
+    }
+    if (t_iface_refuse.n) {   /* a stage-interface member that cannot be represented: refused, never typed as float4 / undefined */
+        LAGFX_WARN("air2spv: module not translated: %u stage-interface member(s) cannot be represented (first: %s)", t_iface_refuse.n, t_iface_refuse.first);
         st = LAGFX_ERR_PROTOCOL;
         goto fail;
     }

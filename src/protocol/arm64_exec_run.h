@@ -54,6 +54,7 @@ typedef struct lagfx_a64_pipeline_src {
     uint64_t layout_key;            /* lagfx_ba_key of the pipeline's set-0 binding table (0 = none: no descriptors / a tile pipeline): part of the VkPipeline cache key */
     uint32_t n_bind;
     lagfx_a64_bind_t bind[LAGFX_A64_MAX_BINDINGS];   /* writable: a buffer the shader may write (air.write / air.read_write) */
+    bool fs_primitive_id;           /* the fragment shader reads BuiltIn PrimitiveId (OpDecorate BuiltIn 7): a framebuffer-fetch draw split into one draw per primitive (fbf_split_plan) would restart it at 0, so such a draw is refused there */
     bool no_point_size;             /* the vertex shader does not write PointSize: a point-list draw is invalid in Vulkan (VUID-...-topology-08773) and is skipped */
     char vs_name[40], fs_name[40]; uint64_t vs_hash, fs_hash;   /* the vertex / fragment function's Metal name and the hash of its AIR bitcode (diagnostics only; empty / 0 for a tile pipeline) */
     uint64_t blob_hash;             /* hash of the serialized payload this was resolved from (0 = unknown): a changed payload under an unchanged entry replaces the pipeline */

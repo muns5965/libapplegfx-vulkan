@@ -236,6 +236,31 @@ int lagfx_air_arg_texture_texel_class(const lagfx_air_module_t *m, uint32_t arg_
     return 0;
 }
 
+/* Scalar class of an entry-point argument's air.arg_type_name ("uint4", "ushort2", "int4", "float4", "half4" ...): 1 = unsigned integer (u...), 2 = signed integer (int / short / char),
+ * 0 = float / half / unknown / not named. Used for framebuffer-fetch ([[color(n)]]) arguments: AIR integers have no signedness. */
+int lagfx_air_arg_scalar_class(const lagfx_air_module_t *m, uint32_t arg_idx) {
+    if (!m) return 0;
+    const lagfx_air_metadata_t *named = lagfx_air_module_named_metadata(m, "air.fragment");
+    if (!named || named->num_operands < 1u) return 0;
+    const lagfx_air_metadata_t *ep = md_record(m, named->operands[0]);
+    if (!ep || ep->kind != LAGFX_AIR_MD_NODE || ep->num_operands < 3u || ep->operands[2] == 0u) return 0;
+    const lagfx_air_metadata_t *args = md_record(m, ep->operands[2] - 1u);
+    if (!args || args->kind != LAGFX_AIR_MD_NODE || arg_idx >= args->num_operands || args->operands[arg_idx] == 0u) return 0;
+    const lagfx_air_metadata_t *arg = md_record(m, args->operands[arg_idx] - 1u);
+    if (!arg || arg->kind != LAGFX_AIR_MD_NODE) return 0;
+    for (uint32_t j = 0; j + 1u < arg->num_operands; j++) {
+        if (arg->operands[j] == 0u || arg->operands[j + 1u] == 0u) continue;
+        const char *str = md_string(m, arg->operands[j] - 1u);
+        if (!str || strcmp(str, "air.arg_type_name") != 0) continue;
+        const char *nm = md_string(m, arg->operands[j + 1u] - 1u);
+        if (!nm) return 0;
+        if (strncmp(nm, "uint", 4) == 0 || strncmp(nm, "ushort", 6) == 0 || strncmp(nm, "uchar", 5) == 0) return 1;
+        if (strncmp(nm, "int", 3) == 0 || strncmp(nm, "short", 5) == 0 || strncmp(nm, "char", 4) == 0) return 2;
+        return 0;
+    }
+    return 0;
+}
+
 /* True when entry-point argument `arg_idx` is a `texture3d<...>` (its air.arg_type_name string starts with "texture3d"). Under opaque pointers the LLVM pointee type does not
  * tell texture2d from texture3d, the argument metadata does. */
 bool lagfx_air_arg_is_texture3d(const lagfx_air_module_t *m, uint32_t arg_idx) {
@@ -311,7 +336,7 @@ bool lagfx_air_arg_is_texture1d_array(const lagfx_air_module_t *m, uint32_t arg_
 }
 
 /* Key of one per-arg / per-output metadata NODE: the Metal link name. The
- * "air.position" / "air.point_size" / "air.point_coord" markers key
+ * "air.position" / "air.point_size" / "air.point_coord" / "air.primitive_id" markers key
  * themselves; a user varying is keyed by its "generated(...)" string, the
  * string right after "air.vertex_output" / "air.fragment_input". */
 static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t *node,
@@ -324,7 +349,8 @@ static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t
         if (!s) continue;
         if (strcmp(s, "air.position") == 0 || strcmp(s, "air.point_size") == 0 ||
             strcmp(s, "air.point_coord") == 0 ||
-            strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0) { snprintf(out, cap, "%s", s); return; }
+            strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0 ||
+            strcmp(s, "air.primitive_id") == 0) { snprintf(out, cap, "%s", s); return; }
         if (strcmp(s, "air.render_target") == 0) {   /* "air.render_target:<index>": the colour attachment a fragment input (dest_N, framebuffer fetch) or output refers to */
             int64_t idx = (j + 1u < node->num_operands && node->operands[j + 1u]) ? md_value_int(m, md_record(m, node->operands[j + 1u] - 1u)) : -1;
             if (idx >= 0 && idx < 8) snprintf(out, cap, "%s:%d", s, (int)idx); else snprintf(out, cap, "%s", s);
@@ -421,7 +447,7 @@ bool lagfx_air_entry_arg_meta(const lagfx_air_module_t *m, uint32_t arg_idx, int
 }
 
 /* Shape of the Output variable the vertex translator declares for a member of AIR type `ty` (mirrors vertex_output_type_spv_idx + iface_var_type in
- * translate_function.c: a float/half member or a float/half vector is a float32 scalar/vector, a 32-bit integer vector keeps its type, any other member type
+ * translate_function.c: a float/half member or a float/half vector is a float32 scalar/vector, a 32-bit integer scalar or vector keeps its type, any other member type
  * falls back to float4). Only 2..4 lanes are modelled for vectors. */
 static void out_shape(const lagfx_air_type_t *ts, uint32_t nt, uint32_t ty, uint8_t *kind, uint8_t *lanes) {
     *kind = LAGFX_SHAPE_NONE; *lanes = 0;
@@ -433,7 +459,8 @@ static void out_shape(const lagfx_air_type_t *ts, uint32_t nt, uint32_t ty, uint
         else if (ek == LAGFX_AIR_TYPE_INTEGER && ts[ts[ty].op[1]].num_op >= 1u && ts[ts[ty].op[1]].op[0] == 32u) { *kind = LAGFX_SHAPE_INT; *lanes = (uint8_t)ts[ty].op[0]; }
         return;
     }
-    if (ts[ty].kind != LAGFX_AIR_TYPE_VECTOR) { *kind = LAGFX_SHAPE_FLOAT; *lanes = 4; }   /* translator default for a non float/vector member (e.g. a scalar int): float4 */
+    if (ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == 32u) { *kind = LAGFX_SHAPE_INT; *lanes = 1; return; }   /* a 32-bit scalar integer member keeps its own type (vertex_output_type_spv_idx) */
+    if (ts[ty].kind != LAGFX_AIR_TYPE_VECTOR) { *kind = LAGFX_SHAPE_FLOAT; *lanes = 4; }   /* translator default for any other non float/vector member: float4 */
 }
 
 static void fill_out_shapes(const lagfx_air_module_t *m, lagfx_stage_keys_t *out) {
@@ -471,7 +498,13 @@ lagfx_air_stage_keys(const lagfx_air_module_t *m, bool outputs, lagfx_stage_keys
         const lagfx_air_metadata_t *e = list->operands[a] ? md_record(m, list->operands[a] - 1u) : NULL;
         if (e && e->kind == LAGFX_AIR_MD_NODE) {
             if (kernel) { md_kernel_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN); out->loc[out->n] = md_kernel_loc(m, e); }
-            else        md_iface_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN);
+            else {
+                md_iface_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN);
+                for (uint32_t j = 0; j < e->num_operands; j++) {   /* "air.flat": the interpolation qualifier of a stage-in (Metal [[flat]]) */
+                    const char *fs = e->operands[j] ? md_string(m, e->operands[j] - 1u) : NULL;
+                    if (fs && strcmp(fs, "air.flat") == 0) { out->flat[out->n] = 1u; break; }
+                }
+            }
         }
         out->n++;
     }
@@ -544,6 +577,10 @@ lagfx_air2spv_translate_module_ex(const lagfx_air_module_t *m,
                 return LAGFX_OK;
             }
             if (*out_blob) { free(*out_blob); *out_blob = NULL; *out_size_bytes = 0u; }
+            if (lagfx_air2spv_last_iface_refused()) {   /* an interface member that cannot be represented: refused, never replaced by a reference stub */
+                LAGFX_WARN("air2spv: translate_function refused (st=%d): stage-interface member not representable; no stub fallback", (int)bst);
+                return LAGFX_ERR_PROTOCOL;
+            }
             if (lagfx_air2spv_last_unlowered_refused()) {   /* refused BY NAME because a call has no lowering: no reference-stub fallback (a stub would silently draw the wrong thing) */
                 LAGFX_WARN("air2spv: translate_function refused (st=%d): an unlowered call; no stub fallback", (int)bst);
                 return LAGFX_ERR_PROTOCOL;

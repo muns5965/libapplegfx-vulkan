@@ -2426,6 +2426,17 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-atomic-spv-unit.c')
     workdir : meson.current_source_dir() / '..')
 endif
 
+if fs.is_file(meson.current_source_dir() / 'air2spv-intfb-unit.c')
+  air2spv_intfb_test = executable('air2spv-intfb-unit',
+    'air2spv-intfb-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv integer vertex outputs / fragment stage-in / integer fb-fetch of real Apple AIR (unit)', air2spv_intfb_test, timeout : 60)
+endif
+
 # air.read_texture_2d operand layouts (iOS: tex, coord, lod, flags / macOS: tex, sampler, coord, offset, lod, flags): hand-written fixtures + the real default.metallib Blit*_A8 kernels translate and validate; an unrecognised layout is refused.
 if fs.is_file(meson.current_source_dir() / 'air2spv-readtex-layout-unit.c')
   air2spv_readtex_layout_test = executable('air2spv-readtex-layout-unit',
