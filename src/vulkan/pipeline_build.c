@@ -546,6 +546,10 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology = desc->topology_plus1 ? (VkPrimitiveTopology)(desc->topology_plus1 - 1u) : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
     };
+    /* Metal: an INDEXED draw of a strip type (line strip, triangle strip) always restarts the strip at the largest index value (0xFFFF for 16 bit, 0xFFFFFFFF for 32 bit indices); Vulkan's
+     * fixed restart value is the same, but it only applies with primitiveRestartEnable (off by default). Without it the restart index is fetched as vertex 65535 / 4294967295 and joins
+     * the strips with stray triangles (vector glyph strokes). List topologies: restart is not allowed there without an extension and Metal has none; non-indexed draws are unaffected. */
+    ia.primitiveRestartEnable = (ia.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP || ia.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) ? VK_TRUE : VK_FALSE;
 
     /* Viewport with the Metal→Vulkan Y-FLIP (negative height, origin at
      * y=height). Metal clip space is Y-UP; Vulkan is Y-DOWN — without the flip

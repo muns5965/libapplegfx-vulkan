@@ -166,6 +166,7 @@ typedef struct {
     uint32_t istart;         /* rec 4: first index (elements) from the argument block */
     uint32_t count;
     int32_t  bv;
+    uint32_t strip;          /* 1: triangle STRIP (Metal primitive type 4) instead of a triangle list; an index of 0xFFFF / 0xFFFFFFFF (all ones) restarts the strip */
 } draw_t;
 static uint32_t g_args[5];
 #define REF_IND 6u
@@ -175,17 +176,18 @@ static uint32_t g_vb_off;
 static void k_draw(void) {
     const draw_t *d = &g_draw;
     uint8_t r[48]; memset(r, 0, sizeof r);
+    const uint16_t prim = d->strip ? 4u : 3u;
     switch (d->rec) {
-    case 1: p32(r, 0, 3), p16(r, 4, (uint16_t)d->first), p16(r, 6, (uint16_t)d->count); cb_cmd(1, r, 8); break;
+    case 1: p32(r, 0, prim), p16(r, 4, (uint16_t)d->first), p16(r, 6, (uint16_t)d->count); cb_cmd(1, r, 8); break;
     case 2:
-        if (!d->bv) { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)d->count), p16(r, 10, (uint16_t)d->ioff); cb_cmd(7, r, 12); }
-        else { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)d->ioff), p16(r, 10, (uint16_t)d->count), p16(r, 12, 1), p16(r, 14, (uint16_t)(int16_t)d->bv), p16(r, 16, 0); cb_cmd(d->bv < 0 ? 29 : 11, r, 20); }   /* Apple's host: a negative 16-bit base vertex is sent as tag 0x1d, tag 0x0b reads it unsigned */
+        if (!d->bv) { p16(r, 0, prim), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)d->count), p16(r, 10, (uint16_t)d->ioff); cb_cmd(7, r, 12); }
+        else { p16(r, 0, prim), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)d->ioff), p16(r, 10, (uint16_t)d->count), p16(r, 12, 1), p16(r, 14, (uint16_t)(int16_t)d->bv), p16(r, 16, 0); cb_cmd(d->bv < 0 ? 29 : 11, r, 20); }   /* Apple's host: a negative 16-bit base vertex is sent as tag 0x1d, tag 0x0b reads it unsigned */
         break;
     case 3:
-        if (!d->bv) { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p64(r, 8, d->count), p64(r, 16, d->ioff); cb_cmd(6, r, 24); }
-        else { p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p64(r, 8, d->ioff), p64(r, 16, d->count), p64(r, 24, 1), p64(r, 32, (uint64_t)(int64_t)d->bv), p64(r, 40, 0); cb_cmd(d->bv < 0 ? 28 : 10, r, 48); }   /* 0x1c carries the 0x0a record: both tags are exercised (negative base vertices use the "_2" form) */
+        if (!d->bv) { p16(r, 0, prim), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p64(r, 8, d->count), p64(r, 16, d->ioff); cb_cmd(6, r, 24); }
+        else { p16(r, 0, prim), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p64(r, 8, d->ioff), p64(r, 16, d->count), p64(r, 24, 1), p64(r, 32, (uint64_t)(int64_t)d->bv), p64(r, 40, 0); cb_cmd(d->bv < 0 ? 28 : 10, r, 48); }   /* 0x1c carries the 0x0a record: both tags are exercised (negative base vertices use the "_2" form) */
         break;
-    case 4: p16(r, 0, 3), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p32(r, 8, REF_IND), p64(r, 12, d->ioff), p64(r, 20, 0); cb_cmd(17, r, 28); break;
+    case 4: p16(r, 0, prim), p16(r, 2, (uint16_t)d->type), p32(r, 4, REF_IB), p32(r, 8, REF_IND), p64(r, 12, d->ioff), p64(r, 20, 0); cb_cmd(17, r, 28); break;
     }
 }
 /* the vertices the draw fetches, in order */
@@ -205,8 +207,28 @@ static uint32_t vertices_of(const draw_t *d, v2 *out) {
     }
     return n;
 }
+/* Metal: an indexed strip restarts at the largest index value (always on for strips); a non-indexed strip has no restart */
+static void model_strip(const draw_t *d, uint8_t *m) {
+    v2 run[64]; uint32_t n = 0;
+    for (uint32_t k = 0; k <= d->count; k++) {
+        bool cut = k == d->count; int64_t vid = 0;
+        if (!cut) {
+            if (d->rec == 1) vid = (int64_t)d->first + k;
+            else {
+                uint32_t rel = d->type ? d->ioff - IB32_OFF : d->ioff >= IB16_FAR ? d->ioff - IB16_FAR : d->ioff;
+                uint32_t e = rel / (d->type ? 4u : 2u) + (d->rec == 4 ? d->istart : 0u) + k;
+                assert(e < NIDX);
+                if (g_idx[e] == 0xffffffffu) cut = true; else vid = (int64_t)g_idx[e] + d->bv;
+            }
+        }
+        if (!cut) { assert(vid >= 0 && vid < NVERT && n < 64); run[n++] = g_pos[vid]; continue; }
+        for (uint32_t i = 0; i + 2 < n; i++) raster(m, run[i], run[i + 1], run[i + 2]);
+        n = 0;
+    }
+}
 static void model_of(const draw_t *d, uint8_t *m) {
     v2 vs[64]; memset(m, 0, RT_W * RT_H);
+    if (d->strip) { model_strip(d, m); return; }
     uint32_t n = vertices_of(d, vs);
     for (uint32_t i = 0; i + 2 < n + 0u && i + 3 <= n; i += 3) raster(m, vs[i], vs[i + 1], vs[i + 2]);
 }
@@ -296,6 +318,22 @@ static void test_pulling(void) {
     printf("PASS: vertex pulling from a storage buffer at 4-aligned offsets (minStorageBufferOffsetAlignment %u, %u binds gathered), strides 2..8 words, attribute offsets, first vertex / index offset / base vertex match the CPU model\n", al, gathered_expected);
 }
 
+/* Metal triangle STRIPS: indexed strips restart at the largest index (0xFFFF / 0xFFFFFFFF), always. Vulkan only does that with primitiveRestartEnable, which is off by default. The
+ * guest's vector glyph strokes are exactly such strips; without the restart the restart index is fetched as a vertex (65535) and joins the strokes with stray triangles. */
+static void test_strip_restart(void) {
+    make_table();
+    uint32_t save[NIDX]; memcpy(save, g_idx, sizeof save);
+    static const uint32_t S[] = { 0, 1, 2, 3, 0xffffffffu, 6, 7, 8, 0xffffffffu, 9, 10, 11 };
+    for (uint32_t i = 0; i < NIDX; i++) g_idx[i] = i < sizeof S / sizeof *S ? S[i] : 0;
+    check(M_ATTR, (draw_t){ .rec = 2, .type = 0, .ioff = 0, .count = 12, .strip = 1 }, 0);                       /* 16 bit, two restarts */
+    check(M_ATTR, (draw_t){ .rec = 2, .type = 1, .ioff = IB32_OFF, .count = 12, .strip = 1 }, 0);               /* 32 bit */
+    check(M_ATTR, (draw_t){ .rec = 3, .type = 0, .ioff = 0, .count = 12, .strip = 1 }, 8);                      /* wide record, vertex buffer at an offset */
+    memcpy(g_idx, save, sizeof save);
+    make_indices();
+    check(M_ATTR, (draw_t){ .rec = 1, .first = 0, .count = 6, .strip = 1 }, 0);                                  /* non-indexed strip */
+    puts("PASS: triangle strips (indexed with restart indices 16 / 32 bit, non-indexed) match the CPU model on lavapipe");
+}
+
 /* indexed draws the Metal rules forbid or the executor cannot serve are skipped and counted, never drawn from a wrong place */
 static void test_index_refusals(void) {
     uint8_t img[RT_W * RT_H * 4];
@@ -357,6 +395,7 @@ int main(void) {
     assert(g_dev);
     if (!(g_dev->vk && g_dev->vk->initialized)) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
     test_indexed_attr();
+    test_strip_restart();
     test_pulling();
     test_index_refusals();
     test_real_layout();
