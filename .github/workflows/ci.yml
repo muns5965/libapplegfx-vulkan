@@ -31,15 +31,15 @@ on:
 jobs:
   # -------------------------------------------------------------------------
   # Linux meson build matrix.
-  #   - ubuntu-latest × debug  → reference glibc happy path, full strict checks
-  #   - ubuntu-latest × release → catches NDEBUG-gated asserts + -O2 UB
+  #   - ubuntu-24.04 × debug  → reference glibc happy path, full strict checks
+  #   - ubuntu-24.04 × release → catches NDEBUG-gated asserts + -O2 UB
   # Strict vulkan-* execution assertion runs on both rows (per
   # feedback_validate_against_real_api.md — a green meson test is not enough;
   # require >=1 PASS line per required vulkan test).
   # -------------------------------------------------------------------------
   linux-meson:
-    name: meson (ubuntu-latest, ${{ matrix.build_type }}, glibc)
-    runs-on: ubuntu-latest
+    name: meson (ubuntu-24.04, ${{ matrix.build_type }}, glibc)
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -51,9 +51,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-ubuntu-latest-meson-v2-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: apt-ubuntu-24.04-meson-v2-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
-            apt-ubuntu-latest-meson-v2-
+            apt-ubuntu-24.04-meson-v2-
 
       - name: Install build deps
         # libvulkan-dev ships the Vulkan headers on Ubuntu 24.04 (noble);
@@ -126,7 +126,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: meson-testlog-ubuntu-latest-${{ matrix.build_type }}
+          name: meson-testlog-ubuntu-24.04-${{ matrix.build_type }}
           path: build/meson-logs/testlog.txt
           if-no-files-found: ignore
 
@@ -138,7 +138,7 @@ jobs:
   # -------------------------------------------------------------------------
   alpine-meson:
     name: meson (alpine:3.21, musl)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container: alpine:3.21
     steps:
       - uses: actions/checkout@v4
@@ -282,7 +282,7 @@ jobs:
   # -------------------------------------------------------------------------
   sanitizers:
     name: sanitizers (asan+ubsan, clang)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -344,7 +344,7 @@ jobs:
   # -------------------------------------------------------------------------
   clang-tidy:
     name: clang-tidy (public header)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
