@@ -1,0 +1,34 @@
+; SPDX-License-Identifier: MIT
+; Stand-in for s3r_vertex (ring replica): position (float2, NDC) at location 0, texel-normalised uv (xy of a float4) at location 1, passed SMOOTH to the fragment stage
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %ipos %icol %pos %ocol
+               OpDecorate %ipos Location 0
+               OpDecorate %icol Location 1
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %ocol Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v2 = OpTypeVector %float 2
+         %v4 = OpTypeVector %float 4
+       %pi2 = OpTypePointer Input %v2
+       %pi4 = OpTypePointer Input %v4
+       %po4 = OpTypePointer Output %v4
+       %ipos = OpVariable %pi2 Input
+       %icol = OpVariable %pi4 Input
+        %pos = OpVariable %po4 Output
+       %ocol = OpVariable %po4 Output
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %p = OpLoad %v2 %ipos
+          %x = OpCompositeExtract %float %p 0
+          %y = OpCompositeExtract %float %p 1
+         %p4 = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p4
+          %c = OpLoad %v4 %icol
+               OpStore %ocol %c
+               OpReturn
+               OpFunctionEnd

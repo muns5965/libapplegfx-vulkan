@@ -1,0 +1,40 @@
+; SPDX-License-Identifier: MIT
+; Stand-in for s3r_fragment: out = texture.sample(sampler, in.uv) with the interpolated uv (xy of location 0), texture @24, sampler @25, level 0
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %iuv %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %iuv Location 0
+               OpDecorate %out Location 0
+               OpDecorate %tex DescriptorSet 0
+               OpDecorate %tex Binding 24
+               OpDecorate %smp DescriptorSet 0
+               OpDecorate %smp Binding 25
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+         %v2 = OpTypeVector %float 2
+        %piv = OpTypePointer Input %v4
+        %pov = OpTypePointer Output %v4
+        %iuv = OpVariable %piv Input
+        %out = OpVariable %pov Output
+        %img = OpTypeImage %float 2D 0 0 0 1 Unknown
+       %ptex = OpTypePointer UniformConstant %img
+        %tex = OpVariable %ptex UniformConstant
+         %st = OpTypeSampler
+        %pst = OpTypePointer UniformConstant %st
+        %smp = OpVariable %pst UniformConstant
+         %si = OpTypeSampledImage %img
+         %f0 = OpConstant %float 0
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %c = OpLoad %v4 %iuv
+         %uv = OpVectorShuffle %v2 %c %c 0 1
+         %im = OpLoad %img %tex
+         %sm = OpLoad %st %smp
+         %sx = OpSampledImage %si %im %sm
+          %r = OpImageSampleExplicitLod %v4 %sx %uv Lod %f0
+               OpStore %out %r
+               OpReturn
+               OpFunctionEnd
