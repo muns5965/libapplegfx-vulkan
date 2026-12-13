@@ -38,8 +38,8 @@ jobs:
   # require >=1 PASS line per required vulkan test).
   # -------------------------------------------------------------------------
   linux-meson:
-    name: meson (ubuntu-latest, ${{ matrix.build_type }}, glibc)
-    runs-on: ubuntu-latest
+    name: meson (ubuntu-24.04, ${{ matrix.build_type }}, glibc)
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +138,7 @@ jobs:
   # -------------------------------------------------------------------------
   alpine-meson:
     name: meson (alpine:3.21, musl)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container: alpine:3.21
     steps:
       - uses: actions/checkout@v4
@@ -249,7 +249,7 @@ jobs:
         # in current brew; fall back for older images.
         run: |
           brew update
-          brew install meson ninja pkg-config || true
+          brew install meson ninja pkg-config vulkan-headers || true
           brew unlink pkgconf 2>/dev/null || true
           brew link --overwrite meson ninja
           brew link --overwrite pkgconf || brew link --overwrite pkg-config
@@ -282,7 +282,7 @@ jobs:
   # -------------------------------------------------------------------------
   sanitizers:
     name: sanitizers (asan+ubsan, clang)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -344,7 +344,7 @@ jobs:
   # -------------------------------------------------------------------------
   clang-tidy:
     name: clang-tidy (public header)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

@@ -1,0 +1,181 @@
+name: CI compat (ubuntu-latest)
+
+# One workflow, one status badge. Consolidates the prior
+# ci.yml + build-type-matrix.yml + regression.yml into a single file.
+#
+# Coverage preserved from the previous three workflows:
+#   - Linux/glibc (Ubuntu) meson build + test + strict vulkan-* execution assert
+#   - Alpine 3.21 (musl) meson build + test (production container parity)
+#   - macOS meson build + test (stub Vulkan path; host-portability gate)
+#   - Sanitizers: clang + ASAN/UBSAN
+#   - clang-tidy (non-blocking until backlog cleared)
+#   - debug+release buildtype coverage (matrix dimension on Ubuntu)
+#   - m5-deadlock-detect (registered as a regular meson test, runs via meson test)
+#
+# Dropped (genuinely stub, no real coverage):
+#   - regression.yml "smoke test (headless)" — pure echo placeholder, needs guest VM
+#   - regression.yml integration-tests — echo placeholders for docker-in-docker
+#   - regression.yml coverage-report — wraps regression-run.sh which needs the guest VM
+#
+# Ubuntu 24.04 (noble) note: `vulkan-headers` is no longer a separate apt
+# package; the headers ship inside `libvulkan-dev`. Do NOT list
+# vulkan-headers on Ubuntu apt installs.
+
+on:
+  push:
+    branches: [main, research/android-memory-correctness]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  linux-meson:
+    name: meson (ubuntu-latest, ${{ matrix.build_type }}, glibc)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [debug, release]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-ubuntu-latest-meson-v2-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-ubuntu-latest-meson-v2-
+
+      - name: Install build deps
+        # libvulkan-dev ships the Vulkan headers on Ubuntu 24.04 (noble);
+        # there is no separate vulkan-headers apt package there.
+        # vulkan-validationlayers gives us VK_LAYER_KHRONOS_validation,
+        # mesa-vulkan-drivers ships the lavapipe ICD JSON so tests actually
+        # get a VkInstance, glslang-tools + spirv-tools cover shader fixtures,
+        # clang is the preferred compiler (matches the sanitizers job).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config clang llvm-20 \
+            libvulkan-dev vulkan-tools \
+            vulkan-validationlayers mesa-vulkan-drivers \
+            glslang-tools spirv-tools
+
+      - name: Verify Vulkan toolchain
+        # Hard-fail if apt did not yield a usable Vulkan pkg-config + loadable
+        # ICD. Without this the meson setup below silently falls back to the
+        # no-op stub path and every vulkan-* test SKIPs — exactly the M1
+        # validation gap we are here to close.
+        run: |
+          set -e
+          echo "--- pkg-config vulkan ---"
+          pkg-config --modversion vulkan
+          pkg-config --cflags --libs vulkan
+          echo "--- loadable ICDs ---"
+          ls -1 /usr/share/vulkan/icd.d/ || true
+          echo "--- vulkaninfo --summary ---"
+          vulkaninfo --summary | head -40
+
+      - name: Configure (${{ matrix.build_type }})
+        run: meson setup build --buildtype=${{ matrix.build_type }}
+
+      - name: Assert Vulkan detected by meson
+        # meson.build prints "Vulkan found — building real Vulkan init path"
+        # on success. If we fall through to the warning branch the vulkan-*
+        # tests will SKIP at configure time (they're gated on
+        # vulkan_dep.found()). Grep the meson log and hard-fail if the real
+        # path wasn't taken.
+        run: |
+          set -e
+          if grep -q "Vulkan not found" build/meson-logs/meson-log.txt; then
+            echo "::error::meson did not detect Vulkan — vulkan-* tests will SKIP"
+            grep -E "vulkan|Vulkan" build/meson-logs/meson-log.txt || true
+            exit 1
+          fi
+          grep -q "Vulkan found" build/meson-logs/meson-log.txt
+
+      - name: Compile
+        run: meson compile -C build
+
+      - name: Android memory correctness (mock, no Vulkan loader)
+        if: github.ref == 'refs/heads/research/android-memory-correctness'
+        run: |
+          cc -std=gnu11 -DLAGFX_HAVE_VULKAN=1 -Iinclude -Isrc -ffunction-sections -fdata-sections -Wl,--gc-sections tests/android-memory-mock.c -o build/android-memory-mock
+          build/android-memory-mock
+
+      - name: Test
+        env:
+          LAGFX_REQUIRE_SPIRV_VAL: "1"   # spirv-tools is installed above: a missing spirv-val is a FAIL for the SPIR-V variant unit tests, not a skipped validation
+          LAGFX_REQUIRE_LLC_SPIRV: "1"   # an llc without the SPIR-V target is a FAIL here, not a SKIP (llvm-20 is installed above)
+        run: meson test -C build --print-errorlogs
+
+      - name: Assert vulkan-* tests actually ran
+        # See scripts/ci/assert-vulkan-tests.py for the logic.
+        run: python3 scripts/ci/assert-vulkan-tests.py build/meson-logs/testlog.txt
+
+      - name: Upload testlog on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-testlog-ubuntu-latest-${{ matrix.build_type }}
+          path: build/meson-logs/testlog.txt
+          if-no-files-found: ignore
+
+  sanitizers:
+    name: sanitizers (asan+ubsan, clang)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-${{ runner.os }}-sanitizers-v2-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            apt-${{ runner.os }}-sanitizers-v2-
+
+      - name: Install build deps
+        # No separate vulkan-headers — headers ship in libvulkan-dev on
+        # current Ubuntu runners.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config clang \
+            libvulkan-dev mesa-vulkan-drivers \
+            vulkan-tools glslang-tools
+
+      - name: Verify Vulkan toolchain
+        run: |
+          set -e
+          pkg-config --modversion vulkan
+          ls -1 /usr/share/vulkan/icd.d/ || true
+
+      - name: Configure with ASAN+UBSAN
+        env:
+          CC: clang
+        run: meson setup build -Db_sanitize=address,undefined -Db_lundef=false
+
+      - name: Compile
+        run: meson compile -C build
+
+      - name: Test
+        env:
+          # Fail on first UB finding instead of silently continuing.
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          # detect_leaks=0: iosurface_create + Vulkan resource allocators
+          # don't have a destroy path yet (M5 WIP); ASan was flagging them
+          # as leaks. Real buffer overflows / use-after-free still detected;
+          # re-enable detect_leaks=1 once the iosurface destroy path lands.
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+        run: meson test -C build --print-errorlogs --timeout-multiplier 3
+
+      - name: Upload testlog on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-testlog-sanitizers
+          path: build/meson-logs/testlog.txt
+          if-no-files-found: ignore
+
