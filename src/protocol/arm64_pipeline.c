@@ -427,6 +427,19 @@ uint8_t *lagfx_a64_read_function_lib(lagfx_protocol_t *p, const lagfx_task_entry
 }
 
 
+/* True when the module decorates a variable BuiltIn PrimitiveId (OpDecorate <id> BuiltIn 7). */
+static bool spv_decorates_primitive_id(const uint8_t *spv, size_t len) {
+    if (!spv || len < 20u || (len & 3u)) return false;
+    const uint32_t *w = (const uint32_t *)(const void *)spv; size_t n = len / 4u;
+    for (size_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (!wc || i + wc > n) break;
+        if (op == 71u && wc >= 4u && w[i + 2] == 11u && w[i + 3] == 7u) return true;
+        i += wc;
+    }
+    return false;
+}
+
 /* ---- descriptor binding map (pure; shared by the resolver and examples/dump-draws) ---- */
 
 /* Per stage: the reflected set-0 bindings in binding order, each matched to the n-th Metal argument of its KIND (buffer / texture / sampler) from Apple's arg
@@ -839,6 +852,7 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
         if (mr != LAGFX_A64_MAP_OK) { CNTP(p).rf_bindings++; goto done; }
         for (uint32_t k = 0; k < out->n_bind; k++) if (out->bind[k].kind == LAGFX_SPV_BINDING_INPUT_ATTACHMENT && out->bind[k].stage == 1u) CNTP(p).fbfetch_pipes++;
     }
+    out->fs_primitive_id = spv_decorates_primitive_id(fspv, fsz);
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     ci.codeSize = vsz, ci.pCode = (const uint32_t *)vspv;
     if (vkCreateShaderModule(vk->device, &ci, NULL, &r->vs) != VK_SUCCESS) { CNTP(p).rf_module++; goto done; }
