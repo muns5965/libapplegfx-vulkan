@@ -2,6 +2,7 @@
 #include "dispatchers/channel_0_dispatcher.h"
 #include "protocol/diag.h"
 #include "protocol/state.h"
+void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final); /* defined in src/protocol/diag.c, not in diag.h */
 #include "device.h"
 #include "doorbell.h"
 #include "protocol/arm64_completion.h"

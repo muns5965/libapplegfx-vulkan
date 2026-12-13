@@ -9,6 +9,7 @@
 #include "protocol/arm64_pipeline.h"
 #include "vulkan/pipeline_build.h"
 #include "libapplegfx-vulkan.h"
+#include "air2spv/spv_reflect.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
