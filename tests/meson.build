@@ -4224,3 +4224,16 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-switch-phi-lavapipe.c') and 
   test('air2spv switch + phi + select(const) corner mapping on lavapipe (Apple s3b_vertex shape)', air2spv_switch_phi_vk_test,
     workdir : meson.current_source_dir() / '..')
 endif
+
+# prescan_const_int must look module-level integer constants up at the right index: a struct buffer argument GEP'd with a module-level non-zero first index (`ext[1].a`, `i32 1` shared with the
+# module metadata) is a struct array. HAND-WRITTEN AIR (fixtures/gen-prescan-modconst-fixtures.sh). Host SPIR-V level, no device.
+if fs.is_file(meson.current_source_dir() / 'air2spv-prescan-modconst-unit.c')
+  air2spv_prescan_modconst_test = executable('air2spv-prescan-modconst-unit',
+    'air2spv-prescan-modconst-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv prescan_const_int: module-level constant first GEP index makes a struct array (unit)', air2spv_prescan_modconst_test, workdir : meson.current_source_dir() / '..')
+endif
