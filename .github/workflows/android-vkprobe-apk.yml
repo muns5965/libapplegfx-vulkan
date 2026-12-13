@@ -1,0 +1,74 @@
+name: Android vkprobe APK
+
+# Builds a STANDALONE probe APK (package dev.muns.vkprobe, no permissions, no Henge code or data): the existing tests/android-probe/sampling_probe built for arm64-v8a with the runner NDK
+# (tests/android-probe/ci-build-android.sh) packaged as lib/arm64-v8a/libsamplingprobe.so, plus a tiny Java activity (tests/android-vkprobe-apk/). NO Gradle: javac + d8 + aapt2 + zipalign + apksigner
+# from the runner's Android SDK build-tools. Debug-signed with a throw-away key generated per run. Nothing is executed on CI (AArch64/bionic). Artifact: `vkprobe-apk`.
+# Not for distribution to users until the CI-built APK has been verified (docs/android-vkprobe-apk-user-guide-ko.md).
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/android-vkprobe-apk.yml
+      - tests/android-vkprobe-apk/**
+      - tests/android-probe/**
+      - tests/corner-boundary-sample-vk.h
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: build + verify vkprobe APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BT: "34.0.0"
+      PLAT: android-34
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the arm64-v8a probe binary (runner NDK)
+        run: bash tests/android-probe/ci-build-android.sh out/probe
+
+      - name: Install the SDK platform and build tools (same as the Henge workflow)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;$PLAT" "build-tools;$BT"
+
+      - name: Build the APK (no Gradle)
+        run: bash tests/android-vkprobe-apk/build-apk.sh out/probe/sampling_probe out/apk
+
+      - name: Verify the APK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          READELF="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" bash tests/android-vkprobe-apk/verify-apk.sh out/apk/vkprobe.apk out/probe/sampling_probe 2>&1 | tee out/apk/verify.txt
+
+      - name: Write build-info.txt and the step summary
+        run: |
+          APK=out/apk/vkprobe.apk; B="$ANDROID_HOME/build-tools/$BT"
+          {
+            echo "apk: vkprobe.apk"
+            echo "apk_sha256: $(sha256sum "$APK" | cut -d' ' -f1)"
+            echo "$("$B/aapt2" dump badging "$APK" | grep -E '^package:' | sed -E "s/.*name='([^']*)'.*versionCode='([^']*)'.*versionName='([^']*)'.*/package: \1\nversionCode: \2\nversionName: \3/")"
+            echo "signing: debug key generated during this run (not the Henge key; cannot update any other app)"
+            echo "git_commit: ${GITHUB_SHA}"
+            echo "actions_run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "build_tools: $BT; platform: $PLAT; runner_image: ${ImageOS:-?} ${ImageVersion:-?}"
+            echo "javac: $(javac -version 2>&1)"
+            echo "--- probe manifest (NDK, Vulkan headers, probe sha256) ---"
+            cat out/probe/manifest.txt
+          } | tee out/apk/build-info.txt
+          { echo '```'; cat out/apk/build-info.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vkprobe-apk
+          path: |
+            out/apk/vkprobe.apk
+            out/apk/build-info.txt
+            out/apk/verify.txt
+            out/probe/manifest.txt
+          if-no-files-found: error
+          retention-days: 14
