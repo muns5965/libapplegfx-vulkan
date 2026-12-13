@@ -76,6 +76,27 @@ register_active_object(lagfx_task_entry_t *task, uint32_t object_id) {
  */
 #define LAGFX_COMPUTE_RING_SIZE  0x10000u
 
+
+/* LAGFX_LOG_CURSOR_OPS=1 (default OFF): the first 8 pointer ops (ARM64 ops 4 glyph / 5 show) are logged decoded, from the command's own payload only (no guest memory is read).
+ * Op 4 layout = Henge pvg_metal.m cursorGlyph: {port, 0, u64 offset, u64 mapped length, u64 stride, u16 width, u16 height, u16 hot x, u16 hot y, sum} (44 bytes, needs n >= 0x2c);
+ * op 5: {?, flag}, shown = word1 & 1 (n >= 8). */
+static void lagfx_compute_log_cursor_op(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr) {
+    static int on = -1; static unsigned seen;
+    if (on < 0) { const char *e = getenv("LAGFX_LOG_CURSOR_OPS"); on = e && e[0] == '1' && e[1] == 0; }
+    if (!on || seen >= 8u || !hdr || !hdr->payload) return;
+    seen++;
+    const uint8_t *b = hdr->payload; uint32_t n = hdr->payload_size;
+    if (hdr->opcode == 4 && n >= 0x2c) {
+        uint64_t off, len, stride; uint16_t w, h, hx, hy; uint32_t port = lagfx_le32(b), sum = lagfx_le32(b + 0x28);
+        memcpy(&off, b + 8, 8); memcpy(&len, b + 16, 8); memcpy(&stride, b + 24, 8);
+        memcpy(&w, b + 0x20, 2); memcpy(&h, b + 0x22, 2); memcpy(&hx, b + 0x24, 2); memcpy(&hy, b + 0x26, 2);
+        LAGFX_LOG("cursor-op: ch=%u stamp=0x%08x op=4 glyph port=%u offset=0x%llx mapped_len=0x%llx stride=%llu size=%ux%u hot=%u,%u sum=0x%08x (n=%u)", (unsigned)p->current_chan_id, hdr->stamp, port,
+                  (unsigned long long)off, (unsigned long long)len, (unsigned long long)stride, w, h, hx, hy, sum, n);
+    } else if (hdr->opcode == 5 && n >= 8) {
+        LAGFX_LOG("cursor-op: ch=%u stamp=0x%08x op=5 show port=%u shown=%u (n=%u)", (unsigned)p->current_chan_id, hdr->stamp, lagfx_le32(b), lagfx_le32(b + 4) & 1u, n);
+    } else LAGFX_LOG("cursor-op: ch=%u stamp=0x%08x op=%u short payload n=%u", (unsigned)p->current_chan_id, hdr->stamp, (unsigned)hdr->opcode, n);
+}
+
 /* Dispatch a single command to appropriate handler. */
 static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr) {
     if (!p || !hdr) {
@@ -409,6 +430,20 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
             } else {
                 LAGFX_WARN("compute dispatch: ch=%u unknown opcode 0x%04x stamp=0x%08x", (unsigned)p->current_chan_id, hdr->opcode, hdr->stamp);
                 p->unknown_opcode_count++;
+            }
+            break;
+
+        case 0x04: case 0x05:
+            /* ARM64 display channel pointer ops. The original (Henge devices/pvg_metal.m hv_pvg_metal_submit, `if (op == 4) cursorGlyph`, `if (op == 5)` cursor show) uses the SAME
+             * numbering as this switch (op = header word 0 & 0xffff); op 4 = a new pointer image in the kernel task's memory, op 5 = pointer shown flag. Neither writes guest memory: the original only
+             * redraws its host pointer and then completes the stamp, exactly what the drain loop does here. No pointer is drawn by this library (the shell owns the display), so the op is counted as
+             * known-and-ignored (not "unknown") and, only with LAGFX_LOG_CURSOR_OPS=1, its first fields are logged. The x86 numbering has other meanings for 4 / 5 and keeps the unknown path. */
+            if (!lagfx_proto_arm64(p)) {
+                LAGFX_WARN("compute dispatch: ch=%u unknown opcode 0x%04x stamp=0x%08x", (unsigned)p->current_chan_id, hdr->opcode, hdr->stamp);
+                p->unknown_opcode_count++;
+            } else {
+                p->diag2.ignored_known++;
+                lagfx_compute_log_cursor_op(p, hdr);
             }
             break;
 

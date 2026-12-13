@@ -276,10 +276,18 @@ static void test_exec(void) {
     submit(p, 0x0a, 0, z, 2); submit(p, 0x0c, 0, z, 2);
     assert(p->diag2.ignored_known == 2 && p->unknown_opcode_count == un);
 
+    /* ARM64 ops 4 / 5 = pointer glyph / show (Henge pvg_metal.m: `if (op == 4) cursorGlyph`, `if (op == 5)`): known, stamp-only here, not 'unknown'. The 44-byte payload of a real op 4
+     * (len=56 = 12 + 0x2c, the size cursorGlyph requires) is {port, 0, offset, mapped length, stride, w|h, hotx|hoty, sum}; the values here are synthetic. */
+    { uint32_t g[11] = { 0, 0, 0x1000, 0, 0x4000, 0, 0x100, 0, 0, 0, 0 }; g[8] = 32u | 32u << 16; g[9] = 4u | 4u << 16; g[10] = 0xabcd;
+      uint32_t sh[2] = { 0, 1 }; uint64_t ik = p->diag2.ignored_known; un = p->unknown_opcode_count;
+      submit(p, 0x04, 0, g, 11); submit(p, 0x05, 0, sh, 2);
+      assert(p->diag2.ignored_known == ik + 2 && p->unknown_opcode_count == un); }
+
     /* x86 mode: none of this applies; 0x43 stays unknown, 0x0c stays unknown, no ignored-known */
     lagfx_protocol_t *x = mk(LAGFX_PROTO_X86); uint64_t xu = x->unknown_opcode_count;
     nw = outer(w, 0, 3, 0, NULL, 1, ol5); submit(x, 0x43, 0, w, nw); submit(x, 0x0c, 0, z, 2);
-    assert(X(x).received == 0 && x->diag2.ignored_known == 0 && x->unknown_opcode_count == xu + 2);
+    submit(x, 0x04, 0, z, 2);   /* x86 numbering: 4 is not the pointer op, stays unknown */
+    assert(X(x).received == 0 && x->diag2.ignored_known == 0 && x->unknown_opcode_count == xu + 3);
 }
 
 /* Real data: the first 64 bytes of two 0x43 commands from a device run (g7_lagfx log, 'diag cmd #22' len=72 and #21 len=88). The first 12 bytes are the
