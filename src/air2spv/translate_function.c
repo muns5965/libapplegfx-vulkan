@@ -668,6 +668,10 @@ static void gep_addr_lost(const char *why) { if (!t_gep_lost.n) snprintf(t_gep_l
 /* air.read_texture_2d calls whose operand layout was not recognised (neither iOS-style `(tex, coord, ...)` nor macOS-style `(tex, sampler, coord, ...)`): the module is refused, a fetch with an
  * undefined coordinate is never emitted. */
 static _Thread_local struct { uint32_t n; char first[96]; } t_readtex_layout;
+/* Stage-interface members the translator cannot represent faithfully (e.g. a vertex output member of a 16/64-bit scalar integer type): the module is refused, the member is never
+ * re-typed as float4 / replaced by an undefined value. */
+static _Thread_local struct { uint32_t n; char first[128]; } t_iface_refuse;
+static void iface_refuse(const char *why) { if (!t_iface_refuse.n) snprintf(t_iface_refuse.first, sizeof t_iface_refuse.first, "%s", why); t_iface_refuse.n++; }
 static _Thread_local char t_narrow_reason[64]; /* first reason */
 static void narrow_unsafe(const char *why) { if (!t_narrow_unsafe) snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why); t_narrow_unsafe = true; }
 void lagfx_air2spv_restore_narrow_refusal(const char *why) { snprintf(t_narrow_reason, sizeof t_narrow_reason, "%s", why ? why : ""); t_narrow_unsafe = why && why[0]; }
@@ -1067,6 +1071,14 @@ static uint32_t vertex_output_type_spv_idx(xlate_ctx_t *c, uint32_t idx) {
                     lagfx_air_type_kind_t k = ts[mty].kind;
                     if (k == LAGFX_AIR_TYPE_FLOAT || k == LAGFX_AIR_TYPE_VECTOR)
                         return emit_air_type(c, mty);
+                    /* A scalar integer member keeps its own type: typing it float4 made the OpCompositeExtract / OpStore of the member invalid (real Apple s3f_vtx_prims,
+                     * `uint tag`). Only 32-bit is representable on the interface (no Int8/Int16/Int64 capability is declared for it): anything else is refused. */
+                    if (k == LAGFX_AIR_TYPE_INTEGER) {
+                        if (ts[mty].num_op >= 1u && ts[mty].op[0] == 32u)
+                            return emit_air_type(c, mty);
+                        char why[128]; snprintf(why, sizeof why, "vertex output member %u is a %u-bit integer (only 32-bit integer varyings are representable)", (unsigned)idx, ts[mty].num_op >= 1u ? (unsigned)ts[mty].op[0] : 0u);
+                        iface_refuse(why);
+                    }
                 }
             }
         }
@@ -6313,6 +6325,7 @@ void lagfx_air2spv_unlowered_reset(void) {
     atomic_flag_clear_explicit(&g_uc_lock, memory_order_release);
 }
 uint64_t lagfx_air2spv_unlowered_refused(void) { return atomic_load(&g_uc_refused); }
+bool lagfx_air2spv_last_iface_refused(void) { return t_iface_refuse.n != 0u; }
 bool lagfx_air2spv_last_unlowered_refused(void) { return t_unlowered_refused; }
 uint32_t lagfx_air2spv_last_unlowered(char *first_name, size_t cap) {
     if (first_name && cap) snprintf(first_name, cap, "%s", t_unlowered.n ? t_unlowered.first : "");
@@ -13377,7 +13390,7 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     *out_size_bytes = 0u;
 
     xlate_ctx_t c = {0};
-    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; t_gep_lost.n = 0; t_gep_lost.first[0] = 0; t_readtex_layout.n = 0; t_readtex_layout.first[0] = 0; nr_reset();
+    t_narrow64 = !t_force_wide64 && atomic_load(&g_narrow_i64_global) != 0; t_narrow_used = false; t_narrow_unsafe = false; t_narrow_reason[0] = 0; t_gep_lost.n = 0; t_gep_lost.first[0] = 0; t_readtex_layout.n = 0; t_readtex_layout.first[0] = 0; t_iface_refuse.n = 0; t_iface_refuse.first[0] = 0; nr_reset();
     t_unsup_simd.n = 0; t_unsup_simd.first[0] = 0;
     t_unsup_tg.n = 0; t_unsup_tg.first[0] = 0;
     t_unsup_atomic.n = 0; t_unsup_atomic.first[0] = 0; t_unsup_atomic.first_reason = 0;
@@ -13489,6 +13502,11 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     }
     if (t_readtex_layout.n) {   /* air.read_texture_2d with an operand layout that is neither known form: the coordinate would be a guess (was: OpUndef -> spirv-val "Expected Coordinate to be int scalar or vector") */
         LAGFX_WARN("air2spv: module not translated: %u air.read_texture_2d call(s) with an unrecognised operand layout (first: %s)", t_readtex_layout.n, t_readtex_layout.first);
+        st = LAGFX_ERR_PROTOCOL;
+        goto fail;
+    }
+    if (t_iface_refuse.n) {   /* a stage-interface member that cannot be represented: refused, never typed as float4 / undefined */
+        LAGFX_WARN("air2spv: module not translated: %u stage-interface member(s) cannot be represented (first: %s)", t_iface_refuse.n, t_iface_refuse.first);
         st = LAGFX_ERR_PROTOCOL;
         goto fail;
     }

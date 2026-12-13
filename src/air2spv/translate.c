@@ -421,7 +421,7 @@ bool lagfx_air_entry_arg_meta(const lagfx_air_module_t *m, uint32_t arg_idx, int
 }
 
 /* Shape of the Output variable the vertex translator declares for a member of AIR type `ty` (mirrors vertex_output_type_spv_idx + iface_var_type in
- * translate_function.c: a float/half member or a float/half vector is a float32 scalar/vector, a 32-bit integer vector keeps its type, any other member type
+ * translate_function.c: a float/half member or a float/half vector is a float32 scalar/vector, a 32-bit integer scalar or vector keeps its type, any other member type
  * falls back to float4). Only 2..4 lanes are modelled for vectors. */
 static void out_shape(const lagfx_air_type_t *ts, uint32_t nt, uint32_t ty, uint8_t *kind, uint8_t *lanes) {
     *kind = LAGFX_SHAPE_NONE; *lanes = 0;
@@ -433,7 +433,8 @@ static void out_shape(const lagfx_air_type_t *ts, uint32_t nt, uint32_t ty, uint
         else if (ek == LAGFX_AIR_TYPE_INTEGER && ts[ts[ty].op[1]].num_op >= 1u && ts[ts[ty].op[1]].op[0] == 32u) { *kind = LAGFX_SHAPE_INT; *lanes = (uint8_t)ts[ty].op[0]; }
         return;
     }
-    if (ts[ty].kind != LAGFX_AIR_TYPE_VECTOR) { *kind = LAGFX_SHAPE_FLOAT; *lanes = 4; }   /* translator default for a non float/vector member (e.g. a scalar int): float4 */
+    if (ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == 32u) { *kind = LAGFX_SHAPE_INT; *lanes = 1; return; }   /* a 32-bit scalar integer member keeps its own type (vertex_output_type_spv_idx) */
+    if (ts[ty].kind != LAGFX_AIR_TYPE_VECTOR) { *kind = LAGFX_SHAPE_FLOAT; *lanes = 4; }   /* translator default for any other non float/vector member: float4 */
 }
 
 static void fill_out_shapes(const lagfx_air_module_t *m, lagfx_stage_keys_t *out) {
@@ -544,6 +545,10 @@ lagfx_air2spv_translate_module_ex(const lagfx_air_module_t *m,
                 return LAGFX_OK;
             }
             if (*out_blob) { free(*out_blob); *out_blob = NULL; *out_size_bytes = 0u; }
+            if (lagfx_air2spv_last_iface_refused()) {   /* an interface member that cannot be represented: refused, never replaced by a reference stub */
+                LAGFX_WARN("air2spv: translate_function refused (st=%d): stage-interface member not representable; no stub fallback", (int)bst);
+                return LAGFX_ERR_PROTOCOL;
+            }
             if (lagfx_air2spv_last_unlowered_refused()) {   /* refused BY NAME because a call has no lowering: no reference-stub fallback (a stub would silently draw the wrong thing) */
                 LAGFX_WARN("air2spv: translate_function refused (st=%d): an unlowered call; no stub fallback", (int)bst);
                 return LAGFX_ERR_PROTOCOL;

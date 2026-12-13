@@ -231,6 +231,7 @@ size_t lagfx_air2spv_unlowered_calls(lagfx_unlowered_call_t *out, size_t cap);
 void lagfx_air2spv_unlowered_reset(void);
 uint32_t lagfx_air2spv_last_unlowered(char *first_name, size_t cap);
 uint64_t lagfx_air2spv_unlowered_refused(void);
+bool lagfx_air2spv_last_iface_refused(void);   /* the calling thread's last translation was refused because a stage-interface member cannot be represented (no reference-stub fallback either) */
 bool lagfx_air2spv_last_unlowered_refused(void);   /* the calling thread's last translation was refused because of an unlowered call (translate.c then must NOT fall back to a reference stub) */   /* process-wide: translations refused because of an unlowered non-void call */
 
 /* Helper-degradation ledger. A call to a user (non air.* / llvm.*) function that could not be wired to a real SPIR-V function degrades to a typed OpUndef of its return type: the
