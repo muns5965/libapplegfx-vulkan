@@ -339,6 +339,7 @@ typedef struct {
     uint8_t                   arg_rt_idx[LAGFX_MAX_VERTEX_ARGS];
     uint32_t                  id_subpass_t[3], id_subpass_ptr[3], id_subpass_zero;   /* SubpassData image type / pointer per texel class (0 float, 1 uint, 2 sint) */
     bool                      subpass_cap;       /* OpCapability InputAttachment emitted */
+    bool                      geometry_cap;      /* OpCapability Geometry emitted (fragment PrimitiveId) */
     /* Compute stage. arg_cs_kind[i]: the thread-position attribute argument i stands for (lagfx_cs_arg_kind_t); arg_is_imageblock[i]: an `air.imageblock` argument
      * (a tile function's implicit imageblock; has no SPIR-V object). Builtin Input variables are created on first use (cs_input_var) and the OpEntryPoint is written
      * when the body is done, so its interface list is complete. LocalSize is not fixed in AIR (Metal picks it at dispatch): the workgroup size is the
@@ -1641,6 +1642,17 @@ static bool frag_arg_is_int_stagein(const xlate_ctx_t *c, uint32_t i) {
     return false;
 }
 
+/* A fragment `[[primitive_id]]` argument (key "air.primitive_id"): BuiltIn PrimitiveId, a Flat 32-bit uint Input. Needs the paired keys like every keyed argument. A non-32-bit-integer one is refused. */
+static bool frag_arg_is_primitive_id(const xlate_ctx_t *c, uint32_t i) {
+    const lagfx_stage_keys_t *own = c->iface_own_in;
+    if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n || i >= c->num_args || strcmp(own->key[i], "air.primitive_id") != 0) return false;
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    uint32_t ty = c->arg_air_type_ids[i];
+    if (ty < n && ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == 32u) return true;
+    iface_refuse("fragment [[primitive_id]] argument is not a 32-bit integer");
+    return false;
+}
+
 /* integer scalar / integer vector AIR type (an interface variable of it must be Flat in a fragment shader) */
 static bool air_type_is_int_iface(const xlate_ctx_t *c, uint32_t ty) {
     uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
@@ -1660,7 +1672,7 @@ static lagfx_varg_kind_t vertex_arg_kind(const xlate_ctx_t *c, uint32_t arg_idx)
             /* The vertex stage maps an integer scalar arg to the BuiltIn VertexIndex. A fragment integer arg is a Flat Location input when it is a user
              * stage-in (frag_arg_is_int_stagein); the other fragment integer args (air.primitive_id, ...) are not modelled here. */
             if (c->stage == LAGFX_XLATE_STAGE_VERTEX) return LAGFX_VARG_VID;
-            return frag_arg_is_int_stagein(c, arg_idx) ? LAGFX_VARG_ATTR : LAGFX_VARG_SKIP;
+            return (frag_arg_is_int_stagein(c, arg_idx) || frag_arg_is_primitive_id(c, arg_idx)) ? LAGFX_VARG_ATTR : LAGFX_VARG_SKIP;
         case LAGFX_AIR_TYPE_FLOAT:
         case LAGFX_AIR_TYPE_VECTOR:  return LAGFX_VARG_ATTR;
         default:                     return LAGFX_VARG_SKIP;
@@ -3185,6 +3197,15 @@ static void emit_prologue(xlate_ctx_t *c) {
                     continue;
                 }
             }
+            /* [[primitive_id]] is the PrimitiveId built-in (Flat; fragment use needs Capability Geometry), not a varying. The capability is emitted with the variable. */
+            if (frag_arg_is_primitive_id(c, i)) {
+                uint32_t bops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_BUILTIN, LAGFX_SPV_BUILTIN_PRIMITIVE_ID };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, bops, 3);
+                uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2);
+                loc--;
+                continue;
+            }
             if (vso && own && i < own->n && own->key[i][0]) {
                 bool hit = false;
                 for (uint32_t k = 0; k < vso->n; k++)
@@ -3458,6 +3479,11 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
                 uint32_t var_ops[] = { ptr_id, c->arg_input_var_ids[i], 6u /* Private */, nul };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_VARIABLE, var_ops, 4);
                 continue;
+            }
+            if (frag_arg_is_primitive_id(c, i) && !c->geometry_cap) {   /* BuiltIn PrimitiveId in a fragment shader: SPIR-V requires Capability Geometry */
+                uint32_t cap[] = { 2u /* Geometry */ };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap, 1);
+                c->geometry_cap = true;
             }
             uint32_t pt_ops[] = { ptr_id, LAGFX_SPV_STORAGE_INPUT, elem_spv };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_POINTER, pt_ops, 3);

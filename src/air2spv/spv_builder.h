@@ -277,6 +277,7 @@ enum {
     LAGFX_SPV_BUILTIN_VERTEX_INDEX      = 42,
 
     /* Freshman Task — BuiltIn enum constants (round 2) */
+    LAGFX_SPV_BUILTIN_PRIMITIVE_ID      = 7,    /* SpvBuiltInPrimitiveId */
     LAGFX_SPV_BUILTIN_FRAG_COORD        = 15,   /* SpvBuiltInFragCoord */
     LAGFX_SPV_BUILTIN_LAYER             = 9,    /* SpvBuiltInLayer */
     LAGFX_SPV_BUILTIN_VIEWPORT_INDEX    = 10,   /* SpvBuiltInViewportIndex */

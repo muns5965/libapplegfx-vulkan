@@ -336,7 +336,7 @@ bool lagfx_air_arg_is_texture1d_array(const lagfx_air_module_t *m, uint32_t arg_
 }
 
 /* Key of one per-arg / per-output metadata NODE: the Metal link name. The
- * "air.position" / "air.point_size" / "air.point_coord" markers key
+ * "air.position" / "air.point_size" / "air.point_coord" / "air.primitive_id" markers key
  * themselves; a user varying is keyed by its "generated(...)" string, the
  * string right after "air.vertex_output" / "air.fragment_input". */
 static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t *node,
@@ -349,7 +349,8 @@ static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t
         if (!s) continue;
         if (strcmp(s, "air.position") == 0 || strcmp(s, "air.point_size") == 0 ||
             strcmp(s, "air.point_coord") == 0 ||
-            strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0) { snprintf(out, cap, "%s", s); return; }
+            strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0 ||
+            strcmp(s, "air.primitive_id") == 0) { snprintf(out, cap, "%s", s); return; }
         if (strcmp(s, "air.render_target") == 0) {   /* "air.render_target:<index>": the colour attachment a fragment input (dest_N, framebuffer fetch) or output refers to */
             int64_t idx = (j + 1u < node->num_operands && node->operands[j + 1u]) ? md_value_int(m, md_record(m, node->operands[j + 1u] - 1u)) : -1;
             if (idx >= 0 && idx < 8) snprintf(out, cap, "%s:%d", s, (int)idx); else snprintf(out, cap, "%s", s);

@@ -146,13 +146,29 @@ static void step4(void) {
     }
     free(v.spv);
 }
+/* ---- step 5: [[primitive_id]] -> BuiltIn PrimitiveId (Flat, Capability Geometry) ---- */
+static void step5(void) {
+    xl_t v = xlate("s3f_vtx_prims_apple.air.bc", NULL, true);
+    xl_t f = xlate("s3f_step_pid_apple.air.bc", &v.keys, false);
+    CHECK(v.ok && f.ok, "step5 s3f_step_pid translates"); if (!v.ok || !f.ok) return;
+    const uint32_t *w = (const uint32_t *)(const void *)f.spv; size_t nw = f.bytes / 4u;
+    static idx_t x; build_idx(w, nw, &x);
+    uint32_t pid = 0; for (uint32_t i = 1; i < MAXID; i++) if (x.op[i] == OP_VARIABLE && x.sc[i] == SC_INPUT && x.builtin[i] == 7u) pid = i;
+    CHECK(pid && is_uint32(&x, var_ty(&x, pid)) && x.flat[pid], "step5 an Input uint variable decorated BuiltIn PrimitiveId + Flat exists");
+    unsigned geo = 0, nl = 0;
+    for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 17u && w[i + 1] == 2u) geo++; if (op == 61u && pid && w[i + 3] == pid) nl++; i += wc; }
+    CHECK(geo == 1u, "step5 OpCapability Geometry declared once (%u)", geo);
+    CHECK(nl >= 1u, "step5 the PrimitiveId input is loaded (%u OpLoad)", nl);
+    check_valid("s3f_step_pid", &f);
+    free(v.spv); free(f.spv);
+}
 static void step1_refuse(void) {
     xl_t v = xlate("iface_vtx_i16.air.bc", NULL, false);
     CHECK(!v.ok, "step1 a 16-bit integer vertex output member is REFUSED (not retyped float4, not undefined)");
     free(v.spv);
 }
 int main(void) {
-    step1(); step1_refuse(); step2(); step3(); step4();
+    step1(); step1_refuse(); step2(); step3(); step4(); step5();
     printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : g_skip_val ? 77 : 0;
 }
