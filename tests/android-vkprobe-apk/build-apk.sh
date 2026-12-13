@@ -4,6 +4,7 @@
 #   PROBE_BINARY = the arm64-v8a sampling_probe built by tests/android-probe/ci-build-android.sh. Exit 0 = APK built; verification is a separate script (verify-apk.sh).
 set -eu -o pipefail
 PROBE=${1:?usage: build-apk.sh PROBE_BINARY OUTDIR}; OUT=${2:?usage: build-apk.sh PROBE_BINARY OUTDIR}
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); PROBE=$(cd "$(dirname "$PROBE")" && pwd)/$(basename "$PROBE")
 SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?set ANDROID_HOME}}; BT=${BT:-34.0.0}; PLAT=${PLAT:-android-34}
 B=$SDK/build-tools/$BT; JAR=$SDK/platforms/$PLAT/android.jar
 D=$(cd "$(dirname "$0")" && pwd)
