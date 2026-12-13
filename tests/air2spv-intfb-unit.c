@@ -119,13 +119,40 @@ static void step3(void) {
     check_valid("smoothf_fs", &sf);
     free(v.spv); free(ff.spv); free(sf.spv);
 }
+/* ---- step 4: integer framebuffer fetch reads an integer-typed SubpassData input attachment ---- */
+enum { OP_TYPE_IMAGE = 25 };
+/* sampled-type opcode / signedness of the (first) SubpassData OpTypeImage; 0 = none */
+static uint32_t subpass_sampled(const uint32_t *w, size_t nw, const idx_t *x, uint32_t *sign, unsigned *n_img) {
+    uint32_t r = 0; *sign = 0; *n_img = 0;
+    for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break;
+        if (op == OP_TYPE_IMAGE && wc >= 9u && w[i + 3] == 6u && w[i + 2] < MAXID) { (*n_img)++; if (!r) { r = x->op[w[i + 2]]; *sign = x->w2[w[i + 2]]; } }
+        i += wc; }
+    return r;
+}
+static unsigned count_op(const uint32_t *w, size_t nw, uint32_t opc) { unsigned n = 0; for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == opc) n++; i += wc; } return n; }
+static void step4(void) {
+    static const struct { const char *fs; uint32_t sign; unsigned nsub; const char *what; } C[] = {
+        { "s3f_step_apple.air.bc", 0, 1, "s3f_step (uint4 [[color(0)]])" }, { "s3f_step_mrt_apple.air.bc", 0, 1, "s3f_step_mrt (two uint4 fetches)" }, { "s3f_step_sint.air.bc", 1, 1, "s3f_step_sint (int4 [[color(0)]])" } };
+    xl_t v = xlate("s3f_vtx_prims_apple.air.bc", NULL, true);
+    for (unsigned k = 0; k < 3; k++) {
+        xl_t f = xlate(C[k].fs, &v.keys, false);
+        CHECK(f.ok, "step4 %s translates", C[k].what); if (!f.ok) continue;
+        const uint32_t *w = (const uint32_t *)(const void *)f.spv; size_t nw = f.bytes / 4u;
+        static idx_t x; build_idx(w, nw, &x);
+        uint32_t sg, ni; uint32_t sop = subpass_sampled(w, nw, &x, &sg, &ni);
+        CHECK(sop == OP_TYPE_INT && sg == C[k].sign && ni == C[k].nsub, "step4 %s: SubpassData sampled type is %s integer (%u image type(s))", C[k].what, C[k].sign ? "SIGNED" : "unsigned", ni);
+        CHECK(count_op(w, nw, 124u) == (C[k].sign ? 1u : 0u), "step4 %s: OpBitcast count %u (signed read -> signless uint vector only for int4)", C[k].what, count_op(w, nw, 124u));
+        check_valid(C[k].what, &f); free(f.spv);
+    }
+    free(v.spv);
+}
 static void step1_refuse(void) {
     xl_t v = xlate("iface_vtx_i16.air.bc", NULL, false);
     CHECK(!v.ok, "step1 a 16-bit integer vertex output member is REFUSED (not retyped float4, not undefined)");
     free(v.spv);
 }
 int main(void) {
-    step1(); step1_refuse(); step2(); step3();
+    step1(); step1_refuse(); step2(); step3(); step4();
     printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : g_skip_val ? 77 : 0;
 }

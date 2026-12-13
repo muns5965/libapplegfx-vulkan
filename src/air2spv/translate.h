@@ -129,6 +129,7 @@ typedef struct {
 bool lagfx_air_arg_is_written_texture(const lagfx_air_module_t *m, uint32_t arg_idx);
 
 /* True when entry-point argument `arg_idx` is a texture3d<...> (argument metadata air.arg_type_name). */
+int lagfx_air_arg_scalar_class(const lagfx_air_module_t *m, uint32_t arg_idx);   /* fragment arg air.arg_type_name "uint4"/"int4"/...: 0 float/unknown, 1 unsigned, 2 signed */
 int lagfx_air_arg_texture_texel_class(const lagfx_air_module_t *m, uint32_t arg_idx);   /* written texture arg: 0 float/unknown, 1 uint, 2 sint */
 bool lagfx_air_arg_is_texture3d(const lagfx_air_module_t *m, uint32_t arg_idx);
 bool lagfx_air_arg_is_buffer(const lagfx_air_module_t *m, uint32_t arg_idx);   /* entry-point argument metadata carries "air.buffer" (the route for opaque-pointer modules) */

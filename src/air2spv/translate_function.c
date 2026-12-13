@@ -337,7 +337,8 @@ typedef struct {
      * It becomes an input attachment (OpTypeImage Dim=SubpassData, InputAttachmentIndex n); arg_rt_var[i] is its UniformConstant variable (0 = not one). */
     uint32_t                  arg_rt_var[LAGFX_MAX_VERTEX_ARGS];
     uint8_t                   arg_rt_idx[LAGFX_MAX_VERTEX_ARGS];
-    uint32_t                  id_subpass_t, id_subpass_ptr, id_subpass_zero;
+    uint32_t                  id_subpass_t[3], id_subpass_ptr[3], id_subpass_zero;   /* SubpassData image type / pointer per texel class (0 float, 1 uint, 2 sint) */
+    bool                      subpass_cap;       /* OpCapability InputAttachment emitted */
     /* Compute stage. arg_cs_kind[i]: the thread-position attribute argument i stands for (lagfx_cs_arg_kind_t); arg_is_imageblock[i]: an `air.imageblock` argument
      * (a tile function's implicit imageblock; has no SPIR-V object). Builtin Input variables are created on first use (cs_input_var) and the OpEntryPoint is written
      * when the body is done, so its interface list is complete. LocalSize is not fixed in AIR (Metal picks it at dispatch): the workgroup size is the
@@ -2341,6 +2342,20 @@ static uint32_t emit_type_arrayed_block_ptr(xlate_ctx_t *c, uint32_t pointee_ty)
 /* A fragment arg that is Metal's [[position]] (window-space FragCoord) — only
  * known when the module's per-arg keys were supplied. */
 /* The colour attachment index when fragment arg i is a framebuffer-fetch input ("air.render_target:<n>" key), else -1. */
+/* Texel class of the framebuffer-fetch ([[color(n)]] read) argument `i`: 0 = float / half lanes, 1 = unsigned 32-bit integer lanes, 2 = signed 32-bit integer lanes (from the argument's
+ * air.arg_type_name, "uint4" / "int4": AIR integers carry no signedness and Vulkan needs the input attachment's sampled type to match the attachment format). An integer attachment of any
+ * other shape (not 4 x 32-bit, unknown signedness) is refused -- it is never read through a float image. */
+static int frag_rt_class(xlate_ctx_t *c, uint32_t i) {
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    uint32_t ty = c->arg_air_type_ids[i];
+    if (ty >= n || ts[ty].kind != LAGFX_AIR_TYPE_VECTOR || ts[ty].num_op < 2u || ts[ty].op[1] >= n) return 0;
+    const lagfx_air_type_t *e = &ts[ts[ty].op[1]];
+    if (e->kind != LAGFX_AIR_TYPE_INTEGER) return 0;
+    int k = (ts[ty].op[0] == 4u && e->num_op >= 1u && e->op[0] == 32u) ? lagfx_air_arg_scalar_class(c->m, i) : 0;
+    if (!k) { char why[128]; snprintf(why, sizeof why, "framebuffer-fetch argument %u: only 4 x 32-bit uint / int attachments are representable", (unsigned)i); iface_refuse(why); }
+    return k;
+}
+
 static int frag_arg_rt_index(const xlate_ctx_t *c, uint32_t i) {
     const lagfx_stage_keys_t *own = c->iface_own_in;
     if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n) return -1;
@@ -3454,17 +3469,22 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
         emit_arg_resource_vars(c, n_fa);
         for (uint32_t i = 0; i < n_fa; i++) {
             if (!c->arg_rt_var[i]) continue;
-            if (!c->id_subpass_t) {
+            const int rc_ = frag_rt_class(c, i);   /* the image's sampled type follows the attachment's texel class: an integer attachment is NOT read through a float image */
+            if (!c->subpass_cap) {
                 uint32_t cap[] = { 40u /* InputAttachment */ };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_CAPABILITY, cap, 1);
-                c->id_subpass_t = lagfx_spv_builder_alloc_id(c->b);
-                uint32_t io[] = { c->id_subpass_t, emit_type_float32(c), 6u /* SubpassData */, 0u, 0u, 0u, 2u /* Sampled=2 */, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
+                c->subpass_cap = true;
+            }
+            if (!c->id_subpass_t[rc_]) {
+                c->id_subpass_t[rc_] = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t samp = rc_ == 0 ? emit_type_float32(c) : emit_type_int_w(c, 32u, rc_ == 2 ? 1u : 0u);
+                uint32_t io[] = { c->id_subpass_t[rc_], samp, 6u /* SubpassData */, 0u, 0u, 0u, 2u /* Sampled=2 */, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_IMAGE, io, 8);
-                c->id_subpass_ptr = lagfx_spv_builder_alloc_id(c->b);
-                uint32_t po[] = { c->id_subpass_ptr, LAGFX_SPV_STORAGE_UNIFORM_CONSTANT, c->id_subpass_t };
+                c->id_subpass_ptr[rc_] = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t po[] = { c->id_subpass_ptr[rc_], LAGFX_SPV_STORAGE_UNIFORM_CONSTANT, c->id_subpass_t[rc_] };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_POINTER, po, 3);
             }
-            uint32_t vo[] = { c->id_subpass_ptr, c->arg_rt_var[i], LAGFX_SPV_STORAGE_UNIFORM_CONSTANT };
+            uint32_t vo[] = { c->id_subpass_ptr[rc_], c->arg_rt_var[i], LAGFX_SPV_STORAGE_UNIFORM_CONSTANT };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_VARIABLE, vo, 3);
         }
         {   /* the (0,0) read coordinate: an int2 null constant, declared before any function */
@@ -3689,11 +3709,19 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
         for (uint32_t i = 0; i < n_va; i++) {   /* framebuffer fetch: read the attachment's current value at this pixel */
             if (!c->arg_rt_var[i]) continue;
             uint32_t img = lagfx_spv_builder_alloc_id(c->b);
-            uint32_t lo[] = { c->id_subpass_t, img, c->arg_rt_var[i] };
+            const int rc_ = frag_rt_class(c, i);
+            uint32_t lo[] = { c->id_subpass_t[rc_], img, c->arg_rt_var[i] };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, lo, 3);
             uint32_t v = lagfx_spv_builder_alloc_id(c->b);
-            uint32_t ro[] = { emit_type_vec4_f(c), v, img, c->id_subpass_zero };
+            uint32_t rty = rc_ == 0 ? emit_type_vec4_f(c) : emit_type_vec(c, emit_type_int_w(c, 32u, rc_ == 2 ? 1u : 0u), 4u);
+            uint32_t ro[] = { rty, v, img, c->id_subpass_zero };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_IMAGE_READ, ro, 4);
+            if (rc_ == 2) {   /* the value's AIR type is the signless 4 x i32 (SPIR-V uint): bit-preserving reinterpretation of the signed read */
+                uint32_t bc = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t bo[] = { emit_air_type(c, c->arg_air_type_ids[i]), bc, v };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_BITCAST, bo, 3);
+                v = bc;
+            }
             v = iface_narrow(c, c->arg_air_type_ids[i], v);   /* half4 arg: float4 -> half4 */
             c->arg_spv_ids[i] = v;
             bind_value_spv(c, c->arg_id_base + i, v);
