@@ -240,6 +240,17 @@ static void airref_selfcheck(void) {
         if (good) { airlib_t L; memset(&L, 0, sizeof L); snprintf(L.variant, sizeof L.variant, "fixture-%s", F[i]); snprintf(L.tag, sizeof L.tag, "apple"); L.nfn = nf < 64 ? nf : 64; memcpy(L.fn, fn, L.nfn * sizeof fn[0]);
             g_inv_info = true; for (size_t k = 0; k < L.nfn; k++) inventory_function(&L, &L.fn[k], false); g_inv_info = false; }
         tab_add("R", "selfcheck", F[i], good ? "OK" : "FAIL", "extract %d, %zu functions, %d opened", (int)st, nf, opened);
+        if (good && !strcmp(F[i], "default.metallib")) {   /* the real Apple Blit*_A8 kernels use the macOS air.read_texture_2d layout (tex, sampler, coord, ...): translation + spirv-val MUST pass (was INFO-REFUSED before the operand-layout fix). Pixels are NOT compared. */
+            for (size_t k = 0; k < nf && k < 64; k++) {
+                if (strncmp(fn[k].name, "Blit", 4) || !strstr(fn[k].name, "_A8")) continue;
+                lagfx_air_module_t *m = NULL; uint8_t *spv = NULL; size_t spvn = 0; char vmsg[300] = ""; int vr = -1; lagfx_status_t xs = LAGFX_ERR_INVALID_ARG;
+                if (lagfx_air_module_open(fn[k].bitcode, fn[k].bitcode_len, &m) == LAGFX_OK) { xs = lagfx_air2spv_translate_module(m, &spv, &spvn); if (xs == LAGFX_OK && spv) vr = spv_validate(spv, spvn, vmsg, sizeof vmsg); lagfx_air_module_free(m); }
+                bool ok = xs == LAGFX_OK && spv && vr != 1;
+                tab_add("R", "selfcheck-xlate", fn[k].name, ok ? "OK" : "FAIL", "default.metallib (real Apple AIR, macOS layout of air.read_texture_2d): translate %d, spirv-val %s%s%s; translation + validity only, pixels NOT compared", (int)xs, vr == 0 ? "valid" : vr == 1 ? "REJECTS" : "n/a", vr == 1 ? ": " : "", vr == 1 ? vmsg : "");
+                if (!ok) MR_FAIL("selfcheck: real Apple %s must translate and validate (translate %d, spirv-val %d: %s)", fn[k].name, (int)xs, vr, vmsg);
+                free(spv);
+            }
+        }
         free(d);
     }
 }
