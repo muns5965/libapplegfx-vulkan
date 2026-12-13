@@ -4272,3 +4272,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-root-redefine-lavapipe.c') and
   )
   test('arm64 task root re-define: stale mirror / cache objects (lavapipe, EXPECTEDFAIL documents defects)', root_redefine_test, timeout : 120)
 endif
+
+# Same, for TEXTURES (sampled / GPU-written + write-back / render target) through the mirror's real create and write-back paths. EXPECTEDFAIL documents defects (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'arm64-root-redefine-tex-lavapipe.c') and vulkan_dep.found()
+  root_redefine_tex_test = executable('arm64-root-redefine-tex-lavapipe',
+    'arm64-root-redefine-tex-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('arm64 task root re-define: stale mirror textures / write-back (lavapipe, EXPECTEDFAIL documents defects)', root_redefine_tex_test, timeout : 120)
+endif
