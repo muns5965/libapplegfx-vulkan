@@ -9446,11 +9446,15 @@ static uint32_t value_air_type_idx(xlate_ctx_t *c, uint32_t value_id) {
             return lc[value_id - lc_base].type_index;
         }
     }
-    if (value_id >= c->module_val_count) {
+    /* Module-level constants are the LAST n ids of the module range: [module_val_count - n, module_val_count) (globals and functions come first; see the value-id layout in
+     * translate_function_ex and dispatch_precreate_spills). A constant is module-level, not function-local, when anything outside this function also uses it - Apple's modules
+     * reference i32 2 / 3 / ... from the air.version / air.language_version metadata. The previous lookup indexed consts[value_id - module_val_count], i.e. it returned nothing for
+     * every real module constant (so `select i1, i32 3, i32 2` was dropped by emit_inst_select) and a bogus constant type for ids past the module range. */
+    {
         uint32_t n = 0u;
         const lagfx_air_constant_t *consts = lagfx_air_module_constants(c->m, &n);
-        uint32_t ci = value_id - c->module_val_count;
-        if (ci < n) return consts[ci].type_index;
+        if (consts && n <= c->module_val_count && value_id >= c->module_val_count - n && value_id < c->module_val_count)
+            return consts[value_id - (c->module_val_count - n)].type_index;
     }
     return LAGFX_AIR_TYPE_NONE;
 }
