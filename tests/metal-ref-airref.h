@@ -156,6 +156,23 @@ static void tab_add_inv(const char *id, const char *verdict, const char *fmt, ..
     if (g_inv_info && !strcmp(verdict, "KNOWN-GAP")) verdict = "INFO-REFUSED";
     tab_add("R", g_inv_info ? "selfcheck-xlate" : "xlate", id, verdict, "%s", d);
 }
+/* spirv-dis of a translated module into the log (diagnostic only; silently skipped without the tool). LAGFX_SPIRV_DIS overrides the name, LAGFX_AIRPATH_DISASM=0 turns it off. First run of tier R with real Apple AIR
+ * (run 49082906960) printed no module text, so a refused / suspicious translation could not be read from the log. */
+static void spv_dis_print(const char *id, const void *spv, size_t n, int max_lines) {
+    const char *off = getenv("LAGFX_AIRPATH_DISASM"); if (off && *off == '0') return;
+    const char *bin = getenv("LAGFX_SPIRV_DIS"); if (!bin || !*bin) bin = "spirv-dis";
+    char path[300], cmd[700]; snprintf(path, sizeof path, "/tmp/lagfx-airref-dis-%d.spv", (int)getpid());
+    FILE *f = fopen(path, "wb"); if (!f) return; fwrite(spv, 1, n, f); fclose(f);
+    snprintf(cmd, sizeof cmd, "%s --no-header %s 2>&1", bin, path); FILE *p = popen(cmd, "r"); if (!p) { unlink(path); return; }
+    char line[400]; int k = 0; bool any = false;
+    while (fgets(line, sizeof line, p)) { if (!any) { printf("---- spirv-dis %s (%zu B) ----\n", id, n); any = true; } if (k++ < max_lines) fputs(line, stdout); }
+    if (any && k > max_lines) printf("  ... (%d more lines)\n", k - max_lines);
+    if (any) puts("---- end spirv-dis ----");
+    pclose(p); unlink(path);
+}
+static bool spv_dis_wanted(const char *fname, bool refused) {
+    return refused || !strncmp(fname, "s3b_", 4) || !strcmp(fname, "s3s_kernel") || !strncmp(fname, "s3f_vtx_", 8);
+}
 static void inventory_function(const airlib_t *L, const lagfx_metallib_function_t *f, bool record) {
     char id[160]; snprintf(id, sizeof id, "%s.%s:%s", L->variant, L->tag, f->name);
     char detail[340], err[300] = "", vmsg[300] = ""; const char *verdict = "OK"; bool ok = false;
@@ -174,13 +191,14 @@ static void inventory_function(const airlib_t *L, const lagfx_metallib_function_
     else {
         spv_feat_t ft; spv_scan((const uint32_t *)(const void *)spv, spvn / 4u, &ft); lagfx_spv_undef_report_t ur; memset(&ur, 0, sizeof ur); lagfx_spv_undef_analyze(spv, spvn, &ur);
         int vr = spv_validate(spv, spvn, vmsg, sizeof vmsg);
-        char feat[160]; snprintf(feat, sizeof feat, "subpass=%d(float %d) primitive_id=%d flat=%d undef_used=%u reach_ctl=%u", ft.subpass, ft.subpass_float, ft.pid, ft.flat, ur.undef_used, ur.reach_branch + ur.reach_switch + ur.reach_select_cond);
+        char feat[200]; snprintf(feat, sizeof feat, "subpass=%d(float %d) primitive_id=%d flat=%d undef_used=%u reach_ctl=%u reach_store=%u undef_defs=%u", ft.subpass, ft.subpass_float, ft.pid, ft.flat, ur.undef_used, ur.reach_branch + ur.reach_switch + ur.reach_select_cond, ur.reach_store, ur.undef_defs);
         if (vr == 1) { verdict = "KNOWN-GAP"; snprintf(detail, sizeof detail, "stage=%s air=%zuB spv=%zuB %s: spirv-val REJECTS: %s%s", stage_name(f), f->bitcode_len, spvn, feat, vmsg,
                                                        ft.subpass_float && !strncmp(f->name, "s3f_", 4) ? " [integer attachment read through a float32 SubpassData image]" : ""); }
         else { ok = true; snprintf(detail, sizeof detail, "stage=%s air=%zuB spv=%zuB %s spirv-val=%s", stage_name(f), f->bitcode_len, spvn, feat, vr == 0 ? "valid" : "n/a (no spirv-val)"); }
         if (f->stage == LAGFX_METALLIB_STAGE_FRAGMENT && !strcmp(f->name, "s3f_step_pid") && !ft.pid) { snprintf(detail + strlen(detail), sizeof detail - strlen(detail), " | [[primitive_id]] NOT mapped to a PrimitiveId built-in"); verdict = "KNOWN-GAP"; ok = false; }
     }
     tab_add_inv(id, verdict, "%s", detail);
+    if (spv && spvn && !g_inv_info && record && spv_dis_wanted(f->name, !strcmp(verdict, "KNOWN-GAP"))) spv_dis_print(id, spv, spvn, 400);
     if (record) inv_set(L->variant, f->name, ok, strstr(detail, ": ") ? strstr(detail, ": ") + 2 : detail);
     free(spv); lagfx_air_module_free(m); if (mv) lagfx_air_module_free(mv);
 }
@@ -193,6 +211,10 @@ static void dump_text_file(const char *dir, const char *name, int max_lines) {
 static void airref_inventory(const char *dir) {
     printf("\n==== tier R inventory: Apple-compiled metallibs in %s ====\n", dir);
     dump_text_file(dir, "tool-versions.txt", 80); dump_text_file(dir, "status.tsv", 80); dump_text_file(dir, "air-fastmath.txt", 80);
+    {   /* text AIR (llvm-dis output of the macOS job, <dir>/ll/): the functions whose translation is suspicious. LAGFX_AIRPATH_TEXT_AIR=0 turns it off. */
+        const char *off = getenv("LAGFX_AIRPATH_TEXT_AIR");
+        if (!off || *off != '0') { static const char *const LL[] = { "ll/s3_blend.macos.ll", "ll/s3_sample.macos.ll", "ll/s3_sample.ios.ll", "ll/s3_fbf.macos.ll" };
+            for (size_t i = 0; i < sizeof LL / sizeof *LL; i++) dump_text_file(dir, LL[i], 1200); } }
     static const char *const TAGS[2] = { "macos", "ios" };
     for (size_t v = 0; v < sizeof AIRREF_VARIANTS / sizeof *AIRREF_VARIANTS; v++) for (int t = 0; t < 2; t++) {
         airlib_t L; if (!airlib_load(&L, dir, AIRREF_VARIANTS[v], TAGS[t])) { char id[100]; snprintf(id, sizeof id, "%s.%s", AIRREF_VARIANTS[v], TAGS[t]); tab_add("R", "xlate", id, "NOT-RUN", "no metallib in the artifact (compile or link failed for this SDK, or the SDK is not installed; see status.tsv)"); continue; }
@@ -314,6 +336,53 @@ static bool blend_R_run(const lagfx_metallib_function_t *vf, const lagfx_metalli
     mr_done(p);
     return ok;
 }
+/* Pixel grids of one channel (Apple data's model value | lagfx result), rows top to bottom: shows WHICH rows / columns of a differing t1blend case are wrong (run 49082906960 reported only the first differing element). */
+static void blend_grid(const char *id, const uint8_t *model, const uint8_t *got, int n, int half, int bgra, int ch) {
+    int bpp = half ? 8 : 4, cb = half ? 2 : 1, c = ch; (void)bgra;
+    printf("  grid %s memory channel %d (%s): row | Apple(model) | lagfx\n", id, ch, half ? "f16 bits" : "u8");
+    for (int y = 0; y < n; y++) {
+        char a[300] = "", b[300] = ""; size_t la = 0, lb = 0;
+        for (int x = 0; x < n; x++) { const uint8_t *m = model + (size_t)(y * n + x) * bpp + c * cb, *g = got + (size_t)(y * n + x) * bpp + c * cb;
+            if (half) { la += (size_t)snprintf(a + la, sizeof a - la, "%04x ", m[0] | (m[1] << 8)); lb += (size_t)snprintf(b + lb, sizeof b - lb, "%04x ", g[0] | (g[1] << 8)); }
+            else { la += (size_t)snprintf(a + la, sizeof a - la, "%02x ", m[0]); lb += (size_t)snprintf(b + lb, sizeof b - lb, "%02x ", g[0]); } }
+        printf("   %2d | %s| %s\n", y, a, b);
+    }
+}
+/* Single-quad probe of s3b_vertex / s3b_fragment (rgba8, 16 x 16, blend off): draws ONLY quad q (vertices 6q .. 6q+5) with colours[q] = (q/255, 1, 0, 1) and reports which pixels light up and with which q. If the
+ * result of t1blend is "Apple's picture moved one row down" this separates a geometry offset (quad q lands at row q/16 + 1, colour q) from a colour-index offset (quad q lands at row q/16, colour q - 16). */
+static bool blend_probe_run(const lagfx_metallib_function_t *vf, const lagfx_metallib_function_t *ff, unsigned q, uint8_t *out, char *note, size_t notecap) {
+    g_run_log_off = air_log_size();
+    lagfx_protocol_t *p = mr_proto(lagfx_a64_pipeline_resolve); air_guest_reset();
+    static float vd[256 * 4]; for (int i = 0; i < 256; i++) { vd[i * 4] = (float)i / 255.0f; vd[i * 4 + 1] = 1.0f; vd[i * 4 + 2] = 0.0f; vd[i * 4 + 3] = 1.0f; }
+    uint32_t nn = 16;
+    mr_put_tex(BL_TT, VPN_TT, 70, 16, 16, 4, NULL); mr_put_buf(BL_VBD, 24u, vd, sizeof vd); mr_put_buf(BL_VBN, 28u, &nn, 4);
+    mr_att_t a0 = MR_ATT(70); air_install_pipe(BL_PRE, vf, ff, 1, &a0);
+    static const double z[4] = { 0, 0, 0, 0 };
+    cb_reset(); cb_pass(BL_TT, 2, z); cb_viewport(16, 16); cb_pipeline(BL_PRE); air_cb_buf(125, 0, BL_VBD, 0); air_cb_buf(125, 1, BL_VBN, 0); cb_draw(6u * q, 6);
+    const uint32_t refs[4] = { BL_TT, BL_VBD, BL_VBN, BL_PRE }, fl[4] = { 2, 1, 1, 0 };
+    mr_exec(p, 1, cb_finish(), refs, fl, 4);
+    { struct timespec ts = { 0, 5 * 1000000 }; for (int i = 0; i < 4000 && lagfx_a64_exec_poll(p); i++) nanosleep(&ts, NULL); }
+    __typeof__(p->diag2.exec.run) *R = &p->diag2.exec.run; air_resolver_note(p, note, notecap);
+    bool ok = R->draws == 1 && R->submit_failed == 0 && mr_readback(p, BL_TT, out, 1024);
+    mr_done(p); return ok;
+}
+static void blend_probe(const lagfx_metallib_function_t *vf, const lagfx_metallib_function_t *ff) {
+    static const unsigned QS[] = { 0, 5, 16, 17, 100, 255 };
+    puts("\n---- t1blend single-quad probe (rgba8 16x16, blend off, one quad per run; quad q expected at pixel (q%16, q/16) with red = q) ----");
+    for (size_t i = 0; i < sizeof QS / sizeof *QS; i++) {
+        unsigned q = QS[i]; uint8_t got[1024]; char note[700], id[64], det[330]; memset(got, 0xee, sizeof got); snprintf(id, sizeof id, "probe-quad-%u", q);
+        if (!blend_probe_run(vf, ff, q, got, note, sizeof note)) { printf("  %s: executor/resolver did not complete [%s]\n", id, note); tab_add("R", "t1blend-probe", id, "INFO", "did not complete: %s", note); continue; }
+        int lit = 0; size_t k = 0; det[0] = 0; int fx = -1, fy = -1, fr = -1;
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) { const uint8_t *px = got + (size_t)(y * 16 + x) * 4; if (px[3] == 0) continue;
+            if (!lit) { fx = x; fy = y; fr = px[0]; }
+            lit++;
+            if (k < sizeof det - 24) k += (size_t)snprintf(det + k, sizeof det - k, "(%d,%d):r=%u ", x, y, px[0]); }
+        if (lit == 0) snprintf(det, sizeof det, "nothing drawn");
+        char verdict[200] = ""; if (lit >= 1) snprintf(verdict, sizeof verdict, "first lit pixel offset from expected: dx=%d dy=%d, colour index read = %d (expected %u, i.e. colour offset %d)", fx - (int)(q % 16), fy - (int)(q / 16), fr, q, fr - (int)q);
+        printf("  %s: %d pixel(s) lit: %s | %s\n", id, lit, det, verdict);
+        tab_add("R", "t1blend-probe", id, "INFO", "%d lit: %s | %s", lit, det, verdict);
+    }
+}
 static void airref_blend(const char *dir) {
     static const struct { const char *name; uint32_t fmt; int bgra, half; } F[3] = { { "rgba8", 70, 0, 0 }, { "bgra8", 80, 1, 0 }, { "rgba16f", 115, 0, 1 } };
     static mr_stats_t st[3] = { { .name = "t1blend rgba8unorm   R Apple AIR" }, { .name = "t1blend bgra8unorm   R Apple AIR" }, { .name = "t1blend rgba16float R Apple AIR" } };
@@ -331,8 +400,10 @@ static void airref_blend(const char *dir) {
         printf("-- %s  R\n", id);
         if (!blend_R_run(vf, ff, F[f].fmt, idx, got, nb, note, sizeof note)) { printf("  R  executor/resolver did not complete [%s]\n", note); tab_add("R", "t1blend", id, "KNOWN-GAP", "real resolver / executor did not produce a result: %s", note); stop = true; continue; }
         printf("  R  Apple-compiled AIR  [%s]\n", note); tab_case("R", &st[f], "t1blend", id, mdl, got, nb, note);
+        if (idx == 1 || idx == 16 || idx == 29) { blend_grid(id, mdl, got, F[f].half ? 8 : 16, F[f].half, F[f].bgra, 0); blend_grid(id, mdl, got, F[f].half ? 8 : 16, F[f].half, F[f].bgra, 3); }
     }
     for (int f = 0; f < 3; f++) mr_summary(&st[f]);
+    if (have && !why && vf && ff && !stop) blend_probe(vf, ff);
     if (have) airlib_free(&L);
 }
 
