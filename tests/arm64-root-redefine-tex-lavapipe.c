@@ -4,7 +4,7 @@
  * Observed: identity (gen, VkImage, VkImageView), the image's real texels (GPU readback), the guest-layout copy o->map, and the real bytes of the guest data pages of both spaces after write-back.
  * (VkImage handles are printed but never compared: a freed image handle can be handed out again; S3 shows a new generation on the same handle.)
  * "Correct" = after a root change the texture is a NEW object (new generation / VkImage) whose texels come from address space B, and GPU bytes produced against A never land in B's pages.
- * EXPECTEDFAIL = known defect (failing assertion printed, exit 0); an EXPECTEDFAIL that passes is UNEXPECTEDPASS (exit 1). lavapipe (CPU Vulkan) only. SPDX-License-Identifier: MIT */
+ * Cases that expose a still-open defect are EXPECTEDFAIL; none is open now: the mirror fix (obj root_pfn, arm64_resources.c) turned the former texture/render-target EXPECTEDFAILs into PASS. lavapipe (CPU Vulkan) only. SPDX-License-Identifier: MIT */
 #include "protocol/state.h"
 #include "protocol/protocol.h"
 #include "protocol/arm64_resources.h"
@@ -206,15 +206,15 @@ int main(void) {
     sc = (sc_t){ -1, false, false, -1, false, 0, WB_NONE }; o = scenario(&sc);
     verdict("S1 control no root change: same texture object, texels A", SAME(&o) && o.new2.texel == BYTE_A && o.new2.map0 == BYTE_A, false, "identity changed or texel != 0xAA without a root change", &o, false);
     sc = (sc_t){ -1, true, true, -1, false, 0, WB_NONE }; o = scenario(&sc);
-    verdict("S2 root A->B, same task/ref, no 0x20, with 0x44: new texture from B", FRESH(&o), true, FA, &o, false);
+    verdict("S2 root A->B, same task/ref, no 0x20, with 0x44: new texture from B", FRESH(&o), false, FA, &o, false);
     sc = (sc_t){ -1, true, false, -1, false, 0, WB_NONE }; o = scenario(&sc);
-    verdict("S2b root A->B, no 0x20, WITHOUT 0x44", FRESH(&o), true, FA, &o, false);
+    verdict("S2b root A->B, no 0x20, WITHOUT 0x44", FRESH(&o), false, FA, &o, false);
     sc = (sc_t){ -1, true, true, -1, false, 1, WB_NONE }; o = scenario(&sc);
-    verdict("S2u root A->B, 0x44, relisted with flag 0x01 (guest wrote it): new texture from B", FRESH(&o), true, FA, &o, false);
+    verdict("S2u root A->B, 0x44, relisted with flag 0x01 (guest wrote it): new texture from B", FRESH(&o), false, FA, &o, false);
     sc = (sc_t){ 4, true, true, -1, false, 0, WB_NONE }; o = scenario(&sc);   /* slot 4 -> task 2 itself */
     verdict("S3 0x20 arg=4 (drops task 2 itself) then root A->B, 0x44: new texture from B", FRESH(&o), false, FA, &o, false);
     sc = (sc_t){ 2, true, true, -1, false, 0, WB_NONE }; o = scenario(&sc);   /* 0x20 arg=2 -> task 1; then task 2 redefined */
-    verdict("S4 0x20 arg=2 (drops task 1) then task 2 root A->B, 0x44: new texture from B", FRESH(&o), true, FA " (task 2's pre-0x20 object survived)", &o, false);
+    verdict("S4 0x20 arg=2 (drops task 1) then task 2 root A->B, 0x44: new texture from B", FRESH(&o), false, FA " (task 2's pre-0x20 object survived)", &o, false);
     verdict("S4' same run: task 1 (really dropped) texture rebuilt", o.new1.ok && o.new1.id != o.old1.id && o.new1.texel == BYTE_A, false, "task 1 texture not rebuilt after 0x20 arg=2", &o, false);
     verdict("S5 same run: task 3 (never touched) keeps texture and texels A", o.new3.ok && o.new3.id == o.old3.id && o.new3.texel == BYTE_A, false, "task 3 texture changed although untouched", &o, false);
     sc = (sc_t){ -1, true, true, -1, false, 0, WB_NONE }; o = scenario(&sc);
@@ -224,21 +224,21 @@ int main(void) {
     sc = (sc_t){ -1, false, true, 0xCC, false, 0, WB_SYNC }; o = scenario(&sc);
     verdict("G0 control no root change, GPU clear 0xCC then sync_to_guest: A's pages get 0xCC, B untouched", o.synced == 1 && o.chA == 0x4000 && o.pa == 0xCC && o.chB == 0, false, "write-back without root change did not put 0xCC on every byte of page A / touched page B", &o, true);
     sc = (sc_t){ -1, true, true, 0xCC, false, 0, WB_SYNC }; o = scenario(&sc);
-    verdict("G1 GPU clear 0xCC in A, root A->B, sync_to_guest: page B must not receive A-space GPU bytes", o.chB == 0 && NEWID(&o), true, "page B untouched (0 bytes changed) and the texture is a new object", &o, true);
+    verdict("G1 GPU clear 0xCC in A, root A->B, sync_to_guest: page B must not receive A-space GPU bytes", o.chB == 0 && NEWID(&o), false, "page B untouched (0 bytes changed) and the texture is a new object", &o, true);
     sc = (sc_t){ -1, true, true, 0xCC, false, 0, WB_EXEC4 }; o = scenario(&sc);
-    verdict("G2 same, write-back by exec flag 0x04 after the root change", o.chB == 0 && NEWID(&o), true, "page B untouched (0 bytes changed) and the texture is a new object", &o, true);
+    verdict("G2 same, write-back by exec flag 0x04 after the root change", o.chB == 0 && NEWID(&o), false, "page B untouched (0 bytes changed) and the texture is a new object", &o, true);
     sc = (sc_t){ 4, true, true, 0xCC, false, 0, WB_SYNC }; o = scenario(&sc);
     verdict("G3 0x20 arg=4 (drops task 2) after the GPU clear, root A->B, sync_to_guest: nothing written to B", o.chB == 0, false, "page B received bytes although the old object was dropped by 0x20", &o, true);
     sc = (sc_t){ 2, true, true, 0xCC, false, 0, WB_SYNC }; o = scenario(&sc);
-    verdict("G4 0x20 arg=2 (drops task 1) after the GPU clear on task 2, root A->B, sync_to_guest", o.chB == 0 && NEWID(&o), true, "page B untouched (0 bytes changed) and the texture is a new object", &o, true);
+    verdict("G4 0x20 arg=2 (drops task 1) after the GPU clear on task 2, root A->B, sync_to_guest", o.chB == 0 && NEWID(&o), false, "page B untouched (0 bytes changed) and the texture is a new object", &o, true);
 
     /* ---- (3) render target (target_begin / target_end) object reuse after a root change ---- */
     sc = (sc_t){ -1, false, false, -1, true, 0, WB_NONE }; o = scenario(&sc);
     verdict("R0 control no root change: target_begin gives the same image", SAME(&o) && o.new2.view != VK_NULL_HANDLE && o.new2.texel == BYTE_A, false, "no target view / identity changed / texel != 0xAA", &o, false);
     sc = (sc_t){ -1, true, true, -1, true, 0, WB_NONE }; o = scenario(&sc);
-    verdict("R1 root A->B, 0x44: target_begin returns a NEW image (own view) with B's texels", FRESH(&o) && o.new2.view != VK_NULL_HANDLE, true, FA, &o, false);
+    verdict("R1 root A->B, 0x44: target_begin returns a NEW image (own view) with B's texels", FRESH(&o) && o.new2.view != VK_NULL_HANDLE, false, FA, &o, false);
     sc = (sc_t){ -1, true, true, 0xCC, true, 0, WB_NONE }; o = scenario(&sc);
-    verdict("R2 target GPU-cleared 0xCC in A, root A->B, target_begin: new image, content from B not 0xCC", FRESH(&o), true, FA " (old image content 0xCC survives)", &o, false);
+    verdict("R2 target GPU-cleared 0xCC in A, root A->B, target_begin: new image, content from B not 0xCC", FRESH(&o), false, FA " (old image content 0xCC survives)", &o, false);
     sc = (sc_t){ -1, false, false, 0xCC, true, 0, WB_NONE }; o = scenario(&sc);
     verdict("R3 control no root change, GPU-cleared 0xCC target kept (GPU bytes win over guest A)", SAME(&o) && o.new2.texel == 0xCC, false, "identity changed or GPU bytes lost without a root change", &o, false);
 
