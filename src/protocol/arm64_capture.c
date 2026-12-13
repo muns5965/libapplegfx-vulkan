@@ -772,7 +772,7 @@ bool lagfx_a64_cap_pass_wanted(lagfx_a64_cap_t *c) {
 }
 
 
-/* Selective capture (AND with the draw range): LAGFX_ARM64_DUMP_DATA_SWAPS="a-b" (swaps completed so far, run.swap_events), LAGFX_ARM64_DUMP_DATA_PASSES="a-b"
+/* Selective capture (AND with the draw range): LAGFX_ARM64_DUMP_DATA_SWAPS="a-b" (swaps completed so far = display op 8 commands seen, diag2.disp.op_swap), LAGFX_ARM64_DUMP_DATA_PASSES="a-b"
  * (process-wide pass number, 1-based), LAGFX_ARM64_DUMP_DATA_REFS="r,.." (a pass whose colour / depth attachment texture ref is listed). Sampled refs are not known yet. */
 /* Composite pass = a pass whose target is LAGFX_ARM64_DUMP_COMPOSITE (default 1920x1080; "0" = off) AFTER a render target of a dependency size (LAGFX_ARM64_DUMP_COMPOSITE_DEPS, default
  * 800x600,1600x1200) was rendered in this run: chosen by that resource relation, not by size alone (sampled refs are not known at pass start, so the relation is "a dependency-size target exists").
@@ -842,7 +842,10 @@ bool lagfx_a64_cap_pass_wanted_sel(lagfx_a64_cap_t *c, const uint32_t *refs, uin
     if (!lagfx_a64_cap_pass_wanted(c)) return false;
     uint64_t lo, hi;
     if (env_range("LAGFX_ARM64_DUMP_DATA_SWAPS", &lo, &hi)) {
-        uint64_t sw = c->p->diag2.exec.run.swap_events;
+        /* Swaps completed so far = display swap commands (op 8) the dispatcher has seen. run.swap_events is NOT usable here: in the default immediate write-back mode
+         * nothing is owed at a display command and display_swap_impl returns before counting, so it stays 0 for the whole run (g7-gpu-display swap_events=0 in the 12-12 / 12-13 / 12-13b logs)
+         * and every pass was refused by a range that starts above 0. */
+        uint64_t sw = c->p->diag2.disp.op_swap;
         if (sw > hi) { set_stop(STOP_SEL_END); return false; }
         if (sw < lo) return false;
     }

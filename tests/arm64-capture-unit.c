@@ -412,6 +412,21 @@ static lagfx_protocol_t *two_execs(void) {
     return p;
 }
 
+/* LAGFX_ARM64_DUMP_DATA_SWAPS selects by swaps completed (display op 8 seen). In the default immediate write-back mode run.swap_events stays 0, so the selector used to refuse every pass once the range started above 0. */
+static void test_capture_swap_selector(void) {
+    fresh_dir(); cap_env(NULL, NULL, NULL); setenv("LAGFX_ARM64_DUMP_DATA_SWAPS", "2-2", 1);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    for (uint64_t swaps = 0; swaps <= 3; swaps++) {
+        p->diag2.disp.op_swap = swaps;   /* the dispatcher's count of op 8 commands */
+        cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3);
+        exec(p, 1, cb_finish(), true);
+    }
+    assert(p->diag2.exec.run.swap_events == 0);   /* the old selector input did not move in this mode */
+    assert(p->diag2.exec.pipe.cap_passes == 1);   /* only the pass seen while 2 swaps were completed */
+    unsetenv("LAGFX_ARM64_DUMP_DATA_SWAPS"); cap_env_off();
+}
+
 static void test_capture_basic(void) {
     fresh_dir(); cap_env(NULL, NULL, NULL);
     lagfx_protocol_t *p = two_execs();
@@ -1511,6 +1526,7 @@ int main(void) {
     if (g_dev->vk && g_dev->vk->initialized) {
         test_capture_off_by_default();
         test_capture_basic();
+        test_capture_swap_selector();
         test_capture_filters_and_caps();
         test_capture_exec_key_reserve();
         test_capture_viewport_not_carried();
