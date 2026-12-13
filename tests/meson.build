@@ -4261,3 +4261,14 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-prescan-modconst-unit.c')
   )
   test('air2spv prescan_const_int: module-level constant first GEP index makes a struct array (unit)', air2spv_prescan_modconst_test, workdir : meson.current_source_dir() / '..')
 endif
+
+# Task root re-defined (0x38 on an existing task): do the mirror manager / the object cache return objects built from the OLD address space? Known defects are EXPECTEDFAIL (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'arm64-root-redefine-lavapipe.c') and vulkan_dep.found()
+  root_redefine_test = executable('arm64-root-redefine-lavapipe',
+    'arm64-root-redefine-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('arm64 task root re-define: stale mirror / cache objects (lavapipe, EXPECTEDFAIL documents defects)', root_redefine_test, timeout : 120)
+endif
