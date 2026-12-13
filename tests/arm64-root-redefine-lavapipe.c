@@ -6,7 +6,7 @@
  * The commands are the real handlers: lagfx_define_host_task (0x38) and lagfx_define_task_lists (0x44); 0x20 is replayed exactly as channel_compute_dispatcher.c
  * does it (that handler is static): active_objects.count = 0 + lagfx_a64_exec_drop_task(p, slot >> 1).
  * "Correct" = after a root change the object is a NEW one (new generation) whose bytes come from address space B.
- * Tests that expose a defect are EXPECTEDFAIL: the failing assertion is printed, the process still exits 0. An EXPECTEDFAIL that passes is UNEXPECTEDPASS (exit 1).
+ * A test that exposes a still-open defect is marked EXPECTEDFAIL (assertion printed, exit 0; UNEXPECTEDPASS exits 1). None is open now: the mirror fix (obj root_pfn, arm64_resources.c) turned all six former mirror EXPECTEDFAILs into PASS.
  * lavapipe (CPU Vulkan) only. SPDX-License-Identifier: MIT */
 #include "protocol/state.h"
 #include "protocol/protocol.h"
@@ -173,7 +173,7 @@ static void verdict(const char *name, bool cond, bool xfail, const char *asserti
 
 static void run_backend(backend_t be) {
     const char *bn = be == B_MIRROR ? "mirror" : "cache ";
-    const bool mx = be == B_MIRROR;   /* the mirror has no root compare: its stale reuse is the expected failure; the cache compares root_pfn */
+    const bool mx = false;   /* both backends compare the root_pfn an object was built under (the mirror since this fix): no expected failures remain */
     char nm[160]; outcome_t o;
     o = scenario(be, -1, false, false, false);
     snprintf(nm, sizeof nm, "%s T1 no root change: same object, same bytes (control)", bn);
@@ -224,10 +224,9 @@ static void t6(void) {
         bool into_b_only = n == 1 && a == BYTE_A;   /* the write-back landed in the NEW space (page A untouched) */
         bool b_has_old_bytes = gd && b == 0xCC;                      /* B's page now holds bytes that were produced against A */
         printf("%s: mirror T6%s write-back after root change: object %s (id#%llu -> #%llu), sync wrote %u object(s); page A=0x%02x page B=0x%02x%s\n",
-               (into_b_only && !b_has_old_bytes) ? "PASS" : (gd ? "EXPECTEDFAIL" : "PASS"), gd ? "g" : " ", o1.id == o0.id ? "SAME (stale)" : "new", (unsigned long long)o0.id, (unsigned long long)o1.id, n, a, b,
+               (into_b_only && !b_has_old_bytes) ? "PASS" : "FAIL", gd ? "g" : " ", o1.id == o0.id ? "SAME (stale)" : "new", (unsigned long long)o0.id, (unsigned long long)o1.id, n, a, b,
                b_has_old_bytes ? " | failing assertion: page B must not receive bytes the old (address space A) object produced" : "");
-        if (!gd) { if (!into_b_only) g_failed++; }
-        else if (!b_has_old_bytes) g_unexpected_pass++;
+        if (!into_b_only || b_has_old_bytes) g_failed++;
     }
 }
 
