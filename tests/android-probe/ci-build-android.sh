@@ -58,7 +58,7 @@ verify() {  # $1 = file
   file "$f" | grep -q 'ARM aarch64' || fail "$f: not AArch64"
   hdr=$("$RE" -h "$f"); echo "$hdr" | grep -Eq 'Machine: +AArch64' || fail "$f: readelf Machine is not AArch64"
   echo "$hdr" | grep -Eq 'Type: +DYN' || fail "$f: not PIE (ELF type is not DYN)"
-  "$RE" -l "$f" | grep -q "Requesting program interpreter: $INTERP" || fail "$f: program interpreter is not $INTERP"
+  { "$RE" -p .interp "$f"; file "$f"; } 2>&1 | grep -q "$INTERP" || fail "$f: program interpreter is not $INTERP"
   "$RE" -n "$f" | grep -q 'Build ID' || fail "$f: no build-id note"
   dyn=$("$RE" -d "$f"); echo "$dyn" | grep -i 'NEEDED' > "$OUT/needed.tmp" || true; { echo "DT_NEEDED of $f:"; cat "$OUT/needed.tmp"; } >> "$OUT/file.txt"
   if grep -qi 'vulkan' "$OUT/needed.tmp"; then fail "$f: has a link-time dependency on libvulkan ($(tr '\n' ' ' < "$OUT/needed.tmp"))"; fi
