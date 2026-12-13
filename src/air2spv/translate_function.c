@@ -3183,7 +3183,8 @@ static void emit_prologue(xlate_ctx_t *c) {
             uint32_t ops[] = { c->arg_input_var_ids[i],
                                 LAGFX_SPV_DECORATION_LOCATION, use };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, ops, 3);
-            if (air_type_is_int_iface(c, c->arg_air_type_ids[i])) {   /* Vulkan: an integer fragment Input must be Flat (VUID-StandaloneSpirv-Flat-04744) */
+            /* Flat: Metal's `air.flat` (a [[flat]] varying of any type) and, always, an integer Input (Vulkan: VUID-StandaloneSpirv-Flat-04744). A BuiltIn input never gets here (continue above). */
+            if (air_type_is_int_iface(c, c->arg_air_type_ids[i]) || (own && i < own->n && own->flat[i] && own->key[i][0] && strncmp(own->key[i], "air.", 4u) != 0)) {
                 uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2);
             }

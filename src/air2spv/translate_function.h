@@ -88,6 +88,7 @@ lagfx_status_t lagfx_air2spv_translate_function(
 typedef struct {
     uint32_t n;
     char     key[LAGFX_STAGE_KEYS_MAX][LAGFX_STAGE_KEY_LEN];
+    uint8_t  flat[LAGFX_STAGE_KEYS_MAX];  /* FRAGMENT ARGUMENT keys (outputs=false): 1 when the argument's metadata node carries "air.flat" (Metal [[flat]] / an integer stage-in), -> Flat decoration */
     int16_t  loc[LAGFX_STAGE_KEYS_MAX];   /* KERNEL keys only: the argument's "air.location_index" (the Metal [[buffer/texture/threadgroup(n)]] index), -1 when absent */
     /* VERTEX OUTPUT keys only (lagfx_air_stage_keys(outputs=true)): the shape of
      * the Output variable the vertex translator declares for member i, used by

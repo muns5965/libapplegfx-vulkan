@@ -102,13 +102,30 @@ static void step2(void) {
     check_valid("s3f_tagout", &f);
     free(v.spv); free(f.spv);
 }
+/* ---- step 3: Metal's air.flat becomes the Flat decoration (also for a float varying) ---- */
+static void step3(void) {
+    xl_t v = xlate("flatf_vtx.air.bc", NULL, true);
+    xl_t ff = xlate("flatf_fs.air.bc", &v.keys, false), sf = xlate("smoothf_fs.air.bc", &v.keys, false);
+    CHECK(v.ok && ff.ok && sf.ok, "step3 flatf_vtx / flatf_fs / smoothf_fs translate");
+    if (!v.ok || !ff.ok || !sf.ok) return;
+    static idx_t x;
+    build_idx((const uint32_t *)(const void *)ff.spv, ff.bytes / 4u, &x);
+    uint32_t a = var_at(&x, SC_INPUT, 1);
+    CHECK(a && x.op[var_ty(&x, a)] == OP_TYPE_FLOAT && x.flat[a], "step3 `flat float` stage-in (air.flat) is a float Input at Location 1 decorated Flat");
+    check_valid("flatf_fs", &ff);
+    build_idx((const uint32_t *)(const void *)sf.spv, sf.bytes / 4u, &x);
+    a = var_at(&x, SC_INPUT, 1);
+    CHECK(a && x.op[var_ty(&x, a)] == OP_TYPE_FLOAT && !x.flat[a], "step3 control: the same float stage-in WITHOUT air.flat is not decorated Flat");
+    check_valid("smoothf_fs", &sf);
+    free(v.spv); free(ff.spv); free(sf.spv);
+}
 static void step1_refuse(void) {
     xl_t v = xlate("iface_vtx_i16.air.bc", NULL, false);
     CHECK(!v.ok, "step1 a 16-bit integer vertex output member is REFUSED (not retyped float4, not undefined)");
     free(v.spv);
 }
 int main(void) {
-    step1(); step1_refuse(); step2();
+    step1(); step1_refuse(); step2(); step3();
     printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : g_skip_val ? 77 : 0;
 }

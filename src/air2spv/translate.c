@@ -472,7 +472,13 @@ lagfx_air_stage_keys(const lagfx_air_module_t *m, bool outputs, lagfx_stage_keys
         const lagfx_air_metadata_t *e = list->operands[a] ? md_record(m, list->operands[a] - 1u) : NULL;
         if (e && e->kind == LAGFX_AIR_MD_NODE) {
             if (kernel) { md_kernel_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN); out->loc[out->n] = md_kernel_loc(m, e); }
-            else        md_iface_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN);
+            else {
+                md_iface_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN);
+                for (uint32_t j = 0; j < e->num_operands; j++) {   /* "air.flat": the interpolation qualifier of a stage-in (Metal [[flat]]) */
+                    const char *fs = e->operands[j] ? md_string(m, e->operands[j] - 1u) : NULL;
+                    if (fs && strcmp(fs, "air.flat") == 0) { out->flat[out->n] = 1u; break; }
+                }
+            }
         }
         out->n++;
     }
