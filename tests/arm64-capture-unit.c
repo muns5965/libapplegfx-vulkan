@@ -12,6 +12,7 @@
 #include "protocol/arm64_dump.h"
 #include "protocol/arm64_capture_rec.h"
 #include "protocol/arm64_hold.h"
+#include "protocol/gap_diag.h"
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #ifdef LAGFX_HAVE_VULKAN
@@ -425,6 +426,39 @@ static void test_capture_swap_selector(void) {
     assert(p->diag2.exec.run.swap_events == 0);   /* the old selector input did not move in this mode */
     assert(p->diag2.exec.pipe.cap_passes == 1);   /* only the pass seen while 2 swaps were completed */
     unsetenv("LAGFX_ARM64_DUMP_DATA_SWAPS"); cap_env_off();
+}
+
+/* LAGFX_ARM64_DUMP_DATA_ON_GAP=1: nothing is captured until a gap after op 0x44 with op 0x38 shortly before opens the window; the passes of the window use their own budget (named passes), the window
+ * closes after its swaps. Without the variable the same sequence captures exactly as before (the default 256-draw window). */
+static void gap_cmd(uint64_t t_ms, int src, uint32_t ch, uint32_t op) {
+    uint8_t raw[12] = { 0 }; raw[0] = (uint8_t)op, raw[1] = (uint8_t)(op >> 8); raw[4] = 12;
+    static uint64_t seq; lagfx_gap_note_cmd(t_ms * 1000000ull, 0, src, ch, ++seq, 1, raw, 12);
+}
+static void run_pass(lagfx_protocol_t *p) {
+    cb_reset(); cb_pass(REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3);
+    exec(p, 1, cb_finish(), true);
+}
+static void test_capture_on_gap(void) {
+    for (int mode = 0; mode < 2; mode++) {   /* 0: ON_GAP unset (old behaviour), 1: ON_GAP=1 */
+        fresh_dir(); cap_env(NULL, NULL, NULL);
+        if (mode) setenv("LAGFX_ARM64_DUMP_DATA_ON_GAP", "1", 1); else unsetenv("LAGFX_ARM64_DUMP_DATA_ON_GAP");
+        setenv("LAGFX_GAPDIAG_GAP_MS", "100", 1); lagfx_gap_reset();
+        lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+        def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+        run_pass(p); run_pass(p); run_pass(p);                                   /* before any gap */
+        const uint64_t before = p->diag2.exec.pipe.cap_passes;
+        if (!mode) assert(before == 3); else assert(before == 0);
+        gap_cmd(1000, 1, 3, 0x38); gap_cmd(1005, 1, 2, 0x44); gap_cmd(2000, 1, 4, 0x0a);   /* 995 ms of silence after the task redefinition */
+        run_pass(p); run_pass(p);                                                 /* the two passes after the gap */
+        const uint64_t mid = p->diag2.exec.pipe.cap_passes;
+        if (!mode) assert(mid == 5); else assert(mid == 2);                       /* ON_GAP: exactly the passes of the window */
+        for (int i = 0; i < 3; i++) gap_cmd(2010 + (uint64_t)i, 1, 4, 0x08);       /* three swaps close the window */
+        run_pass(p); run_pass(p);
+        const uint64_t after = p->diag2.exec.pipe.cap_passes;
+        if (!mode) assert(after == 7); else assert(after == 2);                   /* nothing is captured after the window */
+        printf("PASS: ON_GAP=%d: captured passes before / in / after the gap window = %llu / %llu / %llu\n", mode, (unsigned long long)before, (unsigned long long)(mid - before), (unsigned long long)(after - mid));
+        unsetenv("LAGFX_ARM64_DUMP_DATA_ON_GAP"); unsetenv("LAGFX_GAPDIAG_GAP_MS"); lagfx_gap_reset(); cap_env_off();
+    }
 }
 
 static void test_capture_basic(void) {
@@ -1527,6 +1561,7 @@ int main(void) {
         test_capture_off_by_default();
         test_capture_basic();
         test_capture_swap_selector();
+        test_capture_on_gap();
         test_capture_filters_and_caps();
         test_capture_exec_key_reserve();
         test_capture_viewport_not_carried();

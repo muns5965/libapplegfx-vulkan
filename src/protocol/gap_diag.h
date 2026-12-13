@@ -31,6 +31,9 @@
 #define LAGFX_GAP_WINDOW_SWAPS  6u
 #define LAGFX_GAP_WINDOW_PASSES 4u
 #define LAGFX_GAP_WINDOW_DRAWS  4u
+#define LAGFX_GAPCAP_PASSES     8u   /* Render Replay trigger: passes captured after a qualifying gap */
+#define LAGFX_GAPCAP_SWAPS      3u   /* ... until this many swaps went by */
+#define LAGFX_GAPCAP_MAX_EVENTS 2u   /* ... for at most this many qualifying gaps per run */
 
 bool lagfx_gap_enabled(void);   /* LAGFX_GAPDIAG != "0" (default on) */
 uint64_t lagfx_gap_threshold_ms(void);
@@ -55,5 +58,8 @@ void lagfx_gap_reset(void);
 /* Tests: window state (remaining counts). */
 void lagfx_gap_window(uint32_t *swaps, uint32_t *passes, uint32_t *draws);
 uint64_t lagfx_gap_count(void);
+/* Render Replay trigger (LAGFX_ARM64_DUMP_DATA_ON_GAP=1): true for the passes of the window a qualifying gap (>= LAGFX_GAPCAP_GAP_MS, default the gap threshold; after op 0x44 with op 0x38 at most 10 s before) opened; takes one pass of the budget. */
+bool lagfx_gap_capture_take_pass(void);
+uint32_t lagfx_gap_capture_events(void);
 
 #endif

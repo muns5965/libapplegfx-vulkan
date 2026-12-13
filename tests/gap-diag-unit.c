@@ -126,6 +126,54 @@ int main(void) {
     assert(count("g7-gap: ") == 1);
     puts("PASS: any source can end a gap; NULL / short commands are ignored");
 
+    /* Render Replay trigger (LAGFX_ARM64_DUMP_DATA_ON_GAP): only a gap after op 0x44 with op 0x38 shortly before arms it; budget = passes / swaps; at most 2 events */
+    {
+        const uint32_t sw[4] = { 0, 0, 1, 0 };
+        unsetenv("LAGFX_GAPCAP_GAP_MS");
+        reset();
+        cmd(1000, 1, 3, 0x38, 0, NULL, 0); cmd(1005, 1, 2, 0x44, 0, NULL, 0);
+        assert(!lagfx_gap_capture_take_pass() && lagfx_gap_capture_events() == 0);   /* nothing before a gap */
+        cmd(2000, 1, 4, 0x0a, 0, NULL, 0);                                           /* 995 ms of silence after op 0x44 */
+        assert(count("g7-gap-capture: ARMED") == 1 && lagfx_gap_capture_events() == 1);
+        assert(lagfx_gap_capture_take_pass() && lagfx_gap_capture_take_pass());     /* passes of the window */
+        cmd(2010, 1, 4, 0x08, 0, sw, 4); cmd(2011, 1, 4, 0x08, 0, sw, 4);
+        assert(lagfx_gap_capture_take_pass());                                       /* 2 of 3 swaps done: still open */
+        cmd(2012, 1, 4, 0x08, 0, sw, 4);
+        assert(count("g7-gap-capture: CLOSED") == 1 && !lagfx_gap_capture_take_pass());   /* third swap closes it */
+        puts("PASS: a gap after op 0x44 with op 0x38 shortly before arms the capture; the third swap closes it");
+
+        reset();   /* another op before the gap: not armed */
+        cmd(1000, 1, 3, 0x38, 0, NULL, 0); cmd(1005, 1, 2, 0x44, 0, NULL, 0); cmd(1010, 1, 3, 0x22, 0, NULL, 0); cmd(2000, 1, 4, 0x0a, 0, NULL, 0);
+        assert(count("g7-gap-capture: not armed") == 1 && !lagfx_gap_capture_take_pass() && lagfx_gap_capture_events() == 0);
+        reset();   /* no op 0x38 at all */
+        cmd(1005, 1, 2, 0x44, 0, NULL, 0); cmd(2000, 1, 4, 0x0a, 0, NULL, 0);
+        assert(!lagfx_gap_capture_take_pass() && lagfx_gap_capture_events() == 0);
+        reset();   /* op 0x38 more than 10 s before the gap */
+        cmd(1000, 1, 3, 0x38, 0, NULL, 0); cmd(12000, 1, 2, 0x44, 0, NULL, 0); cmd(13000, 1, 4, 0x0a, 0, NULL, 0);
+        assert(!lagfx_gap_capture_take_pass() && lagfx_gap_capture_events() == 0);
+        reset();   /* the capture minimum is stricter than the gap threshold */
+        setenv("LAGFX_GAPCAP_GAP_MS", "5000", 1);
+        cmd(1000, 1, 3, 0x38, 0, NULL, 0); cmd(1005, 1, 2, 0x44, 0, NULL, 0); cmd(2000, 1, 4, 0x0a, 0, NULL, 0);
+        assert(!lagfx_gap_capture_take_pass() && lagfx_gap_capture_events() == 0 && lagfx_gap_count() == 1);
+        unsetenv("LAGFX_GAPCAP_GAP_MS");
+        puts("PASS: other previous command, no / old op 0x38 and a short gap do not arm the capture (the gap itself is still logged)");
+
+        reset();   /* pass budget: 8, then nothing even with swaps left; at most 2 armed events */
+        cmd(1000, 1, 3, 0x38, 0, NULL, 0); cmd(1005, 1, 2, 0x44, 0, NULL, 0); cmd(2000, 1, 4, 0x0a, 0, NULL, 0);
+        int taken = 0; for (int i = 0; i < 20; i++) taken += lagfx_gap_capture_take_pass() ? 1 : 0;
+        assert(taken == (int)LAGFX_GAPCAP_PASSES);
+        cmd(3000, 1, 3, 0x38, 0, NULL, 0); cmd(3005, 1, 2, 0x44, 0, NULL, 0); cmd(4000, 1, 4, 0x0a, 0, NULL, 0);
+        cmd(5000, 1, 3, 0x38, 0, NULL, 0); cmd(5005, 1, 2, 0x44, 0, NULL, 0); cmd(6000, 1, 4, 0x0a, 0, NULL, 0);
+        assert(lagfx_gap_capture_events() == (unsigned)LAGFX_GAPCAP_MAX_EVENTS && count("g7-gap-capture: ARMED") == (int)LAGFX_GAPCAP_MAX_EVENTS);   /* the third qualifying gap is refused: events stay at 2 */
+        puts("PASS: the capture budget is 8 passes per event and 2 events per run");
+
+        reset(); setenv("LAGFX_GAPDIAG", "0", 1);   /* diagnostics off: the trigger is off too */
+        cmd(1000, 1, 3, 0x38, 0, NULL, 0); cmd(1005, 1, 2, 0x44, 0, NULL, 0); cmd(2000, 1, 4, 0x0a, 0, NULL, 0);
+        assert(!lagfx_gap_capture_take_pass());
+        unsetenv("LAGFX_GAPDIAG");
+        puts("PASS: LAGFX_GAPDIAG=0 disables the capture trigger");
+    }
+
     lagfx_gap_set_sink(NULL);
     puts("PASS: gap diagnostics");
     return 0;

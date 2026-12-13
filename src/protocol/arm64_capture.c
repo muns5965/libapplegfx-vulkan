@@ -8,6 +8,7 @@
 #include "../common/log.h"
 
 #include "arm64_hold.h"
+#include "gap_diag.h"
 
 #include <errno.h>
 #include <math.h>
@@ -804,8 +805,18 @@ static bool composite_decide(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t 
     c->named = true, c->comp = true; c->named_pred = C.pass_rec + 1u; c->named_pn = ++C.pass_n; C.named_passes++;
     return true;
 }
+/* LAGFX_ARM64_DUMP_DATA_ON_GAP=1: the only passes captured are those of the window a qualifying idle gap opened (gap_diag.c: a gap after op 0x44 with op 0x38 shortly before). They use the named-pass
+ * budget (own draws / bytes; bypasses the draw range, the draw cap and the focus / composite budgets), so nothing earlier in the run can use it up. Off (unset) = no change to any other mode. */
+static bool on_gap_mode(void) { const char *e = getenv("LAGFX_ARM64_DUMP_DATA_ON_GAP"); return e && e[0] == '1' && !e[1]; }
 static bool wanted_focus_impl(lagfx_a64_cap_t *c, const uint32_t *refs, uint32_t nrefs, uint32_t w0, uint32_t h0) {
     c->focus = false, c->named = false, c->comp = false;
+    if (on_gap_mode()) {
+        ++C.pass_n;
+        if (C.named_recorded >= named_draws_max() || !lagfx_gap_capture_take_pass()) return false;
+        c->named = true; C.named_passes++;
+        c->named_pred = C.pass_rec + 1u, c->named_pn = C.pass_n;
+        return true;
+    }
     {   /* LAGFX_ARM64_DUMP_PASS: decided first; a named pass uses its own budget and leaves the focus / ordinary counters alone */
         uint32_t pred = C.pass_rec + 1u;
         if (named_match(pred, C.pass_n + 1u) && C.named_recorded < named_draws_max()) {

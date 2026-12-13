@@ -17,6 +17,10 @@
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_last_ns, g_t0_ns, g_pk;   /* g_pk: (ch << 56 | op << 40 | per-op count) of the latest command, for the line about the command BEFORE a gap */
 static _Atomic uint32_t g_win_swaps, g_win_passes, g_win_draws;
+/* Render Replay trigger (LAGFX_ARM64_DUMP_DATA_ON_GAP): armed only by a gap that follows a task redefinition (op 0x38 shortly before, the last command before the gap is op 0x44); closes after its pass budget or its swaps. */
+static _Atomic uint64_t g_define_ns;
+static _Atomic uint32_t g_cap_passes, g_cap_swaps, g_cap_taken;
+static uint32_t g_cap_events;   /* under g_mu */
 static _Atomic uint64_t g_cnt_unmap, g_cnt_obj, g_cnt_drop, g_cnt_define, g_cnt_setobj;   /* since the previous op 0x0009 */
 /* the rest is touched under g_mu */
 static uint64_t g_gaps, g_longest_ms, g_op09, g_swaps, g_cmds;
@@ -25,6 +29,7 @@ static uint64_t g_mapping_before_gap;
 static uint32_t g_swaps_after_gap, g_passes_after_gap, g_draws_after_gap;
 static lagfx_gap_sink_t g_sink;
 
+#define MS_NS 1000000ull
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
 bool lagfx_gap_enabled(void) { const char *e = getenv("LAGFX_GAPDIAG"); return !(e && e[0] == '0' && !e[1]); }
@@ -52,6 +57,7 @@ void lagfx_gap_reset(void) {
     g_gaps = g_longest_ms = g_op09 = g_swaps = g_cmds = 0;
     g_first_swap_ns = g_last_swap_ns = g_last_swap_mapping = g_gap_end_ns = g_gap_ms_last = g_prev_op09_ns = g_mapping_before_gap = 0;
     atomic_store(&g_pk, 0);
+    atomic_store(&g_define_ns, 0), atomic_store(&g_cap_passes, 0), atomic_store(&g_cap_swaps, 0), atomic_store(&g_cap_taken, 0), g_cap_events = 0;
     g_swaps_after_gap = g_passes_after_gap = g_draws_after_gap = 0;
     pthread_mutex_unlock(&g_mu);
 }
@@ -70,7 +76,7 @@ void lagfx_gap_note_cmd(uint64_t now_ns, uint64_t t0_ns, int src, uint32_t chan,
         if (op == 0x22u) atomic_fetch_add_explicit(&g_cnt_unmap, 1, memory_order_relaxed);
         else if (op == 0x25u) atomic_fetch_add_explicit(&g_cnt_obj, 1, memory_order_relaxed);
         else if (op == 0x20u) atomic_fetch_add_explicit(&g_cnt_drop, 1, memory_order_relaxed);
-        else if (op == 0x38u) atomic_fetch_add_explicit(&g_cnt_define, 1, memory_order_relaxed);
+        else if (op == 0x38u) { atomic_fetch_add_explicit(&g_cnt_define, 1, memory_order_relaxed); atomic_store_explicit(&g_define_ns, now_ns, memory_order_relaxed); }
         else if (op == 0x44u) atomic_fetch_add_explicit(&g_cnt_setobj, 1, memory_order_relaxed);
     }
     uint64_t prev = atomic_exchange_explicit(&g_last_ns, now_ns, memory_order_relaxed);
@@ -101,6 +107,16 @@ void lagfx_gap_note_cmd(uint64_t now_ns, uint64_t t0_ns, int src, uint32_t chan,
             if (lagfx_dd_stats_line(st, sizeof st)) say("g7-gap-pvg-ops: n=%" PRIu64 " %s", g_gaps, st);
         }
         atomic_store(&g_win_swaps, LAGFX_GAP_WINDOW_SWAPS), atomic_store(&g_win_passes, LAGFX_GAP_WINDOW_PASSES), atomic_store(&g_win_draws, LAGFX_GAP_WINDOW_DRAWS);
+        {   /* capture trigger: the gap must follow a task redefinition (the last command before it is op 0x44 and an op 0x38 came at most 10 s before) and last at least LAGFX_GAPCAP_GAP_MS (default: the gap threshold) */
+            const uint64_t dn = atomic_load(&g_define_ns);
+            const char *e = getenv("LAGFX_GAPCAP_GAP_MS"); const uint64_t cap_ms = e && *e ? strtoull(e, NULL, 10) : lagfx_gap_threshold_ms();
+            const bool ctx = prev_op == 0x44u && dn && prev >= dn && prev - dn <= 10000ull * MS_NS;
+            if (ctx && gap_ms >= cap_ms && g_cap_events < LAGFX_GAPCAP_MAX_EVENTS) {
+                g_cap_events++;
+                atomic_store(&g_cap_taken, 0), atomic_store(&g_cap_swaps, LAGFX_GAPCAP_SWAPS), atomic_store(&g_cap_passes, LAGFX_GAPCAP_PASSES);
+                say("g7-gap-capture: ARMED event=%u/%u gap_ms=%" PRIu64 " (min %" PRIu64 ") after op 0x44 with op 0x38 %" PRIu64 " ms before the gap; capture budget %u passes / %u swaps from the first pass after the gap", g_cap_events, LAGFX_GAPCAP_MAX_EVENTS, gap_ms, cap_ms, ms_since(dn, prev), LAGFX_GAPCAP_PASSES, LAGFX_GAPCAP_SWAPS);
+            } else say("g7-gap-capture: not armed gap_ms=%" PRIu64 " prev_op=0x%04x define_before_ms=%" PRIu64 " ctx=%d events=%u", gap_ms, prev_op, dn && prev >= dn ? ms_since(dn, prev) : 0, ctx ? 1 : 0, g_cap_events);
+        }
     }
     if (is_op09) {
         g_op09++;
@@ -134,9 +150,25 @@ void lagfx_gap_note_cmd(uint64_t now_ns, uint64_t t0_ns, int src, uint32_t chan,
                 g_swaps_after_gap, g_swaps, chan, mapping, g_mapping_before_gap, mapping == g_mapping_before_gap, ms_since(g_gap_end_ns, now_ns), ms_since(prev, now_ns), plen, ms_since(t0, now_ns));
         }
         g_last_swap_ns = now_ns, g_last_swap_mapping = mapping;
+        {   uint32_t cs = atomic_load(&g_cap_swaps);
+            if (cs) {
+                atomic_store(&g_cap_swaps, cs - 1u);
+                if (cs == 1u) { say("g7-gap-capture: CLOSED after %u swaps, %u passes taken", LAGFX_GAPCAP_SWAPS, atomic_load(&g_cap_taken)); atomic_store(&g_cap_passes, 0); }
+            }
+        }
     }
     pthread_mutex_unlock(&g_mu);
 }
+
+bool lagfx_gap_capture_take_pass(void) {
+    if (!lagfx_gap_enabled()) return false;
+    uint32_t left = atomic_load(&g_cap_passes);
+    while (left && atomic_load(&g_cap_swaps)) {
+        if (atomic_compare_exchange_weak(&g_cap_passes, &left, left - 1u)) { atomic_fetch_add(&g_cap_taken, 1u); return true; }
+    }
+    return false;
+}
+uint32_t lagfx_gap_capture_events(void) { pthread_mutex_lock(&g_mu); uint32_t e = g_cap_events; pthread_mutex_unlock(&g_mu); return e; }
 
 void lagfx_gap_note_pass(uint32_t ref, uint32_t slot, uint32_t load, uint32_t store, const double clear[4], uint32_t w, uint32_t h, uint32_t ncolor) {
     uint32_t left = atomic_load_explicit(&g_win_passes, memory_order_relaxed);
