@@ -3770,6 +3770,18 @@ if fs.is_dir(meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3/
   endforeach
 endif
 
+# PROTOTYPE of the real-AIR-translation comparison path (docs/air-translation-path-comparison-plan-2026-12.md): the load/store block draw of the Apple fixtures through the REAL
+# lagfx_a64_pipeline_resolve with hand-written AIR (tests/fixtures/metalref-air) and one Apple-compiled fragment, next to the SPIR-V stand-in; plus the integer fb-fetch translator gap check.
+if fs.is_file(meson.current_source_dir() / 'metal-ref-airpath-lavapipe.c') and fs.is_dir(meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3/stage3') and vulkan_dep.found()
+  mr_air_exe = executable('metal-ref-airpath-lavapipe', 'metal-ref-airpath-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true)
+  test('Apple A17 Pro reference vs real AIR translation path on lavapipe, airpath (prototype)', mr_air_exe, args : [meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'], timeout : 120)
+  test('Apple airpath reference vs real AIR translation path MUTATION 1 must fail', mr_air_exe, args : [meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulkan_dep.found()
   auto_legacy_select_test = executable('auto-legacy-select-unit', 'auto-legacy-select-unit.c',
     include_directories : [include_dir, internal_include_dir],
