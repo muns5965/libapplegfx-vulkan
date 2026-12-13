@@ -14,6 +14,7 @@
 #include "vulkan/descriptor_layout.h"
 #include "vulkan/instance.h"
 #include "vulkan/pipeline_build.h"
+#include "vulkan/pipeline_bundle.h"
 #include "vulkan/spv_reduce.h"
 
 #include <stdio.h>

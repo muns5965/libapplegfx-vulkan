@@ -12,6 +12,7 @@
 #include "air2spv/translate.h"
 #include "protocol/arm64_pipeline.h"
 #include "vulkan/pipeline_build.h"
+#include "air2spv/spv_reflect.h"
 
 #include <stdio.h>
 #include <stdlib.h>
