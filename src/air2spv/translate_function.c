@@ -11914,10 +11914,10 @@ static bool prescan_const_int(const xlate_ctx_t *c, uint32_t value_id, int64_t *
     uint32_t n_lc = 0, lc_base = c->arg_id_base + c->num_args;
     const lagfx_air_constant_t *lc = lagfx_air_function_body_local_constants(c->body, &n_lc);
     if (lc && value_id >= lc_base && value_id < lc_base + n_lc) k = &lc[value_id - lc_base];
-    else if (value_id >= c->module_val_count && value_id < c->inst_id_base) {
+    else if (value_id < c->module_val_count) {   /* module constants are the LAST n ids of the module range [module_val_count - n, module_val_count), as in value_air_type_idx; the range from module_val_count up is the arguments, not constants */
         uint32_t n = 0;
         const lagfx_air_constant_t *mc = lagfx_air_module_constants(c->m, &n);
-        if (mc && value_id - c->module_val_count < n) k = &mc[value_id - c->module_val_count];
+        if (mc && n <= c->module_val_count && value_id >= c->module_val_count - n) k = &mc[value_id - (c->module_val_count - n)];
     }
     if (!k) return false;
     if (k->kind == LAGFX_AIR_CONST_INTEGER) { *out = k->payload.i64; return true; }
