@@ -1,0 +1,21 @@
+; SPDX-License-Identifier: MIT
+; Stand-in for s3f_init: out = uint4(1,0,0,0)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %uv4 = OpTypeVector %uint 4
+        %pov = OpTypePointer Output %uv4
+        %out = OpVariable %pov Output
+         %u0 = OpConstant %uint 0
+         %u1 = OpConstant %uint 1
+          %c = OpConstantComposite %uv4 %u1 %u0 %u0 %u0
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+               OpStore %out %c
+               OpReturn
+               OpFunctionEnd

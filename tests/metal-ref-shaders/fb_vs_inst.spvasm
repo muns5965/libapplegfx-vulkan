@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: MIT
+; Stand-in for the Metal vertex functions of Apple stage 3 T5 (s3f_vtx_prims / s3f_vtx_inst): full-target triangle k of vertex_id (or the instance), flat uint tag.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %iid %vid %pos %tag
+               OpDecorate %iid BuiltIn InstanceIndex
+               OpDecorate %vid BuiltIn VertexIndex
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %tag Location 0
+               OpDecorate %tag Flat
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+       %bool = OpTypeBool
+        %pui = OpTypePointer Input %uint
+        %puo = OpTypePointer Output %uint
+        %pvo = OpTypePointer Output %v4
+        %iid = OpVariable %pui Input
+        %vid = OpVariable %pui Input
+        %pos = OpVariable %pvo Output
+        %tag = OpVariable %puo Output
+         %u1 = OpConstant %uint 1
+         %u2 = OpConstant %uint 2
+         %u3 = OpConstant %uint 3
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+         %f3 = OpConstant %float 3
+        %fm1 = OpConstant %float -1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %v = OpLoad %uint %iid
+         %vv = OpLoad %uint %vid
+          %k = OpUMod %uint %vv %u3
+          %d = OpUDiv %uint %v %u3
+          %t = OpIAdd %uint %v %u1
+               OpStore %tag %t
+         %c1 = OpIEqual %bool %k %u1
+         %c2 = OpIEqual %bool %k %u2
+          %x = OpSelect %float %c1 %f3 %fm1
+          %y = OpSelect %float %c2 %f3 %fm1
+          %p = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd

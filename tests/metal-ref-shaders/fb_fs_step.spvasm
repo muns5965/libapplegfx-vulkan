@@ -1,0 +1,41 @@
+; SPDX-License-Identifier: MIT
+; Stand-in for s3f_step: prev = input attachment 0 (binding 24); out = uint4(prev.x*3 + tag, 0, 0, 0)
+               OpCapability Shader
+               OpCapability InputAttachment
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %tag %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %tag Location 0
+               OpDecorate %tag Flat
+               OpDecorate %out Location 0
+               OpDecorate %att DescriptorSet 0
+               OpDecorate %att Binding 24
+               OpDecorate %att InputAttachmentIndex 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+        %uv4 = OpTypeVector %uint 4
+        %iv2 = OpTypeVector %int 2
+        %pov = OpTypePointer Output %uv4
+        %pui = OpTypePointer Input %uint
+        %out = OpVariable %pov Output
+        %tag = OpVariable %pui Input
+        %img = OpTypeImage %uint SubpassData 0 0 0 2 Unknown
+       %pimg = OpTypePointer UniformConstant %img
+        %att = OpVariable %pimg UniformConstant
+         %u0 = OpConstant %uint 0
+         %u3 = OpConstant %uint 3
+         %z2 = OpConstantNull %iv2
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %a = OpLoad %img %att
+         %pv = OpImageRead %uv4 %a %z2
+         %px = OpCompositeExtract %uint %pv 0
+          %m = OpIMul %uint %px %u3
+          %t = OpLoad %uint %tag
+          %s = OpIAdd %uint %m %t
+          %r = OpCompositeConstruct %uv4 %s %u0 %u0 %u0
+               OpStore %out %r
+               OpReturn
+               OpFunctionEnd

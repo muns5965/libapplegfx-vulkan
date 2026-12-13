@@ -3746,6 +3746,30 @@ if fs.is_file(meson.current_source_dir() / 'metal-ref-sampling-lavapipe.c') and 
   endforeach
 endif
 
+# Apple A17 Pro reference data vs lagfx's own code on lavapipe, the other categories (docs/metal-fixtures-product-path-comparison-2026-12.md): framebuffer fetch, texture views / reads, blend, clear and
+# load/store, ring + coverage (viewport / scissor). Each runs THROUGH lagfx's ARM64 executor / decoders (what is real and what is a stand-in is in each file's header). Documented-class differences
+# fail, observed-hardware differences are reported (fail only with LAGFX_METALREF_STRICT=1), undefined cases are never compared. Not an Android / Adreno result.
+if fs.is_dir(meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3/stage3') and vulkan_dep.found()
+  metal_ref_fixture2 = meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'
+  foreach mr : ['fbfetch']
+    if fs.is_file(meson.current_source_dir() / 'metal-ref-' + mr + '-lavapipe.c')
+      mr_exe = executable('metal-ref-' + mr + '-lavapipe', 'metal-ref-' + mr + '-lavapipe.c',
+        include_directories : [include_dir, internal_include_dir],
+        dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+        build_by_default : true)
+      test('Apple A17 Pro reference vs lagfx executor on lavapipe, ' + mr, mr_exe, args : [metal_ref_fixture2], timeout : 120)
+      if mr == 'fbfetch'
+        test('Apple fbfetch reference vs lagfx executor MUTATION 1 must fail', mr_exe, args : [metal_ref_fixture2], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
+        # KNOWN DIFFERENCE (docs/metal-fixtures-product-path-comparison-2026-12.md): on a render backend without rasterization order lagfx splits a fetch draw into per-primitive sub-draws and
+        # gl_PrimitiveID restarts in each (arm64_exec_run.c fbf_draw_split, constraint comment above fbf_split_plan), so fbfetch-prims-primitive-id differs from Apple. should_fail: this test
+        # passes (as 'expected fail') while the difference exists and turns into an unexpected pass when it is fixed.
+        test('Apple fbfetch reference vs lagfx executor, LEGACY render pass (forced) KNOWN DIFFERENCE fbfetch-prims-primitive-id', mr_exe, args : [metal_ref_fixture2],
+          env : ['LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], should_fail : true, timeout : 120)
+      endif
+    endif
+  endforeach
+endif
+
 if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulkan_dep.found()
   auto_legacy_select_test = executable('auto-legacy-select-unit', 'auto-legacy-select-unit.c',
     include_directories : [include_dir, internal_include_dir],
