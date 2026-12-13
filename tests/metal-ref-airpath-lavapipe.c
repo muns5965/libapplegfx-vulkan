@@ -200,6 +200,32 @@ static int fbf_gap_check(void) {
     return rc;
 }
 
+
+/* t1blend single-quad probe of the HAND-TRANSCRIBED Apple s3b_vertex (tests/fixtures/metalref-air/s3b_vertex_apple.ll: the instruction sequence of the macOS CI text AIR of s3_blend.metal.txt, including the
+ * corner switch / phi / select of two integer constants) through the real translation path. Needs no artifact. Quad q (vertices 6q..6q+5) must light exactly pixel (q%16, q/16) with red = q: before the fix of
+ * value_air_type_idx (module-level integer constants had no type, emit_inst_select dropped `select i1, i32 3, i32 2`, vertex ids 4 / 5 kept the switch value) quad q was drawn one row too low (dy = 1). */
+static int airpath_apple_shape_probe(void) {
+    size_t vn = 0, fn = 0; uint8_t *vb = fx("metalref-air/s3b_vertex_apple.air.bc", &vn), *fb = fx("metalref-air/s3b_fragment.air.bc", &fn);
+    if (!vb || !fb) { MR_FAIL("s3b_vertex_apple / s3b_fragment fixtures missing under %s", LAGFX_TEST_FIXTURE_DIR); return 1; }
+    lagfx_metallib_function_t vf, ff; memset(&vf, 0, sizeof vf); memset(&ff, 0, sizeof ff);
+    snprintf(vf.name, sizeof vf.name, "s3b_vertex"); vf.stage = LAGFX_METALLIB_STAGE_VERTEX; vf.bitcode = vb; vf.bitcode_len = vn;
+    snprintf(ff.name, sizeof ff.name, "s3b_fragment"); ff.stage = LAGFX_METALLIB_STAGE_FRAGMENT; ff.bitcode = fb; ff.bitcode_len = fn;
+    static const unsigned QS[] = { 0, 5, 16, 17, 100, 255 };
+    puts("\n---- single-quad probe of the Apple-shaped s3b_vertex (hand-transcribed; rgba8 16x16, blend off): quad q must light exactly pixel (q%16, q/16) with red = q ----");
+    int bad = 0;
+    for (size_t i = 0; i < sizeof QS / sizeof *QS; i++) {
+        unsigned q = QS[i]; uint8_t got[1024]; char note[700]; memset(got, 0xee, sizeof got);
+        if (!blend_probe_run(&vf, &ff, q, got, note, sizeof note)) { MR_FAIL("apple-shape probe quad %u: executor/resolver did not complete [%s]", q, note); bad++; continue; }
+        int lit = 0, fx0 = -1, fy0 = -1, fr = -1;
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) { const uint8_t *px = got + (size_t)(y * 16 + x) * 4; if (px[3] == 0) continue; if (!lit) { fx0 = x; fy0 = y; fr = px[0]; } lit++; }
+        bool ok = lit == 1 && fx0 == (int)(q % 16) && fy0 == (int)(q / 16) && fr == (int)q;
+        printf("  quad %3u: %d pixel(s) lit, first at (%d,%d) red=%d (expected (%u,%u) red=%u) -> %s\n", q, lit, fx0, fy0, fr, q % 16, q / 16, q, ok ? "OK" : "WRONG");
+        if (!ok) { MR_FAIL("apple-shape probe quad %u: %d lit, first (%d,%d) red=%d, expected exactly (%u,%u) red=%u (dy=%d)", q, lit, fx0, fy0, fr, q % 16, q / 16, q, fy0 - (int)(q / 16)); bad++; }
+    }
+    free(vb); free(fb);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     air_log_setup();
     int rc = mr_init(argc, argv); if (rc) return rc;
@@ -245,6 +271,7 @@ int main(int argc, char **argv) {
     if (have_fill) airlib_free(&Lfill);
 
     airref_blend(g_refdir);
+    airpath_apple_shape_probe();
     airref_fbfetch(g_refdir);
     airref_sampling_rows(g_refdir);
 

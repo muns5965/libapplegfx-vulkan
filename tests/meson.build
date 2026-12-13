@@ -4211,3 +4211,16 @@ if fs.is_file(meson.current_source_dir() / 'spec-rt-e2e-lavapipe.c') and vulkan_
   )
   test('runtime specialization end to end: real resolve -> spec_fs_cb -> pipeline -> draw (lavapipe)', spec_rt_e2e_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
+
+# The corner mapping of Apple's s3b_vertex (switch with three cases to one successor + select of two integer module constants + phi with duplicate edges) as a compute kernel on lavapipe.
+if fs.is_file(meson.current_source_dir() / 'air2spv-switch-phi-lavapipe.c') and vulkan_dep.found()
+  air2spv_switch_phi_vk_test = executable('air2spv-switch-phi-lavapipe',
+    'air2spv-switch-phi-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv switch + phi + select(const) corner mapping on lavapipe (Apple s3b_vertex shape)', air2spv_switch_phi_vk_test,
+    workdir : meson.current_source_dir() / '..')
+endif
