@@ -161,6 +161,25 @@ static void mr_case(mr_stats_t *st, const char *dir, const char *id, const uint8
     }
     free(ap);
 }
+
+/* A case the lagfx path of this test cannot run (reason given): Apple raw data and the CPU model are still tabulated and the model is still checked against the manifest's expectation hash;
+ * no lagfx column exists and nothing is claimed about lagfx. Counted as not-compared. */
+static void mr_case_nc(mr_stats_t *st, const char *dir, const char *id, const uint8_t *model, size_t nb, const char *why) {
+    mr_rec_t r; if (!mr_rec(id, &r)) { MR_FAIL("%s: not in the manifest", id); return; }
+    if (!strcmp(r.cls, "undefined")) { mr_note_not_compared(st, id, r.cls, "undefined by the documentation: never read, never compared, never forced"); return; }
+    size_t an = 0; char *ap = mr_load_bin(dir, id, &an);
+    if (!ap || an != nb) { MR_FAIL("%s: fixture missing or wrong size (%zu vs %zu)", id, an, nb); free(ap); return; }
+    char ma[9], mm[9] = "-"; mr_hex8(ap, nb, ma); const char *mflag = "no-model"; bool mdiff = false;
+    if (model) {
+        mr_hex8(model, nb, mm); char fh[65]; mr_sha256_hex(model, nb, fh);
+        if (r.have_esha) { if (!strcmp(fh, r.esha)) { st->model_ok++; mflag = "M==manifest"; } else { st->model_bad++; mflag = "M!=MANIFEST"; MR_FAIL("%s: the CPU model written here does not reproduce the manifest's expectation hash (model bug)", id); } }
+        else { st->model_none++; mflag = "M(no hash)"; }
+        mr_cmp_t cm; mr_compare(ap, model, nb, r.elem, r.tol, &cm); mdiff = cm.ndiff != 0; if (mdiff) st->model_vs_apple_differs++;
+    }
+    st->not_compared++;
+    printf("%-44s %-17s tol=%-7s A=%s M=%s(%s) L=-         NOT-COMPARED%s  %s\n", id, r.cls, r.tol, ma, mm, mflag, mdiff ? " (M~A differs)" : "", why);
+    free(ap);
+}
 static void mr_summary(const mr_stats_t *st) {
     printf("CATEGORY %-34s compared %3d (same %3d, differs %3d [documented %d, observed-hardware %d]) not-compared %3d | model==manifest %d, model!=manifest %d, no manifest hash %d | model differs from Apple %d\n",
            st->name, st->compared, st->same, st->differs_doc + st->differs_obs, st->differs_doc, st->differs_obs, st->not_compared, st->model_ok, st->model_bad, st->model_none, st->model_vs_apple_differs);

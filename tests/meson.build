@@ -3751,15 +3751,15 @@ endif
 # fail, observed-hardware differences are reported (fail only with LAGFX_METALREF_STRICT=1), undefined cases are never compared. Not an Android / Adreno result.
 if fs.is_dir(meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3/stage3') and vulkan_dep.found()
   metal_ref_fixture2 = meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'
-  foreach mr : ['fbfetch']
+  foreach mr : ['fbfetch', 'views']
     if fs.is_file(meson.current_source_dir() / 'metal-ref-' + mr + '-lavapipe.c')
       mr_exe = executable('metal-ref-' + mr + '-lavapipe', 'metal-ref-' + mr + '-lavapipe.c',
         include_directories : [include_dir, internal_include_dir],
         dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
         build_by_default : true)
       test('Apple A17 Pro reference vs lagfx executor on lavapipe, ' + mr, mr_exe, args : [metal_ref_fixture2], timeout : 120)
+      test('Apple ' + mr + ' reference vs lagfx executor MUTATION 1 must fail', mr_exe, args : [metal_ref_fixture2], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
       if mr == 'fbfetch'
-        test('Apple fbfetch reference vs lagfx executor MUTATION 1 must fail', mr_exe, args : [metal_ref_fixture2], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
         # KNOWN DIFFERENCE (docs/metal-fixtures-product-path-comparison-2026-12.md): on a render backend without rasterization order lagfx splits a fetch draw into per-primitive sub-draws and
         # gl_PrimitiveID restarts in each (arm64_exec_run.c fbf_draw_split, constraint comment above fbf_split_plan), so fbfetch-prims-primitive-id differs from Apple. should_fail: this test
         # passes (as 'expected fail') while the difference exists and turns into an unexpected pass when it is fixed.
