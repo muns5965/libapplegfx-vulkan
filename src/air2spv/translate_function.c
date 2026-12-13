@@ -1624,6 +1624,30 @@ static uint32_t value_air_type_idx(xlate_ctx_t *c, uint32_t value_id);
  * attributes → ATTR. Vfx: a buffer pointer → SKIP.) */
 typedef enum { LAGFX_VARG_VID, LAGFX_VARG_ATTR, LAGFX_VARG_SKIP } lagfx_varg_kind_t;
 
+/* A fragment argument that is a USER stage-in of integer type (`flat uint tag` of a struct member / argument): its Metal link key is a user key (not empty, not an "air.*" builtin such as
+ * air.primitive_id / air.sample_id, which have an empty key), it is only known with the paired vertex module's keys (iface_own_in). Representable: 32-bit scalar integer. Any other integer width
+ * of a user stage-in is refused (iface_refuse), never read as undefined. */
+static bool frag_arg_is_int_stagein(const xlate_ctx_t *c, uint32_t i) {
+    const lagfx_stage_keys_t *own = c->iface_own_in;
+    if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n || i >= c->num_args) return false;
+    if (!own->key[i][0] || strncmp(own->key[i], "air.", 4u) == 0) return false;
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    uint32_t ty = c->arg_air_type_ids[i];
+    if (ty >= n || ts[ty].kind != LAGFX_AIR_TYPE_INTEGER) return false;
+    if (ts[ty].num_op >= 1u && ts[ty].op[0] == 32u) return true;
+    char why[128]; snprintf(why, sizeof why, "fragment stage-in argument %u is a %u-bit integer (only 32-bit integer stage-in is representable)", (unsigned)i, ts[ty].num_op >= 1u ? (unsigned)ts[ty].op[0] : 0u);
+    iface_refuse(why);
+    return false;
+}
+
+/* integer scalar / integer vector AIR type (an interface variable of it must be Flat in a fragment shader) */
+static bool air_type_is_int_iface(const xlate_ctx_t *c, uint32_t ty) {
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    if (ty >= n) return false;
+    if (ts[ty].kind == LAGFX_AIR_TYPE_INTEGER) return true;
+    return ts[ty].kind == LAGFX_AIR_TYPE_VECTOR && ts[ty].num_op >= 2u && ts[ty].op[1] < n && ts[ts[ty].op[1]].kind == LAGFX_AIR_TYPE_INTEGER;
+}
+
 static lagfx_varg_kind_t vertex_arg_kind(const xlate_ctx_t *c, uint32_t arg_idx) {
     if (arg_idx >= c->num_args) return LAGFX_VARG_SKIP;
     uint32_t ty = c->arg_air_type_ids[arg_idx];
@@ -1632,11 +1656,10 @@ static lagfx_varg_kind_t vertex_arg_kind(const xlate_ctx_t *c, uint32_t arg_idx)
     if (ty >= n) return LAGFX_VARG_SKIP;
     switch (ts[ty].kind) {
         case LAGFX_AIR_TYPE_INTEGER:
-            /* Only the vertex stage maps an integer scalar arg to the
-             * BuiltIn VertexIndex. A fragment integer input would need a
-             * Flat-decorated Location input (not modelled yet) → SKIP. */
-            return (c->stage == LAGFX_XLATE_STAGE_VERTEX)
-                       ? LAGFX_VARG_VID : LAGFX_VARG_SKIP;
+            /* The vertex stage maps an integer scalar arg to the BuiltIn VertexIndex. A fragment integer arg is a Flat Location input when it is a user
+             * stage-in (frag_arg_is_int_stagein); the other fragment integer args (air.primitive_id, ...) are not modelled here. */
+            if (c->stage == LAGFX_XLATE_STAGE_VERTEX) return LAGFX_VARG_VID;
+            return frag_arg_is_int_stagein(c, arg_idx) ? LAGFX_VARG_ATTR : LAGFX_VARG_SKIP;
         case LAGFX_AIR_TYPE_FLOAT:
         case LAGFX_AIR_TYPE_VECTOR:  return LAGFX_VARG_ATTR;
         default:                     return LAGFX_VARG_SKIP;
@@ -3160,6 +3183,10 @@ static void emit_prologue(xlate_ctx_t *c) {
             uint32_t ops[] = { c->arg_input_var_ids[i],
                                 LAGFX_SPV_DECORATION_LOCATION, use };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, ops, 3);
+            if (air_type_is_int_iface(c, c->arg_air_type_ids[i])) {   /* Vulkan: an integer fragment Input must be Flat (VUID-StandaloneSpirv-Flat-04744) */
+                uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2);
+            }
         }
     }
 }

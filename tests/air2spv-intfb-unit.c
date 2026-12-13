@@ -85,13 +85,30 @@ static void step1(void) {
         check_valid(fx[k], &v); free(v.spv);
     }
 }
+/* ---- step 2: an integer fragment stage-in is a Flat Location Input (not OpUndef) ---- */
+static void step2(void) {
+    xl_t v = xlate("s3f_vtx_prims_apple.air.bc", NULL, true);
+    xl_t f = xlate("s3f_tagout.air.bc", &v.keys, false);
+    CHECK(v.ok && f.ok, "step2 vertex + s3f_tagout fragment translate");
+    if (!v.ok || !f.ok) return;
+    static idx_t x; build_idx((const uint32_t *)(const void *)f.spv, f.bytes / 4u, &x);
+    uint32_t i1 = var_at(&x, SC_INPUT, 1);
+    CHECK(i1 && is_uint32(&x, var_ty(&x, i1)), "step2 fragment Input Location 1 (uint tag, the vertex output's Location) is a 32-bit integer variable");
+    CHECK(i1 && x.flat[i1], "step2 that Input is decorated Flat");
+    /* the tag must come from the Input: an OpLoad of that variable exists (the lane-1..3 / poison OpUndef of the insertelement constant is unrelated) */
+    { const uint32_t *w = (const uint32_t *)(const void *)f.spv; size_t nw = f.bytes / 4u; unsigned nl = 0;
+      for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 61u && wc >= 4u && i1 && w[i + 3] == i1) nl++; i += wc; }
+      CHECK(nl >= 1u, "step2 the Location-1 Input is loaded (%u OpLoad)", nl); }
+    check_valid("s3f_tagout", &f);
+    free(v.spv); free(f.spv);
+}
 static void step1_refuse(void) {
     xl_t v = xlate("iface_vtx_i16.air.bc", NULL, false);
     CHECK(!v.ok, "step1 a 16-bit integer vertex output member is REFUSED (not retyped float4, not undefined)");
     free(v.spv);
 }
 int main(void) {
-    step1(); step1_refuse();
+    step1(); step1_refuse(); step2();
     printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : g_skip_val ? 77 : 0;
 }
