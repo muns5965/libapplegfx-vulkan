@@ -81,7 +81,7 @@ static const lagfx_pixfmt_info_t k_tab[] = {
     { 261, "X32_Stencil8", F(D32_SFLOAT_S8_UINT), { F(D24_UNORM_S8_UINT), U }, SA, LAGFX_PIXCLS_STENCIL_VIEW, P, 1, 1, 1, NULL },
     { 262, "X24_Stencil8", F(D24_UNORM_S8_UINT), { F(D32_SFLOAT_S8_UINT), U }, SA, LAGFX_PIXCLS_STENCIL_VIEW, P | LAGFX_PIXF_MACOS_ONLY, 1, 1, 1, NULL },
     UNS(552, "BGRA10_XR", 1, 1, 8, "XR extended-range: iOS-only Metal format, no Vulkan equivalent"), UNS(553, "BGRA10_XR_sRGB", 1, 1, 8, "XR extended-range: iOS-only, no Vulkan equivalent"),
-    UNS(554, "BGR10_XR", 1, 1, 8, "XR extended-range: iOS-only, no Vulkan equivalent"), UNS(555, "BGR10_XR_sRGB", 1, 1, 8, "XR extended-range: iOS-only, no Vulkan equivalent"),
+    UNS(554, "BGR10_XR", 1, 1, 4, "XR extended-range: iOS-only, no Vulkan equivalent"), UNS(555, "BGR10_XR_sRGB", 1, 1, 4, "XR extended-range: iOS-only, no Vulkan equivalent"),
 };
 #define NROWS (sizeof k_tab / sizeof k_tab[0])
 _Static_assert(NROWS <= LAGFX_PIXCAP_MAX, "LAGFX_PIXCAP_MAX too small for the pixel format table");
