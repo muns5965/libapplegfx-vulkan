@@ -1805,6 +1805,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-fetch-split-unit.c') and vulka
   test('arm64 fetch split vs instance / step / base values, split, no instance-rate divisor (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1', 'LAGFX_VK_NO_VERTEX_DIVISOR=1'])
 endif
 
+# Compute dispatch field audit (docs/field-audit-compute.md): grid / threadgroup sizes, dispatchThreads, buffer offsets (203 / 207), threadgroup memory (211), indirect: CPU model, hand-written SPIR-V kernels.
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-fields-unit.c') and vulkan_dep.found()
+  cfields_test = executable('arm64-compute-fields-unit',
+    'arm64-compute-fields-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 compute dispatch fields vs CPU model (unit, lavapipe)', cfields_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif
+
 # P0 coordinate repro (guest matrix buffer -> mirror -> real ViewportToNDC AIR -> lavapipe pixels; late / in-place payload changes).
 if fs.is_file(meson.current_source_dir() / 'coord-late-uniform-unit.c') and vulkan_dep.found()
   coord_late_test = executable('coord-late-uniform-unit',

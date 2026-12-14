@@ -1,0 +1,67 @@
+; compute kernel IDK (field audit): one thread = one output word. Workgroup size = spec constants SpecId 0, 1, 2 (default 1, 1, 1).
+; out[((gid.z * ny + gid.y) * nx + gid.x)] = gid.x | gid.y << 8 | gid.z << 16 | LocalInvocationIndex << 24, nx = NumWorkGroups.x * sx, ny = NumWorkGroups.y * sy.
+; binding 0 = out (storage buffer, uint[]).
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid %nwg %lidx
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %nwg BuiltIn NumWorkgroups
+               OpDecorate %lidx BuiltIn LocalInvocationIndex
+               OpDecorate %sx SpecId 0
+               OpDecorate %sy SpecId 1
+               OpDecorate %sz SpecId 2
+               OpDecorate %wgs BuiltIn WorkgroupSize
+               OpDecorate %arr ArrayStride 4
+               OpMemberDecorate %blk 0 Offset 0
+               OpDecorate %blk Block
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+       %v3u = OpTypeVector %uint 3
+        %pv3 = OpTypePointer Input %v3u
+        %pu = OpTypePointer Input %uint
+        %arr = OpTypeRuntimeArray %uint
+        %blk = OpTypeStruct %arr
+       %pblk = OpTypePointer StorageBuffer %blk
+       %pso = OpTypePointer StorageBuffer %uint
+        %out = OpVariable %pblk StorageBuffer
+        %gid = OpVariable %pv3 Input
+        %nwg = OpVariable %pv3 Input
+       %lidx = OpVariable %pu Input
+         %sx = OpSpecConstant %uint 1
+         %sy = OpSpecConstant %uint 1
+         %sz = OpSpecConstant %uint 1
+        %wgs = OpSpecConstantComposite %v3u %sx %sy %sz
+         %u0 = OpConstant %uint 0
+         %u1 = OpConstant %uint 1
+         %u8 = OpConstant %uint 8
+        %u16 = OpConstant %uint 16
+        %u24 = OpConstant %uint 24
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %g = OpLoad %v3u %gid
+         %n = OpLoad %v3u %nwg
+         %li = OpLoad %uint %lidx
+         %gx = OpCompositeExtract %uint %g 0
+         %gy = OpCompositeExtract %uint %g 1
+         %gz = OpCompositeExtract %uint %g 2
+         %nx0 = OpCompositeExtract %uint %n 0
+         %ny0 = OpCompositeExtract %uint %n 1
+         %nx = OpIMul %uint %nx0 %sx
+         %ny = OpIMul %uint %ny0 %sy
+         %a = OpIMul %uint %gz %ny
+         %b = OpIAdd %uint %a %gy
+         %c = OpIMul %uint %b %nx
+         %idx = OpIAdd %uint %c %gx
+         %v1 = OpShiftLeftLogical %uint %gy %u8
+         %v2 = OpShiftLeftLogical %uint %gz %u16
+         %v3 = OpShiftLeftLogical %uint %li %u24
+         %o1 = OpBitwiseOr %uint %gx %v1
+         %o2 = OpBitwiseOr %uint %o1 %v2
+         %o3 = OpBitwiseOr %uint %o2 %v3
+         %p = OpAccessChain %pso %out %u0 %idx
+               OpStore %p %o3
+               OpReturn
+               OpFunctionEnd

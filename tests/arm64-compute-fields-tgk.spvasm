@@ -1,0 +1,70 @@
+; compute kernel TGK (field audit): a `threadgroup uint *scratch [[threadgroup(0)]]` argument. Workgroup size x = SpecId 0 (y, z = SpecId 1, 2), scratch length (elements) = SpecId 3 named lagfx.tgarg.0.4 (default 1024).
+; scratch[lid] = group * 1000 + lid; barrier; out[gid.x] = scratch[(lid + 1) % sx] + LEN * 100000. The LEN term shows which length reached the pipeline.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid %grp %lidx
+               OpName %len "lagfx.tgarg.0.4"
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %grp BuiltIn WorkgroupId
+               OpDecorate %lidx BuiltIn LocalInvocationIndex
+               OpDecorate %sx SpecId 0
+               OpDecorate %sy SpecId 1
+               OpDecorate %sz SpecId 2
+               OpDecorate %len SpecId 3
+               OpDecorate %wgs BuiltIn WorkgroupSize
+               OpDecorate %arr ArrayStride 4
+               OpMemberDecorate %blk 0 Offset 0
+               OpDecorate %blk Block
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+       %v3u = OpTypeVector %uint 3
+        %pv3 = OpTypePointer Input %v3u
+        %pu = OpTypePointer Input %uint
+        %arr = OpTypeRuntimeArray %uint
+        %blk = OpTypeStruct %arr
+       %pblk = OpTypePointer StorageBuffer %blk
+       %pso = OpTypePointer StorageBuffer %uint
+        %out = OpVariable %pblk StorageBuffer
+        %gid = OpVariable %pv3 Input
+        %grp = OpVariable %pv3 Input
+       %lidx = OpVariable %pu Input
+         %sx = OpSpecConstant %uint 1
+         %sy = OpSpecConstant %uint 1
+         %sz = OpSpecConstant %uint 1
+        %wgs = OpSpecConstantComposite %v3u %sx %sy %sz
+        %len = OpSpecConstant %uint 1024
+       %sarr = OpTypeArray %uint %len
+       %psw = OpTypePointer Workgroup %sarr
+       %pww = OpTypePointer Workgroup %uint
+    %scratch = OpVariable %psw Workgroup
+         %u0 = OpConstant %uint 0
+         %u1 = OpConstant %uint 1
+       %u1000 = OpConstant %uint 1000
+       %u100k = OpConstant %uint 100000
+        %u264 = OpConstant %uint 264
+          %u2 = OpConstant %uint 2
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %g = OpLoad %v3u %gid
+         %gr = OpLoad %v3u %grp
+         %li = OpLoad %uint %lidx
+         %gx = OpCompositeExtract %uint %g 0
+         %grx = OpCompositeExtract %uint %gr 0
+         %gk = OpIMul %uint %grx %u1000
+         %val = OpIAdd %uint %gk %li
+         %ps = OpAccessChain %pww %scratch %li
+               OpStore %ps %val
+               OpControlBarrier %u2 %u2 %u264
+         %n1 = OpIAdd %uint %li %u1
+         %nx = OpUMod %uint %n1 %sx
+         %pr = OpAccessChain %pww %scratch %nx
+         %rv = OpLoad %uint %pr
+         %lk = OpIMul %uint %len %u100k
+         %res = OpIAdd %uint %rv %lk
+         %p = OpAccessChain %pso %out %u0 %gx
+               OpStore %p %res
+               OpReturn
+               OpFunctionEnd
