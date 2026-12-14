@@ -1,0 +1,50 @@
+# Display surface re-made at another size: what the host does, and what the repository can and cannot show
+
+Follow-up of `docs/field-audit-display-surface.md` section 4. Labels: **[S]** read in this repository's source (base e5ac23c), **[H]** reproduced on the host (lavapipe, `tests/arm64-display-resize-unit.c`, default backend and `LAGFX_VK_FORCE_LEGACY_RENDERPASS=1`, validation layer 0 messages), **[L]** stated by an existing log review in `docs/`, **INFER** not provable here.
+No Metal oracle exists: "passes" means "equals the model written in the test". Henge was read only (`devices/pvg_lite.c`, `devices/pvg_half.h`, `host/vm.c`, the Android activity).
+
+## 1. What a real guest sends when the picture size changes
+
+| Question | Answer | Label |
+|---|---|---|
+| Does the host announce a new mode at run time? | `display_set_page` writes ONE mode (`mode_count=1`, `display_w x display_h`, default 1920x1080) when the guest sets its display page (op 0x01); the log lines are `g7-display-mode: event=announce`. Nothing in Henge changes `display_w/h` while the VM runs. | [S] Henge `pvg_lite.c:281,292,305-347` |
+| Do the logged runs show a re-announce or a second resolution of the display? | "Display announced once (1920x1080 ...), acked once; no re-announce. Mappings 1/2 are both 1920x1080." | [L] `top-left-surface-review-2026-12.md` |
+| A surface of another size seen in a real run | a 3840x2160 surface appeared around swap ~1416 under mapping 5, never inspected; 160 type-11 descriptors of 3840x2160 `422f` (format 541) were refused. A new mapping id, not an old id re-made. | [L] `g7-surface-publish-status.md`, `arm64_resources.c` 541 block |
+| Window-sized mapped textures (832x640, 846x646, 1692x1292) | separate mappings / objects | [L] `top-left-surface-review-2026-12.md` |
+| Is there a 0x38 "surface define"? | **No.** Op 0x38 is the TASK root define (Henge `channel_command`: `task_root[args[0]>>1] = args[3]`; lagfx `obj_resolve`: "0x38 on a live task" rebuilds objects from the new root). The surface descriptor is not a command: it is a slot of the guest-written mapper table, read on demand by `get_surface_desc` / `decode_surface`; a mapping id is that slot's index. | [S] |
+| Task re-creation | `0x20` drops the task cache (`lagfx_a64_exec_drop_task`), `0x25 {task, ref}` removes a ref (`lagfx_a64_res_forget`); both release the mirror objects, so the next use of the ref creates a new object from the then-current descriptor. | [S] |
+| Does a guest ever keep the SAME ref + entry + payload over a surface re-made at another size, or rewrite the type-11 payload in place with another mapping id? | **Not in any fixture, doc or log of this repository.** No captured guest sequence contains it. | unknown; INFER either way |
+| Does a re-used mapping id (slot) follow a re-made surface? | The descriptor lookup is by id on every read, so a slot rewritten by the guest is seen at the next read [S]. Whether the guest re-uses a slot while a texture still names it: not shown. In Metal a texture keeps its original IOSurface, so a texture surviving an id re-use would keep the OLD surface (INFER, API behaviour). | INFER |
+
+## 2. Host chain [H] (`arm64-display-resize-unit`)
+
+| Case | Sequence (real ring commands) | Result |
+|---|---|---|
+| R1 immediate / R2 `=swap` | surface id 7 BGRA 64x48; ref 10 payload mapping 7; exec + op-8 swap; the shell's descriptor of id 7 re-made 40x72 (pitch 232, first 0x3c, other pages); exec on the SAME ref (entry and payload byte-identical) + op-8 swap | **CURRENT behaviour, pinned, not claimed correct:** `obj_resolve` returns the cached object (entry equal, type 11 payload not re-read), image stays 64x48, `mapped_unsupported +1` at site 2 (write-back at finish; site 1 = the pull), `mapped_written_back +0`, the swap resolves to the old 64x48 mirror (`surface_resolved +1`, `gpu_content +0`, `written_back +0`), `display_info(7)` = 64x48, neither the old nor the new pages are written. `=swap`: `swap_dropped` counts, no debt is left (`owed_or_parked` false). |
+| recovery by a NEW ref over the same id | new entry + payload, exec + swap | new 40x72 image, exact pixels at pitch 232 / first 0x3c (analytic model, padding bytes intact), `display_info(7)` = 40x72; a later exec on the stale ref never changes the new pages. |
+| R3 forget + same entry / payload | `0x25` of the ref, then the SAME entry / payload over a re-made surface, 64x48 -> 40x72 -> 101x37 -> 64x48 (four pitches / first offsets), then RGhA 77x45 -> 50x30 | every cycle: one new image, exact pixels (BGRA analytic triangle model, RGhA exact binary16 words), older surfaces' pages byte-identical, `display_info` follows. Legacy render pass: framebuffer cache created 4 / destroyed 3 / live 1 for one live object: the forgotten object's framebuffers are forgotten before its views (`forget_views`), no stale entry (the key is render pass, view handles, w, h; a new image has new view handles). Mutation: with `lagfx_a64_res_forget` neutralised, R3 fails (stale 64x48 image, 2418 / 3244 pixels off). |
+| R4 payload rewritten in place with mapping 8 (same entry bytes) | exec after the rewrite | **CURRENT behaviour, pinned:** the object keeps mapping 7, the frame goes to surface 7, surface 8 untouched. |
+
+Row stride: recomputed from the descriptor at every pull / finish (`gs.row_bytes`), exact in R1 (232), R3 (288, 232, 456, 320). Old GPU data: the image belongs to the shared `msurf`, freed with the last reference; a stale ref keeps it alive (its content is never written to guest pages once the descriptor differs). Recovery at the next swap: for a SAME-size re-map the existing `ms_remap_scan` adopts the new pages (existing tests); for a size change there is none (`id_pend` dropped), recovery is the new ref / forget.
+
+## 3. Verdict
+
+* The stale image under an unchanged entry + payload is **reproduced** [H] but it is **not shown to be a defect for macOS guests**: no sequence in the repository's evidence has the guest re-make a live texture's surface without a new entry or a forget, the only observed size changes arrived under new mapping ids, and the supported recoveries (new ref, `0x25`, task drop) are verified exact. Metal would also keep the old surface under an old texture (INFER). **No product change was made to this path.**
+* If a device log ever shows `mapped_unsupported by_site[1]` or `[2]` growing together with `g7-pvg-swap` for a mapping whose size line changed, the minimal fix would be the buffer analogue (re-read the 20-byte type-11 header once per exec and replace the object when the mapping id changed, allowed only where `allow_replace`): not applied, no evidence.
+
+## 4. Counters and logging
+
+* Refused write-backs are visible: `g7-gpu-run` carries `mapped_unsupported`, `mapped_no_desc`, `swap_dropped`, `mapped_remapped`; `g7-gpu-unsup` carries `mapped_unsupported=N by_site[0..11]` (site 1 = pull refused because the surface was re-made, site 2 = write-back refused for the same reason) [H, R5: checked against the counters on the real shutdown lines]. `g7-gpu-display` carries `surface_resolved / gpu_content / written_back / gpu_unwritten` per swap.
+* Added (logging only, bounded, no behaviour change; test R6): `g7-mapdesc` (every type-11 description: type, format, usage bits, width x height x depth, mips, samples, array, options, next to the surface's size, fourcc, plane, row, first offset, and whether the description equals / is smaller / is larger than / has no size for the surface; one line per distinct combination, max 32 + one overflow line per process) and `g7-op8-word` (op 0x08 words 0, 1, 4..9 raw, once per distinct value per word, any channel, max 32 + one budget line). Word 0 (port) was printed by no line before; the existing `g7-pvg-gamma op8 desc` line is on change, channel 4 only, max 64, and omits word 0; `g7-pvg-swap` (mapping, size, format, first sighting, max 16) already shows a mapping's size change.
+
+## 5. Henge FP16 -> 8-bit path (task B) [S] + [H] (`tests/test_half_semantics.c` in Henge, branch agent3-henge)
+
+Path: guest `RGhA` pages (written back by this library as raw binary16) -> `devices/pvg_lite.c` `decode_surface` -> `live_surface_narrow` / the in-lock live path / `surface_row_bgra` / `last_surface_bgra` -> `hv_half_to_byte_table()` + `hv_half_row_to_bgra()` (`devices/pvg_half.h`) -> `host/vm.c` `hv_vm_boot_display` (`pvg_live_buf`; `scanout_filter` is NULL unless `LAGFX_GAMMA_APPLY=1`) -> `display_select` -> shared-memory ring / `g7_frame.bin` (BGRA8888) -> Java `G7FrameFile` blit into an `ARGB_8888` Bitmap.
+Semantics, mode 0 (the only mode in a build without `HV_HALF_LIBM`, i.e. the Android link lines; `HV_PVG_HALF=linear` is then ignored): per channel `v = half -> float`; `!(v > 0)` -> 0 (negative, -0, -Inf, **every NaN**); `v >= 1` -> 255 (**including +Inf, 1.5, 429.5, 65504**); else `(uint8_t)(v * 255 + 0.5)`. Output byte order B, G, R, **A = 255 always**: the input alpha (0, 0.5, 1, NaN) is dropped, colour is not multiplied or divided by alpha. No tone mapping, no gamma, no guest LUT. Mode 1 (Apple / `HV_HALF_LIBM`): clamp to [0,1] then the sRGB encode (0.5 -> 188).
+Facts, as the test reports them (not judged): 0.0 -> 0; 0.5 -> 128; 1.0 -> 255; 1.5 -> 255; **429.5 (0x5eb6) -> 255 per channel**: R=G=B=429.5 shows white (255,255,255,255), R=429.5 with G=B=0 shows pure red (0,0,255 in B,G,R); **NaN -> 0 per channel**: an all-NaN pixel shows opaque black (0,0,0,255), also with A = 0; +Inf -> 255 (white when all three), -Inf -> 0. Counts over all 65536 patterns: 2046 NaN -> 0, 31745 negative -> 0, 16385 values >= 1 -> 255.
+
+## 6. Not done / unresolved
+
+* No guest capture of a resolution change exists here; the chain is verified for the host sequences above only. No device, no Adreno run, no 1920x1080 / 4K size in the new test.
+* Which of the shell's presentation stages (Android) would show a mid-frame size change was not run.
+* Whether the real guest ever sends a description of another size / usage than its surface: the new `g7-mapdesc` lines will say, on the next device run.
