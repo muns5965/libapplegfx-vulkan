@@ -91,6 +91,35 @@ static void run_case(uint32_t mtype, uint32_t layers, uint16_t level, uint16_t s
     g_res_tex3 = false;
 }
 
+/* Two passes of ONE command buffer to different levels (then slices) of the same image: the second must not reuse the first's framebuffer / view (legacy render-pass path: framebuffer cache key). */
+static void run_two_passes(uint32_t mtype, uint32_t layers, uint16_t l0, uint16_t s0, uint16_t l1, uint16_t s1) {
+    setenv("LAGFX_ARM64_EXEC", "1", 1);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects();
+    put_lv_tex(mtype, layers);
+    g_res_tex3 = true;
+    lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    cb_reset();
+    const uint16_t lv[2] = { l0, l1 }, sl[2] = { s0, s1 };
+    for (int i = 0; i < 2; i++) {
+        const double lw = (double)(LV_W >> lv[i]);
+        cb_pass_ls(lv[i], sl[i]); cb_viewport(lw, lw); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3);
+    }
+    exec_dl(p, cb_finish());
+    assert(p->diag2.exec.run.submit_failed == 0);
+    for (uint32_t s = 0; s < layers; s++) for (uint32_t l = 0; l < 2; l++) {
+        const uint32_t w = LV_W >> l;
+        const bool tgt = (s == s0 && l == l0) || (s == s1 && l == l1);
+        for (uint32_t y = 0; y < w; y++) for (uint32_t x = 0; x < w; x++) {
+            const uint32_t got = guest_px(layers, s, l, x, y);
+            const uint32_t want = !tgt ? GREY : (x == w / 2u && y == w / 2u) ? RED : (x == 0 && y == 0) ? GREEN : got;
+            if (got != want) { fprintf(stderr, "two passes (%u,%u)+(%u,%u): slice %u level %u texel (%u,%u) got %08x want %08x\n", l0, s0, l1, s1, s, l, x, y, got, want); assert(0); }
+        }
+    }
+    lagfx_a64_exec_drop_task(p, 1); unmk(p);
+    g_res_tex3 = false;
+}
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
@@ -101,6 +130,9 @@ int main(void) {
     run_case(2, 1, 1, 0);   /* level 1 of a 2D texture, 8 x 8 viewport */
     run_case(3, 2, 0, 1);   /* slice 1 of a 2D array, level 0 */
     run_case(3, 2, 1, 1);   /* slice 1, level 1 */
+    run_two_passes(2, 1, 0, 0, 1, 0);   /* level 0 then level 1 of one image, one command buffer */
+    run_two_passes(3, 2, 1, 1, 0, 0);   /* (slice 1, level 1) then (slice 0, level 0) */
+    run_two_passes(3, 2, 0, 1, 0, 0);   /* two slices, same level */
     puts("PASS: a colour attachment's mip level and array slice are the ones rendered into (viewport in that level's pixels); every other level / slice stays untouched");
     return 0;
 #else
