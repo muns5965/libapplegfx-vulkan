@@ -327,7 +327,7 @@ static struct {
     /* composite-pass priority (LAGFX_ARM64_DUMP_COMPOSITE, default 1920x1080): render targets of the dependency sizes seen so far, and what the composite selection decided */
     struct { uint32_t task, ref, prod_pass_n; uint64_t gen; uint32_t w, h; } dep[32]; uint32_t ndep, depw; uint32_t comp_passes, comp_drop_budget, comp_drop_nodep, comp_deps_seen, comp_draws_dephit, comp_draws_nodephit;
     /* LAGFX_ARM64_DUMP_FINAL (final display-mapped pass dump): own byte budget and counters (see fin_* below) */
-    bool blob_final; uint64_t fin_bytes; uint32_t fin_budget_drop, fin_trunc, fin_ring_hits, fin_no_match, fin_written, fin_old_draws, fin_passes_seen; uint64_t fin_swaps;
+    bool blob_final; uint64_t fin_bytes; uint32_t fin_budget_drop, fin_trunc, fin_ring_hits, fin_no_match, fin_written, fin_old_draws; _Atomic uint32_t fin_passes_seen; uint64_t fin_swaps;   /* fin_passes_seen: bumped by the record side (fin_decide, no F_mu) and printed by the writer thread (fin_suffix, F_mu held) */
     uint32_t execs;
     uint64_t total;             /* new blob bytes written */
     struct { uint64_t hash, bytes, full; uint32_t id, variant; } blobs[BLOB_TAB];
