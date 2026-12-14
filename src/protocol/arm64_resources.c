@@ -481,9 +481,9 @@ static void msurf_unref(struct lagfx_vk_state *vk, msurf_t *ms) {
  * When the device cannot be proven idle for one of the views (forget DEFERRED) the WHOLE object is parked in limbo (retried on later flushes and at shutdown, leaked only if still not provable): its views, image, memory and shared surface stay alive together;
  * destroying the image under a kept view / framebuffer would be worse than the leak. Returns false in that case. */
 static bool forget_views(struct lagfx_vk_state *vk, const lagfx_a64_obj_t *o) {
-    const VkImageView v[5] = { o->view, o->sview, o->view3, o->mview, o->aview };
+    const VkImageView v[9] = { o->view, o->sview, o->view3, o->mview, o->aview, o->rview[0].v, o->rview[1].v, o->rview[2].v, o->rview[3].v };
     bool ok = true;
-    for (unsigned i = 0; i < 5u; i++) if (v[i] && lagfx_vk_render_forget_view(vk, v[i]) == LAGFX_FORGET_DEFERRED) ok = false;
+    for (unsigned i = 0; i < 9u; i++) if (v[i] && lagfx_vk_render_forget_view(vk, v[i]) == LAGFX_FORGET_DEFERRED) ok = false;
     return ok;
 }
 
@@ -503,6 +503,7 @@ static bool obj_free(struct lagfx_vk_state *vk, lagfx_a64_obj_t *o) {
     if (o->view3) vkDestroyImageView(vk->device, o->view3, NULL);
     if (o->mview) vkDestroyImageView(vk->device, o->mview, NULL);
     if (o->aview) vkDestroyImageView(vk->device, o->aview, NULL);
+    for (unsigned i = 0; i < 4u; i++) if (o->rview[i].v) vkDestroyImageView(vk->device, o->rview[i].v, NULL);
     if (o->img) vkDestroyImage(vk->device, o->img, NULL);
     if (o->img_mem) vkFreeMemory(vk->device, o->img_mem, NULL);
     free_buf(vk, o->buf, o->buf_mem);
@@ -2994,6 +2995,23 @@ bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImag
     vkCmdPipelineBarrier(x->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | (fetch ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u), 0, 0, NULL, 0, NULL, 1, &ib);
     if (o->ms && x->tb_mode != 1) ms_mark_all(o->ms, x->tb_mode == 2 ? WBD_W_LOADOP : WBD_W_TARGET);   /* a bounded colour attachment (load action Load) is marked row by row by its draws (lagfx_a64_res_rows_note) */
     *view = o->view, *w = o->width, *h = o->height;
+    return true;
+}
+
+bool lagfx_a64_res_target_level(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t level, uint32_t slice, VkImageView *view, uint32_t *w, uint32_t *h) {
+    if (!level && !slice) return true;
+    if (!x || !o || o->kind != LAGFX_A64_TEXTURE || is_tex3d(o) || o->ms || o->samples > 1u || o->samples_req > 1u || level >= o->mips || slice >= o->layers) return false;
+    unsigned i = 0;
+    for (; i < 4u && o->rview[i].v; i++) if (o->rview[i].level == level && o->rview[i].slice == slice) break;
+    if (i == 4u) return false;
+    if (!o->rview[i].v) {
+        VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = o->format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, level, 1, slice, 1 } };
+        VkImageViewUsageCreateInfo vu; view_usage(o, &vi, &vu);
+        if (vkCreateImageView(x->vk->device, &vi, NULL, &o->rview[i].v) != VK_SUCCESS) { o->rview[i].v = VK_NULL_HANDLE; return false; }
+        o->rview[i].level = (uint16_t)level, o->rview[i].slice = (uint16_t)slice;
+    }
+    *view = o->rview[i].v, *w = o->width >> level ? o->width >> level : 1u, *h = o->height >> level ? o->height >> level : 1u;
     return true;
 }
 

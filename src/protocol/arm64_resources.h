@@ -105,6 +105,7 @@ struct lagfx_a64_obj {
     uint64_t rd_epoch; bool gpu_dirty;  /* buffer: exec epoch of the last read from the guest's pages; written by the GPU (blit / push / shader / tile) since that read */
     VkImageView view3;                  /* sampled VK_IMAGE_VIEW_TYPE_3D view of a 3D texture (all mip levels); lazily made */
     VkImageView mview, aview;           /* sampled views of the whole mip chain: mview = 2D (layer 0), aview = 2D_ARRAY (all layers); lazily made, only for textures with mips > 1 / array shaders */
+    struct { VkImageView v; uint16_t level, slice; } rview[4];   /* render-target views of a (level, slice) other than (0, 0): made on first use, never replaced (an earlier exec may still be recording / running with one), freed with the object */
     VkImageView stview;                 /* storage view of a BGRA8 image seen as RGBA8 (st_surr); lazily made */
     bool st_surr;                       /* B8G8R8A8 image created MUTABLE_FORMAT | EXTENDED_USAGE so that an R8G8B8A8 view can be a STORAGE image (the device has no STORAGE_IMAGE feature for BGRA8); every other view carries a usage without STORAGE; shaders writing it need lagfx_spv_swizzle_storage_rb */
     VkImageView sview;                  /* sampled view when it differs from view (A8Unorm: components 0,0,0,R); lazily made */
@@ -130,6 +131,9 @@ struct lagfx_vk_state *lagfx_a64_res_vk(lagfx_a64_rexec_t *x);   /* the device t
  * texture cannot be a colour target (3D, no attachment usage). target_end records COLOR_ATTACHMENT_OPTIMAL -> GENERAL (attachment write -> transfer / shader
  * read+write), so a following Blit (or a later Render pass) in the same command buffer sees it. */
 bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImageView *view, uint32_t *w, uint32_t *h);
+/* After a successful target_begin: re-point (view, w, h) at mip `level` / array `slice` of the texture (the guest's pass names them; the viewport / scissor are in that level's pixels). false = not
+ * representable (2D textures only, level / slice inside the texture, not multisampled, view cache full): the caller refuses the attachment. (0, 0) is a no-op. */
+bool lagfx_a64_res_target_level(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t level, uint32_t slice, VkImageView *view, uint32_t *w, uint32_t *h);
 /* Depth / stencil render targets (Metal 250 / 252 / 253 / 255 / 260 textures): a device image only (no guest pages, no blit, no sampling, no readback). ds_begin
  * returns the view over all aspects of the format and the level-0 extent and orders earlier writes before attachment access; the image stays in GENERAL. */
 bool lagfx_a64_res_ds_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImageView *view, uint32_t *w, uint32_t *h);

@@ -1840,6 +1840,8 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
         const bool tb_ok = LAGFX_SUB_CALL(LAGFX_SUB_SYNC, lagfx_a64_res_target_begin(r->x, t, &view, &w, &h));
         lagfx_a64_res_target_mode(r->x, 0);
         if (!tb_ok) { if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "target_begin_failed", d.colors[k].texture_ref); return; } CNT(p).no_target++, CNT(p).no_target_pass++; continue; }   /* layout GENERAL -> COLOR_ATTACHMENT_OPTIMAL */
+        if (!lagfx_a64_res_target_level(r->x, t, d.colors[k].level, d.colors[k].slice, &view, &w, &h)) {   /* the pass names a mip level / array slice: that is the attachment (and its extent), not level 0 of the image */
+            lagfx_a64_res_target_end(r->x, t); if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "level_slice_unsupported", d.colors[k].texture_ref); return; } CNT(p).no_target++, CNT(p).no_target_pass++; continue; }
         if (first && (w != fw || h != fh)) { lagfx_a64_res_target_end(r->x, t); if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "extent_mismatch", d.colors[k].texture_ref); return; } CNT(p).extra_attach_ignored++; continue; }   /* one render area for all attachments */
         bool dup = false;
         for (uint32_t q = 0; q < 4u; q++) dup |= r->rts[q] == t;
