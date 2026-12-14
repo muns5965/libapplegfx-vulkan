@@ -13,6 +13,7 @@
 #include "gamma_diag.h"
 #include "../common/log.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <stdarg.h>
 #include <time.h>
@@ -60,6 +61,38 @@ static void op_seen(opseen_t *o, uint32_t op, uint32_t chan) {
     }
 }
 
+/* op 0x08 raw words 0, 1 and 4..9 (the words the library does not act on: port / display index, w1, gamma table offset / length / count / checksum; words 2..3 are the mapping id, logged by g7-pvg-swap and
+ * g7-pvg-gamma op8 desc), ONCE PER DISTINCT VALUE PER WORD POSITION, any channel. Bounded: at most OP8W_MAX_VALUES distinct values tracked per word, at most OP8W_MAX_LINES lines per process, then one overflow line.
+ * Word 0 was not printed by any line before (the gamma descriptor line shows w1 but not the port). Logging only; the layout is INFER (docs/field-audit-display-surface.md section 1). */
+#define OP8W_MAX_LINES 32u
+#define OP8W_MAX_VALUES 8u
+static const uint8_t k_op8w_pos[8] = { 0, 1, 4, 5, 6, 7, 8, 9 };
+static uint32_t s_op8w_val[8][OP8W_MAX_VALUES], s_op8w_n[8]; static uint64_t s_op8w_lines, s_op8w_seen; static pthread_mutex_t s_op8w_mu = PTHREAD_MUTEX_INITIALIZER;
+void lagfx_dd_test_reset_op8_words(void) { pthread_mutex_lock(&s_op8w_mu); memset(s_op8w_val, 0, sizeof s_op8w_val); memset(s_op8w_n, 0, sizeof s_op8w_n); s_op8w_lines = s_op8w_seen = 0; pthread_mutex_unlock(&s_op8w_mu); }
+static void op8_words_note(uint32_t chan, const uint8_t *b, uint32_t plen_after_skip) {
+    if (plen_after_skip < 40u) return;
+    uint32_t w[10];
+    for (int i = 0; i < 10; i++) w[i] = lagfx_dd_rd32(b + 4 * i);
+    char all[10 * 9 + 1]; size_t o = 0;
+    for (int i = 0; i < 10; i++) o += (size_t)snprintf(all + o, sizeof all - o, "%s%08x", i ? " " : "", w[i]);
+    pthread_mutex_lock(&s_op8w_mu);
+    const uint64_t n = ++s_op8w_seen;
+    for (int k = 0; k < 8; k++) {
+        const uint32_t v = w[k_op8w_pos[k]];
+        uint32_t i = 0;
+        for (; i < s_op8w_n[k]; i++) if (s_op8w_val[k][i] == v) break;
+        if (i < s_op8w_n[k]) continue;
+        if (s_op8w_n[k] >= OP8W_MAX_VALUES) continue;   /* more distinct values than tracked: not logged (the 8 first stay) */
+        s_op8w_val[k][s_op8w_n[k]++] = v;
+        if (s_op8w_lines < OP8W_MAX_LINES) {
+            s_op8w_lines++;
+            dd_say("g7-op8-word: word %u = 0x%08x (distinct value #%u of this word; ch=%u, op 0x08 #%llu; all ten words of this swap, 2..3 = mapping id: %s) (INFER: layout; once per distinct value, max %u lines)",
+                   (unsigned)k_op8w_pos[k], v, (unsigned)s_op8w_n[k], chan, (unsigned long long)n, all, OP8W_MAX_LINES);
+        } else if (s_op8w_lines == OP8W_MAX_LINES) { s_op8w_lines++; dd_say("g7-op8-word: line budget (%u) used; further new values are not logged", OP8W_MAX_LINES); }
+    }
+    pthread_mutex_unlock(&s_op8w_mu);
+}
+
 void lagfx_dd_note_cmd(lagfx_protocol_t *p, int src, uint32_t chan, const uint8_t *raw, uint32_t length) {
     (void)dd_ms();   /* anchor the diagnostics clock at the first command, tracked or not, as the dd_ms() comment promises */
     if (!p || !raw || length < 12u) return;
@@ -89,6 +122,7 @@ void lagfx_dd_note_cmd(lagfx_protocol_t *p, int src, uint32_t chan, const uint8_
     }
     /* op 0x08 */
     op_seen(&s_op08, op, chan);
+    if (skip <= plen) op8_words_note(chan, pl + skip, plen - skip);
     if (chan != 4u) return;
     uint64_t n = INC(s_op08_ch4);
     lagfx_gd_note_op8(p, chan, pl, plen, skip, s_reader, s_owner);   /* EVERY channel-4 op 0x08: descriptor change log, region read, address-space probes (gamma_diag.c) */

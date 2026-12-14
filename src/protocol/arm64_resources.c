@@ -1013,6 +1013,40 @@ static void ms_541_note(lagfx_protocol_t *p, uint32_t mapping, uint32_t tag, con
               (unsigned)mapping, tag, v2 ? "v2" : "v1", type, usage, usage & 1u ? "ShaderRead " : "", usage & 2u ? "ShaderWrite " : "", usage & 4u ? "RenderTarget " : "", usage & 16u ? "PixelFormatView" : "",
               w, h, depth, mips, samples, array, opts, plane, on ? 1 : 0, hex);
 }
+/* g7-mapdesc: what EVERY type-11 description says (type, Metal format, usage, width x height x depth, mips, samples, array, options) next to the SURFACE it is bound to (size, fourcc, plane, row, first offset).
+ * The image the host makes is the SURFACE's size whatever the description says (docs/field-audit-display-surface.md section 3); this line is the data to tell, from a device log, whether a real guest
+ * ever sends a description of another size, another usage or another format than the surface. One line per distinct (mapping, tag, type, format, usage, description w x h, surface w x h x fourcc x plane),
+ * at most MDN_MAX lines per process, then ONE overflow line; logging only, no effect on any decision. d = the description (v2: type +0, format u16 +1, usage u32 +3, w +7, h +11, depth +15; v1: format u16 +2, usage u8 +1, w +4, h +8, depth +12;
+ * the same positions as ms_541_note and obj_make); bytes the guest did not provide read as zero (h[] is zero-filled). */
+#define MDN_MAX 32u
+static void ms_desc_note(uint32_t task, uint32_t ref, uint32_t mapping, uint32_t tag, uint32_t psize, const uint8_t *d, const lagfx_guest_surface_t *gs) {
+    const bool v2 = tag == 0x39u;
+    const uint32_t type = d[0] & 0xfu, fmt = v2 ? (uint32_t)(d[1] | d[2] << 8) : (uint32_t)(d[2] | d[3] << 8), usage = v2 ? lagfx_le32(d + 3) : d[1];
+    const uint32_t dw = lagfx_le32(d + (v2 ? 7 : 4)), dh = lagfx_le32(d + (v2 ? 11 : 8)), dd = lagfx_le32(d + (v2 ? 15 : 12));
+    const uint32_t mips = lagfx_le16(d + (v2 ? 19 : 16)), samples = lagfx_le16(d + (v2 ? 21 : 18)), array = lagfx_le16(d + (v2 ? 23 : 20)), opts = lagfx_le16(d + (v2 ? 25 : 22));
+    static struct { uint32_t mapping, tag, type, fmt, usage, dw, dh, sw, sh, fourcc, plane; } seen[MDN_MAX]; static unsigned nseen; static uint64_t overflow; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    int fresh = 0;
+    pthread_mutex_lock(&mu);
+    { unsigned i = 0;
+      for (; i < nseen; i++) if (seen[i].mapping == mapping && seen[i].tag == tag && seen[i].type == type && seen[i].fmt == fmt && seen[i].usage == usage && seen[i].dw == dw && seen[i].dh == dh &&
+                                 seen[i].sw == gs->width && seen[i].sh == gs->height && seen[i].fourcc == gs->fourcc && seen[i].plane == gs->plane) break;
+      if (i == nseen) {
+          if (nseen < MDN_MAX) { seen[nseen].mapping = mapping, seen[nseen].tag = tag, seen[nseen].type = type, seen[nseen].fmt = fmt, seen[nseen].usage = usage, seen[nseen].dw = dw, seen[nseen].dh = dh,
+                                 seen[nseen].sw = gs->width, seen[nseen].sh = gs->height, seen[nseen].fourcc = gs->fourcc, seen[nseen].plane = gs->plane; nseen++; fresh = 1; }
+          else if (overflow++ == 0) fresh = 2;
+      } }
+    pthread_mutex_unlock(&mu);
+    if (!fresh) return;
+    char line[700];
+    if (fresh == 2) snprintf(line, sizeof line, "g7-mapdesc: OVERFLOW more than %u distinct (mapping, description, surface size) combinations; further ones are not logged", MDN_MAX);
+    else snprintf(line, sizeof line,
+        "g7-mapdesc: task %u ref %u mapping %u payload_size %u tag 0x%x (%s) type %u mtl_format %u usage 0x%x [%s%s%s%s] description %ux%ux%u mips %u samples %u array %u options 0x%x | surface %ux%u fourcc 0x%08x plane %u row %llu first %u | description %s the surface (the image is the SURFACE's size) (first sighting of this combination)",
+        task, ref, mapping, psize, tag, v2 ? "v2" : "v1", type, fmt, usage, usage & 1u ? "ShaderRead " : "", usage & 2u ? "ShaderWrite " : "", usage & 4u ? "RenderTarget " : "", usage & 16u ? "PixelFormatView" : "",
+        dw, dh, dd, mips, samples, array, opts, gs->width, gs->height, gs->fourcc, gs->plane, (unsigned long long)gs->row_bytes, gs->first_offset,
+        !dw && !dh ? "has no size (0x0) for" : dw == gs->width && dh == gs->height ? "equals" : dw <= gs->width && dh <= gs->height ? "is smaller than" : dw >= gs->width && dh >= gs->height ? "is larger than" : "differs from");
+    fprintf(stderr, "%s\n", line);
+    LAGFX_LOG("%s", line);
+}
 static const char *p541_csc_str(char *b, size_t cap) {
     const lagfx_p422_csc_t c = lagfx_p422_csc_from_env();
     snprintf(b, cap, "matrix=%s range=%s chroma=cosited-left/%s", c.matrix == LAGFX_P422_BT709 ? "bt709" : "bt601", c.range == LAGFX_P422_RANGE_VIDEO ? "video" : "full", lagfx_p422_chroma_from_env() == LAGFX_P422_CHROMA_LINEAR ? "linear" : "nearest");
@@ -1530,6 +1564,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
     if (!p541) { uint64_t nd = MRUN(p).mapped_no_desc;
       if (!ms_desc_for_fmt(p, (uint32_t)mapping, fmt, &gs)) { MKFAIL(MRUN(p).mapped_no_desc != nd ? TEXWHY_C_MAPPED_NODESC : TEXWHY_C_MAPPED_BAD); return false; } }
     if ((uint64_t)gs.width * gs.height * gs.bpp > LAGFX_A64_MAX_OBJ_BYTES) { MAPUNS(p, 5); return false; }
+    ms_desc_note(t->id, o->ref, (uint32_t)mapping, tag, size, d, &gs);   /* logging only (bounded) */
     msurf_t *ms = NULL;
     for (uint32_t i = m->nms; i-- > 0;) if (m->ms[i]->mapping == (uint32_t)mapping && m->ms[i]->w == gs.width && m->ms[i]->h == gs.height && m->ms[i]->fourcc == gs.fourcc && m->ms[i]->plane == gs.plane) { ms = m->ms[i]; break; }
     if (!ms) {

@@ -145,6 +145,7 @@ void lagfx_dd_set_reader(lagfx_dd_reader_t r);
 typedef bool (*lagfx_dd_owner_t)(lagfx_protocol_t *p, uint64_t mapping, uint32_t *task);
 void lagfx_dd_set_owner_lookup(lagfx_dd_owner_t f);
 void lagfx_dd_note_cmd(lagfx_protocol_t *p, int src, uint32_t chan, const uint8_t *raw, uint32_t length);
+void lagfx_dd_test_reset_op8_words(void);   /* test seam: forget the distinct op-8 word values and the line budget of g7-op8-word */
 /* One op-0x08 swap named `mapping`; info is what the surface registry knows (resolved == false: nothing). */
 typedef struct { bool resolved, gpu, guest_current; uint32_t w, h, fourcc, mtl_format; int32_t vk_format; } lagfx_dd_surface_t;
 void lagfx_dd_note_swap(uint64_t mapping, const lagfx_dd_surface_t *s);
