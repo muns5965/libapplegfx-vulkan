@@ -2953,6 +2953,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_fi
   test('arm64 render pass colour attachment level / slice, legacy render-pass backend (unit, lavapipe)', rt_level_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
 endif
 
+# Render pass descriptor trailer (render_target_width / height / array_length) with non-default values. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-exec-rt-size-unit.c') and vulkan_dep.found()
+  rt_size_test = executable('arm64-exec-rt-size-unit',
+    'arm64-exec-rt-size-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 render pass render_target size / array length (unit, lavapipe)', rt_size_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+  test('arm64 render pass render_target size / array length, legacy render-pass backend (unit, lavapipe)', rt_size_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+endif
+
 # Compute 0x20 {task slot} drops the task's object cache (Henge pvg_metal.m removeObjectForKey): a re-created task must not be handed the old task's objects. Harness: arm64-exec-run-unit.c.
 if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-task-drop-unit.c') and vulkan_dep.found()
   task_drop_test = executable('arm64-task-drop-unit',

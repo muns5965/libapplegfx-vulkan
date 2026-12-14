@@ -63,6 +63,14 @@ Columns: **Parsed** = read by `lagfx_parse_render_pass_descriptor`. **Kept** = a
 | render_target_width | +0x238 | yes | yes | **no** (logged by the inner-op handler only); the render area is the attachment's own extent (level extent since 8df9ab3) | no | no | when a guest sets a smaller render-target size than the attachments, this executor still uses the full attachment extent unless the guest's viewport / scissor bound it |
 | render_target_height | +0x240 | yes | yes | **no**, as width | no | no | |
 
+## Trailer: render_target_width / height / array_length, host probe (tests/arm64-exec-rt-size-unit.c)
+
+Apple's documentation summary: `renderTargetWidth` / `renderTargetHeight` are "the width / height, in pixels, to constrain the render target to"; `renderTargetArrayLength` is "the number of active layers that all attachments need to have for layered rendering" (summaries only; the full discussion pages were not readable here, so nothing below depends on the fine print).
+Probe: 16 x 16 BGRA8 colour attachment, one clear + one triangle draw, result compared to the default descriptor. Cases (u64 at +0x238 / +0x240 / +0x230): rt 8 x 8 with a 16 x 16 guest viewport; rt 8 x 8 with no viewport; rt 32 x 32 (larger than the attachment); rt 16 x 16 + array_length 4; array_length 4 alone.
+Observed on lavapipe (dynamic rendering and `LAGFX_VK_FORCE_LEGACY_RENDERPASS=1`): **all six are pixel-identical to the default descriptor** (98 red, 158 clear, whole 16 x 16 cleared and drawn). So the values are ignored; with rt smaller than the attachment this executor clears and draws the whole attachment.
+Not shown: that this is a wrong result relative to Metal. There is no Metal oracle here, no captured guest value in the logs examined (/tmp/q1: the executor does not log the trailer on the arm64 path; the 0x1a inner-op log line is the older handler), and "constrain" does not say whether Metal also limits the clear. No fix is made (an executor change would be a guess at the clamp / clear semantics and would need a captured pass whose rt size differs from its attachment). The probe test pins only that these descriptors do not fail the submit or the validation layer.
+If a capture ever shows rt size < attachment size, the cheap candidate is: render area = min(attachment, rt size) (Vulkan renderArea, plus the default scissor) — to be decided with that evidence.
+
 ## Cache keys (legacy render-pass backend; the dynamic backend has no cache)
 
 * Render pass (`make_key`): attachment format, samples, layout, load / store ops, resolve layout and depth/stencil resolve modes. No level, slice or extent: a render pass is compatible across them, correctly.
@@ -79,5 +87,5 @@ Columns: **Parsed** = read by `lagfx_parse_render_pass_descriptor`. **Kept** = a
 
 ## Regression tests
 
-No non-default test was added in this audit: for every field above that is dropped, either the mirror cannot hold the subresource it would name (depth / stencil are 2D single-level single-layer; 3D render targets are refused) or the visible effect needs a layered or render-target-size-bounded guest draw that was not built. None of that was reproduced as a wrong host result, so no fix is claimed.
+No non-default test was added in the first audit pass (see the sections below for the tests added since): for every field above that is dropped, either the mirror cannot hold the subresource it would name (depth / stencil are 2D single-level single-layer; 3D render targets are refused) or the visible effect needs a layered or render-target-size-bounded guest draw that was not built. None of that was reproduced as a wrong host result, so no fix is claimed.
 The tile path found by task 2 (imageblock and resumed pass used level 0) was reproduced and fixed in 13ed196 with `arm64-tile-level-unit`.
