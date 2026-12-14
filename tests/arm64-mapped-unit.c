@@ -538,6 +538,20 @@ int main(void) {
       unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK");
       assert(lagfx_a64_res_display_swap(p) == 0); }
     printf("PASS: MAPPED_WRITEBACK=swap: two execs owe, ONE display swap pays, an empty swap writes nothing, off = no-op\n");
+    /* (3d2) =swap: the LAST object over a surface the GPU rendered into leaves (task dropped) while the frame is still owed and no display command came: the frame has to reach the guest
+     * pages before the mirror goes (Apple renders into the guest pages themselves; removing the object leaves the frame in place). Fails without lagfx 1d9888a (ms_pay_last). */
+    { const uint32_t res[1][2] = { { REF_M1, 2 } };
+      uint64_t wbx = CNT(p).mapped_written_back;
+      surf_fill(SENT);
+      setenv("LAGFX_ARM64_MAPPED_WRITEBACK", "swap", 1);
+      run_exec(p, 36, REF_M1, 2, green, false, res, 1, true);
+      assert(CNT(p).mapped_written_back == wbx && *surf_px(32, 40) == 0xabababab);   /* owed, not paid, no swap yet */
+      lagfx_a64_res_drop_task(p, 1); lagfx_a64_res_test_flush(p);
+      assert(*surf_px(32, 40) == GREEN && *surf_px(63, 79) == GREEN && CNT(p).mapped_written_back == wbx + 1);   /* paid by the last release */
+      assert(lagfx_a64_res_display_note(p, MAP_OK) == 0);
+      unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK");
+      assert(lagfx_a64_res_display_swap(p) == 0); }
+    printf("PASS: MAPPED_WRITEBACK=swap: an owed frame is written to the guest pages when the last object is released (task dropped before any display command)\n");
 
 
     /* (3d2) display-op counters (diag2.disp): op seen -> surface resolved -> GPU content -> written back, each counted on its own. */
