@@ -138,3 +138,13 @@ INFER: not without work. `src/build.sh` and `tools/mesa-setup.sh` hard-code `/op
 5. Should default behaviour for unlowered non-void `air.*` calls become a refusal (D15)? Owner decision.
 6. XR texel sizes: confirm against the Apple headers when the page can be fetched (WebFetch permission for developer.apple.com was not granted in this session).
 7. Does a guest ever send 550/551/508/510 textures? Currently reported as "unknown format" rather than "no Vulkan equivalent" (D9, INFER).
+
+## 9. Round 2 (2026-12-15): OpUndef audit, function constants, constexpr sampler bits, MSAA spellings
+
+Full report: `docs/opundef-audit.md` (branch `agent5c-undef`). Effect on the rows of section 3:
+
+- D1 (function constants): no real guest AIR in the repos or the four device exports carries a function-constant carrier (`global_ctors` empty in all 68 export modules); no evaluator written, no air2ir3 code imported.
+- D6 / D7 (constexpr compare / border): every observed sampler word has compare field 8 and bits 56-62 = 0; Apple's public MSL spec gives the enumerators but no encoding; no change (no independent expected value).
+- D15 (OpUndef policy): audited; no export module has a non-void unlowered `air.*` call; strict would newly refuse 4 of 336 fixtures and 2 real macOS blit kernels (all through `air.get_read_sampler`, reach none). Policy unchanged. Default-OFF diagnostic added (`LAGFX_LOG_UNLOWERED=1` summary lines with reach).
+- D16 (MSAA spellings): `air.point_coord` handled (real); `air.front_facing` refused, `air.sample_id` / `air.sample_mask` input unwired (OpUndef); pinned by `tests/air2spv-msaa-builtins-unit.c`, not changed.
+- New defect found and fixed outside the D-list: `air.fast_<op>` / `air.precise_<op>` spellings of rint / log10 / exp10 / fmod / copysign / fdim / median3 / faceforward / length_squared were typed undefs; `fdim` now follows C99 for NaN and (inf, inf).
