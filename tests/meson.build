@@ -2929,6 +2929,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_fi
   test('pso ref survives failed PSO resolution (unit, lavapipe)', pso_ref_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
 endif
 
+# ARM64 render pass: a colour attachment's mip level / array slice (descriptor +0x08 / +0x0a) is the image region rendered into; the guest's viewport is in that level's pixels. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-exec-rt-level-unit.c') and vulkan_dep.found()
+  rt_level_test = executable('arm64-exec-rt-level-unit',
+    'arm64-exec-rt-level-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 render pass colour attachment level / slice (unit, lavapipe)', rt_level_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
+
 # Compute 0x20 {task slot} drops the task's object cache (Henge pvg_metal.m removeObjectForKey): a re-created task must not be handed the old task's objects. Harness: arm64-exec-run-unit.c.
 if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-task-drop-unit.c') and vulkan_dep.found()
   task_drop_test = executable('arm64-task-drop-unit',
