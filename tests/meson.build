@@ -4283,3 +4283,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-root-redefine-tex-lavapipe.c')
   )
   test('arm64 task root re-define: stale mirror textures / write-back (lavapipe, EXPECTEDFAIL documents defects)', root_redefine_tex_test, timeout : 120)
 endif
+
+# ARM64 exec: Blit 300 (buffer -> texture) followed by a draw that SAMPLES the texture; expected image from a CPU model of the copy (GPU-dirty source, texture reuse, task root change). Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-copy-sample-unit.c') and vulkan_dep.found()
+  copy_sample_test = executable('arm64-exec-copy-sample-unit',
+    'arm64-exec-copy-sample-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 exec buffer-to-texture copy then sampling draw (unit, lavapipe)', copy_sample_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
