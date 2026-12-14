@@ -2020,6 +2020,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-tile-unit.c') and vulkan_dep.f
   test('arm64 tile shader pipeline + dispatch between render pass halves (lavapipe)', tile_unit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_NO_SPV_DCE=1'])   # golden hash of the raw translation
 endif
 
+# ARM64 tile dispatch in a pass whose colour attachment is mip level 1: the imageblock is the pass's level (the tile records carry no level). Harness: arm64-tile-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-tile-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-tile-level-unit.c') and vulkan_dep.found()
+  tile_level_test = executable('arm64-tile-level-unit',
+    'arm64-tile-level-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 tile dispatch on a level-1 colour attachment (lavapipe)', tile_level_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_NO_SPV_DCE=1'])
+endif
+
 # ARM64: tile-path and graphics-path storage-buffer gathers share one exec's 64 scratch slots (under / at / over the cap, reuse across execs) on lavapipe.
 if fs.is_file(meson.current_source_dir() / 'arm64-gather-mix-unit.c') and vulkan_dep.found()
   gather_mix_test = executable('arm64-gather-mix-unit',

@@ -123,6 +123,7 @@ bool lagfx_a64_tile_decode_dispatch(uint32_t tag, const uint8_t *rec, uint32_t n
 typedef struct {
     lagfx_protocol_t *p; lagfx_a64_rexec_t *x;
     lagfx_a64_obj_t *rts[4]; uint32_t nslots; uint32_t tgt_w, tgt_h;
+    const uint16_t *rt_lv, *rt_sl;   /* [4]: mip level / array slice the pass attached for rts[i] (NULL = all 0); the tile records carry no level of their own */
     void *ctx; void (*suspend)(void *ctx); bool (*resume)(void *ctx);
 } lagfx_a64_tile_env_t;
 

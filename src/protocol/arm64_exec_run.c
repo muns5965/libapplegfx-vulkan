@@ -158,6 +158,7 @@ typedef struct {
     bool last_fetch;                 /* the previous draw of this pass read input attachments (framebuffer fetch) */
     bool rendering;                  /* the render encoder has a vkCmdBeginRendering open (pass_open without it = a pass with no usable target) */
     lagfx_a64_obj_t *rt; uint32_t rt_w, rt_h;   /* the first mirror texture being drawn into (rts[first used slot]) */
+    uint16_t rt_lv[4], rt_sl[4];                /* mip level / array slice the pass attached for rts[slot] (valid where rts[slot] is set): a tile dispatch resumes the pass on the same ones */
     lagfx_a64_obj_t *rts[4]; uint32_t nslots;   /* colour attachments by their ORIGINAL slot (fragment output location); a null entry = unused slot; nslots = highest used slot + 1 */
     uint32_t pipe_req_ref;   /* the ref tag 116 asked for, kept even when the resolver failed (r->pipe == NULL) so diagnostics / capture name the real PSO instead of pso 0 */
     a64_pipe_t *pipe; bool pipe_set, pipe_failed;   /* pipe_failed: tag 116 named a pipeline the resolver could not make */
@@ -1847,7 +1848,7 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
         for (uint32_t q = 0; q < 4u; q++) dup |= r->rts[q] == t;
         if (dup) { lagfx_a64_res_target_end(r->x, t); if (strict) { reject_pass(r, p, NULL, "colour", (int)slot, "duplicate_attachment", d.colors[k].texture_ref); return; } CNT(p).extra_attach_ignored++; continue; }   /* the same image twice is not a valid attachment set */
         if (!first) first = t, fw = w, fh = h, r->ms.samples = lagfx_a64_msaa_obj_samples(t);
-        r->rts[slot] = t;
+        r->rts[slot] = t, r->rt_lv[slot] = d.colors[k].level, r->rt_sl[slot] = d.colors[k].slice;
         cap_load[slot] = load; for (int c = 0; c < 4; c++) cap_clear[slot][c] = d.colors[k].clear_color[c];
         ca[slot].imageView = view, ca[slot].imageLayout = lagfx_a64_res_target_layout(r->x, t), ca[slot].loadOp = lop, ca[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE, ca[slot].clearValue = cv;
         {   /* multisampled texture: store action / resolve texture (arm64_msaa.c); a plain texture keeps STORE (a resolve action on it is counted) */
@@ -2507,7 +2508,9 @@ static bool tile_resume(void *c) {
         if (!ca[i].imageView || !r->rts[i]) continue;
         VkImageView v; uint32_t w, h;
         if (!LAGFX_SUB_CALL(LAGFX_SUB_SYNC, lagfx_a64_res_target_begin(r->x, r->rts[i], &v, &w, &h))) { ok = false; break; }
-        ca[i].imageView = v, ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, begun |= 1u << i;
+        begun |= 1u << i;   /* target_begin took the image into the attachment layout: undone below on any failure */
+        if ((r->rt_lv[i] || r->rt_sl[i]) && (!lagfx_a64_res_target_level(r->x, r->rts[i], r->rt_lv[i], r->rt_sl[i], &v, &w, &h) || w != r->rt_w || h != r->rt_h)) { ok = false; break; }   /* the level / slice the pass began on, not level 0 */
+        ca[i].imageView = v, ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     }
     bool dbegun = false;
     if (ok && r->dsobj) {
@@ -2538,7 +2541,7 @@ static void tile_tag(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint
         if (!lagfx_a64_tile_decode_dispatch(tag, rec, n, &d)) { CNT(p).bad_rec++; p->diag2.exec.tile.skip_bad_rec++; tag_unsup(p, tag); return; }
         if (!r->rendering) { p->diag2.exec.tile.skip_no_pass++; tag_partial(p, tag); return; }
         if (!r->pipe_set || !r->pipe || !r->pipe->src.tile) { p->diag2.exec.tile.skip_no_pipe++; tag_partial(p, tag); return; }
-        lagfx_a64_tile_env_t e = { .p = p, .x = r->x, .nslots = r->nslots, .tgt_w = r->rt_w, .tgt_h = r->rt_h, .ctx = r, .suspend = tile_suspend, .resume = tile_resume };
+        lagfx_a64_tile_env_t e = { .p = p, .x = r->x, .nslots = r->nslots, .tgt_w = r->rt_w, .tgt_h = r->rt_h, .rt_lv = r->rt_lv, .rt_sl = r->rt_sl, .ctx = r, .suspend = tile_suspend, .resume = tile_resume };
         memcpy(e.rts, r->rts, sizeof e.rts);
         if (lagfx_a64_tile_dispatch(r->tile, r->pipe->src.tile, &e, &d)) tag_done(p, tag); else tag_partial(p, tag);
         return;

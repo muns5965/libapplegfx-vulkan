@@ -555,7 +555,13 @@ bool lagfx_a64_tile_dispatch(lagfx_a64_tile_t *t, lagfx_a64_tile_pipe_t *tp, con
             ii[i] = (VkDescriptorImageInfo){ t->defsamp, VK_NULL_HANDLE, 0 }, w[i].pImageInfo = &ii[i];
         } else {   /* TB_RT: the imageblock of colour attachment metal_index (the OpName of the variable) */
             lagfx_a64_obj_t *o = e->rts[b->metal_index];
+            const uint32_t lv = e->rt_lv ? e->rt_lv[b->metal_index] : 0u, sl = e->rt_sl ? e->rt_sl[b->metal_index] : 0u;
             VkImageView iv = ((surr_mask >> b->metal_index) & 1u) ? lagfx_a64_res_storage_view(e->x, o) : o->view;
+            if (lv || sl) {   /* the imageblock is the level / slice the pass renders into (a tile record has no level field of its own) */
+                uint32_t lw, lh;
+                if ((surr_mask >> b->metal_index) & 1u) iv = VK_NULL_HANDLE;   /* the RGBA8 surrogate view exists for level 0 / slice 0 only */
+                else if (!lagfx_a64_res_target_level(e->x, o, lv, sl, &iv, &lw, &lh) || lw != e->tgt_w || lh != e->tgt_h) iv = VK_NULL_HANDLE;
+            }
             if (!iv) { TILE(p).skip_unbound++; return false; }
             ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL }, w[i].pImageInfo = &ii[i];
         }
