@@ -6215,6 +6215,11 @@ static _Atomic uint64_t g_xlate_serial;
 static _Thread_local uint64_t t_xlate_serial;
 static _Thread_local struct { uint32_t n, n_llvm; char first[LAGFX_UNLOWERED_NAME_MAX], first_llvm[LAGFX_UNLOWERED_NAME_MAX]; } t_unlowered;   /* non-void air.* / llvm.* (n) and llvm.* only (n_llvm) calls of the current translation */
 static _Thread_local bool t_unlowered_refused;   /* the last translation of this thread was refused because of an unlowered call */
+/* LAGFX_LOG_UNLOWERED=1 only (diagnostic, default OFF): every non-void unlowered air.* / llvm.* call gets its OWN OpUndef (no sharing), recorded here so that the finished module can be
+ * walked for what each callee's undefs reach (lagfx_repl_reach_analyze; summary line "g7-xlate-unlowered-sum"). The module produced under this flag differs from the production one only
+ * in having one OpUndef per call site instead of one shared per type. */
+#define UD_MAX 512u
+static _Thread_local struct { uint32_t n; struct { char name[LAGFX_UNLOWERED_NAME_MAX]; uint32_t id; } e[UD_MAX]; uint32_t overflow; } t_ud;
 static _Atomic uint64_t g_uc_refused;                                                                                  /* translations refused because of an unlowered non-void call */
 static bool env_flag1(const char *name) { const char *v = getenv(name); return v && v[0] == '1' && v[1] == '\0'; }
 
@@ -8235,6 +8240,12 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                 if (c->helpers) for (uint32_t i = 0; i < c->helpers->n_fns; i++) if (c->helpers->fns[i].fn_idx == fn_idx) { hf1 = &c->helpers->fns[i]; break; }
                 unsigned cause = !hf1 ? HRU_CALL_FAILED : !hf1->func_id ? (hf1->unreg == LAGFX_HDEG_RET ? HRU_RET_UNSUP : HRU_PARAM_UNSUP) : !hf1->emitted ? HRU_BODY_FAILED : HRU_CALL_FAILED;
                 ph = emit_repl_undef(c, ph_ty, cause);
+            } else if (env_flag1("LAGFX_LOG_UNLOWERED") && (!strncmp(fn_name, "air.", 4u) || !strncmp(fn_name, "llvm.", 5u))) {   /* diagnostic: unshared undef so its reach can be attributed to this callee */
+                uint32_t ty2 = (c->id_void && ph_ty == c->id_void) ? emit_type_int_w(c, 32u, 0u) : ph_ty;
+                ph = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t uops[] = { ty2, ph };
+                lagfx_spv_builder_emit_op(c->b, 1 /* OpUndef */, uops, 2);
+                if (t_ud.n < UD_MAX) { snprintf(t_ud.e[t_ud.n].name, sizeof t_ud.e[t_ud.n].name, "%s", fn_name); t_ud.e[t_ud.n].id = ph; t_ud.n++; } else t_ud.overflow++;
             } else ph = emit_undef(c, ph_ty);
             bind_value_spv(c, result_value_id, ph);
             set_result_air_type(c, result_value_id, result_ty_air);
@@ -13481,7 +13492,7 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
     t_unsup_tg.n = 0; t_unsup_tg.first[0] = 0;
     t_unsup_atomic.n = 0; t_unsup_atomic.first[0] = 0; t_unsup_atomic.first_reason = 0;
     { const char *tm = getenv("LAGFX_TEST_HELPER_STRUCT_MODE"); if (tm) lagfx_air2spv_test_helper_struct_mode = atoi(tm); }   /* test seam via the environment (offline scans of a dump with the old behaviour), see lagfx_air2spv_test_helper_struct_mode */
-    hdeg_set_module(m, fn_idx); memset(&t_repl, 0, sizeof t_repl); t_unlowered_refused = false; t_unlowered.n = t_unlowered.n_llvm = 0; t_unlowered.first[0] = t_unlowered.first_llvm[0] = 0; t_xlate_serial = atomic_fetch_add(&g_xlate_serial, 1u) + 1u;
+    hdeg_set_module(m, fn_idx); memset(&t_repl, 0, sizeof t_repl); t_unlowered_refused = false; t_unlowered.n = t_unlowered.n_llvm = 0; t_unlowered.first[0] = t_unlowered.first_llvm[0] = 0; t_ud.n = t_ud.overflow = 0; t_xlate_serial = atomic_fetch_add(&g_xlate_serial, 1u) + 1u;
     c.b = lagfx_spv_builder_create(256u);
     if (!c.b) return LAGFX_ERR_OUT_OF_MEMORY;
     c.m = m;
@@ -13619,6 +13630,21 @@ lagfx_air2spv_translate_function_ex(const lagfx_air_module_t *m,
 
     *out_blob = lagfx_spv_builder_finish(c.b, out_size_bytes);
     if (!*out_blob) goto oom;
+
+    if ((t_ud.n || t_ud.overflow) && *out_blob) {   /* LAGFX_LOG_UNLOWERED=1: per callee, how many call sites and what their result undefs reach in the finished module */
+        static const char *const rn[6] = { "position", "varying", "colour", "address", "control", "bufstore" };
+        char done[UD_MAX]; memset(done, 0, sizeof done);
+        for (uint32_t i = 0; i < t_ud.n; i++) {
+            if (done[i]) continue;
+            uint32_t ids[UD_MAX], k = 0;
+            for (uint32_t j = i; j < t_ud.n; j++) if (!done[j] && !strcmp(t_ud.e[j].name, t_ud.e[i].name)) { done[j] = 1; ids[k++] = t_ud.e[j].id; }
+            uint32_t reach = repl_reach_analyze((const uint32_t *)*out_blob, *out_size_bytes / 4u, ids, k, c.stage == LAGFX_XLATE_STAGE_VERTEX);
+            char rs[96]; rs[0] = 0;
+            for (unsigned b = 0; b < 6; b++) if (reach & (1u << b)) { strncat(rs, rs[0] ? "," : "", sizeof rs - strlen(rs) - 1u); strncat(rs, rn[b], sizeof rs - strlen(rs) - 1u); }
+            fprintf(stderr, "g7-xlate-unlowered-sum: mod=%016llx entry=%s call=%s sites=%u reach=[%s]\n", (unsigned long long)t_mod_tag, t_entry_name, t_ud.e[i].name, k, rs[0] ? rs : "none");
+        }
+        if (t_ud.overflow) fprintf(stderr, "g7-xlate-unlowered-sum: mod=%016llx entry=%s call=* sites=%u reach=[unknown: table full]\n", (unsigned long long)t_mod_tag, t_entry_name, t_ud.overflow);
+    }
 
     /* Replacement-undef accounting (see translate_function.h): what did the translator substitute for helper values, and what can it reach. Default behaviour is unchanged (log only). */
     memset(&t_repl_rep, 0, sizeof t_repl_rep);
