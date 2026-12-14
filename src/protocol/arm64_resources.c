@@ -3405,6 +3405,7 @@ void lagfx_a64_display_count(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
         if (!hdr->payload || hdr->payload_size < skip + 40u) { p->diag2.disp.swap_short++; return; }
         uint64_t mapping_id = lagfx_le64(hdr->payload + skip + 8u);
         uint32_t r = lagfx_a64_res_display_note(p, mapping_id);
+        (void)lagfx_a64_cap_final_swap(p, mapping_id);   /* LAGFX_ARM64_DUMP_FINAL (default off: returns at once): writes the ring entry of the pass that rendered this mapping */
         {   /* g7-pvg-swap: diagnostics only */
             lagfx_dd_surface_t si; memset(&si, 0, sizeof si);
             si.resolved = (r & LAGFX_A64_DSP_RESOLVED) != 0u, si.gpu = (r & LAGFX_A64_DSP_GPU) != 0u, si.guest_current = (r & LAGFX_A64_DSP_WRITTEN) != 0u;
