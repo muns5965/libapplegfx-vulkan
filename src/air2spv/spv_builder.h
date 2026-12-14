@@ -350,6 +350,9 @@ enum {
     LAGFX_SPV_GLSL_SINH                 = 19,   /* GLSLstd450Sinh */
     LAGFX_SPV_GLSL_COSH                 = 20,   /* GLSLstd450Cosh */
     LAGFX_SPV_GLSL_TANH                 = 21,   /* GLSLstd450Tanh */
+    LAGFX_SPV_GLSL_ASINH                = 22,   /* GLSLstd450Asinh */
+    LAGFX_SPV_GLSL_ACOSH                = 23,   /* GLSLstd450Acosh */
+    LAGFX_SPV_GLSL_ATANH                = 24,   /* GLSLstd450Atanh */
     LAGFX_SPV_GLSL_ATAN2                = 25,   /* GLSLstd450Atan2 */
     LAGFX_SPV_GLSL_EXP2                 = 29,   /* GLSLstd450Exp2 */
     LAGFX_SPV_GLSL_LOG2                 = 30,   /* GLSLstd450Log2 */

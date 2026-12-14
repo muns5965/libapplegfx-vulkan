@@ -4226,6 +4226,19 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-oracle-lavapipe.c') and vulk
     workdir : meson.current_source_dir() / '..')
 endif
 
+# Independent expected-value test of air.atan2 / asinh / acosh / atanh / mix / dot (plain, fast_, precise_; f32 / f16; scalar / vector) on lavapipe, libm double references (docs/air-math-extra-2026-12.md).
+if fs.is_file(meson.current_source_dir() / 'air2spv-mathx-lavapipe.c') and vulkan_dep.found()
+  air2spv_mathx_vk_test = executable('air2spv-mathx-lavapipe',
+    'air2spv-mathx-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, meson.get_compiler('c').find_library('m', required : false)],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv math extras (atan2 / asinh / acosh / atanh / mix / dot) vs libm references on lavapipe', air2spv_mathx_vk_test,
+    workdir : meson.current_source_dir() / '..')
+endif
+
 # Fragment built-in inputs of the MSAA / face / point AIR tags (point_coord checked; front_facing / sample_id / sample_mask pinned as known gaps).
 if fs.is_file(meson.current_source_dir() / 'air2spv-msaa-builtins-unit.c')
   air2spv_msaa_bi_test = executable('air2spv-msaa-builtins-unit',

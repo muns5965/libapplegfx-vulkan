@@ -4750,6 +4750,14 @@ static const struct {
     /* Plain spellings of ops that only had the fast_ / precise_ or dotted rows, and the precise_ spellings that were missing (a probe per spelling: docs/air-translation-matrix.md; all [N]). */
     {"air.pow.", LAGFX_SPV_GLSL_POW, 2 | IXF_FLOATSFX},
     {"air.atan2.", LAGFX_SPV_GLSL_ATAN2, 2 | IXF_FLOATSFX},
+    {"air.precise_atan2.", LAGFX_SPV_GLSL_ATAN2, 2},
+    /* Inverse hyperbolic functions (GLSL.std.450 Asinh 22 / Acosh 23 / Atanh 24) and the fast_ / precise_ spellings of mix. No guest module of the repos or the device exports calls
+     * any of them: the spellings follow the air.<op> / air.fast_<op> / air.precise_<op> scheme of the observed rows (UNVERIFIED by a real sighting). air.mix keeps GLSL FMix, x * (1 - a) + y * a,
+     * not Metal's documented x + (y - x) * a: see docs/air-math-extra-2026-12.md for the difference and its tests. */
+    {"air.asinh.", LAGFX_SPV_GLSL_ASINH, 1 | IXF_FLOATSFX}, {"air.fast_asinh.", LAGFX_SPV_GLSL_ASINH, 1}, {"air.precise_asinh.", LAGFX_SPV_GLSL_ASINH, 1},
+    {"air.acosh.", LAGFX_SPV_GLSL_ACOSH, 1 | IXF_FLOATSFX}, {"air.fast_acosh.", LAGFX_SPV_GLSL_ACOSH, 1}, {"air.precise_acosh.", LAGFX_SPV_GLSL_ACOSH, 1},
+    {"air.atanh.", LAGFX_SPV_GLSL_ATANH, 1 | IXF_FLOATSFX}, {"air.fast_atanh.", LAGFX_SPV_GLSL_ATANH, 1}, {"air.precise_atanh.", LAGFX_SPV_GLSL_ATANH, 1},
+    {"air.fast_mix", LAGFX_SPV_GLSL_FMIX, 3}, {"air.precise_mix", LAGFX_SPV_GLSL_FMIX, 3},
     {"air.length.", LAGFX_SPV_GLSL_LENGTH, 1 | IXF_FLOATSFX},
     {"air.normalize.", LAGFX_SPV_GLSL_NORMALIZE, 1 | IXF_FLOATSFX},
     {"air.precise_exp", LAGFX_SPV_GLSL_EXP, 1}, {"air.precise_exp2", LAGFX_SPV_GLSL_EXP2, 1}, {"air.precise_log", LAGFX_SPV_GLSL_LOG, 1}, {"air.precise_log2", LAGFX_SPV_GLSL_LOG2, 1},
@@ -4936,6 +4944,63 @@ static uint32_t ix_2(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, ui
 static uint32_t ix_1(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, uint32_t a) { uint32_t g[] = { a }; return ix_e(c, op, ty, into, g, 1u); }
 static uint32_t ix_3(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, uint32_t a, uint32_t b, uint32_t d) { uint32_t g[] = { a, b, d }; return ix_e(c, op, ty, into, g, 3u); }
 static uint32_t ix_glsl1(xlate_ctx_t *c, uint32_t ty, uint32_t into, uint32_t inst, uint32_t a) { uint32_t g[] = { c->id_glsl, inst, a }; return ix_e(c, LAGFX_SPV_OP_EXT_INST, ty, into, g, 3u); }
+
+/* atan2(y, x) with the zero cases of the C library (C99 Annex F), which Metal's atan2 follows [INFER: no Metal run; the Metal specification only says "arc tangent of y over x"].
+ * GLSL.std.450 Atan2 is UNDEFINED for x == y == 0; Mesa's lowering (lavapipe, Turnip) returns +-3 pi / 4 there (measured: tests/air2spv-mathx-lavapipe.c). A shader that evaluates
+ * atan2(0, 0), e.g. the angle of a zero vector at the centre pixel, must not read garbage. For y == +-0 and x not NaN the result is, per C99:
+ *     x negative (including -0):  copysign(pi, y)       otherwise (x positive, +0, +-Inf):  y itself (+-0)
+ * which also keeps the sign of a -0 result (atan2(-0, x > 0) = -0), another thing the driver's formula loses. Everything else (y != 0, or x NaN) is the driver's Atan2 result. All the
+ * decisions are made per lane, with no clamping and no NaN substitution: a NaN operand reaches the driver's result unchanged (y NaN: y == 0 is false; x NaN: excluded). */
+static bool atan2_shape(xlate_ctx_t *c, uint32_t air_ty, uint32_t *lanes, bool *half) {
+    uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
+    uint32_t e = air_ty, l = 1u;
+    if (e >= n) return false;
+    if (ts[e].kind == LAGFX_AIR_TYPE_VECTOR && ts[e].num_op >= 2u) { l = ts[e].op[0]; e = ts[e].op[1]; }
+    if (e >= n || l < 1u || l > 4u) return false;
+    if (ts[e].kind != LAGFX_AIR_TYPE_FLOAT && ts[e].kind != LAGFX_AIR_TYPE_HALF) return false;
+    *lanes = l; *half = ts[e].kind == LAGFX_AIR_TYPE_HALF;
+    return true;
+}
+static uint32_t fx_splat_f(xlate_ctx_t *c, uint32_t vty, uint32_t scalar, uint32_t lanes) {
+    if (lanes <= 1u) return scalar;
+    uint32_t v[6] = { vty, lagfx_spv_builder_alloc_id(c->b) };
+    for (uint32_t k = 0; k < lanes; k++) v[2 + k] = scalar;
+    lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_CONSTRUCT, v, 2u + lanes);
+    return v[1];
+}
+static void atan2_zero_fixup(xlate_ctx_t *c, uint32_t lanes, bool half, uint32_t rty, uint32_t y, uint32_t x, uint32_t raw, uint32_t out) {
+    ix_t X = { c, lanes, 32u, 0u };
+    uint32_t bty = ix_bty(&X), f32t = ix_vec_of(c, emit_type_float32(c), lanes);
+    uint32_t zero_s = half ? emit_const_bits_cached(c, emit_type_half(c), 0u) : emit_const_float32(c, 0.0f);
+    uint32_t pi_s = half ? emit_const_bits_cached(c, emit_type_half(c), 0x4248u /* pi rounded to half: 3.140625 */) : emit_const_float32(c, 3.14159265358979323846f);
+    uint32_t npi_s = half ? emit_const_bits_cached(c, emit_type_half(c), 0xC248u) : emit_const_float32(c, -3.14159265358979323846f);
+    uint32_t zero = fx_splat_f(c, rty, zero_s, lanes), pi = fx_splat_f(c, rty, pi_s, lanes), npi = fx_splat_f(c, rty, npi_s, lanes);
+    uint32_t yz = ix_2(c, LAGFX_SPV_OP_FORD_EQUAL, bty, 0u, y, zero);
+    uint32_t xok = ix_2(c, LAGFX_SPV_OP_FORD_EQUAL, bty, 0u, x, x);               /* x is not NaN */
+    uint32_t sb[2];
+    for (int k = 0; k < 2; k++) {                                                /* sign bit of x / y: through the 32-bit pattern (a half is widened first; the sign of a zero survives) */
+        uint32_t v = k ? y : x;
+        uint32_t w = half ? ix_1(c, LAGFX_SPV_OP_F_CONVERT, f32t, 0u, v) : v;
+        uint32_t bits = ix_1(c, LAGFX_SPV_OP_BITCAST, ix_uty(&X, 32u), 0u, w);
+        sb[k] = ix_2(c, 174u /* OpUGreaterThanEqual */, bty, 0u, bits, ix_const(&X, 32u, 0x80000000u));
+    }
+    uint32_t pis = ix_3(c, LAGFX_SPV_OP_SELECT, rty, 0u, sb[1], npi, pi);          /* copysign(pi, y) */
+    uint32_t zres = ix_3(c, LAGFX_SPV_OP_SELECT, rty, 0u, sb[0], pis, y);          /* x negative: +-pi, else y (+-0) */
+    uint32_t cond = ix_2(c, LAGFX_SPV_OP_LOGICAL_AND, bty, 0u, yz, xok);
+    (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, cond, zres, raw);
+}
+
+/* acosh(x) for x < 1 must be NaN (C99, domain error). The driver's formula log(x + sqrt(x * x - 1)) answers NaN only while sqrt(x * x - 1) differs from |x| after rounding; for
+ * x < -1 with |x| large (f32: |x| >~ 2^12, f16: |x| >~ 2^5) x + sqrt(..) cancels to 0 and the answer is -Inf (measured: tests/air2spv-mathx-lavapipe.c). The domain rule is applied per
+ * lane with an ORDERED compare, so a NaN operand is not selected here (it keeps the driver's NaN); the NaN written is the canonical quiet NaN, nothing is clamped. */
+static void acosh_domain_fixup(xlate_ctx_t *c, uint32_t lanes, bool half, uint32_t rty, uint32_t x, uint32_t raw, uint32_t out) {
+    ix_t X = { c, lanes, 32u, 0u };
+    uint32_t bty = ix_bty(&X);
+    uint32_t one = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x3C00u) : emit_const_float32(c, 1.0f), lanes);
+    uint32_t nan = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x7E00u) : emit_const_bits_cached(c, emit_type_float32(c), 0x7FC00000u), lanes);
+    uint32_t lt = ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, bty, 0u, x, one);
+    (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, lt, nan, raw);
+}
 
 /* clz of a 32-bit value (type u32 / vNu32): FindUMsb gives the bit index of the highest set bit, -1 for 0, so 31 - msb = clz with clz(0) = 32. */
 static uint32_t ix_clz32(ix_t *x, uint32_t v, uint32_t into) {
@@ -7218,7 +7283,11 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
      * -> float`. OpDot takes two vectors of the SAME float type and
      * yields a SCALAR float (the call's return type). Also reached by
      * normalize(), which expands to a * rsqrt(dot(a,a)). */
-    if (strncmp(fn_name, "air.dot.", 8u) == 0 && result_value_id != 0u) {
+    /* Spellings: air.dot.<ty>, air.fast_dot.<ty>, air.precise_dot.<ty> (fast / precise are permissions about NaN / Inf / rounding, the exact lowering is valid for all three). A scalar
+     * <ty> (f32 / f16: no 'v' prefix) is an ordinary product (OpDot needs vectors); Metal documents dot() for vector types only, so the scalar form has no real sighting (UNVERIFIED). */
+    const char *dot_sfx = strncmp(fn_name, "air.dot.", 8u) == 0 ? fn_name + 8 : strncmp(fn_name, "air.fast_dot.", 13u) == 0 ? fn_name + 13 : strncmp(fn_name, "air.precise_dot.", 16u) == 0 ? fn_name + 16 : NULL;
+    if (dot_sfx && result_value_id != 0u) {
+        const bool dot_scalar = dot_sfx[0] != 'v';
         uint32_t a0_slot = callee_slot_idx + 1u;
         uint32_t a1_slot = callee_slot_idx + 2u;
         if (inst->num_ops > a1_slot) {
@@ -7234,7 +7303,7 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
             uint32_t res = resolve_value_spv(c, result_value_id);
             if (!res) res = lagfx_spv_builder_alloc_id(c->b);
             uint32_t dops[] = { dot_ty, res, a0, a1 };
-            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DOT, dops, 4);
+            lagfx_spv_builder_emit_op(c->b, dot_scalar ? LAGFX_SPV_OP_FMUL : LAGFX_SPV_OP_DOT, dops, 4);
             bind_value_spv(c, result_value_id, res);
             set_result_air_type(c, result_value_id, result_ty_air);
             LAGFX_TRACE("call: air.dot '%s' → OpDot (value-id %u)",
@@ -8310,7 +8379,17 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
         lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_EXT_INST, o1, 6);
         ops[4] = tmp; ops[5] = ops[6]; n_ops = 6u;
     }
+    uint32_t a2_lanes = 0, a2_y = 0, a2_x = 0, a2_raw = 0; bool a2_half = false;
+    if (glsl_inst == LAGFX_SPV_GLSL_ATAN2 && n_ops == 6u && result_ty_air != LAGFX_AIR_TYPE_NONE && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
+        a2_y = ops[4]; a2_x = ops[5]; a2_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = a2_raw;   /* the driver's result goes to a fresh id; the zero cases are fixed up into result_spv */
+    }
+    uint32_t ac_x = 0, ac_raw = 0;
+    if (glsl_inst == LAGFX_SPV_GLSL_ACOSH && n_ops == 5u && result_ty_air != LAGFX_AIR_TYPE_NONE && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
+        ac_x = ops[4]; ac_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = ac_raw;
+    }
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_EXT_INST, ops, n_ops);
+    if (a2_raw) atan2_zero_fixup(c, a2_lanes, a2_half, result_spv_type, a2_y, a2_x, a2_raw, result_spv);
+    if (ac_raw) acosh_domain_fixup(c, a2_lanes, a2_half, result_spv_type, ac_x, ac_raw, result_spv);
 
     /* Bind result and record AIR type for downstream ops (value-number keyed). */
     bind_value_spv(c, result_value_id, result_spv);
