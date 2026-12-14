@@ -1834,6 +1834,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-display-surface-fields-unit.c'
   test('display-surface fields - non-default geometry vs model, legacy render pass forced (lavapipe, validation)', dsf_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 120)
 endif
 
+# Display surface re-created at another size (docs/field-audit-display-resize-2026-12.md): real op 0x43 / 0x08 / 0x25 commands, expected values from a model in the test (lavapipe); default backend and the legacy render pass.
+if fs.is_file(meson.current_source_dir() / 'arm64-display-resize-unit.c') and vulkan_dep.found()
+  drz_test = executable('arm64-display-resize-unit',
+    'arm64-display-resize-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('display-resize - surface re-made at another size vs model (lavapipe, validation)', drz_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+  test('display-resize - surface re-made at another size vs model, legacy render pass forced (lavapipe, validation)', drz_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 120)
+endif
+
 # VBL: lagfx_timer_tick_vblank online-event contract (CPU only; docs/field-audit-display-surface.md)
 if fs.is_file(meson.current_source_dir() / 'vbl-online-tick-unit.c')
   vbl_test = executable('vbl-online-tick-unit',
