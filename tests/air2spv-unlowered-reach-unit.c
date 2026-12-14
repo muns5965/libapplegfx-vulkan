@@ -59,6 +59,12 @@ int main(void) {
     setenv("LAGFX_STRICT_INTRINSICS", "1", 1);
     CHECK(tr("arr1d_plain.air.bc", log, sizeof log, NULL) != LAGFX_OK, "strict mode must still refuse with the diagnostic on");
     unsetenv("LAGFX_STRICT_INTRINSICS"); unsetenv("LAGFX_LOG_UNLOWERED");
+    /* air.fast_<op> / air.precise_<op> spellings of the extended-float rows (rint log10 exp10 fmod copysign fdim median3 faceforward length_squared) were typed undefs; now lowered (values: air2spv-oracle-lavapipe) */
+    { static const char *const mods[] = { "oracle/oracle_14.air.bc", "oracle/oracle_15.air.bc", "oracle/oracle_16.air.bc" };
+      lagfx_air2spv_unlowered_reset();
+      for (unsigned i = 0; i < 3; i++) CHECK(tr(mods[i], log, sizeof log, NULL) == LAGFX_OK, "%s must translate", mods[i]);
+      lagfx_unlowered_call_t r[256]; size_t n = lagfx_air2spv_unlowered_calls(r, 256);
+      for (size_t i = 0; i < n && i < 256; i++) CHECK(r[i].is_void, "oracle fast_/precise_ probe left a non-void call unlowered: %s (%llu sites)", r[i].name, (unsigned long long)r[i].sites); }
     printf("PASS air2spv-unlowered-reach-unit\n");
     return 0;
 }

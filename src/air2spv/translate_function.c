@@ -5418,6 +5418,10 @@ static bool ex_float_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_a
                               uint32_t result_value_id, uint32_t result_ty_air, uint32_t next_val_id) {
     const bool is_llvm = strncmp(fn_name, "llvm.", 5u) == 0;
     const char *p = fn_name + (is_llvm ? 5 : 4);
+    /* air.fast_<op> / air.precise_<op>: Metal's fast-math / precise spellings of the same operation (air.fast_rint.v3f32 occurs in real AIR: docs/opundef-audit.md). The rounding / NaN latitude of fast math
+     * is a permission, not a requirement: the exact lowering is a valid result. Predicate rows (isnan ...) have no such spelling and keep requiring the plain name. */
+    bool air_fp = false;
+    if (!is_llvm) { if (!strncmp(p, "fast_", 5u)) { p += 5; air_fp = true; } else if (!strncmp(p, "precise_", 8u)) { p += 8; air_fp = true; } }
     const char *dot = strchr(p, '.');
     if (!dot || (size_t)(dot - p) >= 24u) return false;
     char op[24]; memcpy(op, p, (size_t)(dot - p)); op[dot - p] = 0;
@@ -5425,7 +5429,7 @@ static bool ex_float_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_a
     size_t nrows = is_llvm ? sizeof ex_float_rows / sizeof ex_float_rows[0] : sizeof ex_air_float_rows / sizeof ex_air_float_rows[0];
     const ex_row_t *row = NULL;
     for (size_t i = 0; i < nrows; i++) if (!strcmp(op, rows[i].name)) { row = &rows[i]; break; }
-    if (!row) return false;
+    if (!row || (air_fp && row->k >= EX_ISNAN)) return false;
     const uint32_t a0 = callee_slot_idx + 1u;
     if (inst->num_ops != a0 + row->nargs) return false;
     uint32_t a_air = value_air_type_idx(c, resolve_relative((uint32_t)inst->ops[a0], next_val_id));
@@ -5484,9 +5488,10 @@ static bool ex_float_try_emit(xlate_ctx_t *c, const char *fn_name, const lagfx_a
         break;
     }
     case EX_FMOD: ix_2(c, LAGFX_SPV_OP_FREM, T, res, arg[0], arg[1]); break;
-    case EX_FDIM: {   /* max(x - y, 0), NaN in -> NaN out via the compare */
+    case EX_FDIM: {   /* C99 fdim: x > y ? x - y : (either operand NaN ? NaN : +0). The test is on the OPERANDS, not on x - y: fdim(inf, inf) is +0 although inf - inf is NaN */
         uint32_t d = ix_2(c, LAGFX_SPV_OP_FSUB, T, 0u, arg[0], arg[1]);
-        ix_3(c, LAGFX_SPV_OP_SELECT, T, res, ix_2(c, LAGFX_SPV_OP_FORD_GREATER_THAN, B, 0u, d, fx_const(&x, 0.0f)), d, ix_3(c, LAGFX_SPV_OP_SELECT, T, 0u, fx_isnan(&x, d), d, fx_const(&x, 0.0f)));
+        uint32_t un = ix_2(c, LAGFX_SPV_OP_LOGICAL_OR, B, 0u, fx_isnan(&x, arg[0]), fx_isnan(&x, arg[1]));
+        ix_3(c, LAGFX_SPV_OP_SELECT, T, res, ix_2(c, LAGFX_SPV_OP_FORD_GREATER_THAN, B, 0u, arg[0], arg[1]), d, ix_3(c, LAGFX_SPV_OP_SELECT, T, 0u, un, d, fx_const(&x, 0.0f)));
         break;
     }
     case EX_MEDIAN3: {   /* max(min(a,b), min(max(a,b),c)) */
