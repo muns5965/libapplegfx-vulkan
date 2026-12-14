@@ -20,7 +20,7 @@
 
 #ifdef LAGFX_HAVE_VULKAN
 #include "arm64-fetch-split-shaders.h"
-#define FSPLIT_FIXED 0   /* 1 once the split path refuses what it cannot express (the counters below exist) */
+#define FSPLIT_FIXED 1   /* 1 once the split path refuses what it cannot express (the counters below exist) */
 
 enum { VS_MIXED = 0, VS_II, VS_IB, VS_BV };   /* mixed: Location 0 per-vertex + Location 1 per-instance stream; ii: cell = InstanceIndex; ib: cell = InstanceIndex - BaseInstance; bv: cell = BaseVertex */
 enum { E_DRAW = 0, E_STEPSKIP, E_BUILTIN, E_NZFI, E_NODIV };

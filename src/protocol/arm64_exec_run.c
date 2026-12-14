@@ -2161,9 +2161,21 @@ static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
  * v_i+2-(i%2)}; a 3-vertex strip draw from v_i is that triangle with the opposite winding for odd i, so the front face is flipped for those sub-draws (provoking vertex v_i is the
  * same). CONSTRAINT: every sub-draw is its own draw, so gl_PrimitiveID restarts at 0 in each (and gl_VertexIndex / InstanceIndex are re-based by the offsets below). The translator now emits
  * BuiltIn PrimitiveId for [[primitive_id]] (air2spv): such a pipeline (src.fs_primitive_id) is REFUSED here, carrying the original id (e.g. through a push constant) is not implemented. Applies to every device that lacks rasterization order.
- * Instance built-ins: the translator emits no InstanceId (grep), InstanceIndex = firstInstance + n is kept by firstInstance = base_instance + n. */
+ * Instance built-ins: the translator emits InstanceIndex for [[instance_id]] (kept: firstInstance = base_instance + n), BaseInstance for [[base_instance]] and BaseVertex for [[base_vertex]] (NOT kept: refused, see fbf_split_plan). A per-instance divisor >= 2 is refused too. */
 #define A64_FBF_SPLIT_MAX 16384ull
 #define A64_PRE13_APPLIES_RASTER_STATE 0   /* set to 1 when apply_encoder_state starts applying cull / front face / stencil without core 1.3 */
+/* True when the module decorates a variable BuiltIn <builtin> (OpDecorate <id> BuiltIn n). NULL / short module: false. */
+static bool spv_decorates_builtin(const uint32_t *w, size_t bytes, uint32_t builtin) {
+    if (!w || bytes < 20u || (bytes & 3u)) return false;
+    const size_t n = bytes / 4u;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (!wc || i + wc > n) break;
+        if (op == 71u && wc >= 4u && w[i + 2] == 11u && w[i + 3] == builtin) return true;
+        i += wc;
+    }
+    return false;
+}
 /* 0 = no split needed, 1 = split, -1 = needs a split that is over the cap: refuse the draw. */
 static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, uint64_t *nprim, uint32_t *nv, uint32_t *step) {
     if (lagfx_vk_raster_order(r->vk)) return 0;   /* the legacy backend never has it: overlapping primitives of a fetch draw are split */
@@ -2186,6 +2198,19 @@ static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_dra
      * pipelines keep the static cull NONE, depth / stencil attachments are refused). Checked, not assumed: a pass that does carry a depth / stencil attachment, or a future change that applies
      * cull / stencil state without core 1.3, must not silently take this branch - the strip is refused (fbf_split_unsupported) until a front-face pipeline variant exists. */
     if (d->prim == 4u && *nprim > 1u && !vk_core13(r->vk) && (r->dsobj || A64_PRE13_APPLIES_RASTER_STATE)) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+    /* Values a sub-draw cannot keep (field-audit-vertex-step.md): every sub-draw is its own draw with instanceCount 1.
+     *  - a per-instance divisor >= 2 reads element floor((InstanceIndex - firstInstance) / divisor) + firstInstance = firstInstance = base + n: Metal reads base + n / rate. Counted (vtx_step_split_skipped).
+     *  - BuiltIn BaseInstance of a sub-draw is its firstInstance (base + n), the draw's base instance in Metal; BaseVertex of a NON-indexed sub-draw is its firstVertex (first + k * step), the draw's in Metal.
+     *    Detected from the vertex SPIR-V the pipeline carries; counted (fbf_split_unsupported). With one instance / one sub-draw the values are the draw's, so those draws are not touched. */
+    {
+        const lagfx_pipeline_desc_t *sd = &r->pipe->src.desc;
+        if (sd->n_vtx_inputs && d->instances > 1u && lagfx_pdesc_max_instance_rate(sd) > 1u) {
+            static unsigned n_ss; if (n_ss++ < 4u) LAGFX_WARN("g7-vtx-step: framebuffer-fetch split draw refused: per-instance step rate %u with %llu instances (each sub-draw moves firstInstance, which moves the divided element)", (unsigned)lagfx_pdesc_max_instance_rate(sd), (unsigned long long)d->instances);
+            p->diag2.exec.run.vtx_step_split_skipped++; return -1;
+        }
+        if (d->instances > 1u && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4425u /* BaseInstance */)) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+        if (!d->indexed && *nprim > 1u && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4424u /* BaseVertex */)) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+    }
     if (*nprim * d->instances > A64_FBF_SPLIT_MAX) { p->diag2.exec.fmt.fbf_split_capped++; return -1; }
     return 1;
 }

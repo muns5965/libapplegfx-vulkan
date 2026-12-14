@@ -1802,6 +1802,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-fetch-split-unit.c') and vulka
   test('arm64 fetch split vs instance / step / base values, rasterization order (no split) (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1'])
   test('arm64 fetch split vs instance / step / base values, split, dynamic rendering (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1'])
   test('arm64 fetch split vs instance / step / base values, split, legacy render pass (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+  test('arm64 fetch split vs instance / step / base values, split, no instance-rate divisor (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1', 'LAGFX_VK_NO_VERTEX_DIVISOR=1'])
 endif
 
 # P0 coordinate repro (guest matrix buffer -> mirror -> real ViewportToNDC AIR -> lavapipe pixels; late / in-place payload changes).
