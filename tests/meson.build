@@ -1822,6 +1822,29 @@ if fs.is_file(meson.current_source_dir() / 'arm64-mapped-unit.c') and vulkan_dep
   test('arm64 mapped textures (type 11) over guest surfaces (lavapipe, validation)', mp_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
 
+# Display / surface field audit (docs/field-audit-display-surface.md): non-default geometry of type-11 surfaces against expected values computed in the test (lavapipe); default backend and the legacy render pass.
+if fs.is_file(meson.current_source_dir() / 'arm64-display-surface-fields-unit.c') and vulkan_dep.found()
+  dsf_test = executable('arm64-display-surface-fields-unit',
+    'arm64-display-surface-fields-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('display-surface fields - non-default geometry vs model (lavapipe, validation)', dsf_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+  test('display-surface fields - non-default geometry vs model, legacy render pass forced (lavapipe, validation)', dsf_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 120)
+endif
+
+# VBL: lagfx_timer_tick_vblank online-event contract (CPU only; docs/field-audit-display-surface.md)
+if fs.is_file(meson.current_source_dir() / 'vbl-online-tick-unit.c')
+  vbl_test = executable('vbl-online-tick-unit',
+    'vbl-online-tick-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('vbl online tick contract (unit)', vbl_test)
+endif
+
 # Dirty-row write-back (LAGFX_WB_DIRTY, docs/writeback-dirty-region.md): randomized exec sequences must give byte-identical guest pages for the switch 0 / 1 / 2, mutation + unseen-writer checks must be detected (lavapipe, validation).
 if fs.is_file(meson.current_source_dir() / 'wb-dirty-unit.c') and vulkan_dep.found()
   wbd_test = executable('wb-dirty-unit',
