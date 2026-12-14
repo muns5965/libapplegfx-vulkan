@@ -4306,3 +4306,14 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-fetch-fmt-unit.c') and vu
   test('arm64 exec fetch + blend on RGBA16Float / two attachments (unit, lavapipe)', fetch_fmt_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
   test('arm64 exec fetch + blend on RGBA16Float / two attachments, legacy render pass forced (unit, lavapipe)', fetch_fmt_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
 endif
+
+# ARM64 mapped surfaces, =swap: an owed frame reaches the guest pages when the LAST object over the surface is released (ms_pay_last): two objects over one surface, task root change between render and release. Harness: arm64-mapped-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-mapped-pay-last-unit.c') and vulkan_dep.found()
+  mp_pay_last_test = executable('arm64-mapped-pay-last-unit',
+    'arm64-mapped-pay-last-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('arm64 mapped surfaces: owed frame paid by the last released object (two objects, root change; lavapipe, validation)', mp_pay_last_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
