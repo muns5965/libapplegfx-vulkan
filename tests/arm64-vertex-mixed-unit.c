@@ -386,6 +386,7 @@ static void test_capture_replay(void) {
 }
 #endif /* MIXED_NEW_API */
 
+#ifndef MIXED_NO_MAIN   /* arm64-fetch-split-unit.c reuses the helpers above with its own main */
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
@@ -405,6 +406,7 @@ int main(void) {
     lagfx_device_free(g_dev); free(g_mem);
     return 0;
 }
+#endif /* MIXED_NO_MAIN */
 #else
 int main(void) { puts("SKIP: built without Vulkan"); return 77; }
 #endif

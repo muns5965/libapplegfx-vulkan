@@ -1791,6 +1791,19 @@ if fs.is_file(meson.current_source_dir() / 'arm64-vertex-mixed-unit.c') and vulk
   test('arm64 vertex layouts with several buffers vs CPU model, no instance-rate divisor (unit, lavapipe)', vmixed_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_VERTEX_DIVISOR=1'])
 endif
 
+# Framebuffer-fetch split path (one sub-draw per primitive and instance) against vertex step functions, instance built-ins and base instance / base vertex: CPU model, split vs non-split, both render-pass backends.
+if fs.is_file(meson.current_source_dir() / 'arm64-fetch-split-unit.c') and vulkan_dep.found()
+  fsplit_test = executable('arm64-fetch-split-unit',
+    'arm64-fetch-split-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 fetch split vs instance / step / base values, rasterization order (no split) (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1'])
+  test('arm64 fetch split vs instance / step / base values, split, dynamic rendering (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1'])
+  test('arm64 fetch split vs instance / step / base values, split, legacy render pass (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+endif
+
 # P0 coordinate repro (guest matrix buffer -> mirror -> real ViewportToNDC AIR -> lavapipe pixels; late / in-place payload changes).
 if fs.is_file(meson.current_source_dir() / 'coord-late-uniform-unit.c') and vulkan_dep.found()
   coord_late_test = executable('coord-late-uniform-unit',
