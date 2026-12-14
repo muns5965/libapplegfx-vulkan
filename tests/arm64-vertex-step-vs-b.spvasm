@@ -1,0 +1,47 @@
+; vertex shader B: the corner comes from VertexIndex % 3 (constants: pixel corners (0.25,0.25) (3.75,0.25) (0.25,3.75) of a 4 x 4 cell on a 16 x 16 target, NDC),
+; the cell offset is the vec2 attribute at Location 0 (NDC; x right, y down is negative)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %vid %a %pos
+               OpDecorate %vid BuiltIn VertexIndex
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %a Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+       %bool = OpTypeBool
+         %v2 = OpTypeVector %float 2
+         %v4 = OpTypeVector %float 4
+        %pui = OpTypePointer Input %uint
+        %pv2 = OpTypePointer Input %v2
+        %pvo = OpTypePointer Output %v4
+        %vid = OpVariable %pui Input
+          %a = OpVariable %pv2 Input
+        %pos = OpVariable %pvo Output
+         %u1 = OpConstant %uint 1
+         %u2 = OpConstant %uint 2
+         %u3 = OpConstant %uint 3
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+        %xlo = OpConstant %float -0.96875
+        %xhi = OpConstant %float -0.53125
+        %yhi = OpConstant %float 0.96875
+        %ylo = OpConstant %float 0.53125
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %vv = OpLoad %uint %vid
+          %k = OpUMod %uint %vv %u3
+         %c1 = OpIEqual %bool %k %u1
+         %av = OpLoad %v2 %a
+         %ax = OpCompositeExtract %float %av 0
+         %ay = OpCompositeExtract %float %av 1
+         %bx = OpSelect %float %c1 %xhi %xlo
+         %by = OpIEqual %bool %k %u2
+         %cy = OpSelect %float %by %ylo %yhi
+          %x = OpFAdd %float %ax %bx
+          %y = OpFAdd %float %ay %cy
+          %p = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd

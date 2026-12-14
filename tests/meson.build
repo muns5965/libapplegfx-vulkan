@@ -1754,6 +1754,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-vertex-index-unit.c') and vulk
   test('arm64 vertex fetch / index handling vs CPU model (unit, lavapipe)', vi_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# Vertex step function / step rate / stride / instancing of the vertex layout (serialized descriptor -> pipeline -> lavapipe pixels) against an independent CPU model.
+if fs.is_file(meson.current_source_dir() / 'arm64-vertex-step-unit.c') and vulkan_dep.found()
+  vstep_test = executable('arm64-vertex-step-unit',
+    'arm64-vertex-step-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 vertex step / stride / instancing vs CPU model (unit, lavapipe)', vstep_test, env : ['LAGFX_VK_VALIDATION=1'])
+  test('arm64 vertex step / stride / instancing vs CPU model, legacy render pass (unit, lavapipe)', vstep_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+endif
+
 # P0 coordinate repro (guest matrix buffer -> mirror -> real ViewportToNDC AIR -> lavapipe pixels; late / in-place payload changes).
 if fs.is_file(meson.current_source_dir() / 'coord-late-uniform-unit.c') and vulkan_dep.found()
   coord_late_test = executable('coord-late-uniform-unit',

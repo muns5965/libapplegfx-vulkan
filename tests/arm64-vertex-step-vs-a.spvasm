@@ -1,0 +1,44 @@
+; vertex shader A: per-attribute position (Location 0, vec2, NDC), shifted by a cell offset derived from InstanceIndex:
+; x += 0.5 * (inst & 3), y -= 0.5 * ((inst >> 2) & 3)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %iid %a %pos
+               OpDecorate %iid BuiltIn InstanceIndex
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %a Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+         %v2 = OpTypeVector %float 2
+         %v4 = OpTypeVector %float 4
+        %pui = OpTypePointer Input %uint
+        %pv2 = OpTypePointer Input %v2
+        %pvo = OpTypePointer Output %v4
+        %iid = OpVariable %pui Input
+          %a = OpVariable %pv2 Input
+        %pos = OpVariable %pvo Output
+         %u2 = OpConstant %uint 2
+         %u3 = OpConstant %uint 3
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+       %fh = OpConstant %float 0.5
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %id = OpLoad %uint %iid
+         %av = OpLoad %v2 %a
+         %ax = OpCompositeExtract %float %av 0
+         %ay = OpCompositeExtract %float %av 1
+         %cx = OpBitwiseAnd %uint %id %u3
+         %sy = OpShiftRightLogical %uint %id %u2
+         %cy = OpBitwiseAnd %uint %sy %u3
+        %fcx = OpConvertUToF %float %cx
+        %fcy = OpConvertUToF %float %cy
+        %ox = OpFMul %float %fcx %fh
+        %oy = OpFMul %float %fcy %fh
+         %x = OpFAdd %float %ax %ox
+         %y = OpFSub %float %ay %oy
+          %p = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd
