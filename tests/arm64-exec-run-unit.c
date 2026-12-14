@@ -1120,6 +1120,40 @@ split_case_done:;
             g_blend.fetch = 0;
         }
     }
+    {   /* indexed strips WITH primitive restart through the framebuffer-fetch split (fbf_split_plan) with face culling: the facing of the odd triangles of a strip counts from the LAST restart, not from
+         * the draw start. Each case is compared against the same triangles drawn as a plain list (Metal strip rule: odd triangle (v1, v0, v2)), for both cull modes; on a backend that does not split
+         * (rasterization order) the strip goes through one draw and the comparison still has to hold. */
+        enum { NC = 3 };
+        static const uint16_t R = 0xffffu;
+        static const uint16_t si[NC][12] = { { 0, 1, R, 0, 1, 2, 3 }, { 0, 1, 2, R, 0, 1, 2, 3 }, { 0, 1, R, 0, 1, 2, R, 1, 2, 3 } };
+        static const uint32_t sn[NC] = { 7, 8, 10 };
+        static const uint16_t li[NC][12] = { { 0, 1, 2, 2, 1, 3 }, { 0, 1, 2, 0, 1, 2, 2, 1, 3 }, { 0, 1, 2, 1, 2, 3 } };
+        static const uint32_t ln[NC] = { 6, 9, 6 };
+        for (int ci = 0; ci < NC; ci++)
+            for (uint64_t cull = 1; cull <= 2; cull++) {
+                uint8_t imgs[2][RT_W * RT_H * 4];
+                for (int mode = 0; mode < 2; mode++) {
+                    lagfx_protocol_t *q = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+                    lagfx_task_entry_t *tq = def_task(q, 1);
+                    build_objects();
+                    if (mode == 0) va_write((uint64_t)VPN_IB << 14, si[ci], sn[ci] * 2u); else va_write((uint64_t)VPN_IB << 14, li[ci], ln[ci] * 2u);
+                    lagfx_a64_exec_set_pipeline_resolver(q, resolver, NULL);
+                    g_blend.fetch = 1;
+                    cb_reset(); cb_pass(REF_TEX, 2, blue); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_cmd(107, &cull, 8);
+                    cb_draw_indexed_prim(REF_IB, mode == 0 ? sn[ci] : ln[ci], mode == 0 ? 4u : 3u);
+                    exec(q, 1, cb_finish(), true);
+                    assert(q->diag2.exec.run.submit_failed == 0 && q->diag2.exec.run.draws == 1);
+                    assert(lagfx_a64_exec_readback_texture(q, tq, REF_TEX, imgs[mode], sizeof imgs[mode], &w, &h));
+                    lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); unmk(q);
+                    g_blend.fetch = 0;
+                }
+                if (memcmp(imgs[0], imgs[1], sizeof imgs[0])) {
+                    for (uint32_t y = 0; y < RT_H; y++) for (uint32_t x = 0; x < RT_W; x++) if (px(imgs[0], x, y) != px(imgs[1], x, y)) { fprintf(stderr, "case %d cull %llu: first difference at (%u,%u) strip %08x list %08x\n", ci, (unsigned long long)cull, x, y, px(imgs[0], x, y), px(imgs[1], x, y)); y = RT_H; break; }
+                }
+                assert(!memcmp(imgs[0], imgs[1], sizeof imgs[0]));
+            }
+        puts("PASS: framebuffer fetch, indexed strips with primitive restart and face culling (restart at odd / even positions, two restarts, cull front / back): identical to the same triangles drawn as a list");
+    }
     /* two attachments: BGRA8 slot 0 + RGBA16F slot 1, FS reads BOTH (dest_0 / dest_1 told apart) and writes both */
     {
         lagfx_protocol_t *q = mk(LAGFX_PROTO_ARM64_VMAPPLE);

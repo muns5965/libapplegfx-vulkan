@@ -2166,17 +2166,30 @@ static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_dra
     return 1;
 }
 
-static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, uint32_t index_start, uint64_t nprim, uint32_t nv, uint32_t step) {
+/* The restart index of an indexed strip is the largest value of the index type (Metal; the pipelines enable primitiveRestart for strips). Reads the index at element `pos` of the draw. */
+static bool fbf_index_is_restart(const lagfx_a64_draw_t *d, const lagfx_a64_obj_t *ib, uint32_t index_start, uint64_t pos) {
+    const uint32_t isz = d->index_type == 1u ? 4u : 2u;
+    const uint8_t *q = ib->map + d->index_offset + ((uint64_t)index_start + pos) * isz;
+    return isz == 4u ? (q[0] & q[1] & q[2] & q[3]) == 0xffu : (q[0] & q[1]) == 0xffu;
+}
+
+static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, const lagfx_a64_obj_t *ib, uint32_t index_start, uint64_t nprim, uint32_t nv, uint32_t step) {
     VkCommandBuffer cb = lagfx_a64_res_cmdbuf(r->x);
     const VkFrontFace base = r->es.winding == 1u ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     bool flipped = false, first = true;
     lagfx_status_t st = LAGFX_OK;
     p->diag2.exec.fmt.fbf_split_draws++;
-    for (uint64_t inst = 0; inst < d->instances && st == LAGFX_OK; inst++)
+    const bool restarts = d->indexed && d->prim == 4u && ib && ib->map;   /* an indexed strip may be cut by restart indices: the odd / even facing counts from the last cut */
+    for (uint64_t inst = 0; inst < d->instances && st == LAGFX_OK; inst++) {
+        uint64_t strip_start = 0, scanned = 0;   /* element where the current strip began / elements 0..scanned-1 already looked at */
         for (uint64_t k = 0; k < nprim && st == LAGFX_OK; k++) {
+            if (restarts) {
+                for (; scanned < k + 3u && scanned < d->count; scanned++) if (fbf_index_is_restart(d, ib, index_start, scanned)) strip_start = scanned + 1u;
+                if (strip_start > k) continue;   /* the window contains a restart index: no triangle (as Metal), nothing to draw */
+            }
             if (!first) fetch_barrier(r);
             first = false;
-            const bool odd = d->prim == 4u && (k & 1u);
+            const bool odd = d->prim == 4u && ((k - strip_start) & 1u);
             if (odd != flipped && vk_core13(r->vk)) r->vk->eds.front_face(cb, odd ? (base == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE) : base), flipped = odd;
             const uint32_t off = (uint32_t)(k * step), fi = (uint32_t)d->base_instance + (uint32_t)inst;
             if (p->diag2.exec.fmt.fbf_split_subdraws++ == 0u || k + inst == 0u) {   /* the first sub-draw of the draw goes through the encoder (dummy vertex buffer / log); the rest record directly: no per-sub-draw log line */
@@ -2185,6 +2198,7 @@ static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const la
             } else if (d->indexed) vkCmdDrawIndexed(cb, nv, 1u, index_start + off, (int32_t)d->base_vertex, fi);
             else vkCmdDraw(cb, nv, 1u, (uint32_t)d->first_vertex + off, fi);
         }
+    }
     if (flipped) r->vk->eds.front_face(cb, base);
     return st;
 }
@@ -2255,7 +2269,7 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
     if (plan < 0) { CNT(p).draws_skipped++; tag_partial(p, tag); return; }   /* over the split cap: refused and counted, never run unordered */
     const bool split = plan > 0;
     if (d.indexed) lagfx_translate_render_bind_index_buffer(&r->rs, ib->buf, d.index_offset, d.index_type == 1u ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-    if (split) st = fbf_draw_split(r, p, &d, index_start, sp_n, sp_nv, sp_step);
+    if (split) st = fbf_draw_split(r, p, &d, ib, index_start, sp_n, sp_nv, sp_step);
     else if (d.indexed) st = lagfx_translate_render_draw_indexed(&r->rs, (uint32_t)d.count, (uint32_t)d.instances, index_start, (int32_t)d.base_vertex, (uint32_t)d.base_instance);
     else st = lagfx_translate_render_draw(&r->rs, (uint32_t)d.count, (uint32_t)d.instances, (uint32_t)d.first_vertex, (uint32_t)d.base_instance);
     if (st != LAGFX_OK) { CNT(p).draws_skipped++; tag_partial(p, tag); return; }
