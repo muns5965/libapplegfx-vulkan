@@ -1,0 +1,8 @@
+# ThreadSanitizer suppressions for tests that run on lavapipe with the Khronos validation layer: those libraries are not built with -fsanitize=thread,
+# so their own synchronisation is invisible to TSan. Races whose stacks contain NO frame of these libraries (i.e. pure libapplegfx-vulkan code) are NOT suppressed.
+race:libVkLayer_khronos_validation.so
+race:libvulkan_lvp.so
+race:libvulkan.so
+race:libLLVM
+mutex:libvulkan_lvp.so
+mutex:libVkLayer_khronos_validation.so

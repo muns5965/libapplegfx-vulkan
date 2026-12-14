@@ -4555,3 +4555,9 @@ if fs.is_file(meson.current_source_dir() / 'final-nan-combined-unit.c') and vulk
   test('final dump + NaN attribution combined (unit, lavapipe + validation)', fnc_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 600)
   test('final dump + NaN attribution combined, legacy render pass forced (unit, lavapipe + validation)', fnc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 600)
 endif
+
+# Only in a ThreadSanitizer build (meson -Db_sanitize=thread): the same test with the async capture writer thread under TSan. The validation layer / lavapipe are not instrumented, so their frames are suppressed
+# (tests/tsan-lavapipe.supp); a race whose stacks are pure libapplegfx-vulkan code still fails the test (exit code 66).
+if get_option('b_sanitize').contains('thread') and fs.is_file(meson.current_source_dir() / 'final-nan-combined-unit.c') and vulkan_dep.found()
+  test('final dump + NaN attribution combined under ThreadSanitizer (async capture writer)', fnc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_COMBO_FRAMES=8', 'TSAN_OPTIONS=halt_on_error=0 history_size=4 detect_deadlocks=0 suppressions=' + meson.current_source_dir() / 'tsan-lavapipe.supp'], timeout : 900)
+endif

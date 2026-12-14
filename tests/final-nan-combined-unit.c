@@ -477,6 +477,13 @@ int main(void) {
     const unsigned FR = frames_env();
     static res_t R[16];
     const cfg_t C0 = { .frames = FR };
+    if (getenv("LAGFX_COMBO_ONE")) {   /* tooling mode (valgrind / sanitizers): ONE run of FINAL+NAN+DUMP_DATA, async when LAGFX_COMBO_ONE=2, then a clean shutdown; no checks beyond the run's own asserts */
+        cfg_t c = C0; c.fin = c.nan = c.dd = 1; c.async = atoi(getenv("LAGFX_COMBO_ONE")) == 2;
+        run_scene(&c, &R[0]); res_free(&R[0]); validate_cap_dir(R[0].dir);
+        lagfx_a64_capture_reset(); env_clear_all();
+        if (g_dev->vk->device != VK_NULL_HANDLE) { for (int i = 0; i < 4; i++) if (g_m[i]) vkDestroyShaderModule(g_dev->vk->device, g_m[i], NULL); if (g_pl) vkDestroyPipelineLayout(g_dev->vk->device, g_pl, NULL); if (g_dsl) vkDestroyDescriptorSetLayout(g_dev->vk->device, g_dsl, NULL); if (g_vs) vkDestroyShaderModule(g_dev->vk->device, g_vs, NULL); if (g_fs) vkDestroyShaderModule(g_dev->vk->device, g_fs, NULL); }
+        lagfx_device_free(g_dev); free(g_mem); rm_dir(R[0].dir); puts("PASS: one run"); return 0;
+    }
 
     /* ===== baseline twice (determinism of every compared quantity), FINAL alone, NAN alone, both ===== */
     cfg_t CF = C0; CF.fin = 1; cfg_t CN = C0; CN.nan = 1; cfg_t CFN = C0; CFN.fin = 1; CFN.nan = 1;
