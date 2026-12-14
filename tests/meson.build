@@ -1754,6 +1754,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-vertex-index-unit.c') and vulk
   test('arm64 vertex fetch / index handling vs CPU model (unit, lavapipe)', vi_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# ARM64 Blit / Copy records 300 / 302 / 303 with non-default level / slice / destination level / slice / 3D depth + image pitch (expected bytes computed in the test). Harness: arm64-exec-blit-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-blit-fields-unit.c') and vulkan_dep.found()
+  bf_test = executable('arm64-blit-fields-unit',
+    'arm64-blit-fields-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 blit / copy records: level, slice, 3D depth / pitches, options (unit, lavapipe + validation)', bf_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif
+
 # Vertex step function / step rate / stride / instancing of the vertex layout (serialized descriptor -> pipeline -> lavapipe pixels) against an independent CPU model.
 if fs.is_file(meson.current_source_dir() / 'arm64-vertex-step-unit.c') and vulkan_dep.found()
   vstep_test = executable('arm64-vertex-step-unit',
