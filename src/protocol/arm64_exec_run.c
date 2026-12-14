@@ -2268,6 +2268,13 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
     if (di) di->have = true, di->d = d, di->index_start = index_start, di->ib = ib;
     if (!bind_for_draw(r, p, d.prim)) { tag_partial(p, tag); return; }
     vb_range_diag(r, &d, index_start, ib, isz);
+    {   /* a step rate above 1 is a vertex-attribute divisor: with firstInstance != 0 Vulkan allows it only when the device reports supportsNonZeroFirstInstance (VUID of vkCmdDraw*) */
+        const lagfx_pipeline_desc_t *sd = &r->pipe->src.desc;
+        if (d.base_instance && sd->n_vtx_inputs && sd->vtx_step_func_plus1 == 3u && sd->vtx_step_rate_plus1 > 2u && !r->vk->vtx_divisor_nzfi) {
+            static unsigned n_bi; if (n_bi++ < 4u) LAGFX_WARN("g7-vtx-step: draw refused: per-instance step rate %u with base instance %llu, the device does not report supportsNonZeroFirstInstance", (unsigned)(sd->vtx_step_rate_plus1 - 1u), (unsigned long long)d.base_instance);
+            CNT(p).vtx_step_base_instance_skipped++, CNT(p).draws_skipped++; tag_partial(p, tag); return;
+        }
+    }
     lagfx_status_t st;
     uint64_t sp_n = 0; uint32_t sp_nv = 0, sp_step = 0;
     const int plan = fbf_split_plan(r, p, &d, &sp_n, &sp_nv, &sp_step);

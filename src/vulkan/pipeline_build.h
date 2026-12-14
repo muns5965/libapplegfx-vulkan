@@ -70,6 +70,16 @@ typedef struct {
      * The round8 heuristic is wrong for the CoreAnimation composites (real 48,
      * heuristic 24) and smears the geometry into horizontal bands. */
     uint32_t         vtx_stride;
+    /* Step function / step rate of the layout of the vertex buffer the attributes read (the MTLVertexBufferLayoutDescriptor of the serialized descriptor). The executor feeds ONE stream, so
+     * they apply to the whole binding 0. vtx_step_func_plus1 = MTLVertexStepFunction + 1 (0 = default = perVertex, so every zero-initialised caller is unchanged; 1 constant, 2 perVertex,
+     * 3 perInstance, 4 perPatch, 5 perPatchControlPoint); vtx_step_rate_plus1 = step rate + 1 (saturating), 0 = default = 1 (so a serialized rate of 0, which Metal does not define for these functions, stays distinguishable). Expressible: perVertex rate 1 (inputRate VERTEX); perInstance rate 1 (inputRate INSTANCE); perInstance
+     * rate N >= 2 only with the instance-rate divisor (vtx_divisor_max below, VkVertexInputBindingDivisorDescription). Everything else (constant, patch kinds, perVertex with a rate other
+     * than 1, a rate of 0 or above the device maximum) fails the pipeline (LAGFX_VIN_STEP_UNSUPPORTED), it is not read as per-vertex. Part of the descriptor identity (k_fields). */
+    uint8_t          vtx_step_func_plus1;
+    uint32_t         vtx_step_rate_plus1;
+    /* The device's instance-rate divisor: maxVertexAttribDivisor when VK_KHR/EXT_vertex_attribute_divisor (or core 1.4) is ENABLED, 0 = not enabled (lagfx_vk_state::vtx_divisor_max). Copied by
+     * the builders where vtx_fmt_valid is. Part of the descriptor identity: it decides whether a rate > 1 builds. */
+    uint32_t         vtx_divisor_max;
     /* GOAL-M2z: real per-attribute {MTLVertexFormat, offset} from the PSO
      * descriptor (sorted by offset; n_pso_attrs 0 = not decoded -> tight-pack
      * SFLOAT fallback). Fixes the rgba8 color attr read as SFLOAT NaN. */
@@ -250,7 +260,7 @@ VkFormat lagfx_pso_vertex_format_to_vk(uint32_t mtl_vertex_format);   /* VK_FORM
  * attribute in *bad_attr) when a decoded PSO attribute has a Metal vertex format that is not in the table; that attribute's format is VK_FORMAT_UNDEFINED, the others
  * are filled normally. lagfx_pipeline_build() fails the pipeline with LAGFX_ERR_PROTOCOL in that case. */
 /* Why lagfx_pipeline_vertex_input failed (reported through lagfx_pipeline_vertex_input_ex). */
-enum { LAGFX_VIN_OK = 0, LAGFX_VIN_UNKNOWN_FMT, LAGFX_VIN_NO_ATTR, LAGFX_VIN_NO_ATTR_AT_OFFSET, LAGFX_VIN_AMBIGUOUS_OFFSET, LAGFX_VIN_INCOMPATIBLE, LAGFX_VIN_UNKNOWN_SRC, LAGFX_VIN_FMT_UNSUPPORTED /* the device lacks VERTEX_BUFFER_BIT for the chosen VkFormat (vtx_caps.h) */ };
+enum { LAGFX_VIN_OK = 0, LAGFX_VIN_UNKNOWN_FMT, LAGFX_VIN_NO_ATTR, LAGFX_VIN_NO_ATTR_AT_OFFSET, LAGFX_VIN_AMBIGUOUS_OFFSET, LAGFX_VIN_INCOMPATIBLE, LAGFX_VIN_UNKNOWN_SRC, LAGFX_VIN_FMT_UNSUPPORTED /* the device lacks VERTEX_BUFFER_BIT for the chosen VkFormat (vtx_caps.h) */, LAGFX_VIN_STEP_UNSUPPORTED /* the layout's step function / rate has no Vulkan equivalent on this device (see vtx_step_func_plus1) */ };
 VkFormat lagfx_vin_adapt_class(VkFormat f, uint8_t cls);   /* Metal converts a fetched attribute to the shader-declared type: an unsigned integer format read by a float input becomes the SCALED format */
 bool lagfx_pipeline_vertex_input_ex(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
                                     VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why);

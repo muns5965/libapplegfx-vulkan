@@ -87,6 +87,8 @@ typedef struct {
     uint32_t nscan, scan[LAGFX_A64_PDESC_MAX_REFS];   /* diagnostic: every `04 <u32>` token naming a function (first-seen order); NEVER used to pick a render pipeline's stages */
     uint32_t nattrs; lagfx_a64_vattr_t attrs[LAGFX_A64_PDESC_MAX_ATTRS];   /* sorted by offset */
     uint32_t stride;                             /* 0 = not found */
+    uint32_t step_func, step_rate;               /* layout of the attributes' buffer: tag 1 / tag 2 as serialized (MTLVertexStepFunction: 0 constant, 1 perVertex, 2 perInstance, 3 perPatch, 4 perPatchControlPoint; INFER: Apple's public enum); a property that is
+                                                  * not serialized is its default: perVertex (1) / rate 1. Also 1 / 1 whenever the structured layout was not decoded (legacy scan). */
     lagfx_a64_blend_t color0;
 } lagfx_a64_pdesc_t;
 
@@ -115,6 +117,11 @@ bool lagfx_a64_payload_hash(lagfx_protocol_t *p, const lagfx_task_entry_t *task,
 
 #include "arm64_exec_run.h"
 #include "../air2spv/translate.h"
+
+/* The vertex layout of a decoded descriptor -> pipeline desc (attribute formats / offsets / buffer slots, stride, step function and rate). Returns false when the attributes name more than one
+ * buffer (the executor feeds one stream: nothing is written; the caller counts rf_multi_stream), true otherwise (also with no attribute: nothing is written). *vertex_buffer_index = the Metal
+ * buffer slot the stream is read from. Pure. */
+bool lagfx_a64_pdesc_to_vertex_desc(const lagfx_a64_pdesc_t *d, lagfx_pipeline_desc_t *desc, uint32_t *vertex_buffer_index);
 /* Binding map of one stage (pure, no Vulkan): reflects the SPIR-V (fragment modules already offset by LAGFX_A64_FRAG_BINDING_BASE) and appends one lagfx_a64_bind_t
  * per set-0 binding to bind[*n_bind], matching each to the n-th Metal argument of its kind in ab[] (see the definition). Returns LAGFX_A64_MAP_OK or why not;
  * *fbf_why = the LAGFX_A64_FBF_* reason for LAGFX_A64_MAP_FBFETCH. */

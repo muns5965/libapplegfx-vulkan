@@ -413,8 +413,18 @@ paired:
         stride = desc->vtx_stride;
     const char *vs = getenv("LAGFX_VTX_STRIDE");
     if (vs) { unsigned long s = strtoul(vs, NULL, 0); if (s >= off && s <= 256u) stride = (uint32_t)s; }
+    /* Step function / rate of the layout (pipeline_build.h vtx_step_func_plus1): only what Vulkan expresses is built, the rest fails this pipeline instead of reading per vertex. */
+    VkVertexInputRate rate_kind = VK_VERTEX_INPUT_RATE_VERTEX;
+    {
+        const uint32_t sf = desc->vtx_step_func_plus1, sr = desc->vtx_step_rate_plus1 ? desc->vtx_step_rate_plus1 - 1u : 1u;
+        bool step_ok;
+        if (sf == 0u || sf == 2u) step_ok = sr == 1u;                                                       /* perVertex: one fetch per vertex; another rate has no Vulkan form */
+        else if (sf == 3u) { rate_kind = VK_VERTEX_INPUT_RATE_INSTANCE; step_ok = sr == 1u || (sr >= 2u && sr <= desc->vtx_divisor_max); }   /* perInstance: divisor = rate (needs the extension for a rate above 1) */
+        else step_ok = false;                                                                                /* constant, perPatch, perPatchControlPoint */
+        if (!step_ok && ok) { ok = false; if (bad_attr) *bad_attr = 0u; if (why) *why = LAGFX_VIN_STEP_UNSUPPORTED; }
+    }
     *vbind = (VkVertexInputBindingDescription){
-        .binding = 0u, .stride = stride, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+        .binding = 0u, .stride = stride, .inputRate = rate_kind,
     };
     *out_n = nvi;
     return ok;
@@ -486,6 +496,8 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
      * positions come from the bound guest vertex buffer instead of unbound
      * (= 0 = degenerate = black). Gated by the caller setting n_vtx_inputs. */
     VkVertexInputBindingDescription   vbind = {0};
+    VkVertexInputBindingDivisorDescriptionKHR divisor_desc = {0};
+    VkPipelineVertexInputDivisorStateCreateInfoKHR divisor_ci = {0};
     VkVertexInputAttributeDescription vattr[8];
     uint32_t nvi_out = 0u, rw_locs[2] = { 0u, 0u };
     VkPipelineVertexInputStateCreateInfo vin = {
@@ -517,6 +529,9 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
                                why == LAGFX_VIN_NO_ATTR_AT_OFFSET ? "no decoded attribute at that offset" : why == LAGFX_VIN_AMBIGUOUS_OFFSET ? "more than one decoded attribute at that offset"
                                : why == LAGFX_VIN_INCOMPATIBLE ? "the decoded attribute has fewer components than the shader loads" : "source offset unknown while other inputs have one",
                                (unsigned)desc->n_pso_attrs);
+                else if (why == LAGFX_VIN_STEP_UNSUPPORTED)
+                    LAGFX_WARN("pipeline-build: vertex layout step function %d (MTLVertexStepFunction: 0 constant, 1 perVertex, 2 perInstance, 3 perPatch, 4 perPatchControlPoint) with step rate %u has no Vulkan form on this device (instance-rate divisor maximum %u: 0 = not enabled; perVertex needs rate 1); pipeline not built",
+                               (int)desc->vtx_step_func_plus1 - 1 < 0 ? 1 : (int)desc->vtx_step_func_plus1 - 1, (unsigned)(desc->vtx_step_rate_plus1 ? desc->vtx_step_rate_plus1 - 1u : 1u), (unsigned)desc->vtx_divisor_max);
                 else if (why == LAGFX_VIN_FMT_UNSUPPORTED)
                     LAGFX_WARN("pipeline-build: vertex attribute %u (Metal vertex format %u, class %u) maps to a VkFormat this device cannot fetch (no VERTEX_BUFFER_BIT, see the g7 vtxfmt line) and no shader-side conversion applies (%s); pipeline not built",
                                bad_attr, (unsigned)desc->pso_attr_fmt[bad_attr], (unsigned)desc->vtx_in_class[bad_attr], can_rw ? "not a UChar4 read by a float input" : "the descriptor carries no vertex SPIR-V");
@@ -530,6 +545,11 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
         }
         vin.vertexBindingDescriptionCount   = 1u;
         vin.pVertexBindingDescriptions      = &vbind;
+        if (vbind.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && desc->vtx_step_rate_plus1 > 2u) {   /* step rate N of a perInstance layout = divisor N (vin_build checked the device maximum) */
+            divisor_desc = (VkVertexInputBindingDivisorDescriptionKHR){ .binding = 0u, .divisor = desc->vtx_step_rate_plus1 - 1u };
+            divisor_ci = (VkPipelineVertexInputDivisorStateCreateInfoKHR){ .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR, .vertexBindingDivisorCount = 1u, .pVertexBindingDivisors = &divisor_desc };
+            vin.pNext = &divisor_ci;
+        }
         vin.vertexAttributeDescriptionCount = nvi_out;
         vin.pVertexAttributeDescriptions    = vattr;
         if (getenv("LAGFX_DUMP_SPV")) {

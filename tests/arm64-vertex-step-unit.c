@@ -8,7 +8,9 @@
  *   2 perInstance, 3 perPatch, 4 perPatchControlPoint); step rate default 1 (not serialized).
  * Metal semantics assumed by the model (NOT verified on Apple hardware, INFER): a perVertex stream is fetched at (first vertex + n); a perInstance stream at element
  * (base instance + instance / stepRate) of the instance numbered `instance` from 0; +y up in NDC, framebuffer y down.
- * Cases here: per-vertex streams (stride larger than the attribute, attribute at an offset, vertex buffer at an offset, other buffer slots), several instances, base instance, first vertex.
+ * Cases: per-vertex streams (stride larger than the attribute, attribute at an offset, vertex buffer at an offset, other buffer slots), several instances, base instance, first vertex; per-instance
+ * streams with step rate 1..4 (rate > 1 needs the instance-rate divisor; with a base instance also supportsNonZeroFirstInstance: refused and counted otherwise); constant / patch / odd rates refused;
+ * a guest stride (tag 165) that differs from the layout stride; the cache key. ONE stream only: a mixed per-vertex + per-instance layout needs two buffers, which the resolver refuses (rf_multi_stream).
  * SPDX-License-Identifier: MIT */
 #define main run_unit_main
 #include "arm64-exec-run-unit.c"
@@ -17,6 +19,7 @@
 #ifdef LAGFX_HAVE_VULKAN
 #include "arm64-vertex-step-shaders.h"
 #include "protocol/arm64_pipeline.h"
+#include "vulkan/pipeline_bundle.h"
 static float len2f(float x, float y) { float s = x * x + y * y, r = s > 1.f ? s : 1.f; for (int i = 0; i < 30; i++) r = 0.5f * (r + s / r); return r; }   /* no libm */
 static float absf(float v) { return v < 0 ? -v : v; }
 #define BLUE 0xff0000ffu
@@ -74,19 +77,17 @@ static bool resolver_s(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t
     struct lagfx_vk_state *vk = ((lagfx_device_t *)p->dev)->vk;
     uint8_t blob[256]; lagfx_a64_pdesc_t pd;
     const uint32_t n = build_blob(blob, &g_s.vd);
-    assert(lagfx_a64_pdesc_decode(blob, n, NULL, NULL, &pd) && pd.nattrs == 1 && pd.attrs[0].fmt == 29 && pd.attrs[0].off == g_s.vd.attr_off && pd.attrs[0].bufidx == g_s.vd.buf && pd.stride == g_s.vd.stride);
+    assert(lagfx_a64_pdesc_decode(blob, n, NULL, NULL, &pd) && pd.nattrs == 1 && pd.attrs[0].fmt == 29 && pd.attrs[0].off == g_s.vd.attr_off && pd.attrs[0].bufidx == g_s.vd.buf && pd.stride == g_s.vd.stride
+           && pd.step_func == (g_s.vd.step_func >= 0 ? (uint32_t)g_s.vd.step_func : 1u) && pd.step_rate == (g_s.vd.step_rate >= 0 ? (uint32_t)g_s.vd.step_rate : 1u));   /* tags 1 / 2 parsed, defaults when absent */
     memset(out, 0, sizeof *out);
     out->desc.vertex_shader = g_s.shader == 0 ? mod(vk, 0, k_vs_step_a_spv, sizeof k_vs_step_a_spv) : mod(vk, 1, k_vs_step_b_spv, sizeof k_vs_step_b_spv);
     out->desc.fragment_shader = mod(vk, 2, k_fs_spv, sizeof k_fs_spv);
     out->desc.layout = vk->empty_layout;
-    /* the same fields arm64_pipeline.c fills from the decoded descriptor */
+    /* the same fields arm64_pipeline.c fills from the decoded descriptor (the shared helper) */
     out->desc.n_vtx_inputs = 1, out->desc.vtx_in_loc[0] = 0, out->desc.vtx_in_comp[0] = 2;
     out->desc.pso_attrs_serialized = 1;
-    out->vertex_buffer_index = pd.attrs[0].bufidx;
-    out->desc.n_pso_attrs = (uint8_t)pd.nattrs;
-    out->desc.pso_attr_fmt[0] = pd.attrs[0].fmt, out->desc.pso_attr_off[0] = pd.attrs[0].off, out->desc.pso_attr_buf[0] = pd.attrs[0].bufidx;
-    out->desc.pso_attr_buf_known = 1u;
-    out->desc.vtx_stride = pd.stride;
+    assert(lagfx_a64_pdesc_to_vertex_desc(&pd, &out->desc, &out->vertex_buffer_index));
+    out->desc.vtx_divisor_max = vk->vtx_divisor_max;
     return true;
 }
 
@@ -144,6 +145,7 @@ typedef struct {
     uint32_t first;             /* first vertex */
     uint32_t instances, base;   /* instance count, base instance */
     uint32_t slot;              /* buffer slot the vertex buffer is bound to */
+    uint64_t guest_stride;      /* != 0: bound with tag 165 (setVertexBuffers with the guest's own attribute stride) instead of tag 125 */
     const char *what;
 } cfg_t;
 static const uint32_t k_junk = 0x7fc00001u;   /* a NaN: a stride / offset slip that reads padding gives a visibly wrong picture */
@@ -186,7 +188,8 @@ static lagfx_protocol_t *run_cfg(const cfg_t *c, uint8_t *img) {
     lagfx_a64_exec_set_pipeline_resolver(p, resolver_s, NULL);
     static const double blue[4] = { 0, 0, 1, 1 };
     cb_reset(); cb_pass(REF_TEX, 2, blue); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE);
-    { uint8_t r[20]; p32(r, 0, c->slot), p32(r, 4, 1), p32(r, 8, REF_VB), p64(r, 12, c->vb_off); cb_cmd(125, r, 20); }
+    if (c->guest_stride) { uint8_t r[28]; p32(r, 0, c->slot), p32(r, 4, 1), p32(r, 8, REF_VB), p64(r, 12, c->vb_off), p64(r, 20, c->guest_stride); cb_cmd(165, r, 28); }
+    else { uint8_t r[20]; p32(r, 0, c->slot), p32(r, 4, 1), p32(r, 8, REF_VB), p64(r, 12, c->vb_off); cb_cmd(125, r, 20); }
     { uint8_t r[12] = {0}; p16(r, 0, (uint16_t)c->first), p16(r, 2, 3), p16(r, 4, (uint16_t)c->instances), p16(r, 6, (uint16_t)c->base), p16(r, 8, 3); cb_cmd(5, r, 12); }   /* 0x05: start, count 3, instances, base instance, triangles */
     exec(p, 1, cb_finish(), true);
     assert(p->diag2.exec.run.submit_failed == 0);
@@ -203,6 +206,23 @@ static void check(const cfg_t *c) {
     done(p);
 }
 
+static void test_guest_stride(void) {
+    /* Tag 165 carries a stride of the guest's own. The device answer does NOT advertise supportsDynamicAttributeStride, so a real guest does not send it (docs/agx-tag-correspondence.md); this pins what the
+     * executor does if it arrives anyway: the layout's stride builds the pipeline and fetches the data (the buffer is laid out with it), the guest stride is only compared and counted. */
+    cfg_t c = { .shader = 0, .vd = { .attr_off = 8, .buf = 0, .stride = 24, .step_func = -1, .step_rate = -1 }, .vb_off = 0, .instances = 2, .base = 1, .slot = 0, .guest_stride = 40, .what = "tag 165 stride 40, layout stride 24" };
+    uint8_t img[RT_W * RT_H * 4], m[RT_W * RT_H];
+    model(&c, m);
+    lagfx_protocol_t *p = run_cfg(&c, img);
+    assert(p->diag2.exec.run.draws == 1 && p->diag2.exec.run.vbs_draws_diff == 1 && p->diag2.exec.run.vbs_draws_equal == 0);
+    compare(img, m, c.what);
+    done(p);
+    c.guest_stride = 24; c.what = "tag 165 stride 24 = layout stride";
+    p = run_cfg(&c, img);
+    assert(p->diag2.exec.run.draws == 1 && p->diag2.exec.run.vbs_draws_equal == 1 && p->diag2.exec.run.vbs_draws_diff == 0);
+    compare(img, m, c.what);
+    done(p);
+    puts("PASS: a tag 165 stride that differs from the layout stride is counted; the layout stride is used (dynamic stride is not supported, not advertised)");
+}
 static void test_per_vertex(void) {
     /* per-vertex stream (the default layout: no step function / rate serialized), position at an offset, stride larger than the attribute, instances and base instance through InstanceIndex */
     static const struct { uint32_t off, stride, vb_off, first, inst, base, buf; const char *w; } L[] = {
@@ -220,14 +240,86 @@ static void test_per_vertex(void) {
     puts("PASS: per-vertex streams (stride larger than the attribute, attribute offset, vertex buffer offset, buffer slots, first vertex, instances, base instance) match the CPU model on lavapipe");
 }
 
+//STEP-B-BEGIN
+static uint32_t g_max_inst_div;   /* the device's instance-rate divisor maximum (0 = the feature is not enabled) */
+static void expect_refused(const cfg_t *c, bool base_instance_counter) {   /* nothing drawn: the target keeps its clear colour */
+    uint8_t img[RT_W * RT_H * 4];
+    lagfx_protocol_t *p = run_cfg(c, img);
+    if (p->diag2.exec.run.draws != 0 || (base_instance_counter && p->diag2.exec.run.vtx_step_base_instance_skipped != 1)) { fprintf(stderr, "(%s): expected a refused draw\n", c->what); assert(!"draw not refused"); }
+    for (uint32_t k = 0; k < RT_W * RT_H; k++) assert(px(img, k % RT_W, k / RT_W) == BLUE);
+    done(p);
+}
+
+static void test_per_instance(void) {
+    /* the whole stream per instance (step function 2): element = base instance + instance / step rate. Rate 1 is serialized as an explicit tag 1 with the default rate omitted. */
+    static const struct { uint32_t off, stride, vb_off, inst, base, buf; int64_t rate; const char *w; } L[] = {
+        { 0, 8, 0, 1, 0, 0, -1, "per-instance rate 1 (default rate), 1 instance" },
+        { 0, 8, 0, 4, 0, 0, -1, "per-instance rate 1, 4 instances" },
+        { 8, 24, 0, 5, 0, 0, 1, "per-instance rate 1 (explicit), stride 24 attribute @8, 5 instances" },
+        { 0, 16, 8, 3, 6, 0, -1, "per-instance rate 1, base instance 6, vb offset 8" },
+        { 0, 8, 0, 4, 0, 0, 2, "per-instance rate 2, 4 instances" },
+        { 8, 24, 0, 5, 0, 0, 2, "per-instance rate 2, 5 instances, stride 24" },
+        { 0, 16, 4, 6, 3, 0, 3, "per-instance rate 3, 6 instances, base instance 3" },
+        { 8, 32, 0, 8, 2, 1, 4, "per-instance rate 4, 8 instances, base instance 2, stride 32, buffer slot 1" },
+        { 0, 8, 0, 2, 5, 3, 2, "per-instance rate 2, 2 instances, base instance 5, buffer slot 3" },
+    };
+    uint32_t n_refused = 0;
+    for (uint32_t i = 0; i < sizeof L / sizeof *L; i++) {
+        cfg_t c = { .shader = 1, .vd = { .attr_off = L[i].off, .buf = L[i].buf, .stride = L[i].stride, .step_func = 2, .step_rate = L[i].rate }, .vb_off = L[i].vb_off,
+                    .instances = L[i].inst, .base = L[i].base, .slot = L[i].buf, .what = L[i].w };
+        if (L[i].rate > 1 && !g_max_inst_div) { expect_refused(&c, false); n_refused++; continue; }   /* no divisor extension on the device: only rate 1 exists */
+        if (L[i].rate > 1 && L[i].base && !g_dev->vk->vtx_divisor_nzfi) {
+            /* a divisor other than 1 with firstInstance != 0 is only allowed when the device reports supportsNonZeroFirstInstance (lavapipe: 0): the draw is refused and counted, nothing is drawn */
+            expect_refused(&c, true); n_refused++;
+            continue;
+        }
+        check(&c);
+    }
+    fprintf(stderr, "per-instance: %u configurations refused (step rate > 1: no divisor on the device, or with a base instance and no supportsNonZeroFirstInstance)\n", n_refused);
+    puts("PASS: per-instance streams (step rate 1, 2, 3, 4; base instance; stride larger than the attribute; buffer slots) match the CPU model on lavapipe");
+}
+static void test_cache_key(void) {
+    /* the step function, the step rate and the device divisor limit select a different VkPipeline: all three are part of the descriptor identity (lagfx_pipeline_desc_hash: pipeline cache / quarantine key, bundle fields) */
+    lagfx_pipeline_desc_t a; memset(&a, 0, sizeof a);
+    a.n_vtx_inputs = 1, a.vtx_in_comp[0] = 2, a.vtx_stride = 8;
+    const uint64_t h0 = lagfx_pipeline_desc_hash(&a);
+    lagfx_pipeline_desc_t b = a; b.vtx_step_func_plus1 = 3;                     assert(lagfx_pipeline_desc_hash(&b) != h0);
+    lagfx_pipeline_desc_t c = b; c.vtx_step_rate_plus1 = 3;                     assert(lagfx_pipeline_desc_hash(&c) != lagfx_pipeline_desc_hash(&b));
+    lagfx_pipeline_desc_t d = c; d.vtx_divisor_max = 8;                         assert(lagfx_pipeline_desc_hash(&d) != lagfx_pipeline_desc_hash(&c));
+    lagfx_pipeline_desc_t e = c; e.vtx_step_rate_plus1 = 4;                     assert(lagfx_pipeline_desc_hash(&e) != lagfx_pipeline_desc_hash(&c));
+    assert(lagfx_pipeline_desc_hash(&a) == h0);
+    puts("PASS: step function, step rate and the device divisor limit change the descriptor hash");
+}
+static void test_unsupported_steps(void) {
+    /* step functions / rates Vulkan cannot express: the pipeline fails (nothing is drawn, nothing is read per vertex instead) */
+    static const struct { int func; int64_t rate; const char *w; } U[] = {
+        { 0, -1, "constant" }, { 0, 0, "constant, rate 0" }, { 3, -1, "perPatch" }, { 4, -1, "perPatchControlPoint" },
+        { 1, 3, "perVertex with step rate 3" }, { 2, 0, "perInstance with step rate 0" },
+    };
+    for (uint32_t i = 0; i < sizeof U / sizeof *U; i++) {
+        cfg_t c = { .shader = 1, .vd = { .attr_off = 0, .buf = 0, .stride = 8, .step_func = U[i].func, .step_rate = U[i].rate }, .vb_off = 0, .instances = 2, .base = 0, .slot = 0, .what = U[i].w };
+        expect_refused(&c, false);
+    }
+    puts("PASS: constant / patch step functions, perVertex with a rate, rate 0 are refused (no draw), not read as per-vertex");
+}
+//STEP-B-END
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
     assert(g_dev);
     if (!(g_dev->vk && g_dev->vk->initialized)) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
+    g_max_inst_div = g_dev->vk->vtx_divisor_max;
+    fprintf(stderr, "device: instance-rate divisor max=%u supportsNonZeroFirstInstance=%d\n", (unsigned)g_dev->vk->vtx_divisor_max, (int)g_dev->vk->vtx_divisor_nzfi);
     test_per_vertex();
     assert(g_ndistinct >= 6);
-        printf("%u distinct expected pictures over %u configurations\n", g_ndistinct, g_cfg);
+    test_guest_stride();
+    //STEP-B-BEGIN
+    test_per_instance();
+    test_unsupported_steps();
+    test_cache_key();
+    //STEP-B-END
+    printf("%u distinct expected pictures over %u configurations\n", g_ndistinct, g_cfg);
     lagfx_device_free(g_dev); free(g_mem);
     return 0;
 }

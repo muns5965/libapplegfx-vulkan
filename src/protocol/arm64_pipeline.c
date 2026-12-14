@@ -267,7 +267,7 @@ static bool decode_vertex_desc(const uint8_t *b, uint32_t limit, lagfx_a64_pdesc
     uint64_t asec = root + rv[0], lsec = root + rv[1];
     uint32_t na = 0, nl = 0;
     if (!vdesc_section(b, limit, asec, &na) || (rh[1] && !vdesc_section(b, limit, lsec, &nl))) return false;
-    out->nattrs = 0, out->stride = 0;
+    out->nattrs = 0, out->stride = 0, out->step_func = 1u, out->step_rate = 1u;
     for (uint32_t i = 0; i < na; i++) {
         uint64_t e = asec + lagfx_le32(b + asec + 4u + 4u * i);
         uint32_t av[4]; uint8_t ah[4];
@@ -287,9 +287,23 @@ static bool decode_vertex_desc(const uint8_t *b, uint32_t limit, lagfx_a64_pdesc
             uint64_t e = lsec + lagfx_le32(b + lsec + 4u + 4u * i);
             uint32_t lv[4]; uint8_t lh[4];
             if (e >= limit || !entry_fields(b, limit, (uint32_t)e, 4u, lv, lh, NULL)) return false;
-            if (lv[0] == bi && lh[3]) { out->stride = lv[3]; break; }
+            if (lv[0] == bi && lh[3]) { out->stride = lv[3]; if (lh[1]) out->step_func = lv[1]; if (lh[2]) out->step_rate = lv[2]; break; }
         }
     }
+    return true;
+}
+
+bool lagfx_a64_pdesc_to_vertex_desc(const lagfx_a64_pdesc_t *d, lagfx_pipeline_desc_t *desc, uint32_t *vertex_buffer_index) {
+    if (!d->nattrs) return true;
+    for (uint32_t a = 1; a < d->nattrs; a++) if (d->attrs[a].bufidx != d->attrs[0].bufidx) return false;
+    if (vertex_buffer_index) *vertex_buffer_index = d->attrs[0].bufidx;
+    desc->n_pso_attrs = (uint8_t)d->nattrs;
+    for (uint32_t a = 0; a < d->nattrs; a++) desc->pso_attr_fmt[a] = d->attrs[a].fmt, desc->pso_attr_off[a] = d->attrs[a].off, desc->pso_attr_buf[a] = d->attrs[a].bufidx;
+    desc->pso_attr_buf_known = 1u;
+    desc->vtx_stride = d->stride;
+    /* step function / rate: the defaults (perVertex, 1) are stored as 0 so that they hash like a descriptor that never carried them */
+    desc->vtx_step_func_plus1 = d->step_func == 1u ? 0u : (uint8_t)(d->step_func > 250u ? 250u : d->step_func + 1u);
+    desc->vtx_step_rate_plus1 = d->step_rate == 1u ? 0u : d->step_rate == 0xffffffffu ? 0xffffffffu : d->step_rate + 1u;
     return true;
 }
 
@@ -341,7 +355,7 @@ bool lagfx_a64_pdesc_decode(const uint8_t *blob, uint32_t n, bool (*is_fn)(void 
         out->nrefs = nscan;
     }
     if (!decode_vertex_desc(blob, limit, out)) {   /* not the serialized-descriptor shape: the legacy byte scan */
-    out->nattrs = 0, out->stride = 0;
+    out->nattrs = 0, out->stride = 0, out->step_func = 1u, out->step_rate = 1u;
     /* vertex attributes: `01 04 <fmt> 02 04 <off> 03 04 <bufidx>` (object_resolver.c lagfx_parse_pso_vertex_attrs, same plausibility limits) */
     for (uint32_t i = 16u; i + 18u <= limit; i++) {
         if (blob[i] != 0x01u || blob[i + 1u] != 0x04u || blob[i + 6u] != 0x02u || blob[i + 7u] != 0x04u || blob[i + 12u] != 0x03u || blob[i + 13u] != 0x04u) continue;
@@ -812,12 +826,7 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
     out->desc.n_vtx_inputs = (uint8_t)nvi;
     out->desc.pso_attrs_serialized = nvi ? 1u : 0u;   /* the descriptor is the layout source: a reflected input without a decoded attribute fails the pipeline (lagfx_pipeline_vertex_input) */
     if (nvi && d.nattrs) {
-        for (uint32_t a = 1; a < d.nattrs; a++) if (d.attrs[a].bufidx != d.attrs[0].bufidx) { CNTP(p).rf_multi_stream++; goto done; }
-        out->vertex_buffer_index = d.attrs[0].bufidx;
-        out->desc.n_pso_attrs = (uint8_t)d.nattrs;
-        for (uint32_t a = 0; a < d.nattrs; a++) out->desc.pso_attr_fmt[a] = d.attrs[a].fmt, out->desc.pso_attr_off[a] = d.attrs[a].off, out->desc.pso_attr_buf[a] = d.attrs[a].bufidx;
-        out->desc.pso_attr_buf_known = 1u;
-        out->desc.vtx_stride = d.stride;
+        if (!lagfx_a64_pdesc_to_vertex_desc(&d, &out->desc, &out->vertex_buffer_index)) { CNTP(p).rf_multi_stream++; goto done; }
     }
 
     /* descriptor bindings: fragment bindings move to a range disjoint from the vertex module's (as the x86 draw path does), then the merged set-0 layout */
@@ -871,6 +880,7 @@ bool lagfx_a64_pipeline_resolve(void *ctx, lagfx_protocol_t *p, const lagfx_task
     out->desc.fragment_spv = (const uint32_t *)fspv, out->desc.fragment_spv_bytes = fsz;
     out->desc.caps_enabled = vk->caps_enabled;
     lagfx_pdesc_set_vtxmask(&out->desc, vk->vtx_fmt_mask), out->desc.vtx_fmt_valid = vk->vtx_fmt_valid;   /* per-device vertex format support (vtx_caps.h) */
+    out->desc.vtx_divisor_max = vk->vtx_divisor_max;   /* the device's instance-rate divisor (0 = not enabled): decides whether a step rate above 1 builds */
     {
         lagfx_a64_slot_status_t st;
         if (lagfx_a64_blend_to_desc_ex(&d.color0, &out->desc, &st) && st.s[0] == LAGFX_A64_SLOT_MAPPED) {

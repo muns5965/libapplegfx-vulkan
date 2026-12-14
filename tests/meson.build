@@ -1764,6 +1764,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-vertex-step-unit.c') and vulka
   )
   test('arm64 vertex step / stride / instancing vs CPU model (unit, lavapipe)', vstep_test, env : ['LAGFX_VK_VALIDATION=1'])
   test('arm64 vertex step / stride / instancing vs CPU model, legacy render pass (unit, lavapipe)', vstep_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+  test('arm64 vertex step / stride / instancing vs CPU model, no instance-rate divisor (unit, lavapipe)', vstep_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_VERTEX_DIVISOR=1'])
 endif
 
 # P0 coordinate repro (guest matrix buffer -> mirror -> real ViewportToNDC AIR -> lavapipe pixels; late / in-place payload changes).

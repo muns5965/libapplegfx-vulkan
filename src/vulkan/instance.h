@@ -41,6 +41,9 @@ struct lagfx_vk_state {
     uint32_t caps_enabled, caps_missing;
     /* Vertex-attribute formats THIS device can fetch (vtx_caps.h): bit i = lagfx_vtxcap_format(i) has VERTEX_BUFFER_BIT; vtx_fmt_valid = probed. Copied into lagfx_pipeline_desc_t by the pipeline builders. */
     uint64_t vtx_fmt_mask; bool vtx_fmt_valid;
+    /* Instance-rate vertex divisor (VK_KHR/EXT_vertex_attribute_divisor or core 1.4), ENABLED at device creation: maxVertexAttribDivisor (0 = not enabled: only step rate 1 is expressible) and
+     * supportsNonZeroFirstInstance (a draw with a base instance != 0 may use a divisor != 1 only when set; the EXT form does not report it: false). Copied into lagfx_pipeline_desc_t by the pipeline builders. */
+    uint32_t vtx_divisor_max; bool vtx_divisor_nzfi;
     /* Subgroup properties (device creation): size and the VK_EXT_subgroup_size_control range; sg_control = the feature is ENABLED and COMPUTE may carry a required size */
     uint32_t sg_size, sg_min, sg_max, sg_required_stages;
     bool sg_control, sg_full /* computeFullSubgroups SUPPORTED by the device; never requested at vkCreateDevice */, sg_ext_queried;   /* sg_ext_queried: min/max/stages came from VK_EXT_subgroup_size_control on a device below 1.3 */

@@ -475,6 +475,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     bool have_spirv14_ext = has_ext(dext, dext_n, "VK_KHR_spirv_1_4") && has_ext(dext, dext_n, "VK_KHR_shader_float_controls");
     const bool ext_lr = has_ext(dext, dext_n, "VK_KHR_dynamic_rendering_local_read");
     const bool ext_eds1 = has_ext(dext, dext_n, "VK_EXT_extended_dynamic_state");   /* evaluated here: dext is freed below */
+    const bool ext_vad_khr = has_ext(dext, dext_n, "VK_KHR_vertex_attribute_divisor"), ext_vad_ext = has_ext(dext, dext_n, "VK_EXT_vertex_attribute_divisor");   /* instance-rate divisor (step rate > 1 of a per-instance vertex layout) */
     const bool ext_sgc = has_ext(dext, dext_n, "VK_EXT_subgroup_size_control");   /* pre-1.3 form of subgroup size control (same feature/property layout as the 1.3 core structs) */
     const bool ext_demote = has_ext(dext, dext_n, "VK_EXT_shader_demote_to_helper_invocation");   /* the pre-1.3 form of DemoteToHelperInvocation (same feature, same SPIR-V capability; the SPIR-V side declares SPV_EXT_demote_to_helper_invocation below 1.6) */
     /* Opt-in cubic filtering (filter_cubic.h): only requested with LAGFX_CUBIC=1; the extension has no feature struct. The EXT form is preferred, the IMG alias is used on a device that lacks it. */
@@ -854,6 +855,8 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     s->have_sample_rate_shading = feat2.features.sampleRateShading == VK_TRUE;
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds_en = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .extendedDynamicState = VK_TRUE };
     bool eds_ext_on = false;
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR vad_en = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR, .vertexAttributeInstanceRateDivisor = VK_TRUE };
+    uint32_t vad_max = 0; bool vad_nzfi = false;   /* enabled: maxVertexAttribDivisor, supportsNonZeroFirstInstance (KHR property only; the EXT form does not say: false) */
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_en = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
     bool raster_poly_on = false, raster_clamp_on = false;
     local_read_feat_t lr_en = { .sType = (VkStructureType)1000232000, .dynamicRenderingLocalRead = VK_TRUE };
@@ -911,6 +914,26 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
                 wanted_dev_exts[wanted_dev_n++] = "VK_EXT_extended_dynamic_state";
                 dci.enabledExtensionCount = wanted_dev_n, dci.ppEnabledExtensionNames = wanted_dev_exts;
                 eds_ext_on = true;
+            }
+        }
+        if ((ext_vad_khr || ext_vad_ext || (VK_VERSION_MAJOR(s->phys_props.apiVersion) == 1u && VK_VERSION_MINOR(s->phys_props.apiVersion) >= 4u)) && !getenv("LAGFX_VK_NO_VERTEX_DIVISOR") && wanted_dev_n < 23u) {
+            /* VK_{KHR,EXT}_vertex_attribute_divisor (core in 1.4): the instance-rate divisor of a per-instance vertex binding. Without it only step rate 1 is expressible (pipeline_build.c refuses the rest). */
+            VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR qv = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR };
+            VkPhysicalDeviceFeatures2 q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &qv };
+            vkGetPhysicalDeviceFeatures2(s->phys_device, &q);
+            if (qv.vertexAttributeInstanceRateDivisor) {
+                const bool khr_props = ext_vad_khr || !ext_vad_ext;   /* core 1.4 / the KHR extension: the KHR property struct (EXT-only device: the EXT one) */
+                VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR pk = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR };
+                VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT pe = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT };
+                VkPhysicalDeviceProperties2 pq = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = khr_props ? (void *)&pk : (void *)&pe };
+                vkGetPhysicalDeviceProperties2(s->phys_device, &pq);
+                vad_max = khr_props ? pk.maxVertexAttribDivisor : pe.maxVertexAttribDivisor;
+                vad_nzfi = khr_props && pk.supportsNonZeroFirstInstance == VK_TRUE;
+                vad_en.pNext = feat13.pNext; feat13.pNext = &vad_en;
+                if (ext_vad_khr || ext_vad_ext) {
+                    wanted_dev_exts[wanted_dev_n++] = ext_vad_khr ? "VK_KHR_vertex_attribute_divisor" : "VK_EXT_vertex_attribute_divisor";
+                    dci.enabledExtensionCount = wanted_dev_n, dci.ppEnabledExtensionNames = wanted_dev_exts;
+                }
             }
         }
         if (want_eds3 && lagfx_env_is_one("LAGFX_RASTER_EXT")) {   /* opt-in: polygon mode (fill mode, tag 124) and depth clamp (depth clip mode, tag 109) as dynamic state; only what the device offers is enabled */
@@ -1081,6 +1104,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     s->have_timeline_semaphore     = have_timeline_semaphore_feat;
     s->have_descriptor_indexing    = have_descriptor_indexing;
     s->have_shader_object          = want_shader_object;
+    s->vtx_divisor_max = vad_max, s->vtx_divisor_nzfi = vad_nzfi;   /* 0 = divisor feature not enabled */
     s->have_extended_dynamic_state3= want_eds3;
     s->have_eds = false; s->eds_ext = false; memset(&s->eds, 0, sizeof s->eds);
     {   /* the dynamic encoder state: core names on >= 1.3, the EXT names when the extension was enabled */
