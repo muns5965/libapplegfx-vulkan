@@ -6,6 +6,7 @@
 #include "arm64_completion.h"
 #include <pthread.h>
 #include "vulkan/render_pass.h"
+#include "half_census.h"
 #include "arm64_resources.h"
 #include "arm64_exec_decode.h"
 #include "display_diag.h"
@@ -3358,10 +3359,12 @@ static void probe_swap_image(lagfx_protocol_t *p, uint64_t mapping_id, uint64_t 
     if (!readback_obj(p, m, o, img, need, &w, &h)) { p->diag2.disp.image_probe_unavail++; LAGFX_LOG("g7-gpu-image: swap=%llu mapping=%llu readback_unavailable (busy / unsupported)", (unsigned long long)swap_no, (unsigned long long)mapping_id); free(img); return; }
     uint64_t hash = 1469598103934665603ull, nb = 0, nalpha = 0; uint32_t x0 = w, y0 = h, x1 = 0, y1 = 0, fx = 0, fy = 0; bool first = false; uint8_t fpx[8] = {0};
     uint64_t seen[16]; uint32_t nseen = 0; bool overflow = false;
-    float maxv = 0.0f; uint32_t mx = 0, my = 0; uint64_t nbright = 0; uint8_t mpx[8] = {0};   /* brightest channel seen, where, and how many pixels have a channel >= 0.25 */
+    float maxv = 0.0f; uint32_t mx = 0, my = 0; uint64_t nbright = 0; uint8_t mpx[8] = {0};
+    lagfx_half_census_t fpc; lagfx_half_census_init(&fpc, w, h);   /* NaN / Inf / >1 census over EVERY pixel (also those the black test hides) */
     for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
         const uint8_t *q = img + ((size_t)y * w + x) * o->bpp;
         for (uint32_t k = 0; k < o->bpp; k++) hash = (hash ^ q[k]) * 1099511628211ull;
+        if (o->bpp == 8u) lagfx_half_census_px(&fpc, q, x, y);
         bool black;
         if (o->bpp == 8u) { uint16_t hr, hg, hb; memcpy(&hr, q, 2); memcpy(&hg, q + 2, 2); memcpy(&hb, q + 4, 2); black = !(((hr & 0x8000u) ? 0u : (hr & 0x7fffu)) | ((hg & 0x8000u) ? 0u : (hg & 0x7fffu)) | ((hb & 0x8000u) ? 0u : (hb & 0x7fffu)));   /* negative channels display as 0 (clamped), so a pixel whose channels are all <=0 is black, not 'non-black' */ if (q[7] & 0x7fu || q[6]) nalpha++; }
         else { black = !(q[0] | q[1] | q[2]); if (q[3]) nalpha++; }
@@ -3385,6 +3388,8 @@ static void probe_swap_image(lagfx_protocol_t *p, uint64_t mapping_id, uint64_t 
     LAGFX_LOG("g7-gpu-image: swap=%llu mapping=%llu %ux%u bpp=%u nonblack=%llu (%.4f%%) alpha_nonzero=%llu bbox=(%u,%u)-(%u,%u) first=(%u,%u) raw=%02x%02x%02x%02x%02x%02x%02x%02x distinct_nonblack=%u%s brightest=%.4f at (%u,%u) raw=%02x%02x%02x%02x%02x%02x%02x%02x bright>=0.25=%llu hash=%016llx (GPU image read back from the Vulkan image)",
               (unsigned long long)swap_no, (unsigned long long)mapping_id, w, h, o->bpp, (unsigned long long)nb, w && h ? 100.0 * (double)nb / ((double)w * (double)h) : 0.0, (unsigned long long)nalpha,
               nb ? x0 : 0u, nb ? y0 : 0u, nb ? x1 : 0u, nb ? y1 : 0u, fx, fy, fpx[0], fpx[1], fpx[2], fpx[3], fpx[4], fpx[5], fpx[6], fpx[7], nseen, overflow ? "+" : "", (double)maxv, mx, my, mpx[0], mpx[1], mpx[2], mpx[3], mpx[4], mpx[5], mpx[6], mpx[7], (unsigned long long)nbright, (unsigned long long)hash);
+    if (o->bpp == 8u) LAGFX_LOG("g7-gpu-image-fp: swap=%llu mapping=%llu nan_px=%llu (sign-bit-set %llu) inf_channels=%llu gt1_channels=%llu first_nan=(%u,%u) raw=%02x%02x%02x%02x%02x%02x%02x%02x nan_bbox=(%u,%u)-(%u,%u) (counted per pixel / channel over the whole image, not only the non-black ones; nothing is clamped or replaced)",
+              (unsigned long long)swap_no, (unsigned long long)mapping_id, (unsigned long long)fpc.nan_px, (unsigned long long)fpc.negnan_px, (unsigned long long)fpc.inf_ch, (unsigned long long)fpc.gt1_ch, fpc.fx, fpc.fy, fpc.fpx[0], fpc.fpx[1], fpc.fpx[2], fpc.fpx[3], fpc.fpx[4], fpc.fpx[5], fpc.fpx[6], fpc.fpx[7], fpc.nan_px ? fpc.x0 : 0u, fpc.nan_px ? fpc.y0 : 0u, fpc.nan_px ? fpc.x1 : 0u, fpc.nan_px ? fpc.y1 : 0u);
     free(img);
 }
 

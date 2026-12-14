@@ -4377,3 +4377,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-mapped-pay-last-unit.c') and v
   )
   test('arm64 mapped surfaces: owed frame paid by the last released object (two objects, root change; lavapipe, validation)', mp_pay_last_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
+
+# NaN / Inf / >1 census of a half-float image (diagnostic probe helper; header only)
+half_census_test = executable('half-census-unit', 'half-census-unit.c', include_directories : [include_dir, internal_include_dir], build_by_default : true)
+test('half-float image NaN / Inf / >1 census (unit)', half_census_test)
