@@ -1,0 +1,20 @@
+# RGBA16Float "brightest = 429.5" in the final g7-gpu-image: what the logs and sources show
+
+Source: /tmp/q1/lagfx.txt (run 20261213-232711-557), the ten `g7-gpu-image` lines (swaps 1, 2, 4, ... 512). Host-side reading only; nothing about a device.
+
+## Demonstrated
+
+1. Only the swap=512 sample is out of range: `brightest=429.5000 at (771,510) raw=b65e7251562b003c`. The raw bytes are the pixel's four little-endian halves (R G B A): R = 0x5eb6 = 429.5, G = 0x5172 = 43.2, B = 0x2b56 = 0.057, A = 0x3c00 = 1.0. All other nine samples have brightest = 1.0 exactly. The pixel is at the left edge of the sample's non-black bounding box (x 771..1919, y 0..1039), 6378 of 10695 non-black pixels are >= 0.25.
+2. The same sample's `first=(1912,0) raw=007e007e007e003c` is R = G = B = 0x7e00 = **NaN** (alpha 1.0). The probe (`probe_swap_image`, `probe_half`) counts a NaN as non-black but gives it brightness 0, and +-inf as 65504, so NaN pixels are in the image but never in the `brightest` figure; the 429.5 is a finite half.
+3. Blending in the pipelines logged as `g7-pipe-color` / `g7-pipe-final` is the decoded Metal state converted to Vulkan factors (`arm64_pipeline.c`, table `fac[]`): the blended pipelines are `rgb=1/7/0`, i.e. ONE / ONE_MINUS_SRC_ALPHA / ADD (premultiplied source-over), the others ONE / ZERO. With a float colour attachment Vulkan does not clamp the blend result, and neither does the shader output path here, so a source colour above 1, or alpha-0 colour added by repeated draws, stays above 1 (the comment at `pipeline_build.c` on "additive glow / blur terms" says the guest does emit alpha ~ 0 with non-zero RGB). That is a possible accumulation path, **not shown** to be the one that made 429.5: the logs name no draw, shader or count for that pixel.
+4. UberCompositeFragment (dumped libraries lib_6d700aa3fda18928.bin and lib_a2cf8265420e7293.bin, disassembled with llvm-dis): variant a2cf... returns `sample(tex).rgb` unchanged and `clamp(alpha, 0, 1)`: RGB above 1 in its source texture passes through to the target. Variant 6d70... computes `ta = clamp(a + 1, 0, 1)`, divides RGB by `max(ta, 1e-6)`, runs three 1D-array LUT lookups, a 3x4 matrix, three more LUT lookups and multiplies RGB by `ta`. Its RGB output is bounded by what the LUT texture holds (the sampler's address mode was not decoded here), and a sampled alpha close to -1 would make `ta` tiny and the division large before the LUT. Neither variant reads its `_brightness` / `_fade` / `_hdr_scale` buffer (no load from buffer argument 3 in either function). Which variant, which source texture and which LUT contents produced the pixel are not in the logs.
+5. The display write-back of an 'RGhA' surface is the raw half floats of the Vulkan image (`arm64_resources.c`: "raw half floats, no conversion"); there is no clamp or tone mapping in lagfx on that path. `lagfx_rgha_to_bgra8` (clamps to [0,1], NaN -> 0) exists in `pixel_convert.c` but no caller in `src/` uses it. So a value above 1 or a NaN in the image is what the guest finds in its surface; whether Metal would have produced the same values for the same draws is not decided by this evidence.
+
+## Not shown (no evidence in the logs)
+
+* Which draw wrote (771,510) or the NaN pixels; a clear value (clear colours go through `lagfx_fmtcap_clear_color` unclamped for float formats; no clear value of the final passes is logged); whether strip-fan overlap with ONE / ONE blend or fetch is involved (no such pipeline is logged for the final target); sRGB / EOTF handling (no such conversion is applied on this path).
+* Two pipelines of the run (`pipe_ref` 68 and 70, both blend off) ran on specialized replacement modules because the original pipeline could not be built (`g7-spec-fs` / `g7-spec-rt`); whether either wrote that surface is not logged.
+
+## What would settle it
+
+A swap-time capture of the final pass's last draws with vertex / uniform bytes (see `final-composite-buffer-dump-design.md`), plus the NaN / > 1 pixel coordinates (the probe could additionally log the first NaN pixel's coordinates and the count of NaN and > 1 pixels).
