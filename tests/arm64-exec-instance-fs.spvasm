@@ -1,0 +1,28 @@
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %tag %col
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %tag Location 0
+               OpDecorate %tag Flat
+               OpDecorate %col Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+        %pui = OpTypePointer Input %uint
+        %pvo = OpTypePointer Output %v4
+        %tag = OpVariable %pui Input
+        %col = OpVariable %pvo Output
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+      %scale = OpConstant %float 0.0627451
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %t = OpLoad %uint %tag
+         %tf = OpConvertUToF %float %t
+          %r = OpFMul %float %tf %scale
+          %c = OpCompositeConstruct %v4 %r %f0 %f0 %f1
+               OpStore %col %c
+               OpReturn
+               OpFunctionEnd
