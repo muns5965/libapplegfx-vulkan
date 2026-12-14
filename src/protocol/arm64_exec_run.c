@@ -2087,18 +2087,20 @@ static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
         r->region.lim_lo = r->vk->phys_props.limits.viewportBoundsRange[0], r->region.lim_hi = r->vk->phys_props.limits.viewportBoundsRange[1];
     {   /* one line per DISTINCT (target size, guest viewport, guest scissor) combination, first draw only, at most 32 lines per run: shows which effective regions the guest really drew with
          * (a half-size region in the upper-left of a full-size target is visible here), without a per-draw log. Read-only; nothing is changed. */
-        static struct { uint32_t tw, th, vs, ss; float vp[4]; uint32_t sc[4]; } seen[32]; static unsigned nseen;
+        static struct { uint32_t tw, th, vs, ss, lvsl; float vp[4]; uint32_t sc[4]; } seen[32]; static unsigned nseen;
+        const uint32_t k_lvsl = r->rts[0] ? ((uint32_t)r->rt_lv[0] << 16 | r->rt_sl[0]) : 0u;   /* colour 0's level / slice (0 = the common case: no extra text, one more integer compared) */
         uint32_t k_sc[4]; for (int i = 0; i < 4; i++) k_sc[i] = r->region.m_sc_set ? (uint32_t)(r->region.m_sc[i] > 0xffffffffull ? 0xffffffffull : r->region.m_sc[i]) : 0u;
         unsigned f = 0; for (; f < nseen; f++) {
-            if (seen[f].tw == r->rt_w && seen[f].th == r->rt_h && seen[f].vs == (r->region.m_vp_set ? 1u : 0u) && seen[f].ss == (r->region.m_sc_set ? 1u : 0u)
+            if (seen[f].tw == r->rt_w && seen[f].th == r->rt_h && seen[f].lvsl == k_lvsl && seen[f].vs == (r->region.m_vp_set ? 1u : 0u) && seen[f].ss == (r->region.m_sc_set ? 1u : 0u)
                 && (!r->region.m_vp_set || (seen[f].vp[0] == (float)r->region.m_vp[0] && seen[f].vp[1] == (float)r->region.m_vp[1] && seen[f].vp[2] == (float)r->region.m_vp[2] && seen[f].vp[3] == (float)r->region.m_vp[3]))
                 && (!r->region.m_sc_set || !memcmp(seen[f].sc, k_sc, sizeof k_sc))) break;
         }
         if (f == nseen && nseen < 32u) {
-            seen[nseen].tw = r->rt_w, seen[nseen].th = r->rt_h, seen[nseen].vs = r->region.m_vp_set ? 1u : 0u, seen[nseen].ss = r->region.m_sc_set ? 1u : 0u;
+            seen[nseen].tw = r->rt_w, seen[nseen].th = r->rt_h, seen[nseen].lvsl = k_lvsl, seen[nseen].vs = r->region.m_vp_set ? 1u : 0u, seen[nseen].ss = r->region.m_sc_set ? 1u : 0u;
             for (int i = 0; i < 4; i++) seen[nseen].vp[i] = r->region.m_vp_set ? (float)r->region.m_vp[i] : 0.0f, seen[nseen].sc[i] = k_sc[i];
             nseen++;
-            LAGFX_LOG("g7-draw-region: #%u first draw with target=%ux%u guest_vp_set=%u vp=(%g,%g,%gx%g) guest_sc_set=%u sc=(%u,%u,%ux%u) pass=%llu swap_events=%llu pipe=%u (unset = the whole target is used)", nseen, r->rt_w, r->rt_h,
+            char lvs[40]; lvs[0] = 0; if (k_lvsl) snprintf(lvs, sizeof lvs, " color0_level=%u slice=%u", (unsigned)(k_lvsl >> 16), (unsigned)(k_lvsl & 0xffffu));   /* only a pass aimed at a level / slice other than 0 / 0 */
+            LAGFX_LOG("g7-draw-region: #%u first draw with target=%ux%u%s guest_vp_set=%u vp=(%g,%g,%gx%g) guest_sc_set=%u sc=(%u,%u,%ux%u) pass=%llu swap_events=%llu pipe=%u (unset = the whole target is used)", nseen, r->rt_w, r->rt_h, lvs,
                       r->region.m_vp_set ? 1u : 0u, r->region.m_vp_set ? r->region.m_vp[0] : 0.0, r->region.m_vp_set ? r->region.m_vp[1] : 0.0, r->region.m_vp_set ? r->region.m_vp[2] : 0.0, r->region.m_vp_set ? r->region.m_vp[3] : 0.0,
                       r->region.m_sc_set ? 1u : 0u, k_sc[0], k_sc[1], k_sc[2], k_sc[3], (unsigned long long)CNT(p).passes, (unsigned long long)p->diag2.exec.run.swap_events, r->pipe ? r->pipe->ref : r->pipe_req_ref);
         }
