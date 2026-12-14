@@ -349,6 +349,7 @@ static void test_writable_buffer(void) {
     puts("PASS: a storage buffer the shader may write is never gather-copied: skipped + counted at an unaligned offset");
 }
 
+#ifndef ARM64_EXEC_RES_NO_MAIN   /* arm64-exec-slot-index-unit.c includes this file for its resolver / helpers and has its own main */
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
@@ -364,6 +365,7 @@ int main(void) {
     free(g_mem);
     return 0;
 }
+#endif
 #else
 int main(void) { puts("SKIP: built without Vulkan"); return 77; }
 #endif
