@@ -1094,6 +1094,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     }
     if (!built) {
         p->diag2.exec.pipe.pipe_build_failed++;
+        if (!lagfx_pdesc_step_supported(&d)) CNT(p).vtx_step_unsupported_pipes++;   /* the layout's step function / rate has no Vulkan form here: the build was refused for it (explicit, never read per vertex) */
         lagfx_a64_dump_spirv(p, d.vertex_spv, d.vertex_spv_bytes, d.fragment_spv, d.fragment_spv_bytes);   /* LAGFX_ARM64_DUMP=1 + dir: the failing modules, for offline spirv-val */
         if ((fail_vr == VK_ERROR_OUT_OF_HOST_MEMORY || fail_vr == VK_ERROR_OUT_OF_DEVICE_MEMORY) && !lagfx_vk_device_lost(r->vk)) {   /* a resource shortage is not a verdict on the pipeline: retry (bounded) */
             if (pp->tfail < A64_TRANSIENT_RETRIES) {
@@ -1705,7 +1706,7 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
             if (vp) CNT(p).spec_draws++; else if (r->pipe->fv[sv - 1u].rc > 0) CNT(p).spec_build_failed++;
         }
     }
-    if (!vp) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[2]++; CNT(p).draws_skipped++; if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) p->diag2.exec.pipe.legacy_draws_dropped_pipe++; return false; }   /* 2: vkCreateGraphicsPipelines failed (now or earlier: failures are cached) */
+    if (!vp) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[2]++; CNT(p).draws_skipped++; if (!lagfx_pdesc_step_supported(&r->pipe->src.desc)) CNT(p).vtx_step_unsupported_draws++; if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) p->diag2.exec.pipe.legacy_draws_dropped_pipe++; return false; }   /* 2: vkCreateGraphicsPipelines failed (now or earlier: failures are cached) */
     if (r->bound_vk != vp) {
         if (lagfx_translate_render_bind_vk_pipeline(&r->rs, vp, r->pipe->src.desc.layout) != LAGFX_OK) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[3]++; CNT(p).draws_skipped++; return false; }   /* 3: recording the bind failed */
         r->bound_vk = vp;
@@ -2060,6 +2061,7 @@ static bool vb_last_vertex(const lagfx_a64_draw_t *d, uint64_t index_start, cons
     return true;
 }
 static void vb_range_diag(a64_run_t *r, const lagfx_a64_draw_t *d, uint64_t index_start, const lagfx_a64_obj_t *ib, uint32_t isz) {
+    if (r->pipe && r->pipe->src.desc.vtx_nbind >= 2u) return;   /* several vertex streams: the checks below model one per-vertex stream (guest stride compare, last vertex x stride); not applied, not counted */
     if (r->pipe && r->pipe->src.desc.n_vtx_inputs) {   /* tags 165 / 166: does the guest's own stride for the vertex slot agree with the stride the pipeline was built with? (counted only; the draw is not changed) */
         const uint32_t s0 = r->pipe->src.vertex_buffer_index;
         if (s0 < A64_MAX_VB && r->vb[s0].has_stride) {
@@ -2138,9 +2140,13 @@ static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
         }
     }
     if (r->pipe->src.desc.n_vtx_inputs) {
-        uint32_t s = r->pipe->src.vertex_buffer_index;
-        if (s >= A64_MAX_VB || !r->vb[s].b || r->vb[s].off >= r->vb[s].b->length) { CNT(p).no_vertex_buf++; CNT(p).draws_skipped++; return false; }
-        lagfx_translate_render_bind_vertex_buffer(&r->rs, r->vb[s].b->buf, r->vb[s].off);
+        const lagfx_pipeline_desc_t *vd = &r->pipe->src.desc;
+        const uint32_t nb = vd->vtx_nbind >= 2u ? vd->vtx_nbind : 1u;   /* Vulkan binding j = Metal buffer slot vtx_b_slot[j] (one stream: the resolver's vertex_buffer_index) */
+        for (uint32_t j = 0; j < nb && j < LAGFX_VTX_MAX_BINDINGS; j++) {
+            const uint32_t s = vd->vtx_nbind >= 2u ? vd->vtx_b_slot[j] : r->pipe->src.vertex_buffer_index;
+            if (s >= A64_MAX_VB || !r->vb[s].b || r->vb[s].off >= r->vb[s].b->length) { CNT(p).no_vertex_buf++; CNT(p).draws_skipped++; return false; }   /* a stream whose buffer is not bound: the draw is refused, not run with fewer streams */
+            lagfx_translate_render_bind_vertex_buffer_at(&r->rs, j, r->vb[s].b->buf, r->vb[s].off);
+        }
     }
     return true;
 }
@@ -2283,8 +2289,8 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
     vb_range_diag(r, &d, index_start, ib, isz);
     {   /* a step rate above 1 is a vertex-attribute divisor: with firstInstance != 0 Vulkan allows it only when the device reports supportsNonZeroFirstInstance (VUID of vkCmdDraw*) */
         const lagfx_pipeline_desc_t *sd = &r->pipe->src.desc;
-        if (d.base_instance && sd->n_vtx_inputs && sd->vtx_step_func_plus1 == 3u && sd->vtx_step_rate_plus1 > 2u && !r->vk->vtx_divisor_nzfi) {
-            static unsigned n_bi; if (n_bi++ < 4u) LAGFX_WARN("g7-vtx-step: draw refused: per-instance step rate %u with base instance %llu, the device does not report supportsNonZeroFirstInstance", (unsigned)(sd->vtx_step_rate_plus1 - 1u), (unsigned long long)d.base_instance);
+        if (d.base_instance && sd->n_vtx_inputs && lagfx_pdesc_max_instance_rate(sd) > 1u && !r->vk->vtx_divisor_nzfi) {
+            static unsigned n_bi; if (n_bi++ < 4u) LAGFX_WARN("g7-vtx-step: draw refused: per-instance step rate %u with base instance %llu, the device does not report supportsNonZeroFirstInstance", (unsigned)lagfx_pdesc_max_instance_rate(sd), (unsigned long long)d.base_instance);
             CNT(p).vtx_step_base_instance_skipped++, CNT(p).draws_skipped++; tag_partial(p, tag); return;
         }
     }
@@ -2361,12 +2367,23 @@ static void cap_fill(a64_run_t *r, const cap_dinfo_t *di, lagfx_a64_cap_draw_in_
     o->pipe_ref = pp->ref, o->pipe_gen = pp->h.gen, o->pipe_hash = pp->src.blob_hash;
     o->vs = pd->vertex_spv, o->vs_bytes = pd->vertex_spv_bytes, o->fs = pd->fragment_spv, o->fs_bytes = pd->fragment_spv_bytes;
     o->vtx_slot = pp->src.vertex_buffer_index, o->vtx_stride = pd->vtx_stride;
+    if (pd->vtx_nbind >= 2u) o->vtx_slot = pd->vtx_b_slot[0];
     if (pd->n_vtx_inputs && o->vtx_slot < A64_MAX_VB) o->vb = r->vb[o->vtx_slot].b, o->vb_off = r->vb[o->vtx_slot].off;
+    {   /* the step function / rate of every stream, in the descriptor's own (Metal) numbering: plus1 = 0 is the default perVertex / 1 */
+        const uint32_t ns = pd->vtx_nbind >= 2u ? (pd->vtx_nbind < 4u ? pd->vtx_nbind : 4u) : 1u;
+        for (uint32_t j = 0; j < ns; j++) {
+            const uint32_t sf = lagfx_pdesc_step_func_plus1(pd, j), sr = lagfx_pdesc_step_rate_plus1(pd, j);
+            o->stream[j].slot = ns >= 2u ? pd->vtx_b_slot[j] : o->vtx_slot, o->stream[j].stride = ns >= 2u ? pd->vtx_b_stride[j] : pd->vtx_stride;
+            o->stream[j].step_func = sf ? sf - 1u : 1u, o->stream[j].step_rate = sr ? sr - 1u : 1u;
+        }
+        o->vtx_step_func = o->stream[0].step_func, o->vtx_step_rate = o->stream[0].step_rate;
+        o->n_stream = ns >= 2u ? ns : 0u;
+    }
     o->n_vtx_in = pd->n_vtx_inputs < 8u ? pd->n_vtx_inputs : 8u;
     for (uint32_t i = 0; i < o->n_vtx_in; i++) o->vtx_in_loc[i] = pd->vtx_in_loc[i], o->vtx_in_comp[i] = pd->vtx_in_comp[i], o->vtx_in_class[i] = pd->vtx_in_class[i];
     o->vtx_fmt_mask = lagfx_pdesc_vtxmask(pd), o->vtx_fmt_valid = pd->vtx_fmt_valid;
     o->n_attr = pd->n_pso_attrs < 8u ? pd->n_pso_attrs : 8u;
-    for (uint32_t i = 0; i < o->n_attr; i++) o->attr_fmt[i] = pd->pso_attr_fmt[i], o->attr_off[i] = pd->pso_attr_off[i];
+    for (uint32_t i = 0; i < o->n_attr; i++) o->attr_fmt[i] = pd->pso_attr_fmt[i], o->attr_off[i] = pd->pso_attr_off[i], o->attr_slot[i] = pd->pso_attr_buf_known ? pd->pso_attr_buf[i] : o->vtx_slot;
     o->blend_set = pd->blend_set, o->blend = pd->blend_enable, o->blend_rgb[0] = pd->blend_src_rgb, o->blend_rgb[1] = pd->blend_dst_rgb, o->blend_rgb[2] = pd->blend_op_rgb;
     o->blend_a[0] = pd->blend_src_a, o->blend_a[1] = pd->blend_dst_a, o->blend_a[2] = pd->blend_op_a, o->write_mask = pd->color_write_mask;
     for (uint32_t i = 0; i < pp->src.n_bind && i < LAGFX_A64_MAX_BINDINGS; i++) {
@@ -2390,6 +2407,12 @@ static void cap_fill(a64_run_t *r, const cap_dinfo_t *di, lagfx_a64_cap_draw_in_
             b->has_samp = true, b->samp.ref = (st ? r->fsref : r->vsref)[mi], b->samp.gen = sm->h.gen, b->samp.ci = sm->ci, b->samp.mip = sm->mip, b->samp.lod_lo = sm->ci.minLod, b->samp.lod_hi = sm->ci.maxLod;
             for (uint32_t k = 0; ov && k < sm->nvar; k++) if (sm->var[k].s == ov) { b->samp.lod_lo = sm->var[k].lo, b->samp.lod_hi = sm->var[k].hi; break; }
         }
+    }
+    for (uint32_t j = 1; j < o->n_stream && o->nbind < LAGFX_A64_MAX_BINDINGS; j++) {   /* vertex streams 1.. of a layout with several vertex buffers: their buffers are snapshotted like any bound buffer (kind=vertex, binding = stream, idx = Metal slot); a full table leaves the stream out, and the replay then refuses (the draw declares vtx_nstream) */
+        lagfx_a64_cap_bind_in_t *b = &o->binds[o->nbind++];
+        const uint32_t sl = o->stream[j].slot;
+        b->binding = j, b->kind = LAGFX_A64_BIND_VERTEX, b->stage = 0, b->idx = sl, b->writable = 0;
+        if (sl < A64_MAX_VB && r->vb[sl].b) { b->obj = r->vb[sl].b, b->off = r->vb[sl].off, b->range = b->off < b->obj->length ? b->obj->length - b->off : 0; }
     }
 }
 

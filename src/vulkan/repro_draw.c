@@ -242,7 +242,7 @@ uint32_t lagfx_repro_inputs_ex(const lagfx_bundle_t *b, const lagfx_replay_t *rp
         else ri_add(o, &n, &ns, "input-attachment contents", LAGFX_RI_SYNTHETIC, "the attachments' initial contents (%s)", all ? "earlier draws of the pass are not replayed" : "see 'attachment initial contents'");
     }
     if (d->n_vtx_inputs) {
-        if (rd) ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_REAL, "%zu bytes from the captured vertex buffer at the bound offset (stride %u)", rp->vtx_len, rp->draw.vtx_stride);
+        if (rd) ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_REAL, "%zu bytes from the captured vertex buffer at the bound offset (stride %u)%s", rp->vtx_len, rp->draw.vtx_stride, rp->nvs >= 2u ? ", and the other vertex streams of the layout" : "");
         else ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_SYNTHETIC, "covering triangle in every 16-byte slot (%s)", rok ? "the capture's vertex / index data is incomplete" : "vertex data is not in the bundle");
     } else ri_add(o, &n, &ns, "vertex buffer", LAGFX_RI_NONE, "the pipeline has no vertex inputs");
     if (rd && rp->draw.indexed) ri_add(o, &n, &ns, "index buffer", LAGFX_RI_REAL, "%zu index bytes (%s) from the capture", rp->idx_len, rp->draw.index_type ? "u32" : "u16");
@@ -401,8 +401,8 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
                                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.f };
     /* ---- REAL inputs from the capture (only when real_draw): vertex / index data, then per binding below ---- */
     uint32_t ndemote = 0;
-    buf_t rvb, rib, xbuf[LAGFX_BUNDLE_MAX_DSL];
-    memset(&rvb, 0, sizeof rvb), memset(&rib, 0, sizeof rib);
+    buf_t rvb, rvbx[LAGFX_VTX_MAX_BINDINGS], rib, xbuf[LAGFX_BUNDLE_MAX_DSL];   /* rvb = stream 0, rvbx[j] = stream j >= 1 */
+    memset(&rvb, 0, sizeof rvb), memset(rvbx, 0, sizeof rvbx), memset(&rib, 0, sizeof rib);
     uint32_t nxb = 0;
     struct { img_t img; buf_t stg; uint32_t w, h, bpp, nmip; uint64_t off[16]; uint32_t mw[16], mh[16]; } up[16];
     uint32_t nup = 0;
@@ -411,6 +411,11 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
     if (real && d0->n_vtx_inputs) {
         if (!make_buf(vk, rp->vtx_len < 16 ? 16 : rp->vtx_len, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &rvb)) { say(io, "DRAW: SKIPPED: captured vertex buffer"); res->verdict = LAGFX_RD_SKIPPED; return; }
         memset(rvb.map, 0, rp->vtx_len < 16 ? 16 : rp->vtx_len), memcpy(rvb.map, rp->vtx, rp->vtx_len);
+        for (uint32_t j = 1; j < rp->nvs && j < LAGFX_VTX_MAX_BINDINGS; j++) {   /* the other vertex streams of the pipeline */
+            const size_t vl = rp->vs[j].len < 16 ? 16 : rp->vs[j].len;
+            if (!make_buf(vk, vl, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &rvbx[j])) { say(io, "DRAW: SKIPPED: captured vertex buffer of stream %u", j); res->verdict = LAGFX_RD_SKIPPED; return; }
+            memset(rvbx[j].map, 0, vl), memcpy(rvbx[j].map, rp->vs[j].p, rp->vs[j].len);
+        }
     }
     if (real && rp->draw.indexed) {
         if (!make_buf(vk, rp->idx_len < 16 ? 16 : rp->idx_len, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &rib)) { say(io, "DRAW: SKIPPED: captured index buffer"); res->verdict = LAGFX_RD_SKIPPED; return; }
@@ -579,7 +584,11 @@ void lagfx_repro_draw(struct lagfx_vk_state *vk, const lagfx_bundle_t *b, VkPipe
             vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, cd ? cd->sref[0] : 0u), vkCmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, cd ? cd->sref[1] : 0u);
         }
     } else if (d0->dyn_state) { say(io, "DRAW: SKIPPED: the pipeline needs extended dynamic state this device does not have enabled"); res->verdict = LAGFX_RD_SKIPPED; return; }
-    if (d0->n_vtx_inputs) { VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb, 0, 1, real ? &rvb.buf : &vb.buf, &off); }
+    if (d0->n_vtx_inputs) {
+        VkDeviceSize off = 0;
+        const uint32_t nvb = d0->vtx_nbind >= 2u ? (d0->vtx_nbind < LAGFX_VTX_MAX_BINDINGS ? d0->vtx_nbind : LAGFX_VTX_MAX_BINDINGS) : 1u;   /* one buffer per vertex stream: the captured ones, or the same synthetic one for all */
+        for (uint32_t j = 0; j < nvb; j++) vkCmdBindVertexBuffers(cb, j, 1, real ? (j ? &rvbx[j].buf : &rvb.buf) : &vb.buf, &off);
+    }
     if (real && rp->draw.indexed) vkCmdBindIndexBuffer(cb, rib.buf, 0, rp->draw.index_type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     if (set) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
     for (uint32_t i = 0; i < b->n_push; i++) { uint8_t zero[256] = { 0 }; uint32_t n = b->push[i].size < sizeof zero ? b->push[i].size : (uint32_t)sizeof zero; vkCmdPushConstants(cb, layout, b->push[i].stageFlags, b->push[i].offset, n, zero); }

@@ -362,16 +362,21 @@ lagfx_status_t lagfx_translate_render_bind_vk_pipeline(
     return LAGFX_OK;
 }
 
-lagfx_status_t lagfx_translate_render_bind_vertex_buffer(
-    lagfx_translate_render_state_t *state, VkBuffer buffer, VkDeviceSize offset) {
+lagfx_status_t lagfx_translate_render_bind_vertex_buffer_at(
+    lagfx_translate_render_state_t *state, uint32_t binding, VkBuffer buffer, VkDeviceSize offset) {
     if (!state_in_pass(state) || buffer == VK_NULL_HANDLE) {
         return LAGFX_ERR_INVALID_ARG;
     }
     state->external_vb = true;
     if (state->render_pass_active && state->cmdbuf != VK_NULL_HANDLE) {
-        vkCmdBindVertexBuffers(state->cmdbuf, 0, 1, &buffer, &offset);
+        vkCmdBindVertexBuffers(state->cmdbuf, binding, 1, &buffer, &offset);
     }
     return LAGFX_OK;
+}
+
+lagfx_status_t lagfx_translate_render_bind_vertex_buffer(
+    lagfx_translate_render_state_t *state, VkBuffer buffer, VkDeviceSize offset) {
+    return lagfx_translate_render_bind_vertex_buffer_at(state, 0u, buffer, offset);
 }
 
 lagfx_status_t lagfx_translate_render_bind_index_buffer(

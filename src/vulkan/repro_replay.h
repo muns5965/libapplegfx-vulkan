@@ -51,7 +51,8 @@ typedef struct lagfx_replay {
     lagfx_cap_t *cap;
     lagfx_cap_draw_t draw;            /* copy; draw.first_bind / nbind index cap->binds */
     uint32_t pass_w, pass_h;          /* the render area of the draw's pass */
-    uint8_t *vtx; size_t vtx_len, vtx_need; bool vtx_ok;   /* bytes from the bound vertex offset; need = what the draw reads (0 = unknown / not applicable) */
+    uint8_t *vtx; size_t vtx_len, vtx_need; bool vtx_ok;   /* stream 0 (= vs[0]): bytes from the bound vertex offset; need = what the draw reads (0 = unknown / not applicable). vtx_ok = EVERY stream is complete */
+    struct { uint8_t *p; size_t len, need; bool ok; } vs[LAGFX_VTX_MAX_BINDINGS]; uint32_t nvs;   /* every vertex stream of the pipeline (nvs 1 = the single stream above; vs[0].p == vtx, freed once) */
     uint8_t *idx; size_t idx_len, idx_need; bool idx_ok;   /* from index_off + index_start * size */
     lagfx_replay_bind_t *bind; uint32_t nbind;
     lagfx_cap_pass_t pass;            /* copy of the draw's pass (load actions / depth + stencil clear values) */

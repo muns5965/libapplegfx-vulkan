@@ -43,6 +43,7 @@ void lagfx_replay_free(lagfx_replay_t *r) {
     for (uint32_t i = 0; i < r->nbind; i++) free(r->bind[i].data);
     for (uint32_t i = 0; i < r->natt; i++) free(r->att[i].data);
     free(r->bind), free(r->vtx), free(r->idx);
+    for (uint32_t j = 1; j < r->nvs && j < LAGFX_VTX_MAX_BINDINGS; j++) free(r->vs[j].p);
     lagfx_cap_free(r->cap);
     memset(r, 0, sizeof *r);
 }
@@ -209,6 +210,20 @@ bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_dr
     }
     r->draw = *best;
     const lagfx_cap_draw_t *d = &r->draw;
+    {   /* the capture's vertex layout (step function / rate / stream count) must be the bundle's pipeline's: a replay never reads a per-instance stream per vertex, nor binds one stream for a layout with several */
+        const lagfx_pipeline_desc_t *bd = &b->desc;
+        if (d->has_vtx_step && bd->n_vtx_inputs) {
+            const uint32_t nb = bd->vtx_nbind >= 2u ? bd->vtx_nbind : 1u, nc = d->n_stream >= 2u ? d->n_stream : 1u;
+            bool bad = nb != nc;
+            for (uint32_t j = 0; !bad && j < nb && j < LAGFX_VTX_MAX_BINDINGS; j++) {
+                const uint32_t bf = lagfx_pdesc_step_func_plus1(bd, j) ? lagfx_pdesc_step_func_plus1(bd, j) - 1u : 1u, brt = lagfx_pdesc_step_rate_plus1(bd, j) ? lagfx_pdesc_step_rate_plus1(bd, j) - 1u : 1u;
+                const uint32_t cf = nc >= 2u ? d->stream[j].step_func : d->vtx_step_func, crt = nc >= 2u ? d->stream[j].step_rate : d->vtx_step_rate;
+                if (bf != cf || brt != crt) bad = true;
+            }
+            if (bad) { why_set(r, "draw %u: the capture's vertex layout (%u stream(s), stream 0 step function %u rate %u) is not the bundle pipeline's (%u stream(s), stream 0 step function %u rate %u): not replayed", d->n, nc, d->vtx_step_func, d->vtx_step_rate, nb,
+                             lagfx_pdesc_step_func_plus1(bd, 0) ? lagfx_pdesc_step_func_plus1(bd, 0) - 1u : 1u, lagfx_pdesc_step_rate_plus1(bd, 0) ? lagfx_pdesc_step_rate_plus1(bd, 0) - 1u : 1u); return false; }
+        }
+    }
     const lagfx_cap_pass_t *ps = lagfx_cap_find_pass(c, d->pass);
     if (!ps || !ps->w || !ps->h) { why_set(r, "draw %u: its pass %u has no render area", d->n, d->pass); return false; }
     r->pass_w = ps->w, r->pass_h = ps->h;
@@ -235,18 +250,42 @@ bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_dr
             }
         }
     } else if (d->count) max_vertex = (int64_t)(d->first_vertex + d->count) - 1;
-    if (d->vtx_buf && d->vtx_stride && max_vertex >= 0 && (uint64_t)(max_vertex + 1) * d->vtx_stride <= LIM_BYTES) {
-        r->vtx_need = (size_t)((uint64_t)(max_vertex + 1) * d->vtx_stride);
-        const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, d->vtx_buf);
-        if (vb && vb->blob) {
-            size_t n = 0;
-            uint8_t *blob = lagfx_cap_read_blob(c, vb->blob, &n);
-            uint64_t present = 0;
-            r->vtx = window_copy(blob, n, vb->off, d->vtx_off, r->vtx_need, &present);
-            r->vtx_len = r->vtx_need;
-            r->vtx_ok = present == r->vtx_need;
-            free(blob);
+    {   /* vertex data, one window per stream of the bundle's pipeline: a perVertex stream is read up to the highest vertex, a perInstance stream up to element base_instance + (instances - 1) / step rate (Vulkan's formula) */
+        const lagfx_pipeline_desc_t *bd = &b->desc;
+        const uint32_t ns = bd->n_vtx_inputs ? (bd->vtx_nbind >= 2u ? (bd->vtx_nbind < LAGFX_VTX_MAX_BINDINGS ? bd->vtx_nbind : LAGFX_VTX_MAX_BINDINGS) : 1u) : 1u;
+        r->nvs = ns;
+        for (uint32_t j = 0; j < ns; j++) {
+            const uint32_t sf = lagfx_pdesc_step_func_plus1(bd, j), sr = lagfx_pdesc_step_rate_plus1(bd, j) ? lagfx_pdesc_step_rate_plus1(bd, j) - 1u : 1u;
+            uint32_t stride = d->vtx_stride, bufid = d->vtx_buf; uint64_t off = d->vtx_off;
+            if (d->n_stream >= 2u && j < d->n_stream) stride = d->stream[j].stride;   /* the capture's own stream table, else stream 0's vtx_stride, else (a capture that does not list the streams) the bundle's */
+            else if (j >= 1u) stride = bd->vtx_b_stride[j];
+            if (j >= 1u) {   /* the buffer of stream j: the cap_bind line kind=vertex binding=j of this draw */
+                bufid = 0, off = 0;
+                for (uint32_t q = 0; q < d->nbind && d->first_bind + q < c->nbinds; q++) {
+                    const lagfx_cap_bind_t *cb = &c->binds[d->first_bind + q];
+                    if (!strcmp(cb->kind, "vertex") && cb->binding == j) { bufid = cb->buf, off = cb->off; break; }
+                }
+            }
+            uint64_t elems = 0;   /* elements the stream is read up to (exclusive) */
+            if (sf == 3u) elems = d->base_instance + (d->instances ? (d->instances - 1u) / sr : 0u) + 1u;
+            else if (sf == 0u || sf == 2u) elems = max_vertex >= 0 ? (uint64_t)max_vertex + 1u : 0u;
+            if (bufid && stride && elems && elems * stride <= LIM_BYTES) {
+                r->vs[j].need = (size_t)(elems * stride);
+                const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, bufid);
+                if (vb && vb->blob) {
+                    size_t n = 0;
+                    uint8_t *blob = lagfx_cap_read_blob(c, vb->blob, &n);
+                    uint64_t present = 0;
+                    r->vs[j].p = window_copy(blob, n, vb->off, off, r->vs[j].need, &present);
+                    r->vs[j].len = r->vs[j].need;
+                    r->vs[j].ok = present == r->vs[j].need;
+                    free(blob);
+                }
+            }
         }
+        r->vtx = r->vs[0].p, r->vtx_len = r->vs[0].len, r->vtx_need = r->vs[0].need;
+        r->vtx_ok = true;
+        for (uint32_t j = 0; j < ns; j++) r->vtx_ok = r->vtx_ok && r->vs[j].ok;
     }
     r->pass = *ps;
     for (size_t i = 0; i < c->natts && r->natt < 4; i++) {
@@ -273,7 +312,10 @@ bool lagfx_replay_load(const char *dir, const lagfx_bundle_t *b, int64_t want_dr
     }
     r->bind = calloc(d->nbind ? d->nbind : 1u, sizeof *r->bind);
     if (!r->bind) { why_set(r, "out of memory"); return false; }
-    for (uint32_t i = 0; i < d->nbind && d->first_bind + i < c->nbinds; i++) load_bind(c, &c->binds[d->first_bind + i], &r->bind[r->nbind++]);
+    for (uint32_t i = 0; i < d->nbind && d->first_bind + i < c->nbinds; i++) {
+        if (!strcmp(c->binds[d->first_bind + i].kind, "vertex")) continue;   /* a vertex stream (restored above), not a descriptor binding */
+        load_bind(c, &c->binds[d->first_bind + i], &r->bind[r->nbind++]);
+    }
     r->ok = true;
     why_set(r, "capture draw n=%u (pass %u, pipe_ref %u, %llu %s, %llu instance(s)) from %s%s", d->n, d->pass, d->pipe_ref, (unsigned long long)d->count, d->indexed ? "indices" : "vertices",
             (unsigned long long)d->instances, dir, nspv > 1 ? "; several draws use this pipeline, the first at/after exec.first_draw was taken (--capture-draw N selects another)" : "");

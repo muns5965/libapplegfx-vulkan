@@ -15,6 +15,7 @@
 #undef main
 
 #ifdef LAGFX_HAVE_VULKAN
+#define MIXED_NEW_API 1   /* the counters / fields this change adds (a baseline build of the test removes this line) */
 #include "arm64-vertex-mixed-shaders.h"
 #include "protocol/arm64_pipeline.h"
 #include "vulkan/pipeline_bundle.h"

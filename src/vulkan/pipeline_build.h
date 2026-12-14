@@ -25,6 +25,8 @@ typedef void *VkDescriptorSetLayout;
 typedef int   VkFormat;
 #endif
 
+#define LAGFX_VTX_MAX_BINDINGS 4u   /* vertex streams (Vulkan bindings) one descriptor may use; Vulkan guarantees 16 */
+
 struct lagfx_vk_state;
 /* OPTIONAL failure-bundle inputs (src/vulkan/pipeline_bundle.c). Only read when vkCreateGraphicsPipelines fails AND the bundle option is on (LAGFX_PIPEFAIL_BUNDLE_DIR, or
  * LAGFX_ARM64_DUMP=1 with a dump dir); never changes what is built. All pointers stay owned by the caller and must outlive the lagfx_pipeline_build() call. */
@@ -80,6 +82,16 @@ typedef struct {
     /* The device's instance-rate divisor: maxVertexAttribDivisor when VK_KHR/EXT_vertex_attribute_divisor (or core 1.4) is ENABLED, 0 = not enabled (lagfx_vk_state::vtx_divisor_max). Copied by
      * the builders where vtx_fmt_valid is. Part of the descriptor identity: it decides whether a rate > 1 builds. */
     uint32_t         vtx_divisor_max;
+    /* MORE THAN ONE vertex stream (arm64 serialized descriptors whose attributes name several Metal buffer slots). vtx_nbind 0 / 1 = the single stream described by vtx_stride / vtx_step_* above (Vulkan binding 0; every
+     * existing caller, nothing below is read or hashed). 2..LAGFX_VTX_MAX_BINDINGS = Vulkan binding j reads Metal buffer slot vtx_b_slot[j] with stride vtx_b_stride[j] and the step function / rate vtx_b_step_*[j]
+     * (same encoding as vtx_step_func_plus1 / vtx_step_rate_plus1; binding 0's values are the single-stream fields too). Needs pso_attr_buf_known: attribute k belongs to the binding whose slot is pso_attr_buf[k].
+     * More distinct slots than LAGFX_VTX_MAX_BINDINGS are refused by the decoder (lagfx_a64_pdesc_to_vertex_desc), never merged or clamped. Part of the descriptor identity only when vtx_nbind >= 2 (k_fields_mb), so
+     * single-stream pipelines keep the hash they had. */
+    uint8_t          vtx_nbind;
+    uint32_t         vtx_b_slot[LAGFX_VTX_MAX_BINDINGS];
+    uint32_t         vtx_b_stride[LAGFX_VTX_MAX_BINDINGS];
+    uint8_t          vtx_b_step_func_plus1[LAGFX_VTX_MAX_BINDINGS];
+    uint32_t         vtx_b_step_rate_plus1[LAGFX_VTX_MAX_BINDINGS];
     /* GOAL-M2z: real per-attribute {MTLVertexFormat, offset} from the PSO
      * descriptor (sorted by offset; n_pso_attrs 0 = not decoded -> tight-pack
      * SFLOAT fallback). Fixes the rgba8 color attr read as SFLOAT NaN. */
@@ -260,12 +272,15 @@ VkFormat lagfx_pso_vertex_format_to_vk(uint32_t mtl_vertex_format);   /* VK_FORM
  * attribute in *bad_attr) when a decoded PSO attribute has a Metal vertex format that is not in the table; that attribute's format is VK_FORMAT_UNDEFINED, the others
  * are filled normally. lagfx_pipeline_build() fails the pipeline with LAGFX_ERR_PROTOCOL in that case. */
 /* Why lagfx_pipeline_vertex_input failed (reported through lagfx_pipeline_vertex_input_ex). */
-enum { LAGFX_VIN_OK = 0, LAGFX_VIN_UNKNOWN_FMT, LAGFX_VIN_NO_ATTR, LAGFX_VIN_NO_ATTR_AT_OFFSET, LAGFX_VIN_AMBIGUOUS_OFFSET, LAGFX_VIN_INCOMPATIBLE, LAGFX_VIN_UNKNOWN_SRC, LAGFX_VIN_FMT_UNSUPPORTED /* the device lacks VERTEX_BUFFER_BIT for the chosen VkFormat (vtx_caps.h) */, LAGFX_VIN_STEP_UNSUPPORTED /* the layout's step function / rate has no Vulkan equivalent on this device (see vtx_step_func_plus1) */ };
+enum { LAGFX_VIN_OK = 0, LAGFX_VIN_UNKNOWN_FMT, LAGFX_VIN_NO_ATTR, LAGFX_VIN_NO_ATTR_AT_OFFSET, LAGFX_VIN_AMBIGUOUS_OFFSET, LAGFX_VIN_INCOMPATIBLE, LAGFX_VIN_UNKNOWN_SRC, LAGFX_VIN_FMT_UNSUPPORTED /* the device lacks VERTEX_BUFFER_BIT for the chosen VkFormat (vtx_caps.h) */, LAGFX_VIN_STEP_UNSUPPORTED /* the layout's step function / rate has no Vulkan equivalent on this device (see vtx_step_func_plus1) */, LAGFX_VIN_MULTI_BINDING /* vtx_nbind >= 2 through an entry point that returns ONE binding (lagfx_pipeline_vertex_input*): use lagfx_pipeline_vertex_input_mb */, LAGFX_VIN_NO_BINDING /* vtx_nbind >= 2 and the chosen attribute's Metal buffer slot is not one of vtx_b_slot */ };
 VkFormat lagfx_vin_adapt_class(VkFormat f, uint8_t cls);   /* Metal converts a fetched attribute to the shader-declared type: an unsigned integer format read by a float input becomes the SCALED format */
 bool lagfx_pipeline_vertex_input_ex(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
                                     VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why);
 bool lagfx_pipeline_vertex_input(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
                                  VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr);
+/* The same for every stream: vbind[0 .. *out_nbind) (LAGFX_VTX_MAX_BINDINGS entries of room; 1 for a single-stream descriptor, vtx_nbind otherwise), and vattr[a].binding names the stream of attribute a. */
+bool lagfx_pipeline_vertex_input_mb(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription vbind[LAGFX_VTX_MAX_BINDINGS], uint32_t *out_nbind,
+                                    VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why);
 #endif
 
 #ifdef __cplusplus
@@ -274,6 +289,30 @@ bool lagfx_pipeline_vertex_input(const lagfx_pipeline_desc_t *desc, VkVertexInpu
 
 static inline uint64_t lagfx_pdesc_vtxmask(const lagfx_pipeline_desc_t *d) { return (uint64_t)d->vtx_fmt_mask | ((uint64_t)d->vtx_fmt_mask_hi << 32); }
 static inline void lagfx_pdesc_set_vtxmask(lagfx_pipeline_desc_t *d, uint64_t m) { d->vtx_fmt_mask = (uint32_t)m; d->vtx_fmt_mask_hi = (uint32_t)(m >> 32); }
+
+/* Pure (no Vulkan). The step function / rate of vertex stream j of desc (j = 0 for a single-stream descriptor), in the vtx_step_*_plus1 encoding. */
+static inline uint32_t lagfx_pdesc_step_func_plus1(const lagfx_pipeline_desc_t *d, uint32_t j) { return d->vtx_nbind >= 2u && j < LAGFX_VTX_MAX_BINDINGS ? d->vtx_b_step_func_plus1[j] : d->vtx_step_func_plus1; }
+static inline uint32_t lagfx_pdesc_step_rate_plus1(const lagfx_pipeline_desc_t *d, uint32_t j) { return d->vtx_nbind >= 2u && j < LAGFX_VTX_MAX_BINDINGS ? d->vtx_b_step_rate_plus1[j] : d->vtx_step_rate_plus1; }
+/* Pure. Every stream's step function / rate has a Vulkan form on a device whose instance-rate divisor maximum is desc->vtx_divisor_max (the rule lagfx_pipeline_build applies; false = the pipeline
+ * fails with LAGFX_VIN_STEP_UNSUPPORTED). A descriptor with no vertex input is trivially true. */
+static inline bool lagfx_pdesc_step_supported(const lagfx_pipeline_desc_t *d) {
+    if (!d->n_vtx_inputs) return true;
+    for (uint32_t j = 0; j < (d->vtx_nbind >= 2u ? d->vtx_nbind : 1u) && j < LAGFX_VTX_MAX_BINDINGS; j++) {
+        const uint32_t sf = lagfx_pdesc_step_func_plus1(d, j), sr = lagfx_pdesc_step_rate_plus1(d, j) ? lagfx_pdesc_step_rate_plus1(d, j) - 1u : 1u;
+        if (sf == 0u || sf == 2u) { if (sr != 1u) return false; }                                   /* perVertex: one fetch per vertex */
+        else if (sf == 3u) { if (!(sr == 1u || (sr >= 2u && sr <= d->vtx_divisor_max))) return false; }   /* perInstance: divisor = rate */
+        else return false;                                                                           /* constant, perPatch, perPatchControlPoint */
+    }
+    return true;
+}
+/* Pure. The largest step rate of a perInstance stream (1 = none above 1): a rate above 1 with a base instance needs supportsNonZeroFirstInstance. */
+static inline uint32_t lagfx_pdesc_max_instance_rate(const lagfx_pipeline_desc_t *d) {
+    uint32_t m = 1u;
+    if (!d->n_vtx_inputs) return m;
+    for (uint32_t j = 0; j < (d->vtx_nbind >= 2u ? d->vtx_nbind : 1u) && j < LAGFX_VTX_MAX_BINDINGS; j++)
+        if (lagfx_pdesc_step_func_plus1(d, j) == 3u && lagfx_pdesc_step_rate_plus1(d, j) > 2u && lagfx_pdesc_step_rate_plus1(d, j) - 1u > m) m = lagfx_pdesc_step_rate_plus1(d, j) - 1u;
+    return m;
+}
 
 
 struct lagfx_vk_state;

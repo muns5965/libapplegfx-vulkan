@@ -10,7 +10,7 @@
  * (base instance + instance / stepRate) of the instance numbered `instance` from 0; +y up in NDC, framebuffer y down.
  * Cases: per-vertex streams (stride larger than the attribute, attribute at an offset, vertex buffer at an offset, other buffer slots), several instances, base instance, first vertex; per-instance
  * streams with step rate 1..4 (rate > 1 needs the instance-rate divisor; with a base instance also supportsNonZeroFirstInstance: refused and counted otherwise); constant / patch / odd rates refused;
- * a guest stride (tag 165) that differs from the layout stride; the cache key. ONE stream only: a mixed per-vertex + per-instance layout needs two buffers, which the resolver refuses (rf_multi_stream).
+ * a guest stride (tag 165) that differs from the layout stride; the cache key; capture -> replay of such a draw (arm64-capture-replay-helper.h). ONE stream only here: a mixed per-vertex + per-instance layout is arm64-vertex-mixed-unit.c.
  * SPDX-License-Identifier: MIT */
 #define main run_unit_main
 #include "arm64-exec-run-unit.c"
@@ -20,6 +20,7 @@
 #include "arm64-vertex-step-shaders.h"
 #include "protocol/arm64_pipeline.h"
 #include "vulkan/pipeline_bundle.h"
+#include "arm64-capture-replay-helper.h"
 static float len2f(float x, float y) { float s = x * x + y * y, r = s > 1.f ? s : 1.f; for (int i = 0; i < 30; i++) r = 0.5f * (r + s / r); return r; }   /* no libm */
 static float absf(float v) { return v < 0 ? -v : v; }
 #define BLUE 0xff0000ffu
@@ -83,6 +84,8 @@ static bool resolver_s(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t
     out->desc.vertex_shader = g_s.shader == 0 ? mod(vk, 0, k_vs_step_a_spv, sizeof k_vs_step_a_spv) : mod(vk, 1, k_vs_step_b_spv, sizeof k_vs_step_b_spv);
     out->desc.fragment_shader = mod(vk, 2, k_fs_spv, sizeof k_fs_spv);
     out->desc.layout = vk->empty_layout;
+    if (g_s.shader == 0) out->desc.vertex_spv = k_vs_step_a_spv, out->desc.vertex_spv_bytes = sizeof k_vs_step_a_spv; else out->desc.vertex_spv = k_vs_step_b_spv, out->desc.vertex_spv_bytes = sizeof k_vs_step_b_spv;   /* captured with the draw (replay matches by SPIR-V) */
+    out->desc.fragment_spv = k_fs_spv, out->desc.fragment_spv_bytes = sizeof k_fs_spv;
     /* the same fields arm64_pipeline.c fills from the decoded descriptor (the shared helper) */
     out->desc.n_vtx_inputs = 1, out->desc.vtx_in_loc[0] = 0, out->desc.vtx_in_comp[0] = 2;
     out->desc.pso_attrs_serialized = 1;
@@ -302,6 +305,67 @@ static void test_unsupported_steps(void) {
     }
     puts("PASS: constant / patch step functions, perVertex with a rate, rate 0 are refused (no draw), not read as per-vertex");
 }
+
+static void test_capture_replay(void) {
+    /* A draw is executed with capture on; the capture is loaded, replayed through the pipeline repro (bundle desc = what the executor built from) and the replay image must be the executor's image (mirrored: the repro
+     * draws with a positive-height viewport) and the CPU model's. The step function / rate must be in the capture (cap_draw vtx_step=), and the replay of a capture whose step disagrees with the bundle is refused. */
+    static const struct { uint32_t shader, off, stride, vb_off, first, inst, base; int func; int64_t rate; const char *w; } L[] = {
+        { 1, 0, 8, 0, 0, 4, 0, 2, 2, "per-instance rate 2, 4 instances" },
+        { 1, 8, 24, 8, 0, 10, 0, 2, 1, "per-instance rate 1, 10 instances (more elements than vertices), stride 24, vb offset 8" },
+        { 1, 4, 16, 0, 0, 7, 0, 2, 3, "per-instance rate 3, 7 instances" },
+        { 1, 0, 8, 0, 0, 3, 6, 2, -1, "per-instance rate 1 (default), base instance 6" },
+        { 0, 8, 24, 4, 3, 3, 2, -1, -1, "per-vertex default, first vertex 3, 3 instances, base instance 2" },
+    };
+    uint32_t nrep = 0, nskip = 0;
+    for (uint32_t i = 0; i < sizeof L / sizeof *L; i++) {
+        cfg_t c = { .shader = (int)L[i].shader, .vd = { .attr_off = L[i].off, .buf = 0, .stride = L[i].stride, .step_func = L[i].func, .step_rate = L[i].rate }, .vb_off = L[i].vb_off, .first = L[i].first, .instances = L[i].inst, .base = L[i].base, .what = L[i].w };
+        if (L[i].func == 2 && L[i].rate > 1 && !g_max_inst_div) { nskip++; continue; }
+        if (L[i].func == 2 && L[i].rate > 1 && L[i].base && !g_dev->vk->vtx_divisor_nzfi) { nskip++; continue; }
+        const uint32_t exp_func = L[i].func >= 0 ? (uint32_t)L[i].func : 1u, exp_rate = L[i].rate >= 0 ? (uint32_t)L[i].rate : 1u;
+        uint8_t img[RT_W * RT_H * 4], m[RT_W * RT_H], rimg[RT_W * RT_H * 4], rflip[RT_W * RT_H * 4];
+        cap_fresh_dir(); cap_on();
+        model(&c, m);
+        lagfx_protocol_t *p = run_cfg(&c, img);
+        assert(p->diag2.exec.run.draws == 1 && p->diag2.exec.pipe.cap_draws == 1 && p->diag2.exec.pipe.cap_failed == 0);
+        compare(img, m, c.what);                                                                              /* the direct execution matches the model */
+        lagfx_a64_pipeline_src_t src; assert(resolver_s(NULL, p, NULL, 0, NULL, &src));
+        const lagfx_pipeline_desc_t desc = src.desc;
+        const char *err = NULL; lagfx_cap_t *cap = lagfx_cap_load(g_capdir, &err);
+        assert(cap && cap->ndraws == 1);
+        const lagfx_cap_draw_t *cd = &cap->draws[0];
+        assert(cd->has_vtx_step && cd->vtx_step_func == exp_func && cd->vtx_step_rate == exp_rate && cd->n_stream == 1u && cd->vtx_stride == L[i].stride && cd->vtx_off == L[i].vb_off);   /* step function / rate are IN the capture */
+        lagfx_cap_free(cap);
+        cap_off();
+        done(p);
+        static lagfx_bundle_t b;
+        bundle_from_desc(g_dev->vk, &b, &desc, c.shader == 0 ? k_vs_step_a_spv : k_vs_step_b_spv, c.shader == 0 ? sizeof k_vs_step_a_spv : sizeof k_vs_step_b_spv, k_fs_spv, sizeof k_fs_spv, REF_PIPE);
+        char why[300] = "";
+        if (!replay_capture(g_dev->vk, &b, g_capdir, rimg, why, sizeof why)) { fprintf(stderr, "replay of '%s' failed: %s\n", c.what, why); assert(!"replay"); }
+        flip_rows(rimg, rflip);
+        compare(rflip, m, c.what);                                                                            /* the replay matches the model ... */
+        for (uint32_t y = 0; y < RT_H; y++) for (uint32_t x = 0; x < RT_W; x++) if (m[y * RT_W + x] != 2) assert(px(rflip, x, y) == px(img, x, y));   /* ... and the direct execution */
+        if (L[i].func == 2) {   /* the same replay with the step stripped from the capture (an older file): the bundle's step is used, the image is the same; a capture that CLAIMS another step is refused */
+            char od[] = "/tmp/lagfx-capold-XXXXXX"; assert(mkdtemp(od));
+            static const char *const k_new[] = { "vtx_step=", "vtx_nstream=", "vtx_stream=", "vtx_attr_slot=" };
+            cap_lines_filtered(g_capdir, od, k_new, 4), cap_copy_blobs(g_capdir, od);
+            const char *e2 = NULL; lagfx_cap_t *oc = lagfx_cap_load(od, &e2);
+            assert(oc && oc->ndraws == 1 && !oc->draws[0].has_vtx_step && oc->draws[0].n_stream == 0 && oc->draws[0].vtx_stride == L[i].stride);   /* loads; the step is UNKNOWN, not perVertex */
+            lagfx_cap_free(oc);
+            uint8_t oimg[RT_W * RT_H * 4], oflip[RT_W * RT_H * 4];
+            assert(replay_capture(g_dev->vk, &b, od, oimg, why, sizeof why));
+            flip_rows(oimg, oflip);
+            assert(!memcmp(oflip, rflip, sizeof oflip));                                                       /* identical to the replay of the new file */
+            lagfx_bundle_t bdef = b; bdef.desc.vtx_step_func_plus1 = 0, bdef.desc.vtx_step_rate_plus1 = 0;   /* a bundle that predates the step fields (per-vertex) against a per-instance capture */
+            assert(!replay_capture(g_dev->vk, &bdef, g_capdir, oimg, why, sizeof why) && strstr(why, "not the bundle pipeline's"));
+            fprintf(stderr, "  refused as expected: %s\n", why);
+        }
+        free(b.vs_spv), free(b.fs_spv);
+        nrep++;
+    }
+    fprintf(stderr, "capture/replay: %u draws replayed, %u configurations skipped (divisor / supportsNonZeroFirstInstance not available)\n", nrep, nskip);
+    assert(nrep >= 3);
+    puts("PASS: capture -> replay of per-vertex and per-instance draws (rate 1, 2, 3, base instance, vertex offsets): step function / rate captured, replay == direct execution == CPU model, older files load and replay identically, a disagreeing step is refused");
+}
 //STEP-B-END
 
 int main(void) {
@@ -318,6 +382,7 @@ int main(void) {
     test_per_instance();
     test_unsupported_steps();
     test_cache_key();
+    test_capture_replay();
     //STEP-B-END
     printf("%u distinct expected pictures over %u configurations\n", g_ndistinct, g_cfg);
     lagfx_device_free(g_dev); free(g_mem);

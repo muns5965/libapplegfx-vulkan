@@ -270,6 +270,8 @@ lagfx_status_t lagfx_translate_render_bind_pipeline(
 lagfx_status_t lagfx_translate_render_bind_vk_pipeline(lagfx_translate_render_state_t *state, VkPipeline pipeline, VkPipelineLayout layout);
 /* Bind one real vertex buffer at Vulkan binding 0; later draws keep it (no dummy placeholder). */
 lagfx_status_t lagfx_translate_render_bind_vertex_buffer(lagfx_translate_render_state_t *state, VkBuffer buffer, VkDeviceSize offset);
+/* The same for Vulkan vertex binding `binding` (a pipeline with several vertex streams); binding 0 is the call above. */
+lagfx_status_t lagfx_translate_render_bind_vertex_buffer_at(lagfx_translate_render_state_t *state, uint32_t binding, VkBuffer buffer, VkDeviceSize offset);
 lagfx_status_t lagfx_translate_render_bind_index_buffer(lagfx_translate_render_state_t *state, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
 
 lagfx_status_t lagfx_translate_render_bind_texture(

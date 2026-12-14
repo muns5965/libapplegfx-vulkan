@@ -267,7 +267,7 @@ static bool decode_vertex_desc(const uint8_t *b, uint32_t limit, lagfx_a64_pdesc
     uint64_t asec = root + rv[0], lsec = root + rv[1];
     uint32_t na = 0, nl = 0;
     if (!vdesc_section(b, limit, asec, &na) || (rh[1] && !vdesc_section(b, limit, lsec, &nl))) return false;
-    out->nattrs = 0, out->stride = 0, out->step_func = 1u, out->step_rate = 1u;
+    out->nattrs = 0, out->stride = 0, out->step_func = 1u, out->step_rate = 1u, out->nstreams = 0;
     for (uint32_t i = 0; i < na; i++) {
         uint64_t e = asec + lagfx_le32(b + asec + 4u + 4u * i);
         uint32_t av[4]; uint8_t ah[4];
@@ -281,21 +281,30 @@ static bool decode_vertex_desc(const uint8_t *b, uint32_t limit, lagfx_a64_pdesc
         while (j > 0u && out->attrs[j - 1u].off > t.off) { out->attrs[j] = out->attrs[j - 1u]; j--; }
         out->attrs[j] = t;
     }
-    if (out->nattrs) {   /* the layout of the attributes' buffer (the executor feeds one stream; the first attribute's buffer after the offset sort picks it) */
-        uint32_t bi = out->attrs[0].bufidx;
-        for (uint32_t i = 0; i < nl; i++) {
-            uint64_t e = lsec + lagfx_le32(b + lsec + 4u + 4u * i);
-            uint32_t lv[4]; uint8_t lh[4];
-            if (e >= limit || !entry_fields(b, limit, (uint32_t)e, 4u, lv, lh, NULL)) return false;
-            if (lv[0] == bi && lh[3]) { out->stride = lv[3]; if (lh[1]) out->step_func = lv[1]; if (lh[2]) out->step_rate = lv[2]; break; }
+    if (out->nattrs) {   /* the layout of each buffer the attributes name (stream 0 = the first attribute's buffer after the offset sort) */
+        for (uint32_t a = 0; a < out->nattrs; a++) {
+            uint32_t q = 0;
+            for (; q < out->nstreams; q++) if (out->stream[q].buf == out->attrs[a].bufidx) break;
+            if (q == out->nstreams) { out->stream[q].buf = out->attrs[a].bufidx, out->stream[q].stride = 0u, out->stream[q].step_func = 1u, out->stream[q].step_rate = 1u; out->nstreams++; }
         }
+        for (uint32_t q = 0; q < out->nstreams; q++) {
+            for (uint32_t i = 0; i < nl; i++) {
+                uint64_t e = lsec + lagfx_le32(b + lsec + 4u + 4u * i);
+                uint32_t lv[4]; uint8_t lh[4];
+                if (e >= limit || !entry_fields(b, limit, (uint32_t)e, 4u, lv, lh, NULL)) return false;
+                if (lv[0] == out->stream[q].buf && lh[3]) { out->stream[q].stride = lv[3]; if (lh[1]) out->stream[q].step_func = lv[1]; if (lh[2]) out->stream[q].step_rate = lv[2]; break; }
+            }
+        }
+        out->stride = out->stream[0].stride, out->step_func = out->stream[0].step_func, out->step_rate = out->stream[0].step_rate;
     }
     return true;
 }
 
 bool lagfx_a64_pdesc_to_vertex_desc(const lagfx_a64_pdesc_t *d, lagfx_pipeline_desc_t *desc, uint32_t *vertex_buffer_index) {
     if (!d->nattrs) return true;
-    for (uint32_t a = 1; a < d->nattrs; a++) if (d->attrs[a].bufidx != d->attrs[0].bufidx) return false;
+    bool multi = false;
+    for (uint32_t a = 1; a < d->nattrs; a++) if (d->attrs[a].bufidx != d->attrs[0].bufidx) multi = true;
+    if (multi && (d->nstreams < 2u || d->nstreams > LAGFX_VTX_MAX_BINDINGS)) return false;   /* no per-stream layout (legacy scan) or more streams than bindings: refused, never merged */
     if (vertex_buffer_index) *vertex_buffer_index = d->attrs[0].bufidx;
     desc->n_pso_attrs = (uint8_t)d->nattrs;
     for (uint32_t a = 0; a < d->nattrs; a++) desc->pso_attr_fmt[a] = d->attrs[a].fmt, desc->pso_attr_off[a] = d->attrs[a].off, desc->pso_attr_buf[a] = d->attrs[a].bufidx;
@@ -304,6 +313,14 @@ bool lagfx_a64_pdesc_to_vertex_desc(const lagfx_a64_pdesc_t *d, lagfx_pipeline_d
     /* step function / rate: the defaults (perVertex, 1) are stored as 0 so that they hash like a descriptor that never carried them */
     desc->vtx_step_func_plus1 = d->step_func == 1u ? 0u : (uint8_t)(d->step_func > 250u ? 250u : d->step_func + 1u);
     desc->vtx_step_rate_plus1 = d->step_rate == 1u ? 0u : d->step_rate == 0xffffffffu ? 0xffffffffu : d->step_rate + 1u;
+    if (multi) {   /* Vulkan binding j = stream j (order of first appearance); binding 0 repeats the single-stream fields above */
+        desc->vtx_nbind = (uint8_t)d->nstreams;
+        for (uint32_t j = 0; j < d->nstreams; j++) {
+            desc->vtx_b_slot[j] = d->stream[j].buf, desc->vtx_b_stride[j] = d->stream[j].stride;
+            desc->vtx_b_step_func_plus1[j] = d->stream[j].step_func == 1u ? 0u : (uint8_t)(d->stream[j].step_func > 250u ? 250u : d->stream[j].step_func + 1u);
+            desc->vtx_b_step_rate_plus1[j] = d->stream[j].step_rate == 1u ? 0u : d->stream[j].step_rate == 0xffffffffu ? 0xffffffffu : d->stream[j].step_rate + 1u;
+        }
+    }
     return true;
 }
 
@@ -355,7 +372,7 @@ bool lagfx_a64_pdesc_decode(const uint8_t *blob, uint32_t n, bool (*is_fn)(void 
         out->nrefs = nscan;
     }
     if (!decode_vertex_desc(blob, limit, out)) {   /* not the serialized-descriptor shape: the legacy byte scan */
-    out->nattrs = 0, out->stride = 0, out->step_func = 1u, out->step_rate = 1u;
+    out->nattrs = 0, out->stride = 0, out->step_func = 1u, out->step_rate = 1u, out->nstreams = 0;
     /* vertex attributes: `01 04 <fmt> 02 04 <off> 03 04 <bufidx>` (object_resolver.c lagfx_parse_pso_vertex_attrs, same plausibility limits) */
     for (uint32_t i = 16u; i + 18u <= limit; i++) {
         if (blob[i] != 0x01u || blob[i + 1u] != 0x04u || blob[i + 6u] != 0x02u || blob[i + 7u] != 0x04u || blob[i + 12u] != 0x03u || blob[i + 13u] != 0x04u) continue;

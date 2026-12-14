@@ -321,12 +321,14 @@ VkFormat lagfx_vin_adapt_class(VkFormat f, uint8_t cls) { if (cls == 1u && lagfx
 #define vin_adapt_class lagfx_vin_adapt_class
 /* rw_locs != NULL: the caller (lagfx_pipeline_build) can convert a float input fetched as R8G8B8A8_UINT in the vertex shader. Then an attribute whose USCALED format the device lacks keeps
  * R8G8B8A8_UINT (if the device fetches that) and its Location is set in *rw_locs; with NULL (lagfx_pipeline_vertex_input_ex) it is refused as before. */
-static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
+static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription vbind[LAGFX_VTX_MAX_BINDINGS], uint32_t *out_nbind,
                       VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why, uint32_t rw_locs[2]) {
     if (why) *why = LAGFX_VIN_OK;
     if (rw_locs) rw_locs[0] = rw_locs[1] = 0u;   /* [0] = Locations fetched as UNSIGNED ints, [1] = as SIGNED ints, converted to float in the vertex shader */
     uint32_t nvi = desc->n_vtx_inputs > 8u ? 8u : desc->n_vtx_inputs;
     uint32_t off = 0u;
+    const uint32_t nb = desc->vtx_nbind >= 2u ? (desc->vtx_nbind > LAGFX_VTX_MAX_BINDINGS ? LAGFX_VTX_MAX_BINDINGS : desc->vtx_nbind) : 1u;   /* vertex streams: 1 = the single-stream fields of desc */
+    uint32_t boff[LAGFX_VTX_MAX_BINDINGS] = { 0u, 0u, 0u, 0u };   /* tight size of the attributes of each stream (the sanity floor of its stride) */
     bool ok = true;
     bool serialized = desc->pso_attrs_serialized != 0u;
     uint32_t npa = desc->n_pso_attrs > 8u ? 8u : desc->n_pso_attrs;
@@ -344,6 +346,7 @@ static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDes
                        (c == 3u) ? VK_FORMAT_R32G32B32_SFLOAT :
                                    VK_FORMAT_R32G32B32A32_SFLOAT;
         uint32_t aoff = off;
+        uint32_t kk = npa;   /* the decoded attribute this input reads (npa = none known): it names the stream */
         if (use_pso_attrs && by_offset) {
             uint32_t hit = npa, nhit = 0, hit_ok = npa, nhit_ok = 0;
             if (desc->vtx_in_src_known[a] && !desc->vtx_in_src_unfed[a]) {
@@ -359,7 +362,7 @@ static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDes
             if (desc->vtx_in_src_unfed[a]) {
                 /* The wrapper hands the real function `undef` for this input: nothing it could read is wrong, and it consumes no source offset. It keeps the positional
                  * pairing this input had before offsets were known (decoded attribute a, else the reflected float format at offset 0), so the layout of these PSOs does not change. */
-                if (a < npa) { aoff = desc->pso_attr_off[a]; fmt = lagfx_pso_vertex_format_to_vk(desc->pso_attr_fmt[a]); if (fmt == VK_FORMAT_UNDEFINED) r = LAGFX_VIN_UNKNOWN_FMT; }
+                if (a < npa) { kk = a; aoff = desc->pso_attr_off[a]; fmt = lagfx_pso_vertex_format_to_vk(desc->pso_attr_fmt[a]); if (fmt == VK_FORMAT_UNDEFINED) r = LAGFX_VIN_UNKNOWN_FMT; }
                 else fmt = (c == 1u) ? VK_FORMAT_R32_SFLOAT : (c == 2u) ? VK_FORMAT_R32G32_SFLOAT : (c == 3u) ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
                 goto paired;
             }
@@ -367,6 +370,7 @@ static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDes
                 const uint32_t k = vin_pair_by_elimination(desc, nvi, npa, a);
                 if (k >= npa) r = LAGFX_VIN_UNKNOWN_SRC;
                 else {   /* the only decoded attribute left; fewer components than the input loads are filled by the format conversion (Vulkan: missing components read as 0,0,1) */
+                    kk = k;
                     aoff = desc->pso_attr_off[k]; fmt = lagfx_pso_vertex_format_to_vk(desc->pso_attr_fmt[k]);
                     if (fmt == VK_FORMAT_UNDEFINED) r = LAGFX_VIN_UNKNOWN_FMT;
                     else { static _Atomic uint32_t n_elim; const uint32_t q = atomic_fetch_add_explicit(&n_elim, 1u, memory_order_relaxed);
@@ -377,7 +381,7 @@ static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDes
             else if (nhit_ok > 1u) r = LAGFX_VIN_AMBIGUOUS_OFFSET;        /* two attributes with this slot+offset and both fit: never pick the first silently */
             else if (nhit_ok == 0u) r = LAGFX_VIN_INCOMPATIBLE;           /* fewer components than the shader loads */
             else {
-                hit = hit_ok;
+                hit = hit_ok; kk = hit_ok;
                 aoff = desc->pso_attr_off[hit]; fmt = lagfx_pso_vertex_format_to_vk(desc->pso_attr_fmt[hit]);
                 if (fmt == VK_FORMAT_UNDEFINED) r = LAGFX_VIN_UNKNOWN_FMT;
             }
@@ -386,6 +390,7 @@ paired:
             if (r != LAGFX_VIN_OK && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = r; }
         } else if (use_pso_attrs) {
             if (a < npa) {
+                kk = a;
                 aoff = desc->pso_attr_off[a];
                 fmt = lagfx_pso_vertex_format_to_vk(desc->pso_attr_fmt[a]);
             } else {   /* serialized descriptor with fewer attributes than reflected inputs: no layout evidence for this Location */
@@ -406,12 +411,20 @@ paired:
             }
         }
         if (fmt != VK_FORMAT_UNDEFINED && !lagfx_vtxcap_ok(lagfx_pdesc_vtxmask(desc), desc->vtx_fmt_valid != 0u, fmt) && ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = LAGFX_VIN_FMT_UNSUPPORTED; }   /* refuse explicitly instead of handing the driver an unusable format */
+        uint32_t bnd = 0u;
+        if (nb >= 2u) {   /* several streams: the attribute belongs to the stream of its Metal buffer slot */
+            uint32_t j = nb;
+            if (kk < npa && desc->pso_attr_buf_known) for (uint32_t q = 0; q < nb; q++) if (desc->vtx_b_slot[q] == desc->pso_attr_buf[kk]) { j = q; break; }
+            if (j >= nb) { if (ok) { ok = false; if (bad_attr) *bad_attr = a; if (why) *why = LAGFX_VIN_NO_BINDING; } j = 0u; }   /* never silently moved to another stream */
+            bnd = j;
+        }
         vattr[a] = (VkVertexInputAttributeDescription){
-            .location = desc->vtx_in_loc[a], .binding = 0u, .format = fmt, .offset = aoff,
+            .location = desc->vtx_in_loc[a], .binding = bnd, .format = fmt, .offset = aoff,
         };
         off += c * 4u;
+        boff[bnd] += c * 4u;
     }
-    /* Vertex stride, in priority order:
+    /* Vertex stride, in priority order (per stream; a descriptor with several streams has no env override):
      *  1. desc->vtx_stride — the REAL stride decoded from the PSO's serialized
      *     MTLVertexDescriptor (lagfx_parse_pso_vertex_stride). Authoritative
      *     and per-pipeline (CoreAnimation composites = 48, fullscreen quad = 24).
@@ -420,7 +433,6 @@ paired:
      *     there is no trailing padding, and WRONG for the CA composites (tight
      *     sum rounds to 24 while the real stride is 48 → every other vertex
      *     misread → horizontal-band smear). Fallback of last resort. */
-    uint32_t stride = (off + 7u) & ~7u;
     /* The decoded PSO stride is AUTHORITATIVE whenever present and sane.
      * lldb ground truth (GOAL-M2x, 2026-07-21, WindowServer
      * PGSerializerRenderCommandEncoder): the indexed-quad composite draws
@@ -432,29 +444,47 @@ paired:
      * degenerate (v1==v2) triangles. The reflected extent is the shader's
      * VIEW of the vertex, not the buffer stride; only the PSO's serialized
      * MTLVertexDescriptor knows the buffer layout. */
-    if (desc->vtx_stride >= off && desc->vtx_stride <= 256u)
-        stride = desc->vtx_stride;
-    const char *vs = getenv("LAGFX_VTX_STRIDE");
-    if (vs) { unsigned long s = strtoul(vs, NULL, 0); if (s >= off && s <= 256u) stride = (uint32_t)s; }
-    /* Step function / rate of the layout (pipeline_build.h vtx_step_func_plus1): only what Vulkan expresses is built, the rest fails this pipeline instead of reading per vertex. */
-    VkVertexInputRate rate_kind = VK_VERTEX_INPUT_RATE_VERTEX;
-    {
-        const uint32_t sf = desc->vtx_step_func_plus1, sr = desc->vtx_step_rate_plus1 ? desc->vtx_step_rate_plus1 - 1u : 1u;
+    /* Step function / rate of each stream's layout (pipeline_build.h vtx_step_func_plus1): only what Vulkan expresses is built, the rest fails this pipeline instead of reading per vertex. */
+    for (uint32_t j = 0; j < nb; j++) {
+        const uint32_t tight = nb >= 2u ? boff[j] : off;
+        uint32_t stride = (tight + 7u) & ~7u;
+        const uint32_t dstride = nb >= 2u ? desc->vtx_b_stride[j] : desc->vtx_stride;
+        if (dstride >= tight && dstride <= 256u) stride = dstride;
+        if (nb < 2u) {
+            const char *vs = getenv("LAGFX_VTX_STRIDE");
+            if (vs) { unsigned long sv = strtoul(vs, NULL, 0); if (sv >= off && sv <= 256u) stride = (uint32_t)sv; }
+        }
+        VkVertexInputRate rate_kind = VK_VERTEX_INPUT_RATE_VERTEX;
+        const uint32_t sf = lagfx_pdesc_step_func_plus1(desc, j), sr = lagfx_pdesc_step_rate_plus1(desc, j) ? lagfx_pdesc_step_rate_plus1(desc, j) - 1u : 1u;
         bool step_ok;
         if (sf == 0u || sf == 2u) step_ok = sr == 1u;                                                       /* perVertex: one fetch per vertex; another rate has no Vulkan form */
         else if (sf == 3u) { rate_kind = VK_VERTEX_INPUT_RATE_INSTANCE; step_ok = sr == 1u || (sr >= 2u && sr <= desc->vtx_divisor_max); }   /* perInstance: divisor = rate (needs the extension for a rate above 1) */
         else step_ok = false;                                                                                /* constant, perPatch, perPatchControlPoint */
         if (!step_ok && ok) { ok = false; if (bad_attr) *bad_attr = 0u; if (why) *why = LAGFX_VIN_STEP_UNSUPPORTED; }
+        vbind[j] = (VkVertexInputBindingDescription){
+            .binding = j, .stride = stride, .inputRate = rate_kind,
+        };
     }
-    *vbind = (VkVertexInputBindingDescription){
-        .binding = 0u, .stride = stride, .inputRate = rate_kind,
-    };
+    if (out_nbind) *out_nbind = nb;
     *out_n = nvi;
     return ok;
 }
+bool lagfx_pipeline_vertex_input_mb(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription vbind[LAGFX_VTX_MAX_BINDINGS], uint32_t *out_nbind,
+                                    VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why) {
+    return vin_build(desc, vbind, out_nbind, vattr, out_n, bad_attr, why, NULL);
+}
 bool lagfx_pipeline_vertex_input_ex(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDescription *vbind,
                                     VkVertexInputAttributeDescription vattr[8], uint32_t *out_n, uint32_t *bad_attr, int *why) {
-    return vin_build(desc, vbind, vattr, out_n, bad_attr, why, NULL);
+    if (desc->vtx_nbind >= 2u) {   /* one binding cannot carry several streams: never fold them into binding 0 */
+        if (why) *why = LAGFX_VIN_MULTI_BINDING;
+        if (bad_attr) *bad_attr = 0u;
+        if (out_n) *out_n = 0u;
+        return false;
+    }
+    VkVertexInputBindingDescription b[LAGFX_VTX_MAX_BINDINGS]; uint32_t nbind = 0u;
+    const bool ok = vin_build(desc, b, &nbind, vattr, out_n, bad_attr, why, NULL);
+    *vbind = b[0];
+    return ok;
 }
 
 bool lagfx_pipeline_render_desc_why(const lagfx_pipeline_desc_t *desc, lagfx_render_desc_t *out, lagfx_legacy_refuse_t *why) {
@@ -518,8 +548,9 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
      * state (binding 0, tightly-packed R32..A32_SFLOAT) so the shader's
      * positions come from the bound guest vertex buffer instead of unbound
      * (= 0 = degenerate = black). Gated by the caller setting n_vtx_inputs. */
-    VkVertexInputBindingDescription   vbind = {0};
-    VkVertexInputBindingDivisorDescriptionKHR divisor_desc = {0};
+    VkVertexInputBindingDescription   vbind[LAGFX_VTX_MAX_BINDINGS] = {{0}};
+    uint32_t                          nbind_out = 0u, ndiv = 0u;
+    VkVertexInputBindingDivisorDescriptionKHR divisor_desc[LAGFX_VTX_MAX_BINDINGS] = {{0}};
     VkPipelineVertexInputDivisorStateCreateInfoKHR divisor_ci = {0};
     VkVertexInputAttributeDescription vattr[8];
     uint32_t nvi_out = 0u, rw_locs[2] = { 0u, 0u };
@@ -530,7 +561,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
         uint32_t bad_attr = 0u;
         int why = 0;
         const bool can_rw = desc->vertex_spv && desc->vertex_spv_bytes >= 20u && !(desc->vertex_spv_bytes & 3u);   /* the fallback rewrites the SPIR-V: the descriptor must carry it */
-        if (!vin_build(desc, &vbind, vattr, &nvi_out, &bad_attr, &why, can_rw ? rw_locs : NULL)) {
+        if (!vin_build(desc, vbind, &nbind_out, vattr, &nvi_out, &bad_attr, &why, can_rw ? rw_locs : NULL)) {
             /* Hardening (P06): an attribute whose MTLVertexFormat is not in the table, or (serialized descriptor) a reflected input with no decoded attribute, is an
              * explicit error for THIS pipeline. Neither is re-interpreted (no guess at the Apple GPU's reading of the format or at a layout) and the other
              * attributes are not re-packed as float either. Callers already treat a non-OK status as "this PSO is unusable": the arm64 path caches the failure and
@@ -552,9 +583,18 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
                                why == LAGFX_VIN_NO_ATTR_AT_OFFSET ? "no decoded attribute at that offset" : why == LAGFX_VIN_AMBIGUOUS_OFFSET ? "more than one decoded attribute at that offset"
                                : why == LAGFX_VIN_INCOMPATIBLE ? "the decoded attribute has fewer components than the shader loads" : "source offset unknown while other inputs have one",
                                (unsigned)desc->n_pso_attrs);
-                else if (why == LAGFX_VIN_STEP_UNSUPPORTED)
-                    LAGFX_WARN("pipeline-build: vertex layout step function %d (MTLVertexStepFunction: 0 constant, 1 perVertex, 2 perInstance, 3 perPatch, 4 perPatchControlPoint) with step rate %u has no Vulkan form on this device (instance-rate divisor maximum %u: 0 = not enabled; perVertex needs rate 1); pipeline not built",
-                               (int)desc->vtx_step_func_plus1 - 1 < 0 ? 1 : (int)desc->vtx_step_func_plus1 - 1, (unsigned)(desc->vtx_step_rate_plus1 ? desc->vtx_step_rate_plus1 - 1u : 1u), (unsigned)desc->vtx_divisor_max);
+                else if (why == LAGFX_VIN_STEP_UNSUPPORTED) {
+                    uint32_t bj = 0u;   /* the first stream whose step function / rate has no Vulkan form */
+                    for (; bj + 1u < (desc->vtx_nbind >= 2u ? desc->vtx_nbind : 1u) && bj + 1u < LAGFX_VTX_MAX_BINDINGS; bj++) {
+                        lagfx_pipeline_desc_t one = *desc; one.vtx_nbind = 0u; one.vtx_step_func_plus1 = (uint8_t)lagfx_pdesc_step_func_plus1(desc, bj), one.vtx_step_rate_plus1 = lagfx_pdesc_step_rate_plus1(desc, bj);
+                        if (!lagfx_pdesc_step_supported(&one)) break;
+                    }
+                    LAGFX_WARN("pipeline-build: vertex layout of stream %u (of %u, Metal buffer slot %d): step function %d (MTLVertexStepFunction: 0 constant, 1 perVertex, 2 perInstance, 3 perPatch, 4 perPatchControlPoint) with step rate %u has no Vulkan form on this device (instance-rate divisor maximum %u: 0 = not enabled; perVertex needs rate 1); pipeline not built",
+                               bj, desc->vtx_nbind >= 2u ? (unsigned)desc->vtx_nbind : 1u, desc->vtx_nbind >= 2u ? (int)desc->vtx_b_slot[bj] : -1,
+                               (int)lagfx_pdesc_step_func_plus1(desc, bj) - 1 < 0 ? 1 : (int)lagfx_pdesc_step_func_plus1(desc, bj) - 1, (unsigned)(lagfx_pdesc_step_rate_plus1(desc, bj) ? lagfx_pdesc_step_rate_plus1(desc, bj) - 1u : 1u), (unsigned)desc->vtx_divisor_max);
+                } else if (why == LAGFX_VIN_NO_BINDING)
+                    LAGFX_WARN("pipeline-build: vertex input location %u (reflected input %u of %u): its decoded attribute names a Metal buffer slot that is not one of the %u vertex streams; pipeline not built",
+                               (unsigned)desc->vtx_in_loc[bad_attr], bad_attr, (unsigned)desc->n_vtx_inputs, (unsigned)desc->vtx_nbind);
                 else if (why == LAGFX_VIN_FMT_UNSUPPORTED)
                     LAGFX_WARN("pipeline-build: vertex attribute %u (Metal vertex format %u, class %u) maps to a VkFormat this device cannot fetch (no VERTEX_BUFFER_BIT, see the g7 vtxfmt line) and no shader-side conversion applies (%s); pipeline not built",
                                bad_attr, (unsigned)desc->pso_attr_fmt[bad_attr], (unsigned)desc->vtx_in_class[bad_attr], can_rw ? "not a UChar4 read by a float input" : "the descriptor carries no vertex SPIR-V");
@@ -566,11 +606,14 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
             }
             return LAGFX_ERR_PROTOCOL;
         }
-        vin.vertexBindingDescriptionCount   = 1u;
-        vin.pVertexBindingDescriptions      = &vbind;
-        if (vbind.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && desc->vtx_step_rate_plus1 > 2u) {   /* step rate N of a perInstance layout = divisor N (vin_build checked the device maximum) */
-            divisor_desc = (VkVertexInputBindingDivisorDescriptionKHR){ .binding = 0u, .divisor = desc->vtx_step_rate_plus1 - 1u };
-            divisor_ci = (VkPipelineVertexInputDivisorStateCreateInfoKHR){ .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR, .vertexBindingDivisorCount = 1u, .pVertexBindingDivisors = &divisor_desc };
+        vin.vertexBindingDescriptionCount   = nbind_out;
+        vin.pVertexBindingDescriptions      = vbind;
+        for (uint32_t bj = 0; bj < nbind_out; bj++) {   /* step rate N of a perInstance stream = divisor N (vin_build checked the device maximum) */
+            if (vbind[bj].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && lagfx_pdesc_step_rate_plus1(desc, bj) > 2u)
+                divisor_desc[ndiv++] = (VkVertexInputBindingDivisorDescriptionKHR){ .binding = bj, .divisor = lagfx_pdesc_step_rate_plus1(desc, bj) - 1u };
+        }
+        if (ndiv) {
+            divisor_ci = (VkPipelineVertexInputDivisorStateCreateInfoKHR){ .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR, .vertexBindingDivisorCount = ndiv, .pVertexBindingDivisors = divisor_desc };
             vin.pNext = &divisor_ci;
         }
         vin.vertexAttributeDescriptionCount = nvi_out;
@@ -580,7 +623,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
             for (uint32_t a = 0; a < nvi_out && an + 24 < sizeof(ab); a++)
                 an += (size_t)snprintf(ab+an, sizeof(ab)-an, "loc%u:c%u@%u ",
                                        vattr[a].location, desc->vtx_in_comp[a], vattr[a].offset);
-            LAGFX_LOG("VTXINPUT n=%u stride=%u attrs: %s", nvi_out, vbind.stride, ab);
+            LAGFX_LOG("VTXINPUT n=%u stride=%u bindings=%u attrs: %s", nvi_out, vbind[0].stride, nbind_out, ab);
         }
     }
 

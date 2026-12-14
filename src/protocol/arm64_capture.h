@@ -78,13 +78,20 @@
  *            blend_set= blend=<enable> blend_rgb=<src,dst,op> blend_a=<src,dst,op> write_mask= ncolor_fmts= color_fmts=<vkfmt,...>(by slot, 0 = unused) nbind=
  *            depth_test= depth_write= depth_cmp=<Metal MTLCompareFunction> stencil_test= sref=<front,back>
  *            blend_const=<r,g,b,a> stencil_f=<cmp,fail,depthfail,pass,rmask,wmask> stencil_b=<same>   (ADDED later, additive: absent in older captures -> readers keep them "unknown")
+ *            vtx_step=<func>,<rate>   (ADDED later, additive: absent in older captures -> UNKNOWN. Stream 0's MTLVertexStepFunction (0 constant, 1 perVertex, 2 perInstance, 3 perPatch, 4 perPatchControlPoint; the numbering is
+ *                INFER, no captured descriptor carries the tags) and step rate as the serialized descriptor holds them; 1,1 = the defaults. A replay of vtx_buf must read it per vertex (func 1), per instance with
+ *                element = base_instance + instance / rate (func 2), or refuse.)
+ *            vtx_nstream=<n> vtx_stream=<slot:stride:func:rate,...> vtx_attr_slot=<slot,...>   (ADDED later, additive, only for a layout with SEVERAL vertex buffers (n >= 2, at most 4): every stream, stream 0 first, and the Metal
+ *                buffer slot of each vtx_attrs entry. Stream 0 is also vtx_buf_slot / vtx_buf / vtx_off / vtx_stride / vtx_step. The buffers of streams 1.. are cap_bind lines with kind=vertex (below). A reader that does not know these
+ *                keys sees a single stream: it must not replay such a draw as recorded.)
  *       One executed draw (skipped draws only with LAGFX_ARM64_DUMP_DATA_FAIL, then skip=<reason>). Blend values are VULKAN enums (VkBlendFactor / VkBlendOp / VkColorComponentFlags) as decoded by the
  *       pipeline resolver (colour attachment 0; blend_set=0 means the executor's fixed premultiplied source-over). Depth state is the Metal encoder state (0 = default).
  *       vs_spv / fs_spv: the SPIR-V the executor built the pipeline from (bindings of set 0 as in cap_bind; fragment bindings are already offset by 16).
  *       Vertex data: Vulkan binding 0 = vtx_buf at vtx_off (vtx_stride per vertex, attributes vtx_in / vtx_attrs as in lagfx_pipeline_desc_t), same as the executor binds it.
  *       Index data: index_buf + index_off, `count` indices starting at index_start (after any indirect-argument decoding: the values here are the FINAL draw arguments).
  *       Attachments of the draw's pass: the `cap_att` lines with the same pass id.
- *   cap_bind draw= binding= kind=buffer|image|sampler|input|storage_image stage=vs|fs idx= writable=0|1 buf=<buf id> off= range= img=<img id> samp=<samp id>
+ *   cap_bind draw= binding= kind=buffer|image|sampler|input|storage_image|vertex stage=vs|fs idx= writable=0|1 buf=<buf id> off= range= img=<img id> samp=<samp id>
+ *       kind=vertex (ADDED later): NOT a descriptor. Vertex stream `binding` (>= 1) of a draw whose cap_draw has vtx_nstream >= 2: idx = the Metal buffer slot, buf / off / range = the bound buffer as for kind=buffer.
  *       One set-0 descriptor of the draw's pipeline (binding = Vulkan binding, idx = Metal table index of that stage, off = bound byte offset, range = descriptor range
  *       actually bound). Exactly one of buf / img / samp is present (input: the attachment index is idx, no data: the contents are cap_att pre + earlier draws of the pass).
  *       An unresolved binding has 0 (the executor skips such draws, so normally all are set).
@@ -159,6 +166,11 @@ typedef struct {
     uint32_t depth_test, depth_write, depth_cmp, stencil_test, sref[2];
     bool has_blend_color; float blend_color[4];    /* blend_const= (absent in captures written before it existed: has_* false, the value is unknown) */
     bool has_stencil_ops; uint32_t stencil_f[6], stencil_b[6];   /* stencil_f= / stencil_b= {compare, fail op, depth-fail op, pass op, read mask, write mask}, Metal enums */
+    /* vtx_step= / vtx_nstream= / vtx_stream= / vtx_attr_slot= (ADDED later, additive: absent in older captures -> has_vtx_step false = the step function / rate / stream count are UNKNOWN, not "perVertex"; readers must not assume the default) */
+    bool has_vtx_step; uint32_t vtx_step_func, vtx_step_rate;   /* stream 0, MTLVertexStepFunction (0 constant, 1 perVertex, 2 perInstance, 3 perPatch, 4 perPatchControlPoint) / step rate, as the descriptor serialized them */
+    uint32_t n_stream;                             /* vertex streams: 1 = the single stream vtx_buf_slot / vtx_buf / vtx_off / vtx_stride (+ vtx_step_*); >= 2 = vtx_stream[] (stream 0 first; streams 1.. have their buffer in a cap_bind kind=vertex line, binding = stream index, idx = slot) */
+    struct { uint32_t slot, stride, step_func, step_rate; } stream[4];
+    bool has_vtx_attr_slot; uint32_t vtx_attr_slot[8];   /* Metal buffer slot of each vtx_attrs entry (multi-stream captures only) */
     char skip[24];                                 /* "" = executed */
     uint32_t nbind, first_bind;                    /* binds[first_bind .. first_bind + nbind) of lagfx_cap_t belong to this draw */
 } lagfx_cap_draw_t;

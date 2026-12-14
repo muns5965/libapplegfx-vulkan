@@ -1153,9 +1153,9 @@ void lagfx_a64_cap_pass_close(lagfx_a64_cap_t *c) {
         for (uint32_t b = 0; b < d->in.nbind; b++) {
             const lagfx_a64_cap_bind_in_t *bi = &d->in.binds[b];
             if (!bi->obj) continue;
-            if (bi->kind == LAGFX_A64_BIND_BUFFER) d->bind_snap[b] = use_obj(c, bi->obj, M_BUF, pi, bi->off);
+            if (bi->kind == LAGFX_A64_BIND_BUFFER || bi->kind == LAGFX_A64_BIND_VERTEX) d->bind_snap[b] = use_obj(c, bi->obj, M_BUF, pi, bi->off);
             else if (bi->kind == LAGFX_A64_BIND_IMAGE && !q->fin) d->bind_snap[b] = use_obj(c, bi->obj, bi->obj->has_pages ? M_TEX_MIRROR : M_TEX_TIGHT, pi, 0);
-            if (lagfx_a64_reshist_on() && (bi->kind == LAGFX_A64_BIND_IMAGE || bi->kind == LAGFX_A64_BIND_BUFFER))
+            if (lagfx_a64_reshist_on() && (bi->kind == LAGFX_A64_BIND_IMAGE || bi->kind == LAGFX_A64_BIND_BUFFER || bi->kind == LAGFX_A64_BIND_VERTEX))
                 lagfx_a64_reshist("bind", bi->obj->task, bi->obj->ref, bi->obj->gen, (int)bi->obj->format, bi->obj->width, bi->obj->height, "kind=%s stage=%s binding=%u off=%llu range=%llu draw=%u",
                                   kind_name(bi->kind), bi->stage ? "fs" : "vs", bi->binding, (unsigned long long)bi->off, (unsigned long long)bi->range, d->n);
         }
@@ -1236,7 +1236,7 @@ static uint32_t emit_samp(lagfx_a64_cap_t *c, const lagfx_a64_cap_samp_in_t *a) 
 }
 
 static const char *kind_name(uint32_t k) {
-    switch (k) { case LAGFX_A64_BIND_IMAGE: return "image"; case LAGFX_A64_BIND_SAMPLER: return "sampler"; case LAGFX_A64_BIND_BUFFER: return "buffer";
+    switch (k) { case LAGFX_A64_BIND_IMAGE: return "image"; case LAGFX_A64_BIND_SAMPLER: return "sampler"; case LAGFX_A64_BIND_BUFFER: return "buffer"; case LAGFX_A64_BIND_VERTEX: return "vertex";
                  case LAGFX_A64_BIND_INPUT: return "input"; case LAGFX_A64_BIND_STORAGE_IMAGE: return "storage_image"; default: return "unknown"; }
 }
 
@@ -1309,7 +1309,7 @@ static void write_all(lagfx_a64_cap_t *c) {
             C.blob_named = false;
             if (q->named) {
                 if (d->vb_snap >= 0) { nm_vb++; if (c->snaps[d->vb_snap].blob_id) nm_vb_ok++; }
-                for (uint32_t b = 0; b < in->nbind; b++) if (in->binds[b].kind == LAGFX_A64_BIND_BUFFER && d->bind_snap[b] >= 0) { nm_buf++; if (c->snaps[d->bind_snap[b]].blob_id) nm_buf_ok++; }
+                for (uint32_t b = 0; b < in->nbind; b++) if ((in->binds[b].kind == LAGFX_A64_BIND_BUFFER || in->binds[b].kind == LAGFX_A64_BIND_VERTEX) && d->bind_snap[b] >= 0) { nm_buf++; if (c->snaps[d->bind_snap[b]].blob_id) nm_buf_ok++; }
             }
             char vi[160], vc[40], at[160], vp[200], bias[100], cf[80], bcs[100];
             size_t o1 = 0, o2 = 0;
@@ -1317,15 +1317,23 @@ static void write_all(lagfx_a64_cap_t *c) {
             { size_t o3 = 0; for (uint32_t i = 0; i < in->n_vtx_in && i < 8u; i++) o3 += (size_t)snprintf(vc + o3, sizeof vc - o3, "%s%u", i ? "," : "", in->vtx_in_class[i]); }
             for (uint32_t i = 0; i < in->n_vtx_in; i++) o1 += (size_t)snprintf(vi + o1, sizeof vi - o1, "%s%u:%u", i ? "," : "", in->vtx_in_loc[i], in->vtx_in_comp[i]);
             for (uint32_t i = 0; i < in->n_attr; i++) o2 += (size_t)snprintf(at + o2, sizeof at - o2, "%s%u:%u", i ? "," : "", in->attr_fmt[i], in->attr_off[i]);
+            char vns[16] = "", vst[200] = "", vas[100] = ""; const char *vns_k = "", *vst_k = "";
+            if (in->n_stream >= 2u) {   /* several vertex streams: the count, every stream's layout (stream 0 first), and the buffer slot of each decoded attribute (the buffers of streams 1.. are the cap_bind kind=vertex lines) */
+                snprintf(vns, sizeof vns, "%u", in->n_stream), vns_k = " vtx_nstream=";
+                size_t o4 = 0; for (uint32_t i = 0; i < in->n_stream && i < 4u; i++) o4 += (size_t)snprintf(vst + o4, sizeof vst - o4, "%s%u:%u:%u:%u", i ? "," : "", in->stream[i].slot, in->stream[i].stride, in->stream[i].step_func, in->stream[i].step_rate);
+                vst_k = " vtx_stream=";
+                size_t o5 = 0; snprintf(vas, sizeof vas, " vtx_attr_slot="); o5 = strlen(vas); for (uint32_t i = 0; i < in->n_attr && i < 8u; i++) o5 += (size_t)snprintf(vas + o5, sizeof vas - o5, "%s%u", i ? "," : "", in->attr_slot[i]);
+            }
             floats(vp, sizeof vp, in->vp, 6), floats(bias, sizeof bias, in->bias, 3), floats(bcs, sizeof bcs, in->blend_color, 4);
             snprintf(cf, sizeof cf, "%u,%u,%u,%u", in->color_fmts[0], in->color_fmts[1], in->color_fmts[2], in->color_fmts[3]);
             iline("cap_draw n=%u seq=%u skip=%s pass=%u task=%u tag=%u prim=%u indexed=%u count=%llu instances=%llu first_vertex=%llu base_vertex=%lld base_instance=%llu index_start=%u index_type=%u index_off=%llu index_buf=%u "
                   "pipe_ref=%u pipe_gen=%llu pipe_hash=%016llx vs_spv=%u fs_spv=%u vtx_buf_slot=%u vtx_buf=%u vtx_off=%llu vtx_stride=%u vtx_in=%s vtx_cls=%s vtx_fmt=%016llx,%u vtx_attrs=%s vp=%s sc=%u,%u,%u,%u cull=%u winding=%u bias=%s "
-                  "blend_set=%u blend=%u blend_rgb=%u,%u,%u blend_a=%u,%u,%u write_mask=%u ncolor_fmts=%u color_fmts=%s depth_test=%u depth_write=%u depth_cmp=%u stencil_test=%u sref=%u,%u nbind=%u blend_const=%s stencil_f=%u,%u,%u,%u,%u,%u stencil_b=%u,%u,%u,%u,%u,%u",
+                  "blend_set=%u blend=%u blend_rgb=%u,%u,%u blend_a=%u,%u,%u write_mask=%u ncolor_fmts=%u color_fmts=%s depth_test=%u depth_write=%u depth_cmp=%u stencil_test=%u sref=%u,%u nbind=%u blend_const=%s stencil_f=%u,%u,%u,%u,%u,%u stencil_b=%u,%u,%u,%u,%u,%u vtx_step=%u,%u%s%s%s%s%s",
                   d->n, d->seq, d->skip, q->id, c->task, in->tag, in->prim, in->indexed, (unsigned long long)in->count, (unsigned long long)in->instances, (unsigned long long)in->first_vertex, (long long)in->base_vertex,
                   (unsigned long long)in->base_instance, in->index_start, in->index_type, (unsigned long long)in->index_off, ib, in->pipe_ref, (unsigned long long)in->pipe_gen, (unsigned long long)in->pipe_hash, vs, fs,
                   in->vtx_slot, vb, (unsigned long long)in->vb_off, in->vtx_stride, vi, vc, (unsigned long long)in->vtx_fmt_mask, in->vtx_fmt_valid, at, vp, in->sc[0], in->sc[1], in->sc[2], in->sc[3], in->cull, in->winding, bias, in->blend_set, in->blend, in->blend_rgb[0], in->blend_rgb[1],
-                  in->blend_rgb[2], in->blend_a[0], in->blend_a[1], in->blend_a[2], in->write_mask, in->ncolor_fmts, cf, in->depth_test, in->depth_write, in->depth_cmp, in->stencil_test, in->sref[0], in->sref[1], in->nbind, bcs, in->stencil_f[0], in->stencil_f[1], in->stencil_f[2], in->stencil_f[3], in->stencil_f[4], in->stencil_f[5], in->stencil_b[0], in->stencil_b[1], in->stencil_b[2], in->stencil_b[3], in->stencil_b[4], in->stencil_b[5]);
+                  in->blend_rgb[2], in->blend_a[0], in->blend_a[1], in->blend_a[2], in->write_mask, in->ncolor_fmts, cf, in->depth_test, in->depth_write, in->depth_cmp, in->stencil_test, in->sref[0], in->sref[1], in->nbind, bcs, in->stencil_f[0], in->stencil_f[1], in->stencil_f[2], in->stencil_f[3], in->stencil_f[4], in->stencil_f[5], in->stencil_b[0], in->stencil_b[1], in->stencil_b[2], in->stencil_b[3], in->stencil_b[4], in->stencil_b[5],
+                  in->vtx_step_func, in->vtx_step_rate, vns_k, vns, vst_k, vst, vas);
             if (q->named || q->focus || q->fin)   /* coordinates, one line per draw of a focus / named / composite pass: guest (Metal) values, what Vulkan got, the target; mono_ms = CLOCK_MONOTONIC ms */
                 iline("cap_draw_coord draw=%u pass=%u process_pass=%u exec=%u rt=%ux%u mono_ms=%llu swap_events=%llu guest_vp_set=%u guest_vp=%.9g,%.9g,%.9g,%.9g guest_sc_set=%u guest_sc=%u,%u,%u,%u vk_status=%u vk_vp=%.9g,%.9g,%.9g,%.9g,%.9g,%.9g vk_sc=%d,%d,%d,%d",
                       d->n, q->id, q->pass_n, c->exec, in->rt_w, in->rt_h, (unsigned long long)d->mono_ms, (unsigned long long)in->swap_events, in->mvp_set, (double)in->vp[0], (double)in->vp[1], (double)in->vp[2], (double)in->vp[3],
@@ -1339,7 +1347,7 @@ static void write_all(lagfx_a64_cap_t *c) {
             }
             for (uint32_t b = 0; b < in->nbind; b++) {
                 const lagfx_a64_cap_bind_in_t *bi = &in->binds[b];
-                bool buf = bi->kind == LAGFX_A64_BIND_BUFFER;
+                bool buf = bi->kind == LAGFX_A64_BIND_BUFFER || bi->kind == LAGFX_A64_BIND_VERTEX;
                 iline("cap_bind draw=%u binding=%u kind=%s stage=%s idx=%u writable=%u buf=%u off=%llu range=%llu img=%u samp=%u", d->n, bi->binding, kind_name(bi->kind), bi->stage ? "fs" : "vs", bi->idx, bi->writable,
                       buf ? bid[b] : 0, (unsigned long long)bi->off, (unsigned long long)bi->range, bi->kind == LAGFX_A64_BIND_IMAGE ? bid[b] : 0, sid[b]);
             }

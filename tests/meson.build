@@ -1778,6 +1778,19 @@ if fs.is_file(meson.current_source_dir() / 'arm64-vertex-step-unit.c') and vulka
   test('arm64 vertex step / stride / instancing vs CPU model, no instance-rate divisor (unit, lavapipe)', vstep_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_VERTEX_DIVISOR=1'])
 endif
 
+# Several vertex buffers in one layout (per-vertex stream + per-instance stream): serialized descriptor -> pipeline -> lavapipe pixels against an independent CPU model; refusals and counters.
+if fs.is_file(meson.current_source_dir() / 'arm64-vertex-mixed-unit.c') and vulkan_dep.found()
+  vmixed_test = executable('arm64-vertex-mixed-unit',
+    'arm64-vertex-mixed-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 vertex layouts with several buffers vs CPU model (unit, lavapipe)', vmixed_test, env : ['LAGFX_VK_VALIDATION=1'])
+  test('arm64 vertex layouts with several buffers vs CPU model, legacy render pass (unit, lavapipe)', vmixed_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+  test('arm64 vertex layouts with several buffers vs CPU model, no instance-rate divisor (unit, lavapipe)', vmixed_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_VERTEX_DIVISOR=1'])
+endif
+
 # P0 coordinate repro (guest matrix buffer -> mirror -> real ViewportToNDC AIR -> lavapipe pixels; late / in-place payload changes).
 if fs.is_file(meson.current_source_dir() / 'coord-late-uniform-unit.c') and vulkan_dep.found()
   coord_late_test = executable('coord-late-uniform-unit',

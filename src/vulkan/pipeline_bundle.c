@@ -31,8 +31,12 @@ static const field_t k_fields[] = {
     F1(topology_plus1, 1), F4(caps_enabled, 1), F4(vtx_fmt_mask, 1), F4(vtx_fmt_mask_hi, 1), F1(vtx_fmt_valid, 1), F1(blend_set, 1), F1(blend_enable, 1), F1(blend_const_dyn, 1), F4(blend_src_rgb, 1), F4(blend_dst_rgb, 1), F4(blend_op_rgb, 1), F4(blend_src_a, 1), F4(blend_dst_a, 1),
     F4(blend_op_a, 1), F4(color_write_mask, 1), F1(n_color, 1), F1(independent_blend, 1), F1(masks_valid, 1), F1(raster_order_access, 1), F1(raster_samples, 1), F1(alpha_to_coverage, 1), F1(sample_shading, 1), F4(min_sample_shading_permille, 1), F4(color_formats, 4), F4(color_write_masks, 4),
     F4(ds_depth_format, 1), F4(ds_stencil_format, 1), F1(dyn_state, 1), F1(no_color, 1), F1(dyn_raster, 1),
+    /* several vertex streams: LAST on purpose. Written and hashed only for a descriptor with vtx_nbind >= 2 (a single-stream descriptor keeps its bundle text and its hash); parsed always (absent = 0 = single stream). */
+    F1(vtx_nbind, 1), F4(vtx_b_slot, LAGFX_VTX_MAX_BINDINGS), F4(vtx_b_stride, LAGFX_VTX_MAX_BINDINGS), F1(vtx_b_step_func_plus1, LAGFX_VTX_MAX_BINDINGS), F4(vtx_b_step_rate_plus1, LAGFX_VTX_MAX_BINDINGS),
 };
 #define NFIELDS (sizeof k_fields / sizeof k_fields[0])
+#define NFIELDS_MB 5u   /* the trailing multi-stream entries of k_fields */
+#define NFIELDS_FOR(d) ((d)->vtx_nbind >= 2u ? NFIELDS : NFIELDS - NFIELDS_MB)
 static const char *const k_env[] = { "LAGFX_VTX_STRIDE", "LAGFX_DISABLE_YFLIP", "LAGFX_DISABLE_M2_SRCOVER", "LAGFX_VK_CAPS_OFF", "LAGFX_VK_NO_LOCAL_READ", "LAGFX_VK_NO_RASTER_ORDER" };
 
 const char *lagfx_vk_result_name(VkResult r) {
@@ -79,7 +83,7 @@ static void sb(sb_t *b, const char *fmt, ...) {
     if (w > 0) b->n = (size_t)w >= b->cap - b->n ? b->cap - 1u : b->n + (size_t)w;
 }
 static void sb_fields(sb_t *b, const lagfx_pipeline_desc_t *d) {
-    for (size_t i = 0; i < NFIELDS; i++) {
+    for (size_t i = 0; i < NFIELDS_FOR(d); i++) {
         const field_t *f = &k_fields[i];
         sb(b, "desc.%s", f->name);
         for (unsigned k = 0; k < f->count; k++) {
@@ -104,7 +108,7 @@ uint64_t lagfx_pipeline_desc_hash(const lagfx_pipeline_desc_t *d) {
 #define H32(v)  do { const uint32_t v_ = (uint32_t)(v); HB(v_); HB(v_ >> 8); HB(v_ >> 16); HB(v_ >> 24); } while (0)
 #define HSTR(s) do { for (const char *s_ = (s); *s_; s_++) HB(*s_); HB(0); } while (0)
     HSTR("lagfx-desc-1");
-    for (size_t i = 0; i < NFIELDS; i++) {
+    for (size_t i = 0; i < NFIELDS_FOR(d); i++) {
         const field_t *f = &k_fields[i];
         for (unsigned k = 0; k < f->count; k++) {
             const uint8_t *q = (const uint8_t *)d + f->off + (size_t)k * f->elem;

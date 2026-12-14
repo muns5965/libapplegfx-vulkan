@@ -161,6 +161,24 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
             { const char *bc = get(kv, n, "blend_const"); d->has_blend_color = bc && flist(bc, d->blend_color, 4) == 4; if (!d->has_blend_color) memset(d->blend_color, 0, sizeof d->blend_color);
               const char *sf = get(kv, n, "stencil_f"), *sb = get(kv, n, "stencil_b");
               d->has_stencil_ops = sf && sb && ulist(sf, d->stencil_f, 6, 0, NULL) == 6 && ulist(sb, d->stencil_b, 6, 0, NULL) == 6; if (!d->has_stencil_ops) memset(d->stencil_f, 0, sizeof d->stencil_f), memset(d->stencil_b, 0, sizeof d->stencil_b); }
+            { const char *vs = get(kv, n, "vtx_step"); uint32_t t[2] = { 1u, 1u };
+              d->has_vtx_step = vs && ulist(vs, t, 2, 0, NULL) == 2; d->vtx_step_func = d->has_vtx_step ? t[0] : 0u, d->vtx_step_rate = d->has_vtx_step ? t[1] : 0u;
+              d->n_stream = d->has_vtx_step ? 1u : 0u;
+              const char *ns = get(kv, n, "vtx_nstream"), *st = get(kv, n, "vtx_stream");
+              if (d->has_vtx_step && (ns || st)) {   /* several streams: both keys and every stream must parse, else the layout is UNKNOWN (never read as one stream) */
+                  uint32_t k = ns ? (uint32_t)strtoul(ns, NULL, 10) : 0u, i = 0;
+                  bool good = ns && st && k >= 2u && k <= 4u;
+                  const char *q = st;
+                  for (; good && i < k; i++) {
+                      char *e = NULL; uint32_t v[4];
+                      for (int f = 0; f < 4 && good; f++) { v[f] = (uint32_t)strtoul(q, &e, 10); if (e == q) good = false; q = e; if (f < 3) { if (*q != ':') good = false; else q++; } }
+                      if (!good) break;
+                      d->stream[i].slot = v[0], d->stream[i].stride = v[1], d->stream[i].step_func = v[2], d->stream[i].step_rate = v[3];
+                      if (*q == ',') q++;
+                  }
+                  if (good) d->n_stream = k; else d->has_vtx_step = false, d->n_stream = 0u;
+              }
+              d->has_vtx_attr_slot = ulist(get(kv, n, "vtx_attr_slot"), d->vtx_attr_slot, 8, 0, NULL) > 0u; }
             const char *sk = get(kv, n, "skip"); snprintf(d->skip, sizeof d->skip, "%s", sk && strcmp(sk, "-") ? sk : "");
             d->nbind = 0, d->first_bind = (uint32_t)c->nbinds;
         } else if (!strcmp(kind, "cap_bind")) {
