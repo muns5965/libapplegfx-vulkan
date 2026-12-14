@@ -4543,3 +4543,15 @@ if fs.is_file(meson.current_source_dir() / 'nan-attr-unit.c') and vulkan_dep.fou
   test('arm64 NaN / Inf first-occurrence attribution (unit, lavapipe + validation)', nan_attr_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
   test('arm64 NaN / Inf first-occurrence attribution, legacy render pass forced (unit, lavapipe + validation)', nan_attr_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 120)
 endif
+
+# LAGFX_ARM64_DUMP_FINAL + LAGFX_ARM64_NAN_ATTR (+ DUMP_DATA, CAPTURE_ASYNC) together, through real swaps (lavapipe + validation, default and legacy render pass). Harness: final-dump-unit.c.
+if fs.is_file(meson.current_source_dir() / 'final-nan-combined-unit.c') and vulkan_dep.found()
+  fnc_test = executable('final-nan-combined-unit',
+    'final-nan-combined-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('final dump + NaN attribution combined (unit, lavapipe + validation)', fnc_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 600)
+  test('final dump + NaN attribution combined, legacy render pass forced (unit, lavapipe + validation)', fnc_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 600)
+endif
