@@ -1,0 +1,72 @@
+mathx_00 g 0 air.atan2.f32 float | float float
+mathx_00 g 1 air.dot.f32 float | float float
+mathx_00 g 2 air.fast_atan2.f32 float | float float
+mathx_00 g 3 air.fast_dot.f32 float | float float
+mathx_00 g 4 air.precise_atan2.f32 float | float float
+mathx_00 g 5 air.precise_dot.f32 float | float float
+mathx_01 h 0 air.atan2.f16 half | half half
+mathx_01 h 1 air.dot.f16 half | half half
+mathx_01 h 2 air.fast_atan2.f16 half | half half
+mathx_01 h 3 air.fast_dot.f16 half | half half
+mathx_01 h 4 air.precise_atan2.f16 half | half half
+mathx_01 h 5 air.precise_dot.f16 half | half half
+mathx_02 m 0 air.mix.f32 float | float float float
+mathx_02 m 1 air.fast_mix.f32 float | float float float
+mathx_02 m 2 air.precise_mix.f32 float | float float float
+mathx_03 n 0 air.mix.f16 half | half half half
+mathx_03 n 1 air.fast_mix.f16 half | half half half
+mathx_03 n 2 air.precise_mix.f16 half | half half half
+mathx_04 q 0 air.mix.v3f16 <3_x_half> | <3_x_half> <3_x_half> <3_x_half>
+mathx_04 q 1 air.dot.v2f16 half | <2_x_half> <2_x_half>
+mathx_04 q 2 air.dot.v3f16 half | <3_x_half> <3_x_half>
+mathx_04 q 3 air.dot.v4f16 half | <4_x_half> <4_x_half>
+mathx_04 q 4 air.fast_mix.v3f16 <3_x_half> | <3_x_half> <3_x_half> <3_x_half>
+mathx_04 q 5 air.fast_dot.v2f16 half | <2_x_half> <2_x_half>
+mathx_04 q 6 air.fast_dot.v3f16 half | <3_x_half> <3_x_half>
+mathx_04 q 7 air.fast_dot.v4f16 half | <4_x_half> <4_x_half>
+mathx_04 q 8 air.precise_mix.v3f16 <3_x_half> | <3_x_half> <3_x_half> <3_x_half>
+mathx_04 q 9 air.precise_dot.v2f16 half | <2_x_half> <2_x_half>
+mathx_04 q 10 air.precise_dot.v3f16 half | <3_x_half> <3_x_half>
+mathx_04 q 11 air.precise_dot.v4f16 half | <4_x_half> <4_x_half>
+mathx_05 r 0 air.atan2.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+mathx_05 r 1 air.asinh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 2 air.acosh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 3 air.atanh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 4 air.mix.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+mathx_05 r 5 air.dot.v2f32 float | <2_x_float> <2_x_float>
+mathx_05 r 6 air.dot.v3f32 float | <3_x_float> <3_x_float>
+mathx_05 r 7 air.dot.v4f32 float | <4_x_float> <4_x_float>
+mathx_05 r 8 air.fast_atan2.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+mathx_05 r 9 air.fast_asinh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 10 air.fast_acosh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 11 air.fast_atanh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 12 air.fast_mix.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+mathx_05 r 13 air.fast_dot.v2f32 float | <2_x_float> <2_x_float>
+mathx_05 r 14 air.fast_dot.v3f32 float | <3_x_float> <3_x_float>
+mathx_05 r 15 air.fast_dot.v4f32 float | <4_x_float> <4_x_float>
+mathx_05 r 16 air.precise_atan2.v4f32 <4_x_float> | <4_x_float> <4_x_float>
+mathx_05 r 17 air.precise_asinh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 18 air.precise_acosh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 19 air.precise_atanh.v4f32 <4_x_float> | <4_x_float>
+mathx_05 r 20 air.precise_mix.v4f32 <4_x_float> | <4_x_float> <4_x_float> <4_x_float>
+mathx_05 r 21 air.precise_dot.v2f32 float | <2_x_float> <2_x_float>
+mathx_05 r 22 air.precise_dot.v3f32 float | <3_x_float> <3_x_float>
+mathx_05 r 23 air.precise_dot.v4f32 float | <4_x_float> <4_x_float>
+mathx_06 u 0 air.asinh.f32 float | float
+mathx_06 u 1 air.acosh.f32 float | float
+mathx_06 u 2 air.atanh.f32 float | float
+mathx_06 u 3 air.fast_asinh.f32 float | float
+mathx_06 u 4 air.fast_acosh.f32 float | float
+mathx_06 u 5 air.fast_atanh.f32 float | float
+mathx_06 u 6 air.precise_asinh.f32 float | float
+mathx_06 u 7 air.precise_acosh.f32 float | float
+mathx_06 u 8 air.precise_atanh.f32 float | float
+mathx_07 w 0 air.asinh.f16 half | half
+mathx_07 w 1 air.acosh.f16 half | half
+mathx_07 w 2 air.atanh.f16 half | half
+mathx_07 w 3 air.fast_asinh.f16 half | half
+mathx_07 w 4 air.fast_acosh.f16 half | half
+mathx_07 w 5 air.fast_atanh.f16 half | half
+mathx_07 w 6 air.precise_asinh.f16 half | half
+mathx_07 w 7 air.precise_acosh.f16 half | half
+mathx_07 w 8 air.precise_atanh.f16 half | half

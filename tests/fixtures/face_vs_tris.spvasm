@@ -1,0 +1,47 @@
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %vid %pos
+               OpDecorate %vid BuiltIn VertexIndex
+               OpDecorate %pos BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+    %v4float = OpTypeVector %float 4
+    %v2float = OpTypeVector %float 2
+     %uint_6 = OpConstant %uint 6
+        %arr = OpTypeArray %v2float %uint_6
+       %f_m05 = OpConstant %float -0.5
+      %f_m0875 = OpConstant %float -0.875
+      %f_m0125 = OpConstant %float -0.125
+       %f_0125 = OpConstant %float 0.125
+        %f_05 = OpConstant %float 0.5
+      %f_0875 = OpConstant %float 0.875
+      %f_0625 = OpConstant %float 0.625
+       %f_0 = OpConstant %float 0
+       %f_1 = OpConstant %float 1
+         %a0 = OpConstantComposite %v2float %f_m05 %f_m0875
+         %a1 = OpConstantComposite %v2float %f_m0875 %f_0625
+         %a2 = OpConstantComposite %v2float %f_m0125 %f_0625
+         %b0 = OpConstantComposite %v2float %f_05 %f_m0875
+         %b1 = OpConstantComposite %v2float %f_0875 %f_0625
+         %b2 = OpConstantComposite %v2float %f_0125 %f_0625
+      %table = OpConstantComposite %arr %a0 %a1 %a2 %b0 %b1 %b2
+%ptr_Fn_arr = OpTypePointer Function %arr
+%ptr_Fn_v2 = OpTypePointer Function %v2float
+%ptr_In_uint = OpTypePointer Input %uint
+%ptr_Out_v4 = OpTypePointer Output %v4float
+        %vid = OpVariable %ptr_In_uint Input
+        %pos = OpVariable %ptr_Out_v4 Output
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+        %var = OpVariable %ptr_Fn_arr Function %table
+         %id = OpLoad %uint %vid
+         %pp = OpAccessChain %ptr_Fn_v2 %var %id
+         %xy = OpLoad %v2float %pp
+          %x = OpCompositeExtract %float %xy 0
+          %y = OpCompositeExtract %float %xy 1
+         %v4 = OpCompositeConstruct %v4float %x %y %f_0 %f_1
+               OpStore %pos %v4
+               OpReturn
+               OpFunctionEnd

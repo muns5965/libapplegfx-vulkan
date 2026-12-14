@@ -60,6 +60,97 @@ static void part_a(void) {
     CHECK(!lagfx_constexpr_sampler_decode(0, NULL));
 }
 
+
+/* Part C: words built from the documented field layout with NON-default values
+ * (nothing here is taken from decode()). Only the layout in constexpr_sampler.h
+ * is the oracle: each field is placed by a builder that does not share code
+ * with the decoder. The layout itself is derived from observed device words
+ * (see the header), so this proves that every field round-trips with
+ * non-default values and that the strict mask rejects every single unknown
+ * high bit; it does NOT prove the hardware meaning of border colour or of the
+ * compare values (no non-default evidence exists). Spec masks are unchanged. */
+static uint64_t build_word(const unsigned a[3], unsigned mag, unsigned mn, unsigned mip,
+                           unsigned pixel, unsigned cmp, unsigned aniso_m1,
+                           unsigned hmin, unsigned hmax) {
+    uint64_t w = 1ull << 63;
+    for (int i = 0; i < 3; i++) w |= (uint64_t)a[i] << (3 * i);
+    w |= (uint64_t)mag << 9;
+    w |= (uint64_t)mn << 11;
+    w |= (uint64_t)mip << 13;
+    w |= (uint64_t)pixel << 15;
+    w |= (uint64_t)cmp << 16;
+    w |= (uint64_t)aniso_m1 << 20;
+    w |= (uint64_t)hmin << 24;
+    w |= (uint64_t)hmax << 40;
+    return w;
+}
+
+static void part_c(void) {
+    lagfx_constexpr_sampler_t s;
+    /* every address mode on every axis, including clamp_to_border (4) and the
+     * per-axis-different case */
+    for (unsigned m = 0; m < 5; m++) {
+        for (int axis = 0; axis < 3; axis++) {
+            unsigned a[3] = {1, 1, 1};
+            a[axis] = m;
+            uint64_t w = build_word(a, 0, 0, 0, 0, 8, 0, 0x0000, 0x7bff);
+            CHECK(lagfx_constexpr_sampler_decode(w, &s));
+            CHECK(s.addr[0] == a[0] && s.addr[1] == a[1] && s.addr[2] == a[2]);
+        }
+    }
+    {   /* mixed axes, mag/min differ, bicubic, mip linear, pixel coords,
+         * compare != 8, aniso 16, LOD clamps 1.0 .. 10.0 (binary16 0x3c00/0x4900) */
+        unsigned a[3] = {4, 3, 2};
+        uint64_t w = build_word(a, 2, 1, 2, 1, 3, 15, 0x3c00, 0x4900);
+        CHECK(lagfx_constexpr_sampler_decode(w, &s));
+        CHECK(s.addr[0] == 4 && s.addr[1] == 3 && s.addr[2] == 2);
+        CHECK(s.mag_filter == 2 && s.min_filter == 1 && s.mip_filter == 2);
+        CHECK(!s.normalized);
+        CHECK(s.compare_func == 3);
+        CHECK(s.max_aniso == 16);
+        CHECK(s.lod_min == 1.0f && s.lod_max == 10.0f);
+        CHECK(s.raw == w);
+    }
+    /* each compare function value 0..15 and each aniso 1..16 round-trips alone */
+    for (unsigned c = 0; c < 16; c++) {
+        unsigned a[3] = {0, 0, 0};
+        CHECK(lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, c, 0, 0, 0x7bff), &s));
+        CHECK(s.compare_func == c);
+    }
+    for (unsigned n = 0; n < 16; n++) {
+        unsigned a[3] = {0, 0, 0};
+        CHECK(lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, n, 0, 0x7bff), &s));
+        CHECK(s.max_aniso == n + 1);
+    }
+    /* LOD clamp half values: min == max allowed, 0.5, 2.0, subnormal; min > max rejected;
+     * negative / inf / nan rejected */
+    {
+        unsigned a[3] = {1, 1, 1};
+        CHECK(lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, 0, 0x4000, 0x4000), &s));
+        CHECK(s.lod_min == 2.0f && s.lod_max == 2.0f);
+        CHECK(lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, 0, 0x3800, 0x4000), &s));
+        CHECK(s.lod_min == 0.5f && s.lod_max == 2.0f);
+        CHECK(!lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, 0, 0x4001, 0x4000), &s));
+        CHECK(!lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, 0, 0xbc00, 0x4000), &s));
+        CHECK(!lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, 0, 0, 0x7c00), &s));
+        CHECK(!lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, 0, 0, 0x7e00), &s));
+        CHECK(!lagfx_constexpr_sampler_decode(build_word(a, 0, 0, 0, 0, 8, 0, 0, 0xfbff), &s));
+    }
+    /* strict mask: every single bit in 56..62 is rejected (border colour /
+     * reduction bits are required 0), and bit 63 clear is rejected */
+    {
+        unsigned a[3] = {1, 1, 1};
+        uint64_t base = build_word(a, 1, 1, 0, 0, 8, 0, 0, 0x7bff);
+        CHECK(lagfx_constexpr_sampler_decode(base, &s));
+        for (int b = 56; b <= 62; b++)
+            CHECK(!lagfx_constexpr_sampler_decode(base | (1ull << b), &s));
+        CHECK(!lagfx_constexpr_sampler_decode(base & ~(1ull << 63), &s));
+        /* a rejected word still reports raw and valid == false */
+        lagfx_constexpr_sampler_decode(base | (1ull << 58), &s);
+        CHECK(!s.valid && s.raw == (base | (1ull << 58)));
+    }
+}
+
 static uint8_t *slurp(const char *p, size_t *n) {
     FILE *f = fopen(p, "rb"); if (!f) return NULL;
     fseek(f, 0, SEEK_END); long l = ftell(f); fseek(f, 0, SEEK_SET);
@@ -168,6 +259,7 @@ static void part_b(const char *dir) {
 
 int main(void) {
     part_a();
+    part_c();
     const char *dir = getenv("LAGFX_SAMPLER_DUMP_DIR");
     if (dir && *dir) part_b(dir);
     else fprintf(stderr, "LAGFX_SAMPLER_DUMP_DIR unset: dump part skipped\n");

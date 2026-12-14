@@ -1,9 +1,9 @@
 /* Fragment built-in inputs named by the MSAA / face / point AIR tags: air.point_coord, air.front_facing, air.sample_id, air.sample_mask (input).
  *   air.point_coord  : seen in a REAL guest module (A2Xghfc, docs/opundef-audit.md section 4) -> must become BuiltIn PointCoord (CHECKed).
- *   air.front_facing / air.sample_id / air.sample_mask : the spellings are documented only by air2ir3 (MIT, translator_args.cpp:263-267), no guest module in the repos uses them (0 of 68 modules of
- *     the Y700 / S26 exports); the fixtures are hand-written AIR (llvm-as), NOT Apple output. Current behaviour is pinned as KNOWN-GAP lines (printed, not failures) so that a later implementation
- *     changes a visible line:  front_facing -> the module is REFUSED (bool stage-in is not representable; no silent value);  sample_id / sample_mask -> no Input variable is created, the argument
- *     value is an OpUndef (silent).  What is CHECKed for them: the translation never produces a *varying* (Location) input for them, and the module that is produced passes spirv-val.
+ *   air.front_facing / air.sample_id : implemented (BuiltIn FrontFacing 17 / SampleId 18 + Capability SampleRateShading, gated by LAGFX_VK_CAP_SAMPLE_RATE). The spellings are documented only by
+ *     air2ir3 (MIT, translator_args.cpp:263-267), no guest module in the repos uses them (0 of 68 modules of the Y700 / S26 exports); the fixtures are hand-written AIR (llvm-as), NOT Apple output.
+ *     CHECKed here: the SPIR-V shape. The rendered behaviour is tests/air2spv-face-sample-lavapipe.c.
+ *   air.sample_mask (input) : NOT implemented: no Input variable is created, the argument value is an OpUndef (silent), pinned as a KNOWN-GAP line; CHECKed: never a Location varying, spirv-val clean.
  * The vertex module only supplies the paired output keys (the fragment built-in handling is keyed). SPDX-License-Identifier: MIT */
 #include <stdbool.h>
 #include <stdio.h>
@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include "air/bitcode_reader.h"
 #include "air2spv/translate.h"
+#include "vulkan/caps.h"
 #ifndef SRCDIR
 #define SRCDIR "."
 #endif
@@ -39,6 +40,13 @@ static int run_val(const void *spv, size_t bytes) {
 /* number of OpDecorate BuiltIn <b> and of OpDecorate Location on an Input-class variable */
 static unsigned count_builtin(const uint32_t *w, size_t nw, uint32_t b) {
     unsigned n = 0; for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 71u && wc >= 4u && w[i + 2] == 11u && w[i + 3] == b) n++; i += wc; } return n;
+}
+/* OpDecorate <any> <decoration> (no operand) and OpCapability <cap> counts */
+static unsigned count_decoration(const uint32_t *w, size_t nw, uint32_t d) {
+    unsigned n = 0; for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 71u && wc >= 3u && w[i + 2] == d) n++; i += wc; } return n;
+}
+static unsigned count_capability(const uint32_t *w, size_t nw, uint32_t cap) {
+    unsigned n = 0; for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 17u && wc >= 2u && w[i + 1] == cap) n++; i += wc; } return n;
 }
 /* Input variables decorated Location (user varyings) */
 static unsigned count_input_locations(const uint32_t *w, size_t nw) {
@@ -69,23 +77,38 @@ int main(void) {
         CHECK(count_input_locations(w, nw) == 0u, "point_coord is not a Location varying (%u Location input(s))", count_input_locations(w, nw));
         int v = run_val(pc.spv, pc.bytes); if (v < 0) { g_skip = 1; printf("skip: spirv-val not available\n"); } else CHECK(v == 0, "point_coord module passes spirv-val vulkan1.2");
     }
-    /* air.front_facing: refused today (never a silent value) */
+    /* air.front_facing: BuiltIn FrontFacing (17), a bool Input, no Flat, no Location. Implemented (spelling from air2ir3 / the MSL attribute name only: no guest module uses it). */
     xl_t ff = xlate("msaa_front_facing_fragment.air.bc", &vk);
-    if (!ff.ok) printf("KNOWN-GAP: air.front_facing -> module REFUSED (bool stage-in not representable); BuiltIn FrontFacing (17) is not produced\n");
-    else { const uint32_t *w = (const uint32_t *)(const void *)ff.spv; size_t nw = ff.bytes / 4u;
-        CHECK(count_input_locations(w, nw) == 0u, "front_facing never becomes a Location varying");
-        printf("%s: air.front_facing -> translated, BuiltIn FrontFacing x%u\n", count_builtin(w, nw, 17u) ? "OK" : "KNOWN-GAP", count_builtin(w, nw, 17u)); }
-    /* air.sample_id / air.sample_mask (input): neither becomes a varying; today unwired (OpUndef) */
-    const char *names[2] = { "msaa_sample_id_fragment.air.bc", "msaa_sample_mask_in_fragment.air.bc" };
-    const uint32_t bis[2] = { 18u, 20u };
-    for (int k = 0; k < 2; k++) {
-        xl_t s = xlate(names[k], &vk);
-        CHECK(s.ok, "%s translates", names[k]);
-        if (!s.ok) continue;
-        const uint32_t *w = (const uint32_t *)(const void *)s.spv; size_t nw = s.bytes / 4u;
-        CHECK(count_input_locations(w, nw) == 0u, "%s never becomes a Location varying (%u)", names[k], count_input_locations(w, nw));
-        printf("%s: %s -> BuiltIn %u x%u%s\n", count_builtin(w, nw, bis[k]) ? "OK" : "KNOWN-GAP", names[k], bis[k], count_builtin(w, nw, bis[k]), count_builtin(w, nw, bis[k]) ? "" : " (argument unwired: OpUndef)");
-        int v = run_val(s.spv, s.bytes); if (v < 0) g_skip = 1; else CHECK(v == 0, "%s passes spirv-val", names[k]);
+    CHECK(ff.ok, "front_facing fragment translates");
+    if (ff.ok) {
+        const uint32_t *w = (const uint32_t *)(const void *)ff.spv; size_t nw = ff.bytes / 4u;
+        CHECK(count_builtin(w, nw, 17u) == 1u, "front_facing -> exactly one BuiltIn FrontFacing variable (%u)", count_builtin(w, nw, 17u));
+        CHECK(count_input_locations(w, nw) == 0u, "front_facing is not a Location varying");
+        CHECK(count_decoration(w, nw, 14u /* Flat */) == 0u, "front_facing (a bool) is not decorated Flat");
+        int v = run_val(ff.spv, ff.bytes); if (v < 0) g_skip = 1; else CHECK(v == 0, "front_facing module passes spirv-val vulkan1.2");
+    }
+    /* air.sample_id: BuiltIn SampleId (18), uint Input, Flat, Capability SampleRateShading (35); the capability is visible to the device-capability gate. */
+    xl_t sid = xlate("msaa_sample_id_fragment.air.bc", &vk);
+    CHECK(sid.ok, "sample_id fragment translates");
+    if (sid.ok) {
+        const uint32_t *w = (const uint32_t *)(const void *)sid.spv; size_t nw = sid.bytes / 4u;
+        CHECK(count_builtin(w, nw, 18u) == 1u, "sample_id -> exactly one BuiltIn SampleId variable (%u)", count_builtin(w, nw, 18u));
+        CHECK(count_input_locations(w, nw) == 0u, "sample_id is not a Location varying");
+        CHECK(count_decoration(w, nw, 14u /* Flat */) == 1u, "sample_id (an integer Input) is decorated Flat (%u)", count_decoration(w, nw, 14u));
+        CHECK(count_capability(w, nw, 35u) == 1u, "Capability SampleRateShading declared once (%u)", count_capability(w, nw, 35u));
+        uint32_t req = 0; CHECK(lagfx_spv_required_caps_ex(sid.spv, sid.bytes, &req) && (req & LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SAMPLE_RATE)), "the capability gate sees SampleRateShading (mask 0x%x)", req);
+        int v = run_val(sid.spv, sid.bytes); if (v < 0) g_skip = 1; else CHECK(v == 0, "sample_id module passes spirv-val vulkan1.2");
+    }
+    /* air.sample_mask (input): still not translated; today unwired (OpUndef), never a varying */
+    {
+        xl_t s = xlate("msaa_sample_mask_in_fragment.air.bc", &vk);
+        CHECK(s.ok, "msaa_sample_mask_in_fragment.air.bc translates");
+        if (s.ok) {
+            const uint32_t *w = (const uint32_t *)(const void *)s.spv; size_t nw = s.bytes / 4u;
+            CHECK(count_input_locations(w, nw) == 0u, "sample_mask never becomes a Location varying (%u)", count_input_locations(w, nw));
+            printf("%s: air.sample_mask (input) -> BuiltIn 20 x%u%s\n", count_builtin(w, nw, 20u) ? "OK" : "KNOWN-GAP", count_builtin(w, nw, 20u), count_builtin(w, nw, 20u) ? "" : " (argument unwired: OpUndef)");
+            int v = run_val(s.spv, s.bytes); if (v < 0) g_skip = 1; else CHECK(v == 0, "sample_mask module passes spirv-val");
+        }
     }
     printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : g_skip ? 77 : 0;

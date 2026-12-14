@@ -336,7 +336,7 @@ bool lagfx_air_arg_is_texture1d_array(const lagfx_air_module_t *m, uint32_t arg_
 }
 
 /* Key of one per-arg / per-output metadata NODE: the Metal link name. The
- * "air.position" / "air.point_size" / "air.point_coord" / "air.primitive_id" markers key
+ * "air.position" / "air.point_size" / "air.point_coord" / "air.primitive_id" / "air.front_facing" / "air.sample_id" markers key
  * themselves; a user varying is keyed by its "generated(...)" string, the
  * string right after "air.vertex_output" / "air.fragment_input". */
 static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t *node,
@@ -348,7 +348,7 @@ static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t
         const char *s = md_string(m, node->operands[j] - 1u);
         if (!s) continue;
         if (strcmp(s, "air.position") == 0 || strcmp(s, "air.point_size") == 0 ||
-            strcmp(s, "air.point_coord") == 0 ||
+            strcmp(s, "air.point_coord") == 0 || strcmp(s, "air.front_facing") == 0 || strcmp(s, "air.sample_id") == 0 ||
             strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0 ||
             strcmp(s, "air.base_vertex") == 0 || strcmp(s, "air.base_instance") == 0 ||
             strcmp(s, "air.primitive_id") == 0) { snprintf(out, cap, "%s", s); return; }
@@ -410,7 +410,8 @@ static uint32_t pick_body_fn(const lagfx_air_module_t *m) {
          * e.g. UberCompositeFragment -> every texture + buffer dropped -> black. The real entry shader is the non-static-init body function. */
         const char *nm = lagfx_air_module_string(m, fns[i].name_offset);
         if (nm && (strstr(nm, "_GLOBAL__sub_I") || strstr(nm, "global_ctors") || strstr(nm, ".static_init"))) {
-            LAGFX_TRACE("air2spv: skipping static-init fn[%u] '%s'", i, nm);
+            /* Diagnostic only (no behaviour change): the static initialiser (function-constant defaults / non-trivial global ctors) is NOT evaluated; any value it computes is not reflected in the translation. 0 of 68 reviewed device-export modules contain one. */
+            LAGFX_WARN("air2spv: static-init fn[%u] '%s' skipped, not evaluated (function constants / global ctors are not supported)", i, nm);
             continue;
         }
         body_fn = i; break;
