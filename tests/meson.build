@@ -4294,3 +4294,15 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-copy-sample-unit.c') and 
   )
   test('arm64 exec buffer-to-texture copy then sampling draw (unit, lavapipe)', copy_sample_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
 endif
+
+# ARM64 exec: framebuffer fetch + blending on an RGBA16Float target and on two attachments (BGRA8 + RGBA16Float, blend per slot), overlapping primitives, sequential model with half-float rounding; default backend and legacy render pass (split draws).
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-fetch-fmt-unit.c') and vulkan_dep.found()
+  fetch_fmt_test = executable('arm64-exec-fetch-fmt-unit',
+    'arm64-exec-fetch-fmt-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 exec fetch + blend on RGBA16Float / two attachments (unit, lavapipe)', fetch_fmt_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+  test('arm64 exec fetch + blend on RGBA16Float / two attachments, legacy render pass forced (unit, lavapipe)', fetch_fmt_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+endif
