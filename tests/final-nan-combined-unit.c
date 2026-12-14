@@ -645,7 +645,7 @@ int main(void) {
             for (int i = 0; i < reps; i++) for (int j = i + 1; j < reps; j++) if (t[j] < t[i]) { double x = t[i]; t[i] = t[j]; t[j] = x; }
             med[k] = t[reps / 2];
         }
-        for (int k = 0; k < 4; k++) printf("BENCH %-10s 160 frames (%u execs + swaps): median wall %.1f ms (x%.3f of off, %+.1f ms) over %d runs\n", nm[k], 160u * 2u, med[k], med[k] / med[0], med[k] - med[0], reps);
+        for (int k = 0; k < 4; k++) printf("BENCH %-10s 160 frames (160 execs, 240 swaps): median wall %.1f ms (x%.3f of off, %+.1f ms) over %d runs\n", nm[k], med[k], med[k] / med[0], med[k] - med[0], reps);
     }
 
     assert(lagfx_vk_validation_msg_count == vm0);   /* no validation message in the whole run */
