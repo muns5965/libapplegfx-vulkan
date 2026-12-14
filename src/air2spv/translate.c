@@ -336,7 +336,7 @@ bool lagfx_air_arg_is_texture1d_array(const lagfx_air_module_t *m, uint32_t arg_
 }
 
 /* Key of one per-arg / per-output metadata NODE: the Metal link name. The
- * "air.position" / "air.point_size" / "air.point_coord" / "air.primitive_id" markers key
+ * "air.position" / "air.point_size" / "air.point_coord" / "air.primitive_id" / "air.front_facing" / "air.sample_id" markers key
  * themselves; a user varying is keyed by its "generated(...)" string, the
  * string right after "air.vertex_output" / "air.fragment_input". */
 static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t *node,
@@ -348,7 +348,7 @@ static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t
         const char *s = md_string(m, node->operands[j] - 1u);
         if (!s) continue;
         if (strcmp(s, "air.position") == 0 || strcmp(s, "air.point_size") == 0 ||
-            strcmp(s, "air.point_coord") == 0 ||
+            strcmp(s, "air.point_coord") == 0 || strcmp(s, "air.front_facing") == 0 || strcmp(s, "air.sample_id") == 0 ||
             strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0 ||
             strcmp(s, "air.base_vertex") == 0 || strcmp(s, "air.base_instance") == 0 ||
             strcmp(s, "air.primitive_id") == 0) { snprintf(out, cap, "%s", s); return; }

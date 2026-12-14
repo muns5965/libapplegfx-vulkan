@@ -40,6 +40,7 @@ enum {
     LAGFX_VK_CAP_ATOMIC_F32_SHARED,   /* float32 atomic load / store / exchange on Workgroup memory <- shaderSharedFloat32Atomics (no use emitted) */
     LAGFX_VK_CAP_ATOMIC_F32_SHARED_ADD, /* AtomicFloat32AddEXT on Workgroup memory <- shaderSharedFloat32AtomicAdd */
     LAGFX_VK_CAP_ATOMIC_F32_IMAGE,    /* float32 atomics on storage images <- shaderImageFloat32Atomics (no use emitted: texture atomics are not implemented) */
+    LAGFX_VK_CAP_SAMPLE_RATE,         /* SampleRateShading (BuiltIn SampleId / SamplePosition, per-sample fragment invocation) <- VkPhysicalDeviceFeatures::sampleRateShading */
     LAGFX_VK_CAP_COUNT
 };
 #define LAGFX_VK_CAP_BIT(c) (1u << (c))

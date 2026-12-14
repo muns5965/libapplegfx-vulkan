@@ -6,7 +6,7 @@
 #include <string.h>
 #include <ctype.h>
 
-static const char *const k_names[LAGFX_VK_CAP_COUNT] = { "int64", "int16", "int8", "float16", "sb8", "ub8", "pc8", "sb16", "ub16", "pc16", "io16", "varptr_sb", "varptr", "spirv14", "subgroup", "sg_shuffle", "sg_shuffle_rel", "demote", "atomic64_buf", "atomic64_shared", "atomic_f32_buf", "atomic_f32_buf_add", "atomic_f32_shared", "atomic_f32_shared_add", "atomic_f32_image" };
+static const char *const k_names[LAGFX_VK_CAP_COUNT] = { "int64", "int16", "int8", "float16", "sb8", "ub8", "pc8", "sb16", "ub16", "pc16", "io16", "varptr_sb", "varptr", "spirv14", "subgroup", "sg_shuffle", "sg_shuffle_rel", "demote", "atomic64_buf", "atomic64_shared", "atomic_f32_buf", "atomic_f32_buf_add", "atomic_f32_shared", "atomic_f32_shared_add", "atomic_f32_image", "sample_rate" };
 
 const lagfx_vk_atomic_feat_t *lagfx_vk_atomic_feat_inject = NULL;
 
@@ -188,6 +188,7 @@ bool lagfx_spv_required_caps_ex(const void *spv, size_t bytes, uint32_t *mask) {
             case 4434: m |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_UB16); break;
             case 4435: m |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_PC16); break;
             case 4436: m |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_IO16); break;
+            case 35: m |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SAMPLE_RATE); break;   /* SampleRateShading <- sampleRateShading */
             case 5379: m |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_DEMOTE); break;   /* DemoteToHelperInvocation <- shaderDemoteToHelperInvocation */
             case 12: decl_i64atomics = true; break;                                                              /* Int64Atomics: the class (buffer / shared) comes from the uses, see spv_used_caps */
             case 6033: decl_f32add = true; break;                                                                /* AtomicFloat32AddEXT: likewise */

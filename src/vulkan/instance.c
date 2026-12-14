@@ -689,6 +689,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
     if (probe11.storageInputOutput16) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_IO16);
     if (have_varptr_storage_buffer) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_VARPTR_SB);
     if (probe11.variablePointers) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_VARPTR);
+    if (probe2.features.sampleRateShading) caps_en |= LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SAMPLE_RATE);   /* the feature itself is enabled further down (feat2.features.sampleRateShading) */
     {   /* atomics: 64-bit integer (VkPhysicalDeviceVulkan12Features::shaderBufferInt64Atomics for device memory, shaderSharedInt64Atomics for threadgroup memory, SEPARATE caps; both need shaderInt64) and
          * 32-bit float (VK_EXT_shader_atomic_float, queried with its own pNext struct; five features, five caps). lagfx_vk_atomic_feat_inject (tests) can only turn features off. */
         VkPhysicalDeviceShaderAtomicFloatFeaturesEXT paf = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };

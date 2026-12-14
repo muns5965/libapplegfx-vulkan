@@ -4252,6 +4252,19 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-msaa-builtins-unit.c')
     workdir : meson.current_source_dir() / '..')
 endif
 
+# Rendered behaviour of [[front_facing]] (winding x frontFace x cull mode) and [[sample_id]] (4x MSAA resolve of per-sample ids) on lavapipe.
+if fs.is_file(meson.current_source_dir() / 'air2spv-face-sample-lavapipe.c') and vulkan_dep.found()
+  air2spv_face_sample_test = executable('air2spv-face-sample-lavapipe',
+    'air2spv-face-sample-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, meson.get_compiler('c').find_library('m', required : false)],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv front_facing / sample_id rendered on lavapipe', air2spv_face_sample_test,
+    workdir : meson.current_source_dir() / '..')
+endif
+
 # Per-callee reach of unlowered non-void air.* calls (LAGFX_LOG_UNLOWERED=1 summary line); default output unchanged.
 if fs.is_file(meson.current_source_dir() / 'air2spv-unlowered-reach-unit.c')
   air2spv_unl_reach_test = executable('air2spv-unlowered-reach-unit',
