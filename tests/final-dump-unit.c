@@ -25,6 +25,8 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include "protocol/arm64_dump.h"
 #include "protocol/arm64_capture.h"
@@ -352,13 +354,66 @@ static lagfx_protocol_t *new_run(void) {
 static void end_run(lagfx_protocol_t *p) { lagfx_a64_capture_end_run(p, "test"); lagfx_arm64_cq_shutdown(p, 0); lagfx_a64_exec_free(p); free(p); lagfx_a64_capture_reset(); }
 static unsigned count_str(const char *h, const char *n) { unsigned c = 0; for (const char *q = h; (q = strstr(q, n)); q += strlen(n)) c++; return c; }
 
+
+/* ================= integration through the REAL display-swap command (op 0x08 via the ring -> channel_compute_dispatcher -> lagfx_a64_display_count) ================= */
+static char ip[400];
+
+/* the final[...] counters are in the g7-capture-window LOG line only (not in index.txt): the log file (LAGFX_LOG_FILE, LAGFX_LOG=1, set in main) is read from the offset where a run began */
+static long g_log_off; static char g_logpath[64];
+static void log_begin(void) { FILE *f = fopen(g_logpath, "rb"); g_log_off = 0; if (f) { fseek(f, 0, SEEK_END); g_log_off = ftell(f); fclose(f); } }
+static char *lg;   /* the captured log of the last run */
+static void log_end(void) { free(lg); FILE *f = fopen(g_logpath, "rb"); assert(f); fseek(f, 0, SEEK_END); long n = ftell(f) - g_log_off; fseek(f, g_log_off, SEEK_SET); lg = calloc(1, (size_t)n + 1); size_t r = fread(lg, 1, (size_t)n, f); lg[r] = 0; fclose(f); }
+static uint32_t g_stamp = 1000;
+static void swap_to(lagfx_protocol_t *p, uint32_t mapping) {
+    uint32_t w[10] = { 0 }; w[2] = mapping;   /* arg_count_8b = 0: the mapping id is at payload + 8, payload >= 40 bytes */
+    submit(p, 0x08, ++g_stamp, w, 10);
+    for (int i = 0; i < 200 && lagfx_a64_res_is_pending(p); i++) { lagfx_arm64_poll_completions(p); usleep(1000); }
+}
+static void pass_to(lagfx_protocol_t *p, uint32_t target, uint32_t nd, uint32_t base) { run_multi(p, ++g_stamp, target, nd, base); }
+static const char *last_str(const char *h, const char *n) { const char *r = NULL; for (const char *q = h; (q = strstr(q, n)); q += strlen(n)) r = q; return r; }
+static char *load_index(void) { snprintf(ip, sizeof ip, "%s/index.txt", g_dir); return slurp(ip); }
+static unsigned dir_entries(void) { unsigned n = 0; DIR *d = opendir(g_dir); if (!d) return 0; struct dirent *e; while ((e = readdir(d))) if (!strncmp(e->d_name, "cap_", 4)) n++;   /* capture files (blobs); index.txt and pso_*.bin belong to LAGFX_ARM64_DUMP itself */ closedir(d); return n; }
+static bool has_draw_off(const lagfx_cap_t *c, uint64_t off) { for (uint32_t i = 0; i < c->ndraws; i++) if (c->draws[i].vtx_off == off) return true; return false; }
+static void wb_env(int on) { if (on) setenv("LAGFX_ARM64_MAPPED_WRITEBACK", "swap", 1); else unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK"); }
+
+/* one exec of three segments: Render pass on `ta` (one draw at vertex offset 16), a Blit segment filling VB bytes [0, 256) with `val` (command 306), Render pass on `tb` (one draw at 16) */
+static void cb_one_pass(uint32_t target, uint32_t base) {
+    cb_reset(0); cb_pass(target, 2, k_blue);
+    double v[6] = { 0, 0, SW, SH, 0, 1 }; cb_cmd(130, v, sizeof v); uint32_t pr = REF_PIPE; cb_cmd(116, &pr, 4);
+    uint8_t r[20]; uint32_t idx = 0, cnt = 1, vb = REF_VB; uint64_t off = base; memcpy(r, &idx, 4); memcpy(r + 4, &cnt, 4); memcpy(r + 8, &vb, 4); memcpy(r + 12, &off, 8); cb_cmd(125, r, 20);
+    uint8_t d[8] = { 3, 0, 0, 0, 0, 0, 3, 0 }; cb_cmd(1, d, 8);
+}
+static void run_pass_fill_pass(lagfx_protocol_t *p, uint32_t stamp, uint32_t ta, uint32_t tb, uint8_t val) {
+    cb_one_pass(ta, 16); uint32_t len0 = cb_finish(0);
+    cb_reset(2);
+    { uint8_t f[21]; uint32_t ref = REF_VB; uint64_t loc = 0, n = 256; memcpy(f, &ref, 4); memcpy(f + 4, &loc, 8); memcpy(f + 12, &n, 8); f[20] = val; cb_cmd(306, f, 21); }
+    uint32_t len1 = cb_finish(1);
+    cb_one_pass(tb, 16); uint32_t len2 = cb_finish(2);
+    uint32_t w[24], n = 0;
+    w[n++] = 1; w[n++] = 4; w[n++] = 3;
+    w[n++] = REF_VB; w[n++] = 3; w[n++] = REF_PIPE; w[n++] = 0; w[n++] = ta; w[n++] = 2; w[n++] = tb; w[n++] = 2;
+    const uint32_t ls[3] = { len0, len1, len2 };
+    for (uint32_t i = 0; i < 3; i++) { uint64_t off = (uint64_t)(VPN_CMD + i) << 14, l = ls[i]; memcpy(w + n, &off, 8); n += 2; memcpy(w + n, &l, 8); n += 2; }
+    submit(p, 0x43, stamp, w, n);
+    for (int i = 0; i < 200 && lagfx_a64_res_is_pending(p); i++) { lagfx_arm64_poll_completions(p); usleep(1000); }
+}
+/* the vertex-buffer bytes [0, 256) of the dumped draw whose vtx_off == off (NULL when none / no blob) */
+static uint8_t *dumped_vb(lagfx_cap_t *c, uint64_t off, size_t *n) {
+    for (uint32_t i = 0; i < c->ndraws; i++) if (c->draws[i].vtx_off == off) {
+        const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, c->draws[i].vtx_buf);
+        if (!vb || !vb->blob || vb->off != 0) return NULL;
+        return lagfx_cap_read_blob(c, vb->blob, n);
+    }
+    return NULL;
+}
+
 int main(void) {
+    snprintf(g_logpath, sizeof g_logpath, "/tmp/lagfx-fin-log-%d", (int)getpid()); setenv("LAGFX_LOG_FILE", g_logpath, 1); setenv("LAGFX_LOG", "1", 1);
     g_mem = calloc(1, MEM_SIZE);
     setenv("LAGFX_PRESENT_IDLE", "0", 1);
     g_dev = make_device();
     assert(g_dev);
     if (!g_dev->vk || !g_dev->vk->initialized) { puts("SKIP: no Vulkan device"); lagfx_device_free(g_dev); free(g_mem); return 77; }
-    char ip[400];
 
     /* (A) default off: the same passes + a swap call with the switch unset: no capture lines, no index growth */
     fin_env_clear(); fresh_dir(); fin_env(0);
@@ -423,6 +478,174 @@ int main(void) {
       assert(!ix || !strstr(ix, "cap_final"));
       free(ix); }
     puts("PASS: ring of 1: the older pass is gone, an unmatched swap writes nothing");
+
+
+    /* ===================== integration through the real swap (op 0x08) ===================== */
+    /* (E-a) swap naming surface A (through op 0x08) dumps A's last passes and not B's */
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin();
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 2, 16);            /* A: draws at vertex offsets 16, 24 */
+      pass_to(p, REF_MB, 2, 64);            /* B: 64, 72 */
+      swap_to(p, MAP_HALF);
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->npasses == 1 && c->ndraws == 2 && has_draw_off(c, 16) && has_draw_off(c, 24) && !has_draw_off(c, 64) && !has_draw_off(c, 72));
+      char *ix = load_index();
+      assert(ix && count_str(ix, "cap_final ") == 1 && strstr(ix, "cap_final swap=1 mapping=12 "));
+      const char *w = last_str(lg, "final[ring_hits=");
+      assert(w && !strncmp(w, "final[ring_hits=1 no_match=0 ", 29) && strstr(w, "written=1 ") && strstr(w, "swaps=1]"));
+      free(ix); lagfx_cap_free(c); }
+    puts("PASS: real swap op 0x08 naming A: A's last passes dumped, B's not (ring_hits=1 no_match=0 written=1 swaps=1)");
+    /* a swap naming B instead dumps B only */
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin();
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 2, 16); pass_to(p, REF_MB, 2, 64);
+      swap_to(p, MAP_B);
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->ndraws == 2 && has_draw_off(c, 64) && has_draw_off(c, 72) && !has_draw_off(c, 16) && !has_draw_off(c, 24));
+      char *ix = load_index(); assert(ix && count_str(ix, "cap_final ") == 1 && strstr(ix, "cap_final swap=1 mapping=20 ")); free(ix); lagfx_cap_free(c); }
+    puts("PASS: real swap naming B dumps B only");
+
+    /* (E-b) two different surfaces used alternately; swaps A then B (SWAPS=2): each dump holds the newest pass of its own mapping */
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin(); setenv("LAGFX_ARM64_DUMP_FINAL_SWAPS", "2", 1);
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 1, 16); pass_to(p, REF_MB, 1, 64); pass_to(p, REF_M9, 1, 32); pass_to(p, REF_MB, 1, 80);
+      swap_to(p, MAP_HALF); swap_to(p, MAP_B);
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->npasses == 2 && c->ndraws == 2 && has_draw_off(c, 32) && has_draw_off(c, 80) && !has_draw_off(c, 16) && !has_draw_off(c, 64));   /* the older pass of each surface is superseded */
+      char *ix = load_index();
+      assert(ix && count_str(ix, "cap_final ") == 2 && strstr(ix, "swap=1 mapping=12 ") && strstr(ix, "swap=2 mapping=20 "));
+      const char *w = last_str(lg, "final[ring_hits="); assert(w && !strncmp(w, "final[ring_hits=2 no_match=0 ", 29) && strstr(w, "written=2 ") && strstr(w, "swaps=2]"));
+      free(ix); lagfx_cap_free(c); }
+    puts("PASS: two surfaces used alternately: each swap dumps the newest pass of its own mapping only");
+
+    /* (E-c) the same surface reused over several swaps: FROM=1, SWAPS=2: swap 1 skipped, swaps 2 and 3 written, swap 4 over the cap */
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin(); setenv("LAGFX_ARM64_DUMP_FINAL_SWAPS", "2", 1); setenv("LAGFX_ARM64_DUMP_FINAL_FROM", "1", 1);
+    { lagfx_protocol_t *p = new_run();
+      for (uint32_t k = 0; k < 4; k++) { pass_to(p, REF_M9, 1, 16u + 16u * k); swap_to(p, MAP_HALF); }   /* passes at 16 32 48 64, one swap after each */
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->npasses == 2 && c->ndraws == 2 && has_draw_off(c, 32) && has_draw_off(c, 48) && !has_draw_off(c, 16) && !has_draw_off(c, 64));
+      char *ix = load_index();
+      assert(ix && count_str(ix, "cap_final ") == 2 && strstr(ix, "swap=2 mapping=12 ") && strstr(ix, "swap=3 mapping=12 "));
+      const char *w = last_str(lg, "final[ring_hits="); assert(w && strstr(w, "written=2 ") && strstr(w, "swaps=4]"));
+      free(ix); lagfx_cap_free(c); }
+    puts("PASS: one surface over 4 swaps with FROM=1 SWAPS=2: swaps 2 and 3 dumped their own passes; 1 skipped, 4 over the cap, all 4 counted");
+
+    /* (E-d) a 0x20 drop-task-cache (slot>>1 = task), a 0x38 re-definition of the task with another root and a change of the mirror root between the render exec and the swap: the dump is a private copy */
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin();
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 2, 16);
+      { uint32_t w20[1] = { 2u }; submit(p, 0x20, ++g_stamp, w20, 1); }          /* task 1: object cache dropped (mirror objects freed after their fence) */
+      { uint32_t w38[4] = { 2u, 0, 0, 40u }; submit(p, 0x38, ++g_stamp, w38, 4); }   /* task 1 re-defined with root pfn 40 (an empty page) */
+      lagfx_task_entry_t *t = lagfx_protocol_find_task(p, 1); assert(t && t->root_page_pfn == 40u); t->root_page_pfn = ROOT_PFN + 5u;   /* and a mirror-root change after that */
+      swap_to(p, MAP_HALF);
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->ndraws == 2 && has_draw_off(c, 16) && has_draw_off(c, 24));
+      const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, c->draws[0].vtx_buf);
+      assert(vb && vb->blob);
+      size_t n = 0; uint8_t *b = lagfx_cap_read_blob(c, vb->blob, &n);
+      assert(b && n >= 32 && !memcmp(b, (const uint8_t *)g_vbf + vb->off, 32));   /* the bytes are still the guest's bytes of the render exec */
+      free(b); lagfx_cap_free(c); }
+    puts("PASS: 0x20 drop-task-cache + 0x38 re-define + root change between the render exec and the swap: the ring entry is unaffected and dumped intact");
+
+    /* (E-e) switch unset: no files, no counters; the rendered image (guest surface bytes written back at the swap) is identical to a run with the switch on */
+    static uint8_t img_off[2][4u << 14], img_on[2][4u << 14];
+    for (int on = 0; on < 2; on++) {
+        fin_env_clear(); fresh_dir(); fin_env(on); log_begin(); wb_env(1);
+        lagfx_protocol_t *p = new_run();
+        pass_to(p, REF_M9, 3, 0); pass_to(p, REF_MB, 2, 8);
+        swap_to(p, MAP_HALF); swap_to(p, MAP_B);
+        end_run(p); log_end();
+        memcpy((on ? img_on : img_off)[0], g_mem + ((uint64_t)PFN_SURF0 << 14), 4u << 14);
+        memcpy((on ? img_on : img_off)[1], g_mem + ((uint64_t)PFN_SURFB << 14), 4u << 14);
+        char *ix = load_index();
+        if (!on) { assert(!ix || (!strstr(ix, "cap_final") && !strstr(ix, "final[") && !strstr(ix, "cap_pass") && !strstr(ix, "cap_draw"))); assert(dir_entries() == 0u); }
+        else assert(ix && strstr(ix, "cap_final"));
+        free(ix);
+    }
+    { unsigned nz = 0; for (unsigned i = 0; i < sizeof img_off[0]; i++) nz += img_off[0][i] != 0 || img_off[1][i] != 0;
+      assert(nz > 1000u);   /* something was rendered and written back (not an all-zero comparison) */
+      assert(!memcmp(img_off, img_on, sizeof img_off)); }
+    wb_env(0);
+    puts("PASS: switch unset: no cap_final / final[ / files; rendered surface bytes identical with the switch on (the dump does not change rendering)");
+
+    /* (E-f) per-bind cap and byte budget through the real swap */
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin(); setenv("LAGFX_ARM64_DUMP_FINAL_BUF_MAX", "16", 1);
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 3, 32); swap_to(p, MAP_HALF); end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->ndraws == 3);
+      const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, c->draws[0].vtx_buf);
+      assert(vb && vb->blob && vb->len == 16 && vb->off == 32 && vb->length >= 0x4000);   /* per-bind cap 16: cut, full length reported */
+      size_t n = 0; uint8_t *b = lagfx_cap_read_blob(c, vb->blob, &n); assert(b && n == 16 && !memcmp(b, (const uint8_t *)g_vbf + 32, 16)); free(b);
+      char *ix = load_index(); assert(ix && strstr(ix, "trunc=1")); free(ix); lagfx_cap_free(c); }
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin(); setenv("LAGFX_ARM64_DUMP_FINAL_TOTAL", "16", 1);
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 2, 0); swap_to(p, MAP_HALF); end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->ndraws == 2);
+      const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, c->draws[0].vtx_buf); assert(vb && vb->blob == 0);
+      char *ix = load_index(); assert(ix && !strstr(ix, "budget_drop=0 (draws")); const char *w = last_str(lg, "final["); assert(w && !strstr(w, "budget_drop=0 ")); free(ix); lagfx_cap_free(c); }
+    puts("PASS: through the real swap: per-bind cap (16 bytes, trunc=1) and own byte budget (blob=0, budget_drop counted)");
+
+    /* (E-g) ring eviction: RING=2, three mapped passes (A, B, B): A is evicted; the swap naming A counts no_match and writes nothing; a later A pass resolves the pending swap */
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin(); setenv("LAGFX_ARM64_DUMP_FINAL_RING", "2", 1);
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 1, 16); pass_to(p, REF_MB, 1, 64); pass_to(p, REF_MB, 1, 72);
+      swap_to(p, MAP_HALF);
+      pass_to(p, REF_MB, 1, 80);   /* a following exec is written: its window line shows the swap as no_match (still pending) */
+      end_run(p); log_end();
+      { char *ix = load_index(); assert(!ix || !strstr(ix, "cap_final ")); free(ix);
+        const char *w = last_str(lg, "final[ring_hits="); assert(w && !strncmp(w, "final[ring_hits=0 no_match=1 ", 29)); }
+    }
+    fin_env_clear(); fresh_dir(); fin_env(1); log_begin(); setenv("LAGFX_ARM64_DUMP_FINAL_RING", "2", 1);
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 1, 16); pass_to(p, REF_MB, 1, 64); pass_to(p, REF_MB, 1, 72);
+      swap_to(p, MAP_HALF);
+      pass_to(p, REF_M9, 1, 48);   /* the pending swap now finds its pass */
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+      assert(c && c->ndraws == 1 && has_draw_off(c, 48) && !has_draw_off(c, 16));
+      lagfx_cap_free(c); }
+    puts("PASS: ring eviction: swap naming an evicted mapping counts no_match, writes nothing; a later pass of that mapping resolves the pending swap");
+
+    /* (E-h) buffer data preservation: what does the dump hold for a vertex buffer that is changed AFTER the draw and before the swap?
+     * The snapshot is a GPU copy recorded in the exec's command buffer right after the render pass ends (pass end, not draw time), taken into private memory (ring entry deep copy). */
+    uint8_t orig[256], z7[256]; memcpy(orig, g_vbf, 256); memset(z7, 0x7f, 256);
+    /* h1: the guest overwrites the buffer in guest memory after the exec, before the swap */
+    fin_env_clear(); fresh_dir(); fin_env(1); setenv("LAGFX_ARM64_DUMP_FINAL_SWAPS", "2", 1);
+    { lagfx_protocol_t *p = new_run();
+      pass_to(p, REF_M9, 1, 16);
+      uint8_t junk[256]; memset(junk, 0x55, sizeof junk); va_write((uint64_t)VPN_VB << 14, junk, sizeof junk);   /* guest overwrite */
+      pass_to(p, REF_MB, 1, 16);                                   /* a later exec: the mirror takes the new guest bytes; its own dump must show them */
+      swap_to(p, MAP_HALF); swap_to(p, MAP_B);
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL); assert(c && c->npasses == 2 && c->ndraws == 2);
+      size_t na = 0, nb = 0; uint8_t *a = NULL, *b = NULL;
+      for (uint32_t i = 0; i < c->ndraws; i++) { const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, c->draws[i].vtx_buf); size_t n = 0; uint8_t *x = vb && vb->blob ? lagfx_cap_read_blob(c, vb->blob, &n) : NULL; assert(x && n >= 256); if (!a) a = x, na = n; else b = x, nb = n; }
+      (void)na; (void)nb;
+      /* which draw is A's: the first written (swap 1 = MAP_HALF) */
+      assert(!memcmp(a, orig, 256) && !memcmp(b, "\x55\x55\x55\x55", 4));
+      free(a); free(b); lagfx_cap_free(c); }
+    puts("PASS: guest overwrite after the draw: the dump of pass A holds the bytes of the draw (original), the later exec's dump holds the new ones");
+    /* h2: a GPU write (blit fill 306) in the SAME exec after the render pass, then again in a later exec, before the swap */
+    fin_env_clear(); fresh_dir(); fin_env(1); setenv("LAGFX_ARM64_DUMP_FINAL_SWAPS", "2", 1);
+    { lagfx_protocol_t *p = new_run();
+      run_pass_fill_pass(p, ++g_stamp, REF_M9, REF_MB, 0x7f);       /* pass A; then (same exec, later segment) the buffer's first 256 bytes become 0x7f; then pass B reads them */
+      { const lagfx_a64_stats_t *S = lagfx_a64_res_stats(p); printf("INFO: blit_done=%u blit_rejected=%u seg_blit=%u passes=%u\n", (unsigned)S->blit_done, (unsigned)S->blit_rejected, (unsigned)p->diag2.exec.run.seg_blit, (unsigned)p->diag2.exec.run.passes); }
+      swap_to(p, MAP_HALF); swap_to(p, MAP_B);
+      end_run(p); log_end();
+      lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL); assert(c && c->npasses == 2 && c->ndraws == 2);
+      uint8_t *x[2]; for (uint32_t i = 0; i < 2; i++) { const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, c->draws[i].vtx_buf); size_t n = 0; x[i] = vb && vb->blob ? lagfx_cap_read_blob(c, vb->blob, &n) : NULL; assert(x[i] && n >= 256); }
+      printf("INFO: GPU fill after the pass (same exec, B drawn after the fill): A's dumped first bytes %02x %02x %02x %02x, B's %02x %02x %02x %02x\n", x[0][0], x[0][1], x[0][2], x[0][3], x[1][0], x[1][1], x[1][2], x[1][3]);
+      assert(!memcmp(x[1], z7, 256));                              /* the fill really happened on the GPU before B's snapshot (non-vacuous) */
+      assert(!memcmp(x[0], orig, 256));                            /* A's dump holds the bytes at the end of A's pass, not the later GPU-written ones */
+      free(x[0]); free(x[1]); lagfx_cap_free(c); }
+    puts("PASS: GPU write (blit fill) after the pass in the same exec: A's dump keeps the pass-time bytes; the next pass's dump shows the filled bytes");
 
     lagfx_a64_capture_reset(); fin_env_clear(); unsetenv("LAGFX_ARM64_DUMP"); unsetenv("LAGFX_ARM64_EXEC");
     if (g_dev->vk->device != VK_NULL_HANDLE) {

@@ -1398,6 +1398,11 @@ static void emit_lite(bool all) {
     if (changed) iline("cap_coord_lite_summary draws_seen=%llu records=%u merged_into_previous=%llu dropped_after_max=%llu first_dropped_mono_ms=%llu first_dropped_seq=%llu max=%llu (mono_ms is CLOCK_MONOTONIC ms like cap_draw_coord; the newest record is written with the next exec or at the end of the run)", (unsigned long long)seen, total, (unsigned long long)merged, (unsigned long long)dropped, (unsigned long long)fdm, (unsigned long long)fds, (unsigned long long)env_u64("LAGFX_ARM64_DUMP_COORD_MAX", 8000));
 }
 
+/* " final[...]" counters of LAGFX_ARM64_DUMP_FINAL (empty when the switch is unset). A swap that arrives after the last written exec is only visible here at the end of the run (cap_end / g7-capture-end). */
+static void fin_suffix(char *b, size_t n) {
+    b[0] = 0;
+    if (final_on()) snprintf(b, n, " final[ring_hits=%u no_match=%u budget_drop=%u trunc=%u written=%u older_draws_dropped=%u passes_seen=%u swaps=%llu]", C.fin_ring_hits, C.fin_no_match + (F.pend ? 1u : 0u), C.fin_budget_drop, C.fin_trunc, C.fin_written, C.fin_old_draws, C.fin_passes_seen, (unsigned long long)C.fin_swaps);
+}
 /* cumulative window summary after every written exec: the last `cap_window` line of index.txt is the final one */
 static void emit_window(lagfx_a64_cap_t *c) {
     emit_lite(false);   /* before the window check: the coordinate records exist even when no data window did */
@@ -1418,8 +1423,7 @@ static void emit_window(lagfx_a64_cap_t *c) {
     CAP_LOG("g7-capture-composite: run_id=%s selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u", run_id(), C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen);
     uint64_t rlo, rhi;
     bool rng = draw_range(&rlo, &rhi);
-    char finsfx[160]; finsfx[0] = 0;
-    if (final_on()) snprintf(finsfx, sizeof finsfx, " final[ring_hits=%u no_match=%u budget_drop=%u trunc=%u written=%u older_draws_dropped=%u passes_seen=%u swaps=%llu]", C.fin_ring_hits, C.fin_no_match + (F.pend ? 1u : 0u), C.fin_budget_drop, C.fin_trunc, C.fin_written, C.fin_old_draws, C.fin_passes_seen, (unsigned long long)C.fin_swaps);
+    char finsfx[160]; fin_suffix(finsfx, sizeof finsfx);
     CAP_LOG("g7-capture-window: run_id=%s scope=%s execs[begun=%u done=%u failed=%u in_flight=%u dropped=%u last_begin=%u] draws[recorded=%u written=%u lost=%u] start_draw=%u start_pass=%u end_draw=%u end_pass=%u start_exec=%u end_exec=%u bytes=%llu stop_reason=%s dropped_blobs=%u (total=%u exec=%u obj=%u) skipped_resources=%llu failed_resources=%llu "
               "limits: max_obj=%llu max_total=%llu max_exec=%llu max_draws=%llu draw_range=%s%llu-%llu%s",
               run_id(), stop_scope(C.stop), C.exec_begun, C.exec_done, C.exec_failed, C.exec_begun - C.exec_done - C.exec_failed - C.exec_dropped, C.exec_dropped, C.last_begin_exec, C.recorded, C.written_draws, C.recorded - C.written_draws,
@@ -1668,10 +1672,11 @@ void lagfx_a64_capture_end_run(lagfx_protocol_t *p, const char *reason) {
     if (C.header) {
         emit_lite(true);   /* the newest coordinate record and the final totals, before cap_end */
         const bool complete = C.exec_begun == C.exec_done && !C.exec_dropped && !discarded && C.stop != STOP_FILE_ERR && C.stop != STOP_EXEC_LOST;
-        iline("cap_end reason=%s complete=%d flush=%s execs_begun=%u execs_done=%u execs_failed=%u execs_dropped=%u jobs_discarded=%llu stop_reason=%s", reason ? reason : "stop", complete ? 1 : 0,
-              idle ? "ok" : "timeout", C.exec_begun, C.exec_done, C.exec_failed, C.exec_dropped, (unsigned long long)discarded, stop_names[C.stop]);
-        CAP_LOG("g7-capture-end: reason=%s complete=%d flush=%s execs[begun=%u done=%u failed=%u dropped=%u] jobs_discarded=%llu stop_reason=%s", reason ? reason : "stop", complete ? 1 : 0, idle ? "ok" : "timeout",
-                C.exec_begun, C.exec_done, C.exec_failed, C.exec_dropped, (unsigned long long)discarded, stop_names[C.stop]);
+        char finsfx[160]; pthread_mutex_lock(&F_mu); fin_suffix(finsfx, sizeof finsfx); pthread_mutex_unlock(&F_mu);
+        iline("cap_end reason=%s complete=%d flush=%s execs_begun=%u execs_done=%u execs_failed=%u execs_dropped=%u jobs_discarded=%llu stop_reason=%s%s", reason ? reason : "stop", complete ? 1 : 0,
+              idle ? "ok" : "timeout", C.exec_begun, C.exec_done, C.exec_failed, C.exec_dropped, (unsigned long long)discarded, stop_names[C.stop], finsfx);
+        CAP_LOG("g7-capture-end: reason=%s complete=%d flush=%s execs[begun=%u done=%u failed=%u dropped=%u] jobs_discarded=%llu stop_reason=%s%s", reason ? reason : "stop", complete ? 1 : 0, idle ? "ok" : "timeout",
+                C.exec_begun, C.exec_done, C.exec_failed, C.exec_dropped, (unsigned long long)discarded, stop_names[C.stop], finsfx);
     }
     atomic_store(&G_ended, true);
 }
