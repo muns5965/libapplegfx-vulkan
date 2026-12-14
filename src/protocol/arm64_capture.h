@@ -193,6 +193,9 @@ uint8_t *lagfx_cap_read_blob(const lagfx_cap_t *c, uint32_t id, size_t *len);
 
 /* ---------------------------------------------------------------- writer side (used by arm64_exec_run.c) ---- */
 #include "state.h"
+/* LAGFX_ARM64_DUMP_FINAL=1 (default off): a display swap (op 0x08) named `mapping_id` was seen; writes the newest ring entry of that mapping (see docs/final-composite-buffer-dump-design.md). Vulkan builds only; a no-op
+ * returning false when the switch is unset. NOTE: no production caller exists yet (lagfx_a64_display_count in arm64_resources.c would have to call it with the swap's mapping id). */
+bool lagfx_a64_cap_final_swap(lagfx_protocol_t *p, uint64_t mapping_id);
 bool lagfx_a64_capture_enabled(void);   /* LAGFX_ARM64_DUMP=1 && LAGFX_ARM64_DUMP_DATA=1, read at every call */
 /* Always-on census line 'g7-exec-census: ...' (draw/pass totals vs captured, compute/blit/swap/PSO/shader/mapping counters): returns snprintf's length. */
 int lagfx_a64_exec_census_line(lagfx_protocol_t *p, char *buf, size_t n);

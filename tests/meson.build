@@ -4416,3 +4416,14 @@ endif
 # NaN / Inf / >1 census of a half-float image (diagnostic probe helper; header only)
 half_census_test = executable('half-census-unit', 'half-census-unit.c', include_directories : [include_dir, internal_include_dir], build_by_default : true)
 test('half-float image NaN / Inf / >1 census (unit)', half_census_test)
+
+# LAGFX_ARM64_DUMP_FINAL: ring of the last display-mapped passes written at a swap naming their mapping; size-capped buffer bytes, own budget, default off (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'final-dump-unit.c') and vulkan_dep.found()
+  fd_test = executable('final-dump-unit',
+    'final-dump-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('final display-mapped pass dump (unit, lavapipe)', fd_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif

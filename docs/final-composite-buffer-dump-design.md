@@ -1,6 +1,14 @@
 # Design (not implemented): size-capped dump of the final composite draw's vertex / uniform buffers
 
-Status: design only, no code. Default OFF. Host evidence only; nothing here is a statement about a device.
+Status: IMPLEMENTED (src/protocol/arm64_capture.c, test tests/final-dump-unit.c). Default OFF. Host evidence only; nothing here is a statement about a device.
+
+Implementation notes (differences / limits of the first version):
+* The swap side is `lagfx_a64_cap_final_swap(p, mapping_id)` (arm64_capture.h). NO production caller exists yet: `lagfx_a64_display_count` (arm64_resources.c, op 0x08, where `mapping_id` is parsed) must call it; the test calls it directly. Until then a device run writes nothing.
+* Why the old selector selected nothing in /tmp/q1: composite_decide needs a render target of a dependency size (default 800x600 / 1600x1200) before a 1920x1080 pass; the run had none (`dependency_targets_seen=0`), so every 1920x1080 pass counted as `dropped_no_dependency`. Test: test_composite_default_dependency_sizes (tests/arm64-capture-unit.c).
+* Candidate = a pass with an attachment whose mirror object has `mapping != 0`. Needs only LAGFX_ARM64_DUMP_FINAL=1 (+ EXEC, DUMP, dump dir), not DUMP_DATA; with FINAL on, a mapped pass is taken by the final dump instead of the ordinary capture. No pre/post/texture snapshot is ever taken for it; image binds are listed (cap_bind img=0), not captured.
+* Per buffer object one window [lowest bound offset aligned to 16, + BUF_MAX); binds of the same object beyond it are cut (trunc). The fragment function name is not in the cap_draw record (pipe_ref / pipe_hash / fs_spv are).
+* A swap that arrives before its exec was written stays pending (one slot) and resolves when the entry is pushed. Older entries of the same mapping are dropped at a hit; entries of other mappings stay.
+* cap_final line + `final[ring_hits= no_match= budget_drop= trunc= written= older_draws_dropped= passes_seen= swaps=]` suffix on the g7-capture-window log line (only when the switch is on). Cap_pass ids of named passes (LAGFX_ARM64_DUMP_PASS) can be off when final passes are written between.
 
 ## Why the existing capture does not reach the draw
 
