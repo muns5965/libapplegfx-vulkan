@@ -2406,8 +2406,13 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-llvm-unlowered-unit.c')
     workdir : meson.current_source_dir() / '..')
 endif
 
+# should_fail rows go through tests/mutation-expect.sh: an expected failure is ONLY the intended detection (exit status 1 AND the named message printed). A crash (signal), abort, skip (77),
+# timeout, setup error or a different message turns the row into an UNEXPECTEDPASS (= FAIL) with a "MUTATION-HARNESS:" line. See docs/expected-fail-classification.md.
+mut_sh = find_program('sh')
+mut_wrap = meson.current_source_dir() / 'mutation-expect.sh'
+
 # Struct-returning / struct-taking helper functions, helper-degradation + replacement-undef accounting (hand-written fixtures: fixtures/gen-struct-ret-fixtures.sh). The mutation runs MUST fail:
-# 1 = struct support off (old behaviour), 2 = wrong helper return type, 3 = insertvalue of a helper's own return type on the entry-only path.
+# 1 = struct support off (old behaviour), 2 = wrong helper return type, 3 = insertvalue of a helper's own return type on the entry-only path, 4 = struct-array detection of the helper buffer parameter off.
 if fs.is_file(meson.current_source_dir() / 'air2spv-struct-ret-unit.c')
   air2spv_struct_ret_test = executable('air2spv-struct-ret-unit',
     'air2spv-struct-ret-unit.c',
@@ -2421,8 +2426,15 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-struct-ret-unit.c')
   # needs LAGFX_REAL_PATH_CUBIC_AIR=<path of the device-captured real_path_cubic_vert_1_lph.air.bc> (Apple-derived, not in the repo); SKIPs (77) with that reason otherwise
   test('air2spv struct-return helpers: REAL captured path_cubic_vert (needs env LAGFX_REAL_PATH_CUBIC_AIR, else SKIP)', air2spv_struct_ret_test,
     args : ['real'], workdir : meson.current_source_dir() / '..')
-  foreach mut : ['1', '2', '3', '4']
-    test('air2spv struct-return helpers (unit) MUTATION ' + mut + ' must fail', air2spv_struct_ret_test,
+  struct_ret_unit_expect = {
+    '1' : 'translator-generated undef',
+    '2' : 'result type is not an OpTypeStruct',
+    '3' : 'spirv-val rejected the module',
+    '4' : 'struct_ret_arrayidx\\.air\\.bc: translate',
+  }
+  foreach mut, pat : struct_ret_unit_expect
+    test('air2spv struct-return helpers (unit) MUTATION ' + mut + ' must fail', mut_sh,
+      args : [mut_wrap, '-e', 'FAIL .*air2spv-struct-ret-unit\\.c:[0-9]+: .*' + pat, '--', air2spv_struct_ret_test],
       env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true,
       workdir : meson.current_source_dir() / '..')
   endforeach
@@ -2439,8 +2451,16 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-struct-ret-lavapipe.c') and 
   )
   test('air2spv struct-return helpers on lavapipe', air2spv_struct_ret_vk_test,
     workdir : meson.current_source_dir() / '..')
-  foreach mut : ['1', '2', '3', '4']
-    test('air2spv struct-return helpers on lavapipe MUTATION ' + mut + ' must fail', air2spv_struct_ret_vk_test,
+  # 2 and 3 produce an invalid module that the driver refuses (VK_ERROR_UNKNOWN); the harness requires the spirv-val reason in the output (the test prints it) so they stay distinguishable.
+  struct_ret_vk_expect = {
+    '1' : 'FAIL .*air2spv-struct-ret-lavapipe\\.c:[0-9]+: .*float values differ from the independent expectation',
+    '2' : 'spirv-val: error: .*OpReturnValue .*does not match OpFunction.s return type',
+    '3' : 'spirv-val: error: .*Type Id is 0',
+    '4' : 'FAIL .*air2spv-struct-ret-lavapipe\\.c:[0-9]+: struct_ret_arrayidx\\.air\\.bc: translate',
+  }
+  foreach mut, pat : struct_ret_vk_expect
+    test('air2spv struct-return helpers on lavapipe MUTATION ' + mut + ' must fail', mut_sh,
+      args : [mut_wrap, '-e', pat, '--', air2spv_struct_ret_vk_test],
       env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true,
       workdir : meson.current_source_dir() / '..')
   endforeach
@@ -3990,8 +4010,8 @@ if fs.is_file(meson.current_source_dir() / 'metal-ref-sampling-lavapipe.c') and 
   test('Apple A17 Pro reference vs lavapipe through lagfx (sampling, address modes, border colours per format; report-only for observed-hardware)', metal_ref_sampling_test,
     args : [metal_ref_fixture], timeout : 60)
   foreach mut : ['1', '2']
-    test('Apple reference sampling vs lavapipe MUTATION ' + mut + ' must fail', metal_ref_sampling_test,
-      args : [metal_ref_fixture], env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, timeout : 60)
+    test('Apple reference sampling vs lavapipe MUTATION ' + mut + ' must fail', mut_sh,
+      args : [mut_wrap, '-e', 'FAIL .*metal-ref-sampling-lavapipe\\.c:[0-9]+: (documented-class|STRICT: observed-hardware) case .* differs from the host', '--', metal_ref_sampling_test, metal_ref_fixture], env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, timeout : 60)
   endforeach
 endif
 
@@ -4007,12 +4027,16 @@ if fs.is_dir(meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3/
         dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
         build_by_default : true)
       test('Apple A17 Pro reference vs lagfx executor on lavapipe, ' + mr, mr_exe, args : [metal_ref_fixture2], timeout : 120)
-      test('Apple ' + mr + ' reference vs lagfx executor MUTATION 1 must fail', mr_exe, args : [metal_ref_fixture2], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
+      test('Apple ' + mr + ' reference vs lagfx executor MUTATION 1 must fail', mut_sh, args : [mut_wrap, '-e', 'FAIL .*metal-ref-common\\.h:[0-9]+: (documented-class|STRICT: observed-hardware) case .* differs', '-e', 'FAIL metal-ref-' + mr + '-lavapipe \\([0-9]+ failures?\\)', '--', mr_exe, metal_ref_fixture2], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
       if mr == 'fbfetch'
         # KNOWN DIFFERENCE (docs/metal-fixtures-product-path-comparison-2026-12.md): on a render backend without rasterization order lagfx splits a fetch draw into per-primitive sub-draws and
-        # gl_PrimitiveID restarts in each (arm64_exec_run.c fbf_draw_split, constraint comment above fbf_split_plan), so fbfetch-prims-primitive-id differs from Apple. should_fail: this test
-        # passes (as 'expected fail') while the difference exists and turns into an unexpected pass when it is fixed.
-        test('Apple fbfetch reference vs lagfx executor, LEGACY render pass (forced) KNOWN DIFFERENCE fbfetch-prims-primitive-id', mr_exe, args : [metal_ref_fixture2],
+        # gl_PrimitiveID restarts in each (arm64_exec_run.c fbf_draw_split, constraint comment above fbf_split_plan), so fbfetch-prims-primitive-id differs from Apple. NOTE: the PRODUCT path no longer
+        # does this silently: fbf_split_plan REFUSES a split for a pipeline whose fragment shader decorates BuiltIn PrimitiveId (src.fs_primitive_id, set by the real pipeline resolver in arm64_pipeline.c).
+        # This test's own stand-in resolver (fb_resolver in metal-ref-fbfetch-lavapipe.c) builds the pipeline source without setting fs_primitive_id, so it still reaches the split and the
+        # documented difference: the row guards a stand-in-only difference. should_fail via mutation-expect.sh: expected only with the primitive-id mismatch message; an unexpected pass means the difference
+        # is gone (or the stand-in now takes the refusal) and the row must be converted to a positive 'refused' check.
+        test('Apple fbfetch reference vs lagfx executor, LEGACY render pass (forced) KNOWN DIFFERENCE fbfetch-prims-primitive-id', mut_sh,
+          args : [mut_wrap, '-e', 'documented-class case fbfetch-prims-primitive-id differs between lagfx', '-e', 'FAIL metal-ref-fbfetch-lavapipe \\(1 failures?\\)', '--', mr_exe, metal_ref_fixture2],
           env : ['LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], should_fail : true, timeout : 120)
       endif
     endif
@@ -4028,7 +4052,7 @@ if fs.is_file(meson.current_source_dir() / 'metal-ref-airpath-lavapipe.c') and f
     c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
     build_by_default : true)
   test('Apple A17 Pro reference vs real AIR translation path on lavapipe, airpath (prototype)', mr_air_exe, args : [meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'], timeout : 120)
-  test('Apple airpath reference vs real AIR translation path MUTATION 1 must fail', mr_air_exe, args : [meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
+  test('Apple airpath reference vs real AIR translation path MUTATION 1 must fail', mut_sh, args : [mut_wrap, '-e', 'FAIL .*metal-ref-common\\.h:[0-9]+: (documented-class|STRICT: observed-hardware) case .* differs', '-e', 'FAIL metal-ref-airpath-lavapipe \\([0-9]+ failures?\\)', '--', mr_air_exe, meson.current_source_dir() / 'fixtures/metal-ref/a17pro-ipados27.3'], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 120)
 endif
 
 if fs.is_file(meson.current_source_dir() / 'auto-legacy-select-unit.c') and vulkan_dep.found()
@@ -4140,7 +4164,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-blit-a8-pixels-lavapipe.c') an
     build_by_default : true,
   )
   test('real Apple Blit*_A8 kernels, executor path on lavapipe vs AIR-derived C model', blit_a8_pixels_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
-  test('real Apple Blit*_A8 kernels pixel model MUTATION 1 must fail', blit_a8_pixels_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 300)
+  test('real Apple Blit*_A8 kernels pixel model MUTATION 1 must fail', mut_sh, args : [mut_wrap, '-e', 'FAIL: at least one case differs from the AIR-derived C model', '--', blit_a8_pixels_test], env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_TEST_MUTATION=1'], should_fail : true, timeout : 300)
 endif
 
 # Memory visibility / ordering between GPU command classes inside ONE exec: Compute -> Render, Render -> Compute, Compute -> Compute (buffers and textures), lavapipe vs CPU references, each with a negative control. NOT a proof of GPU visibility on a hardware GPU (lavapipe is a CPU).
@@ -4359,15 +4383,17 @@ if fs.is_file(meson.current_source_dir() / 'air-ref-pixels-spec2-lavapipe.c') an
     executable('air-ref-pixels-spec2-rgba16f-lavapipe', arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-DRT0_FLOAT'], build_by_default : true), timeout : 120)
   foreach mut : ['MUT_IGNORE_PREVIOUS', 'MUT_U1_NOSPLAT', 'MUT_U8_NOCLAMP', 'MUT_U3_NOVCOL', 'MUT_U4_SWAP', 'MUT_U4_NOFW', 'MUT_D32_NOSQ', 'MUT_D32_NOSWZ']
     test('mutation ' + mut + ': u3/u1/u8/u4/d32 reference must FAIL (BGRA8, lavapipe)',
-      executable('air-ref-pixels-spec2-' + mut.to_lower(), arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-D' + mut], build_by_default : true),
+      mut_sh, args : [mut_wrap, '-e', 'air-ref-pixels-spec TOTAL: [0-9]+ channel compares, [1-9][0-9]* mismatches', '--',
+        executable('air-ref-pixels-spec2-' + mut.to_lower(), arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-D' + mut], build_by_default : true)],
       should_fail : true, timeout : 120)
   endforeach
   test('mutation MUT_NO_SAT: u3/u1/u8/u4/d32 reference must FAIL (RGBA16F x2, lavapipe)',
-    executable('air-ref-pixels-spec2-mut_no_sat', arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-DRT0_FLOAT', '-DMUT_NO_SAT'], build_by_default : true),
+    mut_sh, args : [mut_wrap, '-e', 'air-ref-pixels-spec TOTAL: [0-9]+ channel compares, [1-9][0-9]* mismatches', '--',
+      executable('air-ref-pixels-spec2-mut_no_sat', arps2_srcs, include_directories : arps2_inc, dependencies : arps2_dep, c_args : ['-DRT0_FLOAT', '-DMUT_NO_SAT'], build_by_default : true)],
     should_fail : true, timeout : 120)
 endif
 
-# GEP-of-GEP chains (the first index of a GEP on a GEP result was dropped): SPIR-V level (fixtures: fixtures/gen-gep-chain-fixtures.py) + lavapipe execution. Mutations 1..3 MUST fail.
+# GEP-of-GEP chains (the first index of a GEP on a GEP result was dropped): SPIR-V level (fixtures: fixtures/gen-gep-chain-fixtures.py) + lavapipe execution. Unit: mutation 1 only; lavapipe: mutations 1..3. All MUST fail through their intended check.
 if fs.is_file(meson.current_source_dir() / 'air2spv-gep-chain-unit.c')
   air2spv_gep_chain_test = executable('air2spv-gep-chain-unit',
     'air2spv-gep-chain-unit.c',
@@ -4379,7 +4405,8 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-gep-chain-unit.c')
   test('air2spv gep chains (unit)', air2spv_gep_chain_test, workdir : meson.current_source_dir() / '..')
   test('air2spv gep chains: REAL A2Xghfc (needs env LAGFX_UBER_AIR, else SKIP)', air2spv_gep_chain_test, args : ['real'], workdir : meson.current_source_dir() / '..')
   foreach mut : ['1']
-    test('air2spv gep chains (unit) MUTATION ' + mut + ' must fail', air2spv_gep_chain_test,
+    test('air2spv gep chains (unit) MUTATION ' + mut + ' must fail', mut_sh,
+      args : [mut_wrap, '-e', 'FAIL: gep_chain_[a-z0-9]+\\.air\\.bc translate', '--', air2spv_gep_chain_test],
       env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, workdir : meson.current_source_dir() / '..')
   endforeach
 endif
@@ -4393,8 +4420,15 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-gep-chain-lavapipe.c') and v
     build_by_default : true,
   )
   test('air2spv gep chains on lavapipe', air2spv_gep_chain_vk_test, workdir : meson.current_source_dir() / '..')
-  foreach mut : ['1', '2', '3']
-    test('air2spv gep chains on lavapipe MUTATION ' + mut + ' must fail', air2spv_gep_chain_vk_test,
+  # 1: translation of the first fixture is refused (translate failed); 2 / 3: the folded offset is wrong, detected by the value comparison (3 additionally overruns the buffer into the guard region).
+  gep_vk_expect = {
+    '1' : 'FAIL .*air2spv-gep-chain-lavapipe\\.c:[0-9]+: gep_chain_[a-z0-9]+\\.air\\.bc: translate',
+    '2' : 'FAIL .*air2spv-gep-chain-lavapipe\\.c:[0-9]+: gg: [0-9]+ of 256 values wrong',
+    '3' : 'FAIL .*air2spv-gep-chain-lavapipe\\.c:[0-9]+: gg: [0-9]+ of 256 values wrong',
+  }
+  foreach mut, pat : gep_vk_expect
+    test('air2spv gep chains on lavapipe MUTATION ' + mut + ' must fail', mut_sh,
+      args : [mut_wrap, '-e', pat, '--', air2spv_gep_chain_vk_test],
       env : ['LAGFX_TEST_MUTATION=' + mut], should_fail : true, workdir : meson.current_source_dir() / '..')
   endforeach
 endif
@@ -4408,7 +4442,7 @@ if fs.is_file(meson.current_source_dir() / 'staging-memtype-unit.c')
     build_by_default : true,
   )
   test('staging memory type prefers HOST_CACHED (unit)', staging_memtype_test)
-  test('staging memory type MUTATION 1 must fail', staging_memtype_test, env : ['LAGFX_TEST_MUTATION=1'], should_fail : true)
+  test('staging memory type MUTATION 1 must fail', mut_sh, args : [mut_wrap, '-e', 'FAIL .*staging-memtype-unit\\.c:[0-9]+: Turnip staging type 0', '--', staging_memtype_test], env : ['LAGFX_TEST_MUTATION=1'], should_fail : true)
 endif
 
 # ARM64 buffer mirror freshness: listed / unlisted guest buffers rewritten between execs, re-created objects, CPU write right before an exec (lavapipe).

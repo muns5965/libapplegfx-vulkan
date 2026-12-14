@@ -2,7 +2,7 @@
  * gen-gep-chain-fixtures.py). Bug: the first index of a GEP whose base is another GEP result was dropped, so every %q aliased %b (one OpAccessChain, N accesses to one address).
  * Per fixture the number of DISTINCT pointer ids used by OpLoad / OpStore is compared with the number of distinct addresses the kernel touches (written here from the fixture, not taken from the
  * translator), and spirv-val (vulkan1.3) is run when installed. Real module: `air2spv-gep-chain-unit real` (env LAGFX_UBER_AIR = the captured A2Xghfc fragment AIR, else SKIP 77): the
- * helper's 12 loads at offsets 0..11 must not all read one address. Scope: host, SPIR-V text level; no device. Mutation: LAGFX_TEST_MUTATION=1/2/3 (translate_function.c seam) must make it fail.
+ * helper's 12 loads at offsets 0..11 must not all read one address. Scope: host, SPIR-V text level; no device. Mutation: only LAGFX_TEST_MUTATION=1 (folding off) is registered for this unit test (it must fail with the `FAIL: gep_chain_*.air.bc translate` message, enforced by tests/mutation-expect.sh); 2 / 3 (corrupted folded offset) change values, not the SPIR-V shape this test counts, and are covered by air2spv-gep-chain-lavapipe.c; mode 4 (offset unresolved) is driven from inside this test.
  * SPDX-License-Identifier: MIT */
 #include "air2spv/translate.h"
 #include "air2spv/translate_function.h"
