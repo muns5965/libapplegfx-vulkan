@@ -47,6 +47,7 @@ int main(void) {
     if (lagfx_air_module_open(bc, bn, &m) != LAGFX_OK || !m) { printf("FAIL: module_open\n"); return 1; }
     lagfx_status_t st = lagfx_air2spv_translate_module_ex(m, NULL, &spv, &sz);
     if (st != LAGFX_OK || !spv) { printf("FAIL: translate st=%d\n", (int)st); return 1; }
+    if (getenv("SPEC_DUMP")) { char o[256]; snprintf(o, sizeof o, "%s/spec_base_vertex.spv", getenv("SPEC_DUMP")); FILE *f = fopen(o, "wb"); if (f) { fwrite(spv, 1, sz, f); fclose(f); } }
     const uint32_t *w = (const uint32_t *)spv; size_t nw = sz / 4u;
     int vid = 0, iid = 0, bv = 0, bi = 0, drawparams = 0;
     for (size_t i = 5; i < nw;) {

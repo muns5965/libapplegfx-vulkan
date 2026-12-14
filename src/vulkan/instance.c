@@ -641,6 +641,7 @@ lagfx_status_t lagfx_vk_init(struct lagfx_vk_state **out,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
         .variablePointersStorageBuffer =
             have_varptr_storage_buffer ? VK_TRUE : VK_FALSE,
+        .shaderDrawParameters = (probe11.shaderDrawParameters == VK_TRUE) ? VK_TRUE : VK_FALSE,   /* BuiltIn BaseVertex / BaseInstance ([[base_vertex]] / [[base_instance]]) */
         .pNext = &feat13,
     };
     VkPhysicalDeviceVulkan12Features feat12 = {

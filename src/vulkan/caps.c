@@ -260,7 +260,12 @@ bool lagfx_spv_declare_used_caps(uint8_t **spv, size_t *bytes) {
     for (size_t i = 5; i < n;) { uint32_t len = w[i] >> 16; if (!len || i + len > n) break; if ((w[i] & 0xffffu) == 5380u) uses_demote = true; i += len; }
     bool has_demote_cap = false;
     for (unsigned d = 0; d < nd; d++) if (declared_ids[d] == 5379u) has_demote_cap = true;
-    uint32_t add[8]; unsigned na = 0; bool need8 = false, need16 = false;
+    /* BuiltIn BaseVertex (4424) / BaseInstance (4425) need Capability DrawParameters (4427) and, below SPIR-V 1.3, SPV_KHR_shader_draw_parameters (docs/external-air2ir3-comparison.md D5) */
+    bool uses_drawparams = false, has_drawparams_cap = false, has_extdp = false;
+    for (size_t i = 5; i < n;) { uint32_t len = w[i] >> 16; if (!len || i + len > n) break; if ((w[i] & 0xffffu) == 71u && len >= 4u && w[i + 2] == 11u && (w[i + 3] == 4424u || w[i + 3] == 4425u)) uses_drawparams = true; i += len; }
+    for (unsigned d = 0; d < nd; d++) if (declared_ids[d] == 4427u) has_drawparams_cap = true;
+    for (size_t i = 5; i < n;) { uint32_t op = w[i] & 0xffffu, len = w[i] >> 16; if (!len || i + len > n) break; if (op == 10u && len >= 2u && !strncmp((const char *)&w[i + 1], "SPV_KHR_shader_draw_parameters", 30)) has_extdp = true; if (op != 17u && op != 10u) break; i += len; }
+    uint32_t add[10]; unsigned na = 0; bool need8 = false, need16 = false;
     for (unsigned j = 0; j < sizeof k / sizeof k[0]; j++) {
         if (!(used & LAGFX_VK_CAP_BIT(k[j].cap))) continue;
         bool dup = false;
@@ -272,9 +277,11 @@ bool lagfx_spv_declare_used_caps(uint8_t **spv, size_t *bytes) {
     bool ext = need8 && !has_ext8 && w[1] < 0x00010500u;
     bool ext16 = need16 && !has_ext16 && w[1] < 0x00010300u;   /* 16-bit storage is core from SPIR-V 1.3 */
     if (uses_demote && !has_demote_cap) add[na++] = 5379u;
+    if (uses_drawparams && !has_drawparams_cap) add[na++] = 4427u;
     bool extd = uses_demote && !has_extd && w[1] < 0x00010600u;
-    if (!na && !ext && !ext16 && !extd) return true;
-    size_t extra = (size_t)na * 2u + (ext ? 7u : 0u) + (ext16 ? 7u : 0u) + (extd ? 10u : 0u);
+    bool extdp = uses_drawparams && !has_extdp && w[1] < 0x00010300u;
+    if (!na && !ext && !ext16 && !extd && !extdp) return true;
+    size_t extra = (size_t)na * 2u + (ext ? 7u : 0u) + (ext16 ? 7u : 0u) + (extd ? 10u : 0u) + (extdp ? 9u : 0u);
     uint32_t *nw = malloc((n + extra) * 4u);
     if (!nw) return false;
     memcpy(nw, w, after_caps * 4u);
@@ -283,6 +290,7 @@ bool lagfx_spv_declare_used_caps(uint8_t **spv, size_t *bytes) {
     if (ext) { nw[o++] = (7u << 16) | 10u; char name[24] = "SPV_KHR_8bit_storage"; memcpy(&nw[o], name, 24); o += 6; }
     if (ext16) { nw[o++] = (7u << 16) | 10u; char name[24] = "SPV_KHR_16bit_storage"; memcpy(&nw[o], name, 24); o += 6; }
     if (extd) { nw[o++] = (10u << 16) | 10u; char name[36] = "SPV_EXT_demote_to_helper_invocation"; memcpy(&nw[o], name, 36); o += 9; }
+    if (extdp) { nw[o++] = (9u << 16) | 10u; char name[32] = "SPV_KHR_shader_draw_parameters"; memcpy(&nw[o], name, 32); o += 8; }
     memcpy(nw + o, w + after_caps, (n - after_caps) * 4u);
     free(*spv);
     *spv = (uint8_t *)nw;

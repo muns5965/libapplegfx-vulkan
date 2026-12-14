@@ -3012,9 +3012,13 @@ static void emit_prologue(xlate_ctx_t *c) {
                 /* behind an air.vertexFetchFunction wrapper the module's air.vertex keys describe the WRAPPER's arguments: the real function's argument i is wrapper argument vfin[i].warg */
                 const uint32_t ki = (i < n_vfin && vfin[i].warg >= 0) ? (uint32_t)vfin[i].warg : i;
                 const bool inst = c->iface_own_in && ki < c->iface_own_in->n && strcmp(c->iface_own_in->key[ki], "air.instance_id") == 0;
+                /* [[base_vertex]] / [[base_instance]] are the draw's base values (Vulkan BaseVertex 4424 / BaseInstance 4425, Capability DrawParameters declared by lagfx_spv_declare_used_caps),
+                 * not a second VertexIndex (docs/external-air2ir3-comparison.md D5) */
+                const bool bvtx = c->iface_own_in && ki < c->iface_own_in->n && strcmp(c->iface_own_in->key[ki], "air.base_vertex") == 0;
+                const bool binst = c->iface_own_in && ki < c->iface_own_in->n && strcmp(c->iface_own_in->key[ki], "air.base_instance") == 0;
                 uint32_t ops[] = { c->arg_input_var_ids[i],
                                     LAGFX_SPV_DECORATION_BUILTIN,
-                                    inst ? 43u /* InstanceIndex */ : LAGFX_SPV_BUILTIN_VERTEX_INDEX };
+                                    bvtx ? 4424u /* BaseVertex */ : binst ? 4425u /* BaseInstance */ : inst ? 43u /* InstanceIndex */ : LAGFX_SPV_BUILTIN_VERTEX_INDEX };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, ops, 3);
             } else if (k == LAGFX_VARG_ATTR) {
                 uint32_t ops[] = { c->arg_input_var_ids[i],

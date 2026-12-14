@@ -350,6 +350,7 @@ static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t
         if (strcmp(s, "air.position") == 0 || strcmp(s, "air.point_size") == 0 ||
             strcmp(s, "air.point_coord") == 0 ||
             strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0 ||
+            strcmp(s, "air.base_vertex") == 0 || strcmp(s, "air.base_instance") == 0 ||
             strcmp(s, "air.primitive_id") == 0) { snprintf(out, cap, "%s", s); return; }
         if (strcmp(s, "air.render_target") == 0) {   /* "air.render_target:<index>": the colour attachment a fragment input (dest_N, framebuffer fetch) or output refers to */
             int64_t idx = (j + 1u < node->num_operands && node->operands[j + 1u]) ? md_value_int(m, md_record(m, node->operands[j + 1u] - 1u)) : -1;
