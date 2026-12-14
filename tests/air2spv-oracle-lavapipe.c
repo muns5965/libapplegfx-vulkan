@@ -256,7 +256,7 @@ static int fexp_scalar(const char *op, const double *a, int na, double *r, int *
     OP("sinh", sinh(x), 3, 1) OP("cosh", cosh(x), 3, 1) OP("tanh", tanh(x), 3, 1)
     OP("radians", x * 0.017453292519943295, 1, 0) OP("degrees", x * 57.29577951308232, 1, 0)
     OP("copysign", copysign(x, y), 0, 0) OP("pow", pow(x, y), 3, 1) OP("powr", x < 0 ? NAN : pow(x, y), 3, 1) OP("atan2", atan2(x, y), 3, 1)
-    OP("fmod", fmod(x, y), 1, 1) OP("step", (y < x ? 0.0 : 1.0), 0, 0) OP("fdim", (x > y) ? x - y : 0.0, 1, 1)
+    OP("fmod", fmod(x, y), 1, 1) OP("step", (y < x ? 0.0 : 1.0), 0, 0) OP("fdim", fdim(x, y), 1, 1)
     OP("fma", fma(x, y, z), 1, 0) OP("fmin3", fmin(fmin(x, y), z), 0, 1) OP("fmax3", fmax(fmax(x, y), z), 0, 1)
     OP("median3", fmax(fmin(x, y), fmin(fmax(x, y), z)), 0, 1)
     OP("fast_clamp", clampd(x, y, z), 0, 1) OP("clamp", clampd(x, y, z), 0, 1)

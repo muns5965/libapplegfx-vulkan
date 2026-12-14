@@ -18,7 +18,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("gm", os.path.join(here, "gen-matrix-probes.py"))
 gm = importlib.util.module_from_spec(spec); spec.loader.exec_module(gm)
 
-FAMILIES = ("air_simd", "air_math", "air_math2", "air_int", "air_convert", "llvm_float", "llvm_misc", "llvm_sat", "llvm_overflow", "oracle_extra")
+FAMILIES = ("air_simd", "air_math", "air_math2", "air_int", "air_convert", "llvm_float", "llvm_misc", "llvm_sat", "llvm_overflow", "oracle_extra", "oracle_fp")
 PER_MODULE = 48
 N = 1024
 
@@ -41,6 +41,16 @@ for _s in (0, 1, 31):
     gm.call("oracle_extra", "llvm.smul.fix.sat.i32", gm.I32, [gm.I32, gm.I32], ", i32 %d" % _s)
 for _s in (0, 8, 15):
     gm.call("oracle_extra", "llvm.smul.fix.sat.i16", "i16", ["i16", "i16"], ", i32 %d" % _s)
+
+
+# air.fast_<op> / air.precise_<op> spellings of the operations the translator lowers through its "extended float" rows (rint, log10, exp10, fmod, copysign, fdim, median3, faceforward,
+# length_squared). The test (air2spv-oracle-lavapipe.c) already understands the fast_ / precise_ prefixes (op name after the prefix, fast = looser tolerance, non-finite / denormal lanes skipped).
+# Family "oracle_fp": its modules are numbered AFTER all other modules, so the existing oracle_NN fixtures keep their names and bytes.
+for _pre in ("fast_", "precise_"):
+    for _op, _n in (("rint", 1), ("log10", 1), ("exp10", 1), ("length_squared", 1), ("fmod", 2), ("copysign", 2), ("fdim", 2), ("median3", 3), ("faceforward", 3)):
+        gm.call("oracle_fp", "air.%s%s.f32" % (_pre, _op), "float", [gm.F4] * _n)
+    gm.call("oracle_fp", "air.%srint.v4f32" % _pre, "<4 x float>", [gm.V4])
+    gm.call("oracle_fp", "air.%srint.f16" % _pre, "half", [gm.H])
 
 
 def extras(p):
@@ -167,10 +177,11 @@ def main():
     out = sys.argv[1]; os.makedirs(out, exist_ok=True)
     probes = [p for p in gm.PROBES if supported(p)]
     groups = {}
-    for p in probes: groups.setdefault(klass(p), []).append(p)
+    for p in probes: groups.setdefault((p.family == "oracle_fp", klass(p)), []).append(p)   # oracle_fp groups sort last: the numbering of every older module is unchanged
     man = []; n = 0
-    for key in sorted(groups):
-      gp = groups[key]
+    for gkey in sorted(groups):
+      key = gkey[1]
+      gp = groups[gkey]
       for m in range(0, len(gp), PER_MODULE):
         grp = gp[m:m + PER_MODULE]; name = "oracle_%02d" % n; n += 1
         with open(os.path.join(out, name + ".ll"), "w") as f: f.write(module(grp, name, 0))

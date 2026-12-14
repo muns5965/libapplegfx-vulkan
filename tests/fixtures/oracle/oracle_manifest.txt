@@ -595,3 +595,25 @@ oracle_13 iii 36 llvm.smul.fix.sat.i32 i32 | i32 i32 ;31
 oracle_13 iii 37 llvm.smul.fix.sat.i16 i16 | i16 i16 ;0
 oracle_13 iii 38 llvm.smul.fix.sat.i16 i16 | i16 i16 ;8
 oracle_13 iii 39 llvm.smul.fix.sat.i16 i16 | i16 i16 ;15
+oracle_14 fff 0 air.fast_median3.f32 float | float float float
+oracle_14 fff 1 air.fast_faceforward.f32 float | float float float
+oracle_14 fff 2 air.precise_median3.f32 float | float float float
+oracle_14 fff 3 air.precise_faceforward.f32 float | float float float
+oracle_15 ffi 0 air.fast_fmod.f32 float | float float
+oracle_15 ffi 1 air.fast_copysign.f32 float | float float
+oracle_15 ffi 2 air.fast_fdim.f32 float | float float
+oracle_15 ffi 3 air.precise_fmod.f32 float | float float
+oracle_15 ffi 4 air.precise_copysign.f32 float | float float
+oracle_15 ffi 5 air.precise_fdim.f32 float | float float
+oracle_16 fii 0 air.fast_rint.f32 float | float
+oracle_16 fii 1 air.fast_log10.f32 float | float
+oracle_16 fii 2 air.fast_exp10.f32 float | float
+oracle_16 fii 3 air.fast_length_squared.f32 float | float
+oracle_16 fii 4 air.fast_rint.v4f32 <4_x_float> | <4_x_float>
+oracle_16 fii 5 air.fast_rint.f16 half | half
+oracle_16 fii 6 air.precise_rint.f32 float | float
+oracle_16 fii 7 air.precise_log10.f32 float | float
+oracle_16 fii 8 air.precise_exp10.f32 float | float
+oracle_16 fii 9 air.precise_length_squared.f32 float | float
+oracle_16 fii 10 air.precise_rint.v4f32 <4_x_float> | <4_x_float>
+oracle_16 fii 11 air.precise_rint.f16 half | half
