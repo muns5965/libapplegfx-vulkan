@@ -71,6 +71,13 @@ Observed on lavapipe (dynamic rendering and `LAGFX_VK_FORCE_LEGACY_RENDERPASS=1`
 Not shown: that this is a wrong result relative to Metal. There is no Metal oracle here, no captured guest value in the logs examined (/tmp/q1: the executor does not log the trailer on the arm64 path; the 0x1a inner-op log line is the older handler), and "constrain" does not say whether Metal also limits the clear. No fix is made (an executor change would be a guess at the clamp / clear semantics and would need a captured pass whose rt size differs from its attachment). The probe test pins only that these descriptors do not fail the submit or the validation layer.
 If a capture ever shows rt size < attachment size, the cheap candidate is: render area = min(attachment, rt size) (Vulkan renderArea, plus the default scissor) — to be decided with that evidence.
 
+## Depth / stencil / resolve level, slice, plane: host probe (tests/arm64-exec-ds-fields-unit.c)
+
+Each field below was set to 1 in an otherwise ordinary depth (or stencil) pass and the picture compared to the default descriptor (depth test / stencil EQUAL decide red vs green at a probed pixel); both render-pass backends.
+* depth slice, depth plane, depth resolve level / slice / plane; stencil level / slice / plane / resolve level / slice / plane; colour `depth_plane`, `resolve_level`, `resolve_slice`, `resolve_depth_plane` on a 1x texture: **identical to the default** (ds_passes 1, nothing counted). For a depth / stencil texture of the mirror this is the only possible picture: texture creation requires type 2D, one level, one layer (`arm64_resources.c`, the `ds_aspects` branch: `(mtype != 2 && ms_req <= 1) || mips != 1` -> `TEXWHY_C_DIMS`), so a guest depth array / mip-mapped depth texture is not mirrored at all (its pass renders without depth, counted at texture level), which is a different and larger limit than these fields. A non-zero slice / plane names a layer that does not exist here.
+* depth level 1: the pass is drawn **without** depth (`ds_attach_unsupported` 1, painter's order; green at the probed pixel). Counted, not silent.
+No wrong result was reproduced that these fields cause; no source change.
+
 ## Cache keys (legacy render-pass backend; the dynamic backend has no cache)
 
 * Render pass (`make_key`): attachment format, samples, layout, load / store ops, resolve layout and depth/stencil resolve modes. No level, slice or extent: a render pass is compatible across them, correctly.
