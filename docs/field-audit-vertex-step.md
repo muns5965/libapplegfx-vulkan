@@ -40,8 +40,9 @@ offset attribute was read at index `VertexIndex`). Input is valid for a guest (M
 
 ## 4. What is not supported (precise limits; no fallback was invented)
 
-* **One vertex stream.** The executor binds one buffer as Vulkan binding 0 (`vertex_buffer_index`); a layout whose attributes name two buffers is refused (`rf_multi_stream`, unchanged). So the usual
-  "per-vertex positions in buffer 0, per-instance data in buffer 1" cannot run; only a whole stream per-vertex or per-instance. The mixed case is not tested because it cannot be expressed (the test says so).
+* **Vertex streams: up to 4 distinct buffers.** A layout whose attributes name 2..4 buffers is built as that many Vulkan bindings (first-appearance order after the stable offset sort), each with its own stride and its own step
+  (perInstance rate >= 2 gets one divisor entry per binding). Each stream needs a bound buffer (slot `vtx_b_slot[j]`); a missing one skips the draw (`no_vertex_buf`). **5 or more buffers are refused** (`rf_multi_stream`), never clamped.
+  A single-stream layout takes exactly the old path (same desc, same hash). Mixed layouts are tested by `tests/arm64-vertex-mixed-unit.c` (13 supported configs + refusals, 3 variants).
 * **Constant** (step function 0): Vulkan has no constant rate; the divisor-0 form needs `vertexAttributeInstanceRateZeroDivisor` and reads at `firstInstance`, not element 0. Refused (`LAGFX_VIN_STEP_UNSUPPORTED`).
 * **perPatch / perPatchControlPoint**: tessellation is not implemented. Refused. **perVertex with a rate other than 1**, **a rate of 0**, **a rate above `maxVertexAttribDivisor`**, **rate >= 2 on a device without the divisor**: refused.
 * **Rate >= 2 together with a base instance != 0** needs `supportsNonZeroFirstInstance` (VK_KHR_vertex_attribute_divisor). **lavapipe on this host reports 0** (`maxVertexAttribDivisor` 4294967295, api 1.4), so such a draw is refused and
@@ -52,6 +53,9 @@ offset attribute was read at index `VertexIndex`). Input is valid for a guest (M
 
 ## 5. Not done / open
 
-* `arm64_capture.*` (capture and replay) records `vtx_stride` and the attribute list but has no step fields: a captured per-instance pipeline replays as per-vertex (file belongs to another agent; not edited).
-* `g7-gpu-*` diagnostic lines do not print `vtx_step_base_instance_skipped` (the counter is in `diag2.exec.run`).
-* No real guest descriptor with tag 1 / 2 exists in the repository; the numeric meaning of the values is INFER until one is captured.
+* Capture/replay: `cap_draw` now carries `vtx_step=<func>,<rate>` and, for 2+ streams, `vtx_nstream` / `vtx_stream` / `vtx_attr_slot`; streams 1.. are `cap_bind kind=vertex`. Additive keys with `has_*` loader flags
+  (no `version` bump); old files load and replay as before, and a capture whose step disagrees with the bundle pipeline is refused ("not replayed"). The pipeline-repro replay also sizes a per-instance stream by instances / rate
+  (it used the vertex count, which was wrong). `examples/render-replay.c` still skips base-instance draws and `kind=vertex` binds explicitly. The repro replay is vertically mirrored (no Metal y flip), as before.
+* g7-gpu-run now prints `vtx_step[unsupported_pipes unsupported_draws base_instance_skipped]` (additive group before `mapped_created`).
+* Known gap: the framebuffer-fetch split path issues sub-draws with `firstInstance=base+n`; with a perInstance rate >= 2 stream this changes the element index and is neither refused nor counted.
+* No real guest descriptor with tag 1 / 2 exists in the repository; the numeric meaning of the values (0 constant, 1 perVertex, 2 perInstance, 3 perPatch, 4 perPatchControlPoint; rate meaning) is INFER until one is captured.
