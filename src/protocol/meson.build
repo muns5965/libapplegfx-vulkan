@@ -28,6 +28,7 @@ lagfx_sources += files(
   'arm64_msaa.c',         # ARM64 multisample path: texture gate, attachment resolve, deferred store actions (src/vulkan/msaa.c does the Vulkan part)
   'arm64_depth_stencil.c', # ARM64 depth/stencil state object (tag 4) decoder
   'arm64_capture_load.c', # ARM64 render replay capture: loader (no Vulkan)
+  'arm64_nanattr.c',      # LAGFX_ARM64_NAN_ATTR=1: first NaN / Inf attribution per float colour target (default off)
   'arm64_capture.c',      # ARM64 render replay capture: writer (LAGFX_ARM64_DUMP_DATA=1)
   'arm64_dump.c',         # ARM64 bounded capture of real pipeline/library/binding data (LAGFX_ARM64_DUMP=1)
   'arm64_sampler.c',      # ARM64 serialized sampler (tag 3) -> VkSamplerCreateInfo

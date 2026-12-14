@@ -4451,3 +4451,15 @@ if fs.is_file(meson.current_source_dir() / 'final-dump-unit.c') and vulkan_dep.f
   )
   test('final display-mapped pass dump (unit, lavapipe)', fd_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
+
+# LAGFX_ARM64_NAN_ATTR (default off): first NaN / Inf attribution per float colour target (created / propagated / uninitialised), observation only. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'nan-attr-unit.c') and vulkan_dep.found()
+  nan_attr_test = executable('nan-attr-unit',
+    'nan-attr-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 NaN / Inf first-occurrence attribution (unit, lavapipe + validation)', nan_attr_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+  test('arm64 NaN / Inf first-occurrence attribution, legacy render pass forced (unit, lavapipe + validation)', nan_attr_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 120)
+endif

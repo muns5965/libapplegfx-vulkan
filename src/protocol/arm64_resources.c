@@ -1742,6 +1742,7 @@ struct lagfx_a64_rexec {
     VkBuffer tmp_b[MAX_TMP]; VkDeviceMemory tmp_m[MAX_TMP]; uint32_t ntmp;
     struct { VkBuffer b; VkDeviceMemory m; } *snap; uint32_t nsnap, capsnap;   /* capture snapshots (TRANSFER_DST), freed with the exec */
     void (*hook)(void *, bool); void *hook_ctx;
+    void (*hook2)(void *, bool); void *hook2_ctx;   /* a second, independent finish hook (LAGFX_ARM64_NAN_ATTR); the capture keeps `hook` */
     struct a64_undo *undo;   /* lagfx_a64_res_begin_undoable: what lagfx_a64_res_abort puts back */
 };
 
@@ -2325,6 +2326,7 @@ bool lagfx_a64_res_gather_record(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b, uint6
 /* ---- render replay capture snapshots (see arm64_resources.h) ---- */
 
 void lagfx_a64_res_set_finish_hook(lagfx_a64_rexec_t *x, void (*fn)(void *, bool), void *ctx) { if (x) x->hook = fn, x->hook_ctx = ctx; }
+void lagfx_a64_res_set_finish_hook2(lagfx_a64_rexec_t *x, void (*fn)(void *, bool), void *ctx) { if (x) x->hook2 = fn, x->hook2_ctx = ctx; }
 
 static bool snap_alloc(lagfx_a64_rexec_t *x, VkDeviceSize size, VkBuffer *b, uint8_t **map) {
     if (x->nsnap == x->capsnap) {
@@ -2397,10 +2399,16 @@ bool lagfx_a64_res_snap_texture(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool t
 /* ---- completion ---- */
 
 static void exec_hook(lagfx_a64_rexec_t *x, bool done) {
-    if (!x->hook) return;
-    void (*fn)(void *, bool) = x->hook;
-    x->hook = NULL;
-    fn(x->hook_ctx, done);
+    if (x->hook) {
+        void (*fn)(void *, bool) = x->hook;
+        x->hook = NULL;
+        fn(x->hook_ctx, done);
+    }
+    if (x->hook2) {
+        void (*fn2)(void *, bool) = x->hook2;
+        x->hook2 = NULL;
+        fn2(x->hook2_ctx, done);
+    }
 }
 
 /* The exec's GPU work will never be read back (submit failed / fence failed): the staging copies it recorded are not pending any more, so a later exec cannot write their

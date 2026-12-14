@@ -78,6 +78,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #include "render_pass.h"
 #include "vulkan/render_pass.h"
 #include "arm64_capture_rec.h"
+#include "arm64_nanattr.h"
 #include "arm64_msaa.h"
 #include "../vulkan/msaa_host.h"
 #include <vulkan/vulkan.h>
@@ -149,6 +150,7 @@ typedef struct {
     struct lagfx_vk_state *vk;
     lagfx_a64_pipeline_resolver_t resolver; void *resolver_ctx;
     lagfx_a64_rexec_t *x;            /* the exec being recorded (mirror context), NULL outside an exec */
+    lagfx_a64_nan_t *nan; bool nan_pass;   /* LAGFX_ARM64_NAN_ATTR (default off): first NaN / Inf attribution; owned by the mirror's second finish hook once the exec ended */
     lagfx_a64_cap_t *cap; bool cap_pass;   /* render replay capture (LAGFX_ARM64_DUMP_DATA=1): the exec's recorder (owned by the mirror's finish hook once the exec ended) and an open captured pass */
     uint32_t fsref[A64_MAX_FSAMP], vsref[A64_MAX_FSAMP];   /* object refs of the bound fragment / vertex samplers (capture only) */
     struct { uint8_t bkind, stage; int16_t slot; uint32_t vkb, ref; } ddm;   /* the binding that stopped the current draw (draw_diag.h); reset per draw, written on failure paths only */
@@ -738,7 +740,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     CNT(p).execs++;
     r->vk = get_vk(p);
     if (!r->announced) announce_pipe_settings(p, r);
-    r->x = NULL, r->cap = NULL, r->cap_pass = false;
+    r->x = NULL, r->cap = NULL, r->cap_pass = false, r->nan = NULL, r->nan_pass = false;
     r->pass_open = r->rendering = r->wrote_storage = false, r->rt = NULL, r->pipe = NULL, r->pipe_req_ref = 0, r->pipe_set = false, r->pipe_failed = false;
     memset(r->rts, 0, sizeof r->rts), r->nslots = 0;
     r->async_ok = r->defer_exec = r->committed = false;
@@ -776,6 +778,7 @@ bool lagfx_a64_exec_begin(lagfx_protocol_t *p, lagfx_task_entry_t *task, const u
     }
     r->cap = lagfx_a64_cap_begin(p, r->x, task->id, 0);   /* NULL unless LAGFX_ARM64_DUMP_DATA=1 (+ dump dir) */
     if (r->cap) r->async_ok = false;                       /* a capture cannot be taken back */
+    r->nan = lagfx_a64_nan_begin(p, r->x);                 /* NULL unless LAGFX_ARM64_NAN_ATTR=1 (observation only: its copies are recorded in this exec's command buffer, its hook discards them if the exec is taken back) */
     if (r->async_ok && lagfx_a64_exec_chan_hold_enabled()) {   /* per-channel hold: this exec runs unless it shares a resource with an older deferred command of another channel */
         const uint32_t ch = p->current_chan_id & 31u;
         r->cand_task = task->id, r->cand_n = nres < A64_CW_REFS ? nres : A64_CW_REFS, r->cand_overflow = nres > A64_CW_REFS;
@@ -1741,9 +1744,10 @@ static void pass_end(a64_run_t *r) {
         for (uint32_t i = 0; i < r->nslots && i < 4u; i++) if (r->rts[i]) lagfx_a64_res_target_end(r->x, r->rts[i]);   /* COLOR_ATTACHMENT_OPTIMAL -> GENERAL + barrier: a following blit / pass sees the result */
         lagfx_a64_msaa_pass_end(r->p, r->x, &r->ms);   /* resolve targets back to GENERAL; the copy of a 1x-fallback attachment */
         if (r->dsobj) lagfx_a64_res_ds_end(r->x, r->dsobj);
+        if (r->nan_pass) lagfx_a64_nan_pass_close(r->nan);   /* NaN attribution: the copy of the float colour targets, recorded at the same place as the capture's post copies */
         if (r->cap_pass) lagfx_a64_cap_pass_close(r->cap);   /* capture: post copies + bound resources, recorded after the attachments are back in GENERAL */
     }
-    r->cap_pass = false;
+    r->cap_pass = false, r->nan_pass = false;
     r->dsobj = NULL, r->ds_dfmt = r->ds_sfmt = VK_FORMAT_UNDEFINED;
     r->pass_open = r->rendering = false, r->last_fetch = false;
     memset(r->rts, 0, sizeof r->rts), r->nslots = 0;
@@ -1816,6 +1820,10 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
     if (capw) {   /* capture: contents BEFORE the pass, copied while the attachments are still in GENERAL (nothing is recorded otherwise) */
         for (uint32_t k = 0; k < d.color_attachment_count && k < LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS; k++)
             if (d.colors[k].slot < 4u) lagfx_a64_cap_pre(r->cap, look.c[k]);
+    }
+    if (r->nan) {   /* NaN attribution: a float target that is loaded without any earlier write is copied BEFORE the pass (the attachment is still in GENERAL here) */
+        for (uint32_t k = 0; k < d.color_attachment_count && k < LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS; k++)
+            if (d.colors[k].slot < 4u && look.c[k]) lagfx_a64_nan_pre(r->nan, look.c[k], d.colors[k].load_action);
     }
     for (uint32_t k = 0; k < d.color_attachment_count && k < LAGFX_RENDER_PASS_MAX_COLOR_ATTACHMENTS; k++) {
         uint32_t slot = d.colors[k].slot;
@@ -1947,6 +1955,11 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
         lagfx_a64_cap_pass_in_t pi = { .w = fw, .h = fh, .depth = dso && (dso->ds_aspects & 1u), .stencil = dso && (dso->ds_aspects & 2u), .depth_ref = d.depth_texture_ref, .depth_vkfmt = dso ? (uint32_t)dso->format : 0u,
             .depth_load = d.depth_load_action, .stencil_load = d.stencil_load_action, .stencil_clear = d.stencil_clear_value, .depth_clear = (float)d.depth_clear_value };
         if (capw) lagfx_a64_cap_pass_open(r->cap, &pi, ai, na), r->cap_pass = true;
+    }
+    if (r->nan) {
+        lagfx_a64_cap_att_in_t ni[4]; uint32_t nn = 0;
+        for (uint32_t k = 0; k < 4u; k++) if (r->rts[k]) { memset(&ni[nn], 0, sizeof ni[nn]); ni[nn].o = r->rts[k], ni[nn].slot = k, ni[nn].load = cap_load[k]; for (int c = 0; c < 4; c++) ni[nn].clear[c] = (float)cap_clear[k][c]; nn++; }
+        lagfx_a64_nan_pass_open(r->nan, (uint64_t)CNT(p).passes, ni, nn), r->nan_pass = true;
     }
     memcpy(r->rsnap.ca, ca, sizeof ca), r->rsnap.dai = dai, r->rsnap.sai = sai, r->rsnap.img = first ? first->img : dso->img;
     r->rsnap.has_d = dso && (dso->ds_aspects & 1u), r->rsnap.has_s = dso && (dso->ds_aspects & 2u);
@@ -2463,16 +2476,32 @@ static void draw_cmd(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint
     if (lagfx_draw_diag_get(p)) { draw_cmd_dd(r, p, tag, rec, n); return; }   /* disabled (G7_DRAW_DIAG=0): this one load and branch is all that runs */
     draw_cmd_plain(r, p, tag, rec, n);
 }
+/* LAGFX_ARM64_NAN_ATTR: one executed draw of the open pass, for a draw capture did not select (or with capture off) */
+static void nan_note_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const cap_dinfo_t *di) {
+    lagfx_a64_cap_draw_in_t *in = malloc(sizeof *in);
+    if (!in) return;
+    cap_fill(r, di, in);
+    in->tag = tag;
+    lagfx_a64_nan_draw(r->nan, (uint64_t)CNT(p).draws, in, r->pipe ? r->pipe->src.fs_name : NULL);
+    free(in);
+}
 static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n) {
     lagfx_a64_exec_trace("draw", "tag=%u pipe=%u executed_so_far=%llu skipped_so_far=%llu swaps=%llu", tag, r->pipe ? r->pipe->ref : r->pipe_req_ref, (unsigned long long)CNT(p).draws, (unsigned long long)CNT(p).draws_skipped, (unsigned long long)CNT(p).swap_events);
-    if (!r->cap) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
+    if (!r->cap && !r->nan_pass) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
+    if (!r->cap) {   /* NaN attribution only: what the executed draw used (pipeline, blend, sampled textures), nothing else */
+        const uint64_t dn0 = CNT(p).draws; cap_dinfo_t dn; memset(&dn, 0, sizeof dn);
+        draw_cmd_inner(r, p, tag, rec, n, &dn);
+        if (dn.have && CNT(p).draws != dn0) nan_note_draw(r, p, tag, &dn);
+        return;
+    }
     bool sel = false;
     uint32_t dn = lagfx_a64_cap_draw_enter(r->cap, r->pipe ? r->pipe->ref : r->pipe_req_ref, &sel);
     if (!sel) {   /* not selected for data capture: still one coordinate-lite record (no blob, no budget) */
-        if (!lagfx_a64_cap_coord_lite_on()) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
-        cap_dinfo_t dl; memset(&dl, 0, sizeof dl);
+        if (!lagfx_a64_cap_coord_lite_on() && !r->nan_pass) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
+        const uint64_t dn0 = CNT(p).draws; cap_dinfo_t dl; memset(&dl, 0, sizeof dl);
         draw_cmd_inner(r, p, tag, rec, n, &dl);
-        if (dl.have) cap_lite(r);
+        if (dl.have && lagfx_a64_cap_coord_lite_on()) cap_lite(r);
+        if (dl.have && r->nan_pass && CNT(p).draws != dn0) nan_note_draw(r, p, tag, &dl);
         return;
     }
     uint64_t c0[13], d0 = CNT(p).draws, s0 = CNT(p).draws_skipped;
@@ -2488,6 +2517,7 @@ static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, cons
     in->tag = tag;
     if (CNT(p).draws != d0) lagfx_a64_cap_draw(r->cap, dn, NULL, in);
     else if (CNT(p).draws_skipped != s0) lagfx_a64_cap_draw(r->cap, dn, cap_skip_reason(r, p, c0), in);
+    if (r->nan_pass && CNT(p).draws != d0) lagfx_a64_nan_draw(r->nan, (uint64_t)CNT(p).draws, in, r->pipe ? r->pipe->src.fs_name : NULL);
     free(in);
 }
 
@@ -2978,7 +3008,7 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
     pass_end(r);
     if (r->defer_exec) {   /* a pipeline this exec needs is still compiling: nothing was submitted; the command (still in the ring) runs again when the builds are done */
         lagfx_a64_rexec_t *dx = r->x;
-        r->x = NULL, r->cap = NULL, r->defer_exec = false, r->async_ok = false;
+        r->x = NULL, r->cap = NULL, r->nan = NULL, r->defer_exec = false, r->async_ok = false;
         r->defer_streak++;
         if (lagfx_a64_exec_chan_hold_enabled()) {   /* record what this channel waits for (see a64_run_t::cw) */
             const uint32_t ch = p->current_chan_id & 31u;
@@ -2999,7 +3029,7 @@ lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) {
     r->cw[p->current_chan_id & 31u].live = false;   /* the command this channel had deferred has run */
     lagfx_draw_acct_attempt_end(r->da, 1);   /* submitted: its draws are final */
     lagfx_a64_rexec_t *x = r->x;
-    r->x = NULL, r->cap = NULL;   /* the capture now belongs to the mirror's finish hook (written once the fence signalled) */
+    r->x = NULL, r->cap = NULL, r->nan = NULL;   /* the capture now belongs to the mirror's finish hook (written once the fence signalled) */
     const uint64_t hold_t0 = lagfx_hold_now_ns(), hold_down0 = CNT(p).mapped_bytes_down;
     const bool q_was_lost = lagfx_vk_device_lost(r->vk);
     lagfx_a64_status_t st = lagfx_a64_res_end(x);   /* submits once, bounded wait (lagfx_vk_wait_bounded), then the flag-0x04 write-backs if DONE */

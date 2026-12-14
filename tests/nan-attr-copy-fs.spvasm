@@ -1,0 +1,41 @@
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %fc %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %fc BuiltIn FragCoord
+               OpDecorate %out Location 0
+               OpDecorate %tex DescriptorSet 0
+               OpDecorate %tex Binding 24
+               OpDecorate %smp DescriptorSet 0
+               OpDecorate %smp Binding 25
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %v2f = OpTypeVector %float 2
+        %v4f = OpTypeVector %float 4
+      %ptr_i = OpTypePointer Input %v4f
+      %ptr_o = OpTypePointer Output %v4f
+         %fc = OpVariable %ptr_i Input
+        %out = OpVariable %ptr_o Output
+        %img = OpTypeImage %float 2D 0 0 0 1 Unknown
+    %ptr_img = OpTypePointer UniformConstant %img
+        %smt = OpTypeSampler
+    %ptr_smt = OpTypePointer UniformConstant %smt
+        %sim = OpTypeSampledImage %img
+        %tex = OpVariable %ptr_img UniformConstant
+        %smp = OpVariable %ptr_smt UniformConstant
+      %scale = OpConstant %float 0.0625
+       %zero = OpConstant %float 0
+      %scv   = OpConstantComposite %v2f %scale %scale
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+          %v = OpLoad %v4f %fc
+         %xy = OpVectorShuffle %v2f %v %v 0 1
+         %uv = OpFMul %v2f %xy %scv
+         %ti = OpLoad %img %tex
+         %si = OpLoad %smt %smp
+         %sm = OpSampledImage %sim %ti %si
+          %c = OpImageSampleExplicitLod %v4f %sm %uv Lod %zero
+               OpStore %out %c
+               OpReturn
+               OpFunctionEnd
