@@ -11,6 +11,8 @@
  *       is rendered at the new size with exact pixels, the old pages stay untouched, display_info follows; on the legacy render pass the framebuffer cache keeps no stale entry.
  *   R4  payload rewritten IN PLACE (same entry) with another mapping id: CURRENT behaviour pinned (the cached object keeps the old mapping).
  *   R5  the refusal counters are visible in the shutdown statistics lines (g7-gpu-run / g7-gpu-unsup).
+ *   R6  diagnostics: g7-mapdesc (type-11 description type / format / usage / width x height next to the surface's size, once per distinct combination, bounded) and g7-op8-word
+ *       (op 0x08 raw words 0, 1, 4..9 once per distinct value per word, max 32 lines), counted on the captured stderr of real ring commands.
  * lavapipe only; run by meson with the default backend and with LAGFX_VK_FORCE_LEGACY_RENDERPASS=1. NO Metal oracle exists: "pass" means "equals the model written here".
  * SPDX-License-Identifier: MIT */
 #include "dispatchers/channel_compute_dispatcher.h"
@@ -30,6 +32,7 @@
 #include "vulkan/pixel_convert.h"
 #include "vulkan/render_pass.h"
 #include "protocol/diag.h"
+#include "protocol/display_diag.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -486,6 +489,53 @@ static void run_r4(void) {
     printf("R4 done\n");
 }
 
+
+/* ---- stderr capture for the diagnostics checks ---- */
+static char g_cap_path[64]; static int g_cap_fd = -1, g_cap_save = -1;
+static void cap_begin(void) { snprintf(g_cap_path, sizeof g_cap_path, "/tmp/a3b-cap-XXXXXX"); g_cap_fd = mkstemp(g_cap_path); assert(g_cap_fd >= 0); fflush(stderr); g_cap_save = dup(2); dup2(g_cap_fd, 2); }
+static char *cap_end(void) {
+    fflush(stderr); dup2(g_cap_save, 2); close(g_cap_save);
+    off_t n = lseek(g_cap_fd, 0, SEEK_END); char *b = calloc(1, (size_t)n + 1); lseek(g_cap_fd, 0, SEEK_SET); ssize_t r = read(g_cap_fd, b, (size_t)n); (void)r; close(g_cap_fd); unlink(g_cap_path);
+    return b;
+}
+static unsigned count_sub(const char *hay, const char *needle) { unsigned n = 0; for (const char *q = hay; (q = strstr(q, needle)); q += strlen(needle)) n++; return n; }
+
+/* R6: g7-mapdesc and g7-op8-word */
+static void run_r6(void) {
+    unsetenv("LAGFX_ARM64_MAPPED_WRITEBACK");
+    lagfx_protocol_t *p = fresh();
+    lagfx_dd_test_reset_op8_words();
+    surf_define(0, 20, BGRA, 64, 48, 288, 0x100, 100);
+    surf_define(1, 21, RGHA, 77, 45, 656, 0x1004, 112);
+    put_mapped(10, 0, 20, 80, 1920, 1080); { uint32_t usage = 0x5; va_write(VA_PAY + 0x400 + 0 * 0x80 + 20 + 3, &usage, 4); }   /* v2 usage u32 at description +3: ShaderRead | RenderTarget */
+    put_mapped(11, 1, 20, 80, 1920, 1080); { uint32_t usage = 0x5; va_write(VA_PAY + 0x400 + 1 * 0x80 + 20 + 3, &usage, 4); }   /* the same combination under another ref: no second line */
+    put_mapped(12, 2, 21, 115, 77, 45);
+    surf_poison(0, SENT); surf_poison(1, SENT);
+    cap_begin();
+    run_exec(p, 1, 10, 2, GREEN4, false, 2 | 4);
+    run_exec(p, 2, 11, 2, GREEN4, false, 2 | 4);
+    run_exec(p, 3, 12, 2, HCLR, false, 2 | 4);
+    /* op 0x08: swap 1 = ten distinct words; swap 2 identical (no line); swap 3 changes word 0 and word 9 (two lines) */
+    { uint32_t w[10] = { 1, 2, 20, 0, 0x118000, 0, 0x4000, 0, 257, 0x48400000 }; submit(p, 8, 10, w, 10); submit(p, 8, 11, w, 10); w[0] = 3; w[9] = 0x48400001; submit(p, 8, 12, w, 10); }
+    char *o = cap_end();
+    CHECK(count_sub(o, "g7-mapdesc: task") == 2, "R6: %u g7-mapdesc lines (want 2: one per distinct combination, the second ref of the same combination is silent)", count_sub(o, "g7-mapdesc: task"));
+    CHECK(strstr(o, "mapping 20 payload_size 76 tag 0x39 (v2) type 2 mtl_format 80 usage 0x5 [ShaderRead RenderTarget ] description 1920x1080x0") && strstr(o, "| surface 64x48 fourcc 0x42475241 plane 0 row 288 first 256 | description is larger than the surface"), "R6: the 1920x1080 description over a 64x48 surface is not described by the g7-mapdesc line");
+    CHECK(strstr(o, "mapping 21 payload_size 76 tag 0x39 (v2) type 2 mtl_format 115 usage 0x0 [] description 77x45x0") && strstr(o, "| surface 77x45 fourcc 0x52476841 plane 0 row 656 first 4100 | description equals the surface"), "R6: the RGhA 77x45 line is wrong");
+    CHECK(count_sub(o, "g7-op8-word: word ") == 10, "R6: %u g7-op8-word lines (want 10: 8 positions for swap 1, words 0 and 9 for swap 3)", count_sub(o, "g7-op8-word: word "));
+    CHECK(strstr(o, "g7-op8-word: word 0 = 0x00000001 (distinct value #1") && strstr(o, "g7-op8-word: word 0 = 0x00000003 (distinct value #2") && strstr(o, "g7-op8-word: word 1 = 0x00000002") && strstr(o, "g7-op8-word: word 4 = 0x00118000") &&
+          strstr(o, "g7-op8-word: word 5 = 0x00000000") && strstr(o, "g7-op8-word: word 6 = 0x00004000") && strstr(o, "g7-op8-word: word 7 = 0x00000000") && strstr(o, "g7-op8-word: word 8 = 0x00000101") &&
+          strstr(o, "g7-op8-word: word 9 = 0x48400000") && strstr(o, "g7-op8-word: word 9 = 0x48400001") && !strstr(o, "g7-op8-word: word 2 ") && !strstr(o, "g7-op8-word: word 3 "), "R6: the op-8 word lines do not carry the expected raw values");
+    free(o);
+    /* the budget: 12 swaps, every word of every swap distinct -> 8 values per word are tracked (64 candidates), 32 lines are printed, then exactly one budget line */
+    lagfx_dd_test_reset_op8_words();
+    cap_begin();
+    for (uint32_t i = 0; i < 12; i++) { uint32_t w[10] = { 100 + i, 200 + i, 20, 0, 300 + i, 400 + i, 500 + i, 600 + i, 700 + i, 800 + i }; submit(p, 8, 20 + i, w, 10); }
+    o = cap_end();
+    CHECK(count_sub(o, "g7-op8-word: word ") == 32 && count_sub(o, "g7-op8-word: line budget (32) used") == 1, "R6: budget: %u word lines, %u budget lines (want 32 / 1)", count_sub(o, "g7-op8-word: word "), count_sub(o, "g7-op8-word: line budget (32) used"));
+    free(o);
+    printf("R6 done\n");
+}
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     setenv("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT", 0);
@@ -498,6 +548,7 @@ int main(void) {
     run_r1(true); printf("R2 done\n");
     run_r3();
     run_r4();
+    run_r6();
     printf("INFO: validation messenger %s, messages %llu\n", g_dev->vk->debug_messenger ? "ACTIVE" : "inactive", (unsigned long long)lagfx_vk_validation_msg_count);
     CHECK(lagfx_vk_validation_msg_count == 0, "validation layer reported %llu message(s)", (unsigned long long)lagfx_vk_validation_msg_count);
     printf("%s (%d failed checks)\n", g_fail ? "FAIL" : "PASS: display surface re-creation at another size", g_fail);
