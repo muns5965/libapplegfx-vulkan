@@ -712,6 +712,8 @@ static void test_translate_bgra(const uint8_t *bc, size_t bn) {
 #endif
 
 int main(void) {
+    /* the golden hash in test_translate_bgra is of the RAW translation; the spv_dce post-pass (on by default since 6e64f88) shrinks it (3940 -> 3420 bytes). meson sets this too; setting it here keeps a bare run of the binary valid. */
+    setenv("LAGFX_NO_SPV_DCE", "1", 1);
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
     assert(g_dev);
