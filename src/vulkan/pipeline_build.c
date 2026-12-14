@@ -3,6 +3,7 @@
 #include "vtx_caps.h"
 #include "caps.h"
 #include "spv_variants.h"
+#include "spv_feat.h"
 #include "spv_ssa.h"
 #include "spv_cause.h"
 #include "pipeline_bundle.h"
@@ -222,6 +223,28 @@ static void describe_state(char *buf, size_t cap, const VkGraphicsPipelineCreate
     for (uint32_t i = 0; i < g->stageCount; i++) W("stage %d module=handle entry=%s specialization=none\n", (int)g->pStages[i].stage, g->pStages[i].pName);
 #undef W
     buf[o < cap ? o : cap - 1u] = 0;
+}
+
+/* g7-pipe-spvfeat (logging only; nothing reads it): one line per distinct (vertex module, fragment module, pipeline state, VkResult) with the pipeline-state hash and a structural summary of BOTH modules
+ * (spv_feat.h), so that FAILED and BUILT pipelines of one device log can be compared on the same columns (the log carries the SPIR-V of failed modules only). state_hash = FNV-1a of the
+ * describe_state() text (vertex input, topology, formats, blend, raster, multisample, dynamic state) WITHOUT any shader, so two failures with the same hash differ in the shaders only.
+ * Bounded: 256 distinct lines, then one note; the dedup table is shared with the other once-only logs (g_dedup_mu). */
+static void spv_feat_log(const lagfx_pipeline_desc_t *desc, VkResult vr, const VkGraphicsPipelineCreateInfo *g, const VkPipelineRenderingCreateInfo *ri) {
+    if (!desc || !desc->vertex_spv || !desc->fragment_spv) return;
+    static struct { uint64_t v, f, s; int32_t r; } seen[256]; static unsigned nseen; static int said_full;
+    const uint64_t hv = fnv64(desc->vertex_spv, desc->vertex_spv_bytes), hf = fnv64(desc->fragment_spv, desc->fragment_spv_bytes);
+    char st[6144]; describe_state(st, sizeof st, g, ri);
+    const uint64_t sh = fnv64(st, strlen(st));
+    pthread_mutex_lock(&g_dedup_mu);
+    for (unsigned i = 0; i < nseen; i++) if (seen[i].v == hv && seen[i].f == hf && seen[i].s == sh && seen[i].r == (int32_t)vr) { pthread_mutex_unlock(&g_dedup_mu); return; }
+    if (nseen >= 256u) { const int say = !said_full; said_full = 1; pthread_mutex_unlock(&g_dedup_mu); if (say) LAGFX_WARN("g7-pipe-spvfeat: 256 distinct (vs, fs, state, result) lines already printed; no more are printed"); return; }
+    seen[nseen].v = hv, seen[nseen].f = hf, seen[nseen].s = sh, seen[nseen].r = (int32_t)vr; nseen++;
+    pthread_mutex_unlock(&g_dedup_mu);
+    struct lagfx_spv_feat fv, ff; char sv[640], sf[640];
+    lagfx_spv_feat_scan(desc->vertex_spv, desc->vertex_spv_bytes, &fv); lagfx_spv_feat_format(&fv, sv, sizeof sv);
+    lagfx_spv_feat_scan(desc->fragment_spv, desc->fragment_spv_bytes, &ff); lagfx_spv_feat_format(&ff, sf, sizeof sf);
+    LAGFX_WARN("g7-pipe-spvfeat: pipe_ref=%u gen=%llu vk=%d%s state_hash=%016llx vs{hash=%016llx %zu B %s} fs{hash=%016llx %zu B %s}", desc->log_ref, (unsigned long long)desc->log_gen, (int)vr,
+               vr == VK_SUCCESS ? "" : "(FAILED)", (unsigned long long)sh, (unsigned long long)hv, desc->vertex_spv_bytes, sv, (unsigned long long)hf, desc->fragment_spv_bytes, sf);
 }
 
 static _Thread_local int32_t g_last_vr;   /* VkResult of this thread's last vkCreateGraphicsPipelines in lagfx_pipeline_build() (the repro reads it) */
@@ -820,6 +843,7 @@ lagfx_status_t lagfx_pipeline_build(VkDevice device,
     }
     if (rw_vm) vkDestroyShaderModule(device, rw_vm, NULL);
     g_last_vr = (int32_t)vr;
+    spv_feat_log(desc, vr, &gpci, &rendering_info);   /* g7-pipe-spvfeat: logging only, once per distinct (vs, fs, state, result) */
     {   /* g7-pipe-final: the state that was PASSED TO vkCreateGraphicsPipelines, read back from the Vulkan structs (after the independentBlend copy rule, the unwritten-output mask, the M2_SRCOVER switch, ROAA and the sample state), with the VkResult. Distinct from g7-pipe-desc-mid (the caller's descriptor right after blend_for_formats). Budget: the first 64 builds, up to 512 more "interesting" ones (several colour attachments, a non-default mask, ROAA, MSAA state, an unwritten-output mask, a failure) and every ref named in LAGFX_PIPE_LOG_REFS (comma list). */
         static _Atomic uint32_t n_any, n_int; static uint32_t want[64]; static uint32_t nwant; static _Atomic int want_init;
         if (!atomic_load(&want_init)) { /* parsed once; a racing second parse stores the same values */

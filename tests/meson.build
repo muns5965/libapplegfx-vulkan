@@ -2702,6 +2702,14 @@ spv_real_modules_test = executable('spv-real-modules-unit',
 )
 test('spv rewrite chain on real Y700 modules (unit)', spv_real_modules_test, args : [meson.current_source_dir() / 'data/y700-fail-spv'])
 
+spv_feat_test = executable('spv-feat-unit',
+  'spv-feat-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('spv structural summary for the pipeline log (unit)', spv_feat_test, args : [meson.current_source_dir() / 'data/y700-fail-spv'])
+
 uber_offline_test = executable('uber-offline-unit',
   'uber-offline-unit.c',
   include_directories : [include_dir, internal_include_dir, include_directories('../src')],

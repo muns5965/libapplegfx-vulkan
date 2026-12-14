@@ -222,12 +222,25 @@ int main(void) {
     vkDestroyPipeline(vk->device, pl, NULL);
     char *log = slurp(logf);
     assert(log && count(log, "pipeline-build-fail:") == 0);          /* a success logs nothing */
+    {   /* g7-pipe-spvfeat (logging only): one line for the BUILT pair, with the state hash and the structural columns of both modules, so built and failed pipelines share one table */
+        assert(count(log, "g7-pipe-spvfeat:") == 1);
+        const char *l = strstr(log, "g7-pipe-spvfeat:");
+        assert(strstr(l, " vk=0 state_hash=") && strstr(l, "vs{hash=") && strstr(l, "fs{hash=") && !strstr(l, "(FAILED)"));
+        assert(strstr(l, "spv=1.") && strstr(l, " loops=0 ") && strstr(l, "in_loc=1 in_loc_unread=") && strstr(l, "caps=[1"));
+    }
     free(log);
     d.vertex_entry_point = d.fragment_entry_point = "nonexistent";
     d.air_vs_hash32 = 0x43d3b13bu, d.air_fs_hash32 = 0x4cd952bbu;
     for (int i = 0; i < 3; i++) { pl = VK_NULL_HANDLE; lagfx_status_t st = lagfx_pipeline_build(vk->device, &d, &pl); assert(st == LAGFX_ERR_BACKEND && !pl); }
     log = slurp(logf);
     assert(count(log, "pipeline-build-fail:") == 1);                  /* three identical failures: one line */
+    assert(count(log, "g7-pipe-spvfeat:") == 2 && count(log, "(FAILED) state_hash=") == 1);   /* the built pair above + ONE line for the failed pair (same modules, other result), not three */
+    {   /* state_hash covers the state text (here the entry point name differs: main / nonexistent), so the two lines carry different hashes; both are 16 hex digits */
+        const char *a = strstr(log, " vk=0 state_hash="), *b = strstr(log, "(FAILED) state_hash=");
+        assert(a && b);
+        char ha[17] = "", hb[17] = ""; memcpy(ha, strstr(a, "state_hash=") + 11, 16); memcpy(hb, strstr(b, "state_hash=") + 11, 16);
+        assert(strspn(ha, "0123456789abcdef") == 16 && strspn(hb, "0123456789abcdef") == 16 && strcmp(ha, hb) != 0);
+    }
     {   /* the failing SPIR-V is in the log, once, byte-exact (a device log alone then reproduces the failure: scripts/spv-from-log.py) */
         uint32_t w[512]; int ls = 0;
         size_t nb = spv_from_log(log, "vs", w, 512, &ls);
@@ -257,6 +270,7 @@ int main(void) {
     assert(lagfx_pipeline_build(vk->device, &d, &pl) == LAGFX_ERR_BACKEND);
     log = slurp(logf);
     assert(count(log, "pipeline-build-fail:") == 3 && strstr(log, "topology=1"));
+    assert(count(log, "(FAILED) state_hash=") >= 3);                  /* same modules + same result, but another pipeline state (topology / colour format) = another spvfeat line */
     free(log);
     for (int i = 0; i < 12; i++) { d.color_format = (VkFormat)(VK_FORMAT_R8G8B8A8_UNORM + i * 3); (void)lagfx_pipeline_build(vk->device, &d, &pl); }   /* many keys: bounded */
     log = slurp(logf);
