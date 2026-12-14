@@ -2117,6 +2117,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-slot-index-unit.c') and v
   test('arm64 exec non-zero Metal slot indices (unit, lavapipe)', slot_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# ARM64 render exec: stencil reference front != back and the depth bias clamp (values no other test uses). Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-state-fields-unit.c') and vulkan_dep.found()
+  sf_test = executable('arm64-exec-state-fields-unit',
+    'arm64-exec-state-fields-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 exec stencil front/back reference + depth bias clamp (unit, lavapipe)', sf_test, env : ['LAGFX_VK_VALIDATION=1'])
+  test('arm64 exec stencil front/back reference + depth bias clamp, legacy render pass (unit, lavapipe)', sf_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
+endif
+
 # ARM64 guest textures through pixfmt: regression oracle of the old k_fmt / k_dfmt tables, block geometry, real lavapipe textures (BC, packed 16, depth / stencil), write-back refusals, injected device refusals.
 if fs.is_file(meson.current_source_dir() / 'arm64-texfmt-unit.c') and vulkan_dep.found()
   texfmt_test = executable('arm64-texfmt-unit',
