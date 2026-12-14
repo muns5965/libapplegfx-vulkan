@@ -1,0 +1,47 @@
+; vertex shader bo (fetch-split test): cell = BaseInstance only (InstanceIndex is NOT read). Same placement as ib: Location 0 = vec2 (NDC position of the triangle in cell 0); the triangle is moved to cell C (offset ((C&3)*0.5, -((C>>2)&3)*0.5), the cell origin of the 4x4 grid on a 16x16 target)
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpExtension "SPV_KHR_shader_draw_parameters"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %a %pos %binst
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %a Location 0
+               OpDecorate %binst BuiltIn BaseInstance
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+         %v2 = OpTypeVector %float 2
+         %v4 = OpTypeVector %float 4
+        %pv2 = OpTypePointer Input %v2
+       %pvo = OpTypePointer Output %v4
+      %puin = OpTypePointer Input %uint
+          %a = OpVariable %pv2 Input
+        %pos = OpVariable %pvo Output
+       %binst = OpVariable %puin Input
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+        %fh = OpConstant %float 0.5
+         %u2 = OpConstant %uint 2
+         %u3 = OpConstant %uint 3
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %bv = OpLoad %uint %binst
+       %cell = OpCopyObject %uint %bv
+         %cx = OpBitwiseAnd %uint %cell %u3
+         %cs = OpShiftRightLogical %uint %cell %u2
+         %cy = OpBitwiseAnd %uint %cs %u3
+        %cxf = OpConvertUToF %float %cx
+        %cyf = OpConvertUToF %float %cy
+         %ox = OpFMul %float %cxf %fh
+        %oy0 = OpFMul %float %cyf %fh
+         %oy = OpFNegate %float %oy0
+         %av = OpLoad %v2 %a
+         %ax = OpCompositeExtract %float %av 0
+         %ay = OpCompositeExtract %float %av 1
+          %x = OpFAdd %float %ax %ox
+          %y = OpFAdd %float %ay %oy
+          %p = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd

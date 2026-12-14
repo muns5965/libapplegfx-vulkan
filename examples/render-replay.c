@@ -110,6 +110,7 @@ typedef struct {
     bool has_vp; double vp[6];          /* captured draws: viewport x,y,w,h,znear,zfar (tag 130) */
     bool has_state; uint32_t cull, winding;   /* tags 107 / 115 */
     uint32_t prim, instances;           /* 0 = default: triangle list (3), 1 instance; captured draws carry the real values (instanced tags 3 / 9) */
+    int32_t base_vertex; uint32_t base_instance;   /* captured draws: indexed + base values = tag 0x1d (i16 base vertex), non-indexed + base instance = tag 5 (u16 each) */
 } rr_draw_t;
 typedef struct {
     const char *name;
@@ -330,6 +331,8 @@ static bool save_png(const char *path, const uint8_t *px, uint32_t w, uint32_t h
 
 /* ---------------------------------------------------------------- scene runner ---- */
 static const char *g_vp_override_note;
+/* test seam (tests/arm64-replay-unit.c): a resolver that replaces the real one, for captures whose shaders are not Metal libraries (hand-written SPIR-V). NULL = the real resolver (the default). */
+static lagfx_a64_pipeline_resolver_t g_rr_resolver; static void *g_rr_resolver_ctx;
 static int g_vb_override = -1, g_patch_attrs;
 static bool wrap_resolver(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t, uint32_t ref, const uint32_t e[3], lagfx_a64_pipeline_src_t *out) {
     (void)c;
@@ -373,7 +376,7 @@ static void rr_run(const rr_scene_t *s, rr_result_t *res) {
         }
     }
     g_vb_override = s->vb_override, g_patch_attrs = s->patch_attrs;
-    lagfx_a64_exec_set_pipeline_resolver(p, wrap_resolver, NULL);
+    lagfx_a64_exec_set_pipeline_resolver(p, g_rr_resolver ? g_rr_resolver : wrap_resolver, g_rr_resolver ? g_rr_resolver_ctx : NULL);
     cb_reset();
     cb_pass_n(s->target_ref, s->load, s->clear);
     { double v[6] = { 0, 0, s->w, s->h, 0, 1 }; cb_cmd(130, v, sizeof v); }
@@ -385,10 +388,16 @@ static void rr_run(const rr_scene_t *s, rr_result_t *res) {
         cb_slots(125, dr->vb, dr->nvb, 12); cb_slots(110, dr->fb, dr->nfb, 12);
         cb_slots(114, dr->ft, dr->nft, 4); cb_slots(112, dr->fs, dr->nfs, 4);
         { uint16_t prim = (uint16_t)(dr->prim ? dr->prim : 3u); uint32_t inst = dr->instances ? dr->instances : 1u;
-          if (dr->index_ref) {
+          if (dr->index_ref && (dr->base_vertex || dr->base_instance)) {   /* 0x1d: u16 prim, u16 index_type, u32 index_ref, u16 index_offset, u16 count (offset BEFORE count), u16 instances, i16 base_vertex, u16 base_instance */
+              uint8_t r[20] = {0}; uint16_t it = (uint16_t)dr->index_u32, c = (uint16_t)dr->count, io = (uint16_t)dr->index_off, in16 = (uint16_t)inst, bi = (uint16_t)dr->base_instance; int16_t bv = (int16_t)dr->base_vertex;
+              memcpy(r, &prim, 2); memcpy(r + 2, &it, 2); memcpy(r + 4, &dr->index_ref, 4); memcpy(r + 8, &io, 2); memcpy(r + 10, &c, 2); memcpy(r + 12, &in16, 2); memcpy(r + 14, &bv, 2); memcpy(r + 16, &bi, 2);
+              cb_cmd(29, r, 20);
+          } else if (dr->index_ref) {
               uint8_t r[14] = {0}; uint16_t it = (uint16_t)dr->index_u32, c = (uint16_t)dr->count, io = (uint16_t)dr->index_off, in16 = (uint16_t)inst;
               memcpy(r, &prim, 2); memcpy(r + 2, &it, 2); memcpy(r + 4, &dr->index_ref, 4); memcpy(r + 8, &c, 2); memcpy(r + 10, &io, 2);
               if (inst > 1) { memcpy(r + 12, &in16, 2); cb_cmd(9, r, 14); } else cb_cmd(7, r, 12);
+          } else if (dr->base_instance) {   /* 0x05: u16 start, u16 count, u16 instances, u16 base_instance, u16 prim */
+              uint8_t r[12] = {0}; uint16_t st = (uint16_t)dr->start, c = (uint16_t)dr->count, in16 = (uint16_t)inst, bi = (uint16_t)dr->base_instance; memcpy(r, &st, 2); memcpy(r + 2, &c, 2); memcpy(r + 4, &in16, 2); memcpy(r + 6, &bi, 2); memcpy(r + 8, &prim, 2); cb_cmd(5, r, 12);
           } else if (inst > 1 || prim != 3) {
               uint8_t r[8]; uint16_t st = (uint16_t)dr->start, c = (uint16_t)dr->count, in16 = (uint16_t)inst; memcpy(r, &st, 2); memcpy(r + 2, &c, 2); memcpy(r + 4, &in16, 2); memcpy(r + 6, &prim, 2); cb_cmd(3, r, 8);
           } else { uint8_t r[8]; uint32_t pr = 3; uint16_t st = (uint16_t)dr->start, c = (uint16_t)dr->count; memcpy(r, &pr, 4); memcpy(r + 4, &st, 2); memcpy(r + 6, &c, 2); cb_cmd(1, r, 8); } }
@@ -797,11 +806,20 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
         const lagfx_cap_draw_t *cd = &c->draws[di];
         if (cd->pass != ps->id || cd->skip[0]) continue;
         if (ndr >= 48) { printf("SKIP %s: more than 48 draws in the pass\n", nm); return 77; }
-        if (cd->instances > 0xffff || cd->base_vertex || cd->base_instance || (cd->prim != 3 && cd->prim != 4) || cd->first_vertex > 0xffff || cd->count > 0xffff || cd->depth_test || cd->stencil_test) { printf("SKIP %s: draw %u needs instancing / base vertex / depth / non-triangle-list (not emitted by this replay)\n", nm, cd->n); return 77; }
-        if (cd->pipe_ref >= RR_MAX_REF || !find_pso_sources(d, cd->task, cd->pipe_ref)) { printf("SKIP %s: pso ref %u not in the capture's dump files\n", nm, cd->pipe_ref); return 77; }
-        if (!find_obj(&s, cd->pipe_ref) && !scene_add_pso(&s, d, cd->task, cd->pipe_ref, 0, 0)) { printf("SKIP %s: pso files missing\n", nm); return 77; }
+        if (cd->instances > 0xffff || cd->base_instance > 0xffff || cd->base_vertex < -0x8000 || cd->base_vertex > 0x7fff || (cd->base_vertex && !cd->indexed) || (cd->prim != 3 && cd->prim != 4) || cd->first_vertex > 0xffff || cd->count > 0xffff || cd->depth_test || cd->stencil_test) { printf("SKIP %s: draw %u needs more than 16-bit instances / base instance, a base vertex outside i16 or on a non-indexed draw, depth / stencil, or a non-triangle primitive (not emitted by this replay)\n", nm, cd->n); return 77; }
+        if (cd->has_vtx_step && cd->n_stream >= 2u) {   /* streams 1.. are kind=vertex binds: every one must be there, else the draw would silently read fewer streams than it was captured with */
+            uint32_t have = 0; for (uint32_t b = 0; b < cd->nbind; b++) have += !strcmp(c->binds[cd->first_bind + b].kind, "vertex");
+            if (have + 1u < cd->n_stream) { printf("SKIP %s: draw %u has %u vertex streams but only %u of them are in the capture\n", nm, cd->n, cd->n_stream, have + 1u); return 77; }
+        }
+        if (cd->pipe_ref >= RR_MAX_REF) { printf("SKIP %s: pso ref %u out of range\n", nm, cd->pipe_ref); return 77; }
+        if (g_rr_resolver) { static const uint8_t k_stub[16]; if (!find_obj(&s, cd->pipe_ref)) scene_add(&s, (rr_obj_t){ .ref = cd->pipe_ref, .kind = RR_PSO, .data = k_stub, .len = sizeof k_stub }); }   /* the seam's resolver supplies the pipeline: only the object-table entry is needed */
+        else {
+            if (!find_pso_sources(d, cd->task, cd->pipe_ref)) { printf("SKIP %s: pso ref %u not in the capture's dump files\n", nm, cd->pipe_ref); return 77; }
+            if (!find_obj(&s, cd->pipe_ref) && !scene_add_pso(&s, d, cd->task, cd->pipe_ref, 0, 0)) { printf("SKIP %s: pso files missing\n", nm); return 77; }
+        }
         rr_draw_t *dr = &s.draw[s.ndraw++]; memset(dr, 0, sizeof *dr);
         dr->pso = cd->pipe_ref; dr->prim = (uint32_t)cd->prim; dr->instances = (uint32_t)cd->instances; dr->count = (uint32_t)cd->count; dr->start = (uint32_t)cd->first_vertex;
+        dr->base_vertex = (int32_t)cd->base_vertex; dr->base_instance = (uint32_t)cd->base_instance;
         dr->has_vp = true; for (int q = 0; q < 6; q++) dr->vp[q] = cd->vp[q];
         dr->has_state = true; dr->cull = cd->cull; dr->winding = cd->winding; ndr++;
         if (cd->indexed) {
@@ -817,6 +835,11 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
         for (uint32_t b = 0; b < cd->nbind; b++) {
             const lagfx_cap_bind_t *bd = &c->binds[cd->first_bind + b]; bool fs = !strcmp(bd->stage, "fs");
             if (!strcmp(bd->kind, "input")) continue;
+            if (!strcmp(bd->kind, "vertex")) {   /* vertex stream `binding` (>= 1) of a multi-stream layout: Metal buffer slot idx, bound at off */
+                const lagfx_cap_buf_t *bf = lagfx_cap_find_buf(c, bd->buf); if (!bf || bf->ref >= RR_MAX_REF) { printf("SKIP %s: vertex stream buffer snapshot missing\n", nm); return 77; }
+                if (dr->nvb >= RR_MAXSLOT) { printf("SKIP %s: too many vertex slots\n", nm); return 77; }
+                dr->vb[dr->nvb++] = (rr_slot_t){ bd->idx, bf->ref, bd->off }; continue;
+            }
             if (!strcmp(bd->kind, "storage_image") || (!fs && strcmp(bd->kind, "buffer"))) { printf("SKIP %s: %s binding of the %s stage not replayable\n", nm, bd->kind, bd->stage); return 77; }
             if (!strcmp(bd->kind, "buffer")) {
                 const lagfx_cap_buf_t *bf = lagfx_cap_find_buf(c, bd->buf); if (!bf || bf->ref >= RR_MAX_REF) { printf("SKIP %s: buffer snapshot missing\n", nm); return 77; }
@@ -836,7 +859,7 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
     for (size_t di = 0; di < c->ndraws; di++) {
         const lagfx_cap_draw_t *cd = &c->draws[di]; if (cd->pass != ps->id || cd->skip[0]) continue;
         uint32_t ids[40], ni = 0; ids[ni++] = cd->vtx_buf; ids[ni++] = cd->index_buf;
-        for (uint32_t b = 0; b < cd->nbind && ni < 40; b++) { const lagfx_cap_bind_t *bd = &c->binds[cd->first_bind + b]; if (!strcmp(bd->kind, "buffer")) ids[ni++] = bd->buf; }
+        for (uint32_t b = 0; b < cd->nbind && ni < 40; b++) { const lagfx_cap_bind_t *bd = &c->binds[cd->first_bind + b]; if (!strcmp(bd->kind, "buffer") || !strcmp(bd->kind, "vertex")) ids[ni++] = bd->buf; }
         for (uint32_t q = 0; q < ni; q++) {
             const lagfx_cap_buf_t *b = ids[q] ? lagfx_cap_find_buf(c, ids[q]) : NULL; if (!b || find_obj(&s, b->ref) || b->ref >= RR_MAX_REF || b->length > (8u << 20)) continue;
             size_t n = 0; uint8_t *blob = b->blob ? lagfx_cap_read_blob(c, b->blob, &n) : NULL; uint8_t *full = calloc(1, b->length ? b->length : 16);

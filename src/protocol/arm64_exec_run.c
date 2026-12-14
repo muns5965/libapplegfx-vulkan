@@ -2161,7 +2161,7 @@ static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
  * v_i+2-(i%2)}; a 3-vertex strip draw from v_i is that triangle with the opposite winding for odd i, so the front face is flipped for those sub-draws (provoking vertex v_i is the
  * same). CONSTRAINT: every sub-draw is its own draw, so gl_PrimitiveID restarts at 0 in each (and gl_VertexIndex / InstanceIndex are re-based by the offsets below). The translator now emits
  * BuiltIn PrimitiveId for [[primitive_id]] (air2spv): such a pipeline (src.fs_primitive_id) is REFUSED here, carrying the original id (e.g. through a push constant) is not implemented. Applies to every device that lacks rasterization order.
- * Instance built-ins: the translator emits InstanceIndex for [[instance_id]] (kept: firstInstance = base_instance + n), BaseInstance for [[base_instance]] and BaseVertex for [[base_vertex]] (NOT kept: refused, see fbf_split_plan). A per-instance divisor >= 2 is refused too. */
+ * Instance built-ins: the translator emits InstanceIndex for [[instance_id]] (kept: firstInstance = base_instance + n), BaseInstance for [[base_instance]] and BaseVertex for [[base_vertex]]. A sub-draw cannot keep the draw's logical BaseInstance / BaseVertex / divided element in its own firstInstance / firstVertex: fbf_split_plan keeps them by moving the vertex DATA (fbf_shift_t) where that is expressible and refuses (counted) the rest. */
 #define A64_FBF_SPLIT_MAX 16384ull
 #define A64_PRE13_APPLIES_RASTER_STATE 0   /* set to 1 when apply_encoder_state starts applying cull / front face / stencil without core 1.3 */
 /* True when the module decorates a variable BuiltIn <builtin> (OpDecorate <id> BuiltIn n). NULL / short module: false. */
@@ -2176,8 +2176,20 @@ static bool spv_decorates_builtin(const uint32_t *w, size_t bytes, uint32_t buil
     }
     return false;
 }
+/* How a split draw keeps the LOGICAL Metal values (see docs/field-audit-fetch-split.md). Vulkan reads vertex data of an instance-rate binding at element firstInstance (instanceCount 1: floor(0 / divisor) + firstInstance)
+ * and of a vertex-rate binding at firstVertex + i; the shader built-ins InstanceIndex / BaseInstance / VertexIndex / BaseVertex show the same firstInstance / firstVertex. Where the logical value of a built-in
+ * is the DRAW's (BaseInstance = base, non-indexed BaseVertex = first) the sub-draw keeps it in firstInstance / firstVertex and moves the DATA instead, by rebinding the vertex buffer of each affected binding at a
+ * larger offset (always non-negative: element base + n / rate = firstInstance base, offset + (n / rate) * stride). No shader change, no push constant. What this cannot express is refused (see fbf_split_plan). */
+typedef struct {
+    bool inst_shift;      /* firstInstance = base_instance for every sub-draw; instance-rate bindings are shifted by (n / rate) elements (rate 1: n) */
+    bool vtx_shift;       /* non-indexed: firstVertex = first_vertex for every sub-draw; vertex-rate bindings are shifted by k * step elements */
+    uint32_t nb;          /* bindings, valid when inst_shift || vtx_shift */
+    uint32_t slot[LAGFX_VTX_MAX_BINDINGS], rate[LAGFX_VTX_MAX_BINDINGS];   /* Metal buffer slot; step rate of a perInstance binding, 0 = perVertex */
+    uint64_t stride[LAGFX_VTX_MAX_BINDINGS];
+} fbf_shift_t;
 /* 0 = no split needed, 1 = split, -1 = needs a split that is over the cap: refuse the draw. */
-static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, uint64_t *nprim, uint32_t *nv, uint32_t *step) {
+static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, uint64_t *nprim, uint32_t *nv, uint32_t *step, fbf_shift_t *sh) {
+    memset(sh, 0, sizeof *sh);
     if (lagfx_vk_raster_order(r->vk)) return 0;   /* the legacy backend never has it: overlapping primitives of a fetch draw are split */
     bool fetch = false;
     for (uint32_t i = 0; i < r->pipe->src.n_bind; i++) fetch |= r->pipe->src.bind[i].kind == LAGFX_A64_BIND_INPUT;
@@ -2198,18 +2210,49 @@ static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_dra
      * pipelines keep the static cull NONE, depth / stencil attachments are refused). Checked, not assumed: a pass that does carry a depth / stencil attachment, or a future change that applies
      * cull / stencil state without core 1.3, must not silently take this branch - the strip is refused (fbf_split_unsupported) until a front-face pipeline variant exists. */
     if (d->prim == 4u && *nprim > 1u && !vk_core13(r->vk) && (r->dsobj || A64_PRE13_APPLIES_RASTER_STATE)) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
-    /* Values a sub-draw cannot keep (field-audit-vertex-step.md): every sub-draw is its own draw with instanceCount 1.
-     *  - a per-instance divisor >= 2 reads element floor((InstanceIndex - firstInstance) / divisor) + firstInstance = firstInstance = base + n: Metal reads base + n / rate. Counted (vtx_step_split_skipped).
-     *  - BuiltIn BaseInstance of a sub-draw is its firstInstance (base + n), the draw's base instance in Metal; BaseVertex of a NON-indexed sub-draw is its firstVertex (first + k * step), the draw's in Metal.
-     *    Detected from the vertex SPIR-V the pipeline carries; counted (fbf_split_unsupported). With one instance / one sub-draw the values are the draw's, so those draws are not touched. */
+    /* Values a sub-draw cannot keep as they are (field-audit-vertex-step.md, field-audit-fetch-split.md): every sub-draw is its own draw with instanceCount 1.
+     *  - a per-instance divisor >= 2 reads element firstInstance, Metal reads base + n / rate;  - BuiltIn BaseInstance of a sub-draw is its firstInstance, Metal's is the draw's base instance;
+     *  - BaseVertex of a NON-indexed sub-draw is its firstVertex (first + k * step), Metal's (INFER) is the draw's. The vertex SPIR-V the pipeline carries says which built-ins the shader reads.
+     * Expressed by moving the DATA instead of the id (fbf_shift_t): firstInstance = base and the instance-rate bindings are rebound n / rate elements further; firstVertex = first and the vertex-rate bindings are
+     * rebound k * step elements further. Still refused (counted): InstanceIndex AND BaseInstance both read (they differ by n in Metal, equal in Vulkan: needs a shader-side substitution), InstanceIndex read together with
+     * a rate >= 2 stream (firstInstance = base + n would need a NEGATIVE binding offset and supportsNonZeroFirstInstance), BaseVertex read together with VertexIndex of a non-indexed draw, a pipeline without SPIR-V
+     * where that is needed, and a shifted offset that would leave its buffer. With one instance / one sub-draw the values are the draw's, so those draws are not touched. */
     {
         const lagfx_pipeline_desc_t *sd = &r->pipe->src.desc;
+        const bool spv = sd->vertex_spv && sd->vertex_spv_bytes >= 20u;
+        const bool uses_ii = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 43u /* InstanceIndex */), uses_bi = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4425u /* BaseInstance */);
+        const bool uses_bv = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4424u /* BaseVertex */), uses_vi = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 42u /* VertexIndex */);
         if (sd->n_vtx_inputs && d->instances > 1u && lagfx_pdesc_max_instance_rate(sd) > 1u) {
-            static unsigned n_ss; if (n_ss++ < 4u) LAGFX_WARN("g7-vtx-step: framebuffer-fetch split draw refused: per-instance step rate %u with %llu instances (each sub-draw moves firstInstance, which moves the divided element)", (unsigned)lagfx_pdesc_max_instance_rate(sd), (unsigned long long)d->instances);
-            p->diag2.exec.run.vtx_step_split_skipped++; return -1;
+            if (!spv || uses_ii) {   /* the shader's InstanceIndex (base + n) and the element (base + n / rate) cannot both come from one firstInstance without a negative offset */
+                static unsigned n_ss; if (n_ss++ < 4u) LAGFX_WARN("g7-vtx-step: framebuffer-fetch split draw refused: per-instance step rate %u with %llu instances and %s", (unsigned)lagfx_pdesc_max_instance_rate(sd), (unsigned long long)d->instances, spv ? "a vertex shader that reads InstanceIndex" : "no vertex SPIR-V to check InstanceIndex against");
+                p->diag2.exec.run.vtx_step_split_skipped++; return -1;
+            }
+            sh->inst_shift = true;
         }
-        if (d->instances > 1u && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4425u /* BaseInstance */)) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
-        if (!d->indexed && *nprim > 1u && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4424u /* BaseVertex */)) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+        if (d->instances > 1u && uses_bi) {
+            if (uses_ii) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+            sh->inst_shift = true;
+        }
+        if (!d->indexed && *nprim > 1u && uses_bv) {
+            if (uses_vi) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+            sh->vtx_shift = true;
+        }
+        if ((sh->inst_shift || sh->vtx_shift) && sd->n_vtx_inputs) {
+            VkVertexInputBindingDescription vb[LAGFX_VTX_MAX_BINDINGS]; VkVertexInputAttributeDescription va[8]; uint32_t nb = 0, nvi = 0;
+            (void)lagfx_pipeline_vertex_input_mb(sd, vb, &nb, va, &nvi, NULL, NULL);   /* only the strides are read (the pipeline was built from the same function; a refusal there does not change them) */
+            const uint32_t want = sd->vtx_nbind >= 2u ? sd->vtx_nbind : 1u;
+            if (nb != want || nb > LAGFX_VTX_MAX_BINDINGS) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+            sh->nb = nb;
+            for (uint32_t j = 0; j < nb; j++) {
+                const uint32_t sf = lagfx_pdesc_step_func_plus1(sd, j), sr = lagfx_pdesc_step_rate_plus1(sd, j);
+                sh->slot[j] = sd->vtx_nbind >= 2u ? sd->vtx_b_slot[j] : r->pipe->src.vertex_buffer_index;
+                sh->rate[j] = sf == 3u ? (sr ? sr - 1u : 1u) : 0u;
+                sh->stride[j] = vb[j].stride;
+                const uint64_t last = sh->rate[j] ? (sh->inst_shift ? (d->instances - 1u) / sh->rate[j] : 0u) : (sh->vtx_shift ? (*nprim - 1u) * *step : 0u);   /* furthest shift in elements */
+                if (!last) continue;
+                if (!sh->stride[j] || sh->slot[j] >= A64_MAX_VB || !r->vb[sh->slot[j]].b || last > (UINT64_MAX / 2u) / sh->stride[j] || r->vb[sh->slot[j]].off + last * sh->stride[j] >= r->vb[sh->slot[j]].b->length) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
+            }
+        }
     }
     if (*nprim * d->instances > A64_FBF_SPLIT_MAX) { p->diag2.exec.fmt.fbf_split_capped++; return -1; }
     return 1;
@@ -2222,10 +2265,11 @@ static bool fbf_index_is_restart(const lagfx_a64_draw_t *d, const lagfx_a64_obj_
     return isz == 4u ? (q[0] & q[1] & q[2] & q[3]) == 0xffu : (q[0] & q[1]) == 0xffu;
 }
 
-static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, const lagfx_a64_obj_t *ib, uint32_t index_start, uint64_t nprim, uint32_t nv, uint32_t step) {
+static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, const lagfx_a64_obj_t *ib, uint32_t index_start, uint64_t nprim, uint32_t nv, uint32_t step, const fbf_shift_t *sh) {
     VkCommandBuffer cb = lagfx_a64_res_cmdbuf(r->x);
     const VkFrontFace base = r->es.winding == 1u ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     bool flipped = false, first = true;
+    uint64_t bound_shift[LAGFX_VTX_MAX_BINDINGS] = { 0 };   /* shift (elements) each binding is currently bound with; bind_for_draw bound them all at 0 */
     lagfx_status_t st = LAGFX_OK;
     p->diag2.exec.fmt.fbf_split_draws++;
     const bool restarts = d->indexed && d->prim == 4u && ib && ib->map;   /* an indexed strip may be cut by restart indices: the odd / even facing counts from the last cut */
@@ -2240,12 +2284,19 @@ static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const la
             first = false;
             const bool odd = d->prim == 4u && ((k - strip_start) & 1u);
             if (odd != flipped && vk_core13(r->vk)) r->vk->eds.front_face(cb, odd ? (base == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE) : base), flipped = odd;
-            const uint32_t off = (uint32_t)(k * step), fi = (uint32_t)d->base_instance + (uint32_t)inst;
+            const uint32_t off = (uint32_t)(k * step), fi = (uint32_t)d->base_instance + (sh->inst_shift ? 0u : (uint32_t)inst), fv = (uint32_t)d->first_vertex + (sh->vtx_shift ? 0u : off);
+            for (uint32_t j = 0; (sh->inst_shift || sh->vtx_shift) && j < sh->nb; j++) {   /* the data moves, the ids stay the draw's */
+                const uint64_t want = sh->rate[j] ? (sh->inst_shift ? inst / sh->rate[j] : 0u) : (sh->vtx_shift ? k * step : 0u);
+                if (want == bound_shift[j]) continue;
+                const VkDeviceSize o = r->vb[sh->slot[j]].off + want * sh->stride[j];   /* range checked in fbf_split_plan */
+                vkCmdBindVertexBuffers(cb, j, 1, &r->vb[sh->slot[j]].b->buf, &o);
+                bound_shift[j] = want;
+            }
             if (p->diag2.exec.fmt.fbf_split_subdraws++ == 0u || k + inst == 0u) {   /* the first sub-draw of the draw goes through the encoder (dummy vertex buffer / log); the rest record directly: no per-sub-draw log line */
                 st = d->indexed ? lagfx_translate_render_draw_indexed(&r->rs, nv, 1u, index_start + off, (int32_t)d->base_vertex, fi)
-                                : lagfx_translate_render_draw(&r->rs, nv, 1u, (uint32_t)d->first_vertex + off, fi);
+                                : lagfx_translate_render_draw(&r->rs, nv, 1u, fv, fi);
             } else if (d->indexed) vkCmdDrawIndexed(cb, nv, 1u, index_start + off, (int32_t)d->base_vertex, fi);
-            else vkCmdDraw(cb, nv, 1u, (uint32_t)d->first_vertex + off, fi);
+            else vkCmdDraw(cb, nv, 1u, fv, fi);
         }
     }
     if (flipped) r->vk->eds.front_face(cb, base);
@@ -2321,11 +2372,12 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
     }
     lagfx_status_t st;
     uint64_t sp_n = 0; uint32_t sp_nv = 0, sp_step = 0;
-    const int plan = fbf_split_plan(r, p, &d, &sp_n, &sp_nv, &sp_step);
+    fbf_shift_t sp_sh;
+    const int plan = fbf_split_plan(r, p, &d, &sp_n, &sp_nv, &sp_step, &sp_sh);
     if (plan < 0) { CNT(p).draws_skipped++; tag_partial(p, tag); return; }   /* over the split cap: refused and counted, never run unordered */
     const bool split = plan > 0;
     if (d.indexed) lagfx_translate_render_bind_index_buffer(&r->rs, ib->buf, d.index_offset, d.index_type == 1u ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-    if (split) st = fbf_draw_split(r, p, &d, ib, index_start, sp_n, sp_nv, sp_step);
+    if (split) st = fbf_draw_split(r, p, &d, ib, index_start, sp_n, sp_nv, sp_step, &sp_sh);
     else if (d.indexed) st = lagfx_translate_render_draw_indexed(&r->rs, (uint32_t)d.count, (uint32_t)d.instances, index_start, (int32_t)d.base_vertex, (uint32_t)d.base_instance);
     else st = lagfx_translate_render_draw(&r->rs, (uint32_t)d.count, (uint32_t)d.instances, (uint32_t)d.first_vertex, (uint32_t)d.base_instance);
     if (st != LAGFX_OK) { CNT(p).draws_skipped++; tag_partial(p, tag); return; }
