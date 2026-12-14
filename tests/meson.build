@@ -3177,6 +3177,17 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-vertex-base-unit.c')
     workdir : meson.current_source_dir() / '..')
 endif
 
+# XR pixel formats in the pixel table: texel sizes (docs/external-air2ir3-comparison.md D8).
+if fs.is_file(meson.current_source_dir() / 'pixel-format-xr-unit.c') and vulkan_dep.found()
+  pixfmt_xr_test = executable('pixel-format-xr-unit',
+    'pixel-format-xr-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('pixel format XR texel sizes (unit)', pixfmt_xr_test)
+endif
+
 # Idle-gap diagnostics: gap detector, op 0x0009 line, first swaps / pass / draws after a gap (no device).
 if fs.is_file(meson.current_source_dir() / 'gap-diag-unit.c')
   gap_diag_unit_test = executable('gap-diag-unit',
