@@ -12,8 +12,9 @@
  *   - a perInstance stream is read at element (base instance + instance / stepRate) (the same model arm64-vertex-mixed-unit.c uses);
  *   - [[instance_id]] (Vulkan InstanceIndex) includes the base instance, [[base_instance]] (Vulkan BaseInstance) is the draw's base instance: so InstanceIndex - BaseInstance = the instance number n;
  *   - [[base_vertex]] (Vulkan BaseVertex) is the indexed draw's base vertex, and for a non-indexed draw the first vertex (what Vulkan defines; the Metal value for a non-indexed draw is not verified).
- * Expected product behaviour that is a CHOICE and not a Metal fact: a split draw that Vulkan cannot express (a divisor >= 2 with more than one instance, or a shader that reads BaseInstance with more than one
- * instance / BaseVertex of a non-indexed draw with more than one sub-draw) is refused and counted (run.vtx_step_split_skipped / fmt.fbf_split_unsupported), never drawn with another value.
+ * Expected product behaviour that is a CHOICE and not a Metal fact (docs/field-audit-fetch-split.md): the split keeps the draw's BaseInstance / BaseVertex / divided element by rebinding the vertex buffers
+ * of the affected bindings (rate >= 2 without InstanceIndex, BaseInstance without InstanceIndex, non-indexed BaseVertex without VertexIndex: drawn, equal to the model). Still refused and counted, never drawn with
+ * another value: InstanceIndex AND BaseInstance with more than one instance (fmt.fbf_split_unsupported), a rate >= 2 stream with InstanceIndex (run.vtx_step_split_skipped).
  * SPDX-License-Identifier: MIT */
 #define MIXED_NO_MAIN 1
 #include "arm64-vertex-mixed-unit.c"
