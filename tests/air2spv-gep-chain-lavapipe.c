@@ -2,7 +2,7 @@
  * `%b = gep T, %buf, n ; %q = gep T, %b, k` chains (constant, dynamic, negative and non-constant-negative offsets, depth up to 8, float / half / u8 / <4 x float> elements, constant and
  * device address space, threadgroup memory, a pointer handed to an internal helper). Every input element is DIFFERENT (never identical data) and each expected value is computed here
  * from an offset table written from the fixture (not from the translator). Before the fix every access through a chained GEP addressed its base, so the results differ from the
- * expectation: LAGFX_TEST_MUTATION=1 reinstates that, 2 / 3 corrupt the folded offset; each must make this test fail.
+ * expectation: LAGFX_TEST_MUTATION=1 reinstates that (translate is refused), 2 / 3 corrupt the folded offset (values wrong; 3 also addresses past the end of each buffer, which is why every buffer has a canary guard region: before it existed mutation 3 sometimes died with SIGSEGV / heap corruption instead of failing the comparison). Each must make this test fail through those checks.
  * Scope: host lavapipe only; NOT Metal / Adreno. Exit 77 (skip) without a suitable device or feature (reason printed).
  * SPDX-License-Identifier: MIT */
 #include "air2spv/translate.h"
@@ -20,7 +20,12 @@
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); return 1; } } while (0)
 #define VK(call) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) { printf("FAIL %s:%d: %s = %d\n", __FILE__, __LINE__, #call, (int)r_); return 1; } } while (0)
 
-typedef struct { VkBuffer b; VkDeviceMemory m; uint32_t *p; } buf_t;
+/* Every buffer carries GUARD_BYTES of canary after its logical size. The mutations add / drop element offsets, so a mutated shader addresses a few elements past the end; without a guard that
+ * write lands in the allocator's neighbouring memory (SIGSEGV or heap corruption, depending on malloc state), which a crash-tolerant harness would take for a detection. With the guard the
+ * mutation is detected through the value comparison (and the canary check below), deterministically. Unmutated runs must leave the guard untouched. */
+#define GUARD_BYTES 65536u
+#define GUARD_FILL 0xA5u
+typedef struct { VkBuffer b; VkDeviceMemory m; uint32_t *p; VkDeviceSize n; } buf_t;
 static VkPhysicalDevice g_pd; static VkDevice g_dev; static VkQueue g_q; static uint32_t g_qf;
 
 static uint8_t *slurp(const char *name, size_t *n) {
@@ -44,6 +49,7 @@ static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
     return ~0u;
 }
 static int mkbuf(buf_t *o, VkDeviceSize n) {
+    o->n = n; n += GUARD_BYTES;
     VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     VK(vkCreateBuffer(g_dev, &ci, NULL, &o->b));
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_dev, o->b, &mr);
@@ -51,8 +57,14 @@ static int mkbuf(buf_t *o, VkDeviceSize n) {
         .memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
     VK(vkAllocateMemory(g_dev, &ai, NULL, &o->m)); VK(vkBindBufferMemory(g_dev, o->b, o->m, 0));
     void *p; VK(vkMapMemory(g_dev, o->m, 0, VK_WHOLE_SIZE, 0, &p)); o->p = p;
-    memset(p, 0, (size_t)n);
+    memset(p, 0, (size_t)o->n); memset((uint8_t *)p + o->n, GUARD_FILL, GUARD_BYTES);
     return 0;
+}
+static int g_guard_bad;   /* set by guard_ok; the value comparison still runs, main() folds this into the exit code */
+static int guard_ok(const buf_t *bufs, uint32_t nb, const char *fx) {
+    for (uint32_t i = 0; i < nb; i++) { const uint8_t *g = (const uint8_t *)(const void *)bufs[i].p + bufs[i].n;
+        for (uint32_t k = 0; k < GUARD_BYTES; k++) if (g[k] != GUARD_FILL) { printf("FAIL %s:%d: %s: buffer %u: guard byte %u past the end overwritten (out-of-bounds store)\n", __FILE__, __LINE__, fx, i, k); g_guard_bad = 1; return 0; } }
+    return 1;
 }
 
 /* Translate fixture `name`; the SPIR-V is validated by the caller's tools (tests/ spirv-val runs in CI), here the device compiles it. */
@@ -125,6 +137,7 @@ static int run_fx(const char *fx, buf_t *bufs, uint32_t nb, uint32_t local, uint
     lagfx_air_module_t *m = NULL; CHECK(lagfx_air_module_open(air, an, &m) == LAGFX_OK && m, "%s: open", fx);
     uint8_t *spv = NULL; size_t sn = 0; CHECK(lagfx_air2spv_translate_module(m, &spv, &sn) == LAGFX_OK && spv, "%s: translate", fx);
     if (run_kernel(spv, sn, bufs, nb, groups, local)) return 1;
+    (void)guard_ok(bufs, nb, fx);
     free(spv); lagfx_air_module_free(m); free(air);
     return 0;
 }
@@ -227,6 +240,7 @@ int main(void) {
     vkGetDeviceQueue(g_dev, g_qf, 0, &g_q);
     int rc = 0;
     rc |= t_gg(); rc |= t_rw(); rc |= t_half(); rc |= t_u8(); rc |= t_vec(); rc |= t_tg(); rc |= t_helper();
+    rc |= g_guard_bad;
     if (!rc) printf("PASS air2spv-gep-chain-lavapipe\n");
     return rc;
 }

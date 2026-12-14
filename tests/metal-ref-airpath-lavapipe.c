@@ -184,7 +184,7 @@ static int fbf_gap_check(void) {
     if (!sub) { MR_FAIL("fb-fetch input not recognised in the translated s3f_step"); rc = 1; }
     else if (flt) { const char *rq = getenv("LAGFX_AIRPATH_REQUIRE_INT_FBF"); if (rq && *rq == '1') { MR_FAIL("integer fb-fetch gap present (LAGFX_AIRPATH_REQUIRE_INT_FBF=1)"); rc = 1; } }
     lagfx_air_module_free(mf); free(fs); free(fb);
-    {   /* [[primitive_id]] fragment input: the translator knows no "air.primitive_id" key and emits no PrimitiveId built-in (grep of src/air2spv, src/air2spirv, src/air finds none) */
+    {   /* [[primitive_id]] fragment input: the translator maps it to BuiltIn PrimitiveId (Flat, Capability Geometry; tests/air2spv-intfb-unit.c step 5), so the hand-written analogue is expected to be decorated; a missing decoration is reported as KNOWN-GAP */
         size_t pn = 0; uint8_t *pb = fx("metalref-air/s3f_step_pid.air.bc", &pn); lagfx_air_module_t *mp = NULL; uint8_t *ps = NULL; size_t psz = 0;
         if (!pb || lagfx_air_module_open(pb, pn, &mp) != LAGFX_OK || lagfx_air2spv_translate_module_ex(mp, &vk, &ps, &psz) != LAGFX_OK) { MR_FAIL("s3f_step_pid does not translate at all"); rc = 1; }
         else {

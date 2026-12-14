@@ -3,7 +3,7 @@
  * fixture's arithmetic (not from the translator): v4 = (t, t+1, 2t, 7); a = (t/2, t+3); b = (t-1, 4); s3 = t*t; s4 = t+0.25 (fixtures named / anon); the chain fixture scales every member
  * by 2 through a helper that takes the struct BY VALUE. Negative control: the unsupported-struct fixture (pointer member) stores a translator-generated undef: the test only checks that
  * it does NOT equal the real value for all threads is NOT asserted (an undef has no defined value); it checks the accounting instead (air2spv-struct-ret-unit). Scope: host lavapipe;
- * Metal / Adreno correctness NOT verified. Exit 77 (skip) without a Vulkan 1.3 device. Mutation: LAGFX_TEST_MUTATION=1/2/3 (see air2spv-struct-ret-unit.c) must make it fail.
+ * Metal / Adreno correctness NOT verified. Exit 77 (skip) without a Vulkan 1.3 device. Mutation: LAGFX_TEST_MUTATION=1..4 (see air2spv-struct-ret-unit.c; 1 = values differ, 2 / 3 = the driver rejects the module, the test then prints spirv-val's reason, 4 = translate fails) must make it fail; tests/mutation-expect.sh checks the message per mutation.
  * SPDX-License-Identifier: MIT */
 #include "air2spv/translate.h"
 #include "air2spv/translate_function.h"
@@ -13,6 +13,7 @@
 #include <vulkan/vulkan.h>
 #include <math.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -69,6 +70,18 @@ static int translate_mode(const char *name, uint8_t **spv, size_t *n, lagfx_air_
 }
 static int translate(const char *name, uint8_t **spv, size_t *n, lagfx_air_module_t **m) { return translate_mode(name, spv, n, m, -1); }   /* strict (the default) */
 
+/* The driver only reports VK_ERROR_UNKNOWN for a rejected module. To tell the mutations that produce an invalid module apart (and to make the failure message say WHY), write the module to a
+ * temporary file and let spirv-val (when installed) print the reason; the result is part of the FAIL output that the mutation harness matches on. */
+static void spv_explain_rejection(const uint8_t *spv, size_t n) {
+    if (system("command -v spirv-val >/dev/null 2>&1") != 0) { printf("  (spirv-val not installed: no explanation)\n"); return; }
+    char path[] = "/tmp/lagfx-struct-ret-vk-XXXXXX"; int fd = mkstemp(path); if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb"); if (!f) { close(fd); return; }
+    fwrite(spv, 1, n, f); fclose(f);
+    char cmd[256]; snprintf(cmd, sizeof cmd, "spirv-val --target-env vulkan1.3 %s >%s.log 2>&1; r=$?; sed 's/^/  spirv-val: /' %s.log; rm -f %s.log; exit $r", path, path, path, path);
+    int rc = system(cmd); if (rc == 0) printf("  spirv-val: module is VALID (rejection is not a validation failure)\n");
+    unlink(path);
+}
+
 /* Run a compute kernel `spv` with `nb` storage buffers (bufs[i] bound to the i-th reflected STORAGE_BUFFER binding, i.e. the AIR argument order), `groups` workgroups of `local`. */
 static int run_kernel(const uint8_t *spv, size_t spv_n, buf_t *bufs, uint32_t nb, uint32_t groups, uint32_t local) {
     VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = spv_n, .pCode = (const uint32_t *)(const void *)spv };
@@ -88,7 +101,8 @@ static int run_kernel(const uint8_t *spv, size_t spv_n, buf_t *bufs, uint32_t nb
     VkSpecializationInfo si = { 3, sme, sizeof lsz, lsz };
     VkComputePipelineCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main", .pSpecializationInfo = &si } };
-    VkPipeline pipe; VK(vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe));
+    VkPipeline pipe; VkResult pr_ = vkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe);
+    if (pr_ != VK_SUCCESS) { spv_explain_rejection(spv, spv_n); printf("FAIL %s:%d: vkCreateComputePipelines = %d (driver rejected the translated module)\n", __FILE__, __LINE__, (int)pr_); return 1; }
     VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nb };
     VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps };
     VkDescriptorPool dp; VK(vkCreateDescriptorPool(g_dev, &dpi, NULL, &dp));
