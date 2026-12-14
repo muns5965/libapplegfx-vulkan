@@ -3164,6 +3164,19 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-spec-audit-unit.c')
     workdir : meson.current_source_dir() / '..')
 endif
 
+# [[base_vertex]] / [[base_instance]] vertex arguments (docs/external-air2ir3-comparison.md D5): BuiltIn BaseVertex / BaseInstance, not a second VertexIndex.
+if fs.is_file(meson.current_source_dir() / 'air2spv-vertex-base-unit.c')
+  air2spv_vertexbase_test = executable('air2spv-vertex-base-unit',
+    'air2spv-vertex-base-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('air2spv vertex base_vertex / base_instance (unit)', air2spv_vertexbase_test,
+    workdir : meson.current_source_dir() / '..')
+endif
+
 # Idle-gap diagnostics: gap detector, op 0x0009 line, first swaps / pass / draws after a gap (no device).
 if fs.is_file(meson.current_source_dir() / 'gap-diag-unit.c')
   gap_diag_unit_test = executable('gap-diag-unit',
