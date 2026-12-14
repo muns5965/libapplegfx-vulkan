@@ -2977,6 +2977,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_fi
   test('arm64 render pass depth / stencil / resolve level, slice, plane fields, legacy render-pass backend (unit, lavapipe)', ds_fields_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
 endif
 
+# ARM64 tile dispatch (0x9b / 0xa3 with and without an index) in a pass whose colour attachment is array slice 1. Harness: arm64-tile-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-tile-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-tile-slice-unit.c') and vulkan_dep.found()
+  tile_slice_test = executable('arm64-tile-slice-unit',
+    'arm64-tile-slice-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 tile dispatch on array slice 1, 0xa3 render-target index (lavapipe)', tile_slice_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_NO_SPV_DCE=1'])
+endif
+
 # Compute 0x20 {task slot} drops the task's object cache (Henge pvg_metal.m removeObjectForKey): a re-created task must not be handed the old task's objects. Harness: arm64-exec-run-unit.c.
 if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-task-drop-unit.c') and vulkan_dep.found()
   task_drop_test = executable('arm64-task-drop-unit',

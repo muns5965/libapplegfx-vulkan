@@ -78,6 +78,10 @@ Each field below was set to 1 in an otherwise ordinary depth (or stencil) pass a
 * depth level 1: the pass is drawn **without** depth (`ds_attach_unsupported` 1, painter's order; green at the probed pixel). Counted, not silent.
 No wrong result was reproduced that these fields cause; no source change.
 
+## Tile dispatch: slice != 0 and the 0xa3 render-target index (tests/arm64-tile-slice-unit.c)
+
+Real kernel tile_simd_blur_15 on a 2-layer RGBA16F 2D-array texture, pass colour slice 1: tag 0x9b, tag 0xa3 with index 0, and tag 0xa3 with index 1 each compute into slice 1 (CPU model, every texel) and leave slice 0 untouched (the slice half of cf4eadd, which `arm64-tile-level-unit` did not cover). Index 1 is counted `tile.rt_index_ignored` and the kernel still runs on the pass's own layer: recorded as current behaviour, not as Metal's (a layered pass is not implemented, see render_target_array_length above). Test fails closed on `submit_failed` / `resume_failed`. Not verified: that the slice test fails without cf4eadd (that commit's src diff does not revert cleanly on this base).
+
 ## Cache keys (legacy render-pass backend; the dynamic backend has no cache)
 
 * Render pass (`make_key`): attachment format, samples, layout, load / store ops, resolve layout and depth/stencil resolve modes. No level, slice or extent: a render pass is compatible across them, correctly.
