@@ -1092,6 +1092,24 @@ static void test_composite_pass(void) {
     unsetenv("LAGFX_ARM64_DUMP_COMPOSITE"); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS"); unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
     puts("PASS: composite pass: selected after a dependency-size target from its own budget, refused (and counted) before one, off switch");
 }
+static void test_composite_default_dependency_sizes(void) {
+    /* Why the composite selector selected nothing in the device run /tmp/q1 (selected=0 dropped_no_dependency=N dependency_targets_seen=0): composite_decide takes a composite-size pass only after a render
+     * target of a DEPENDENCY size (LAGFX_ARM64_DUMP_COMPOSITE_DEPS, default 800x600,1600x1200) was seen. Here the composite size matches every pass (16x16) but no target has a default dependency size,
+     * as in the run (its targets: 1920x1080, 960x540, 1224x804, 242x137, 2184x1344 ...): every pass is refused and counted as dropped_no_dependency, dependency_targets_seen stays 0. */
+    setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
+    setenv("LAGFX_ARM64_DUMP_COMPOSITE", "16x16", 1); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE_DEPS");
+    g_res_tex2 = true;
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+    for (int k = 0; k < 3; k++) { cb_reset(); cb_pass(k & 1 ? REF_TEX2 : REF_TEX, 2, G4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0); cb_draw(0, 3); exec(p, 1, cb_finish(), true); }
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    const char *ix = slurp(path);
+    assert(strstr(ix, "cap_composite passes_selected=0 dropped_no_dependency=3 dropped_budget=0 dependency_targets_seen=0"));
+    free(p); cap_env_off(); g_res_tex2 = false;
+    unsetenv("LAGFX_ARM64_DUMP_COMPOSITE"); unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS");
+    puts("PASS: composite selector with the default dependency sizes and no such target: selected=0 dropped_no_dependency=N dependency_targets_seen=0");
+}
 static void test_named_pass(void) {
     /* ordinary draw cap 1 + total cap 1024 B + no focus: pass 1 is recorded, pass 2 would not be. LAGFX_ARM64_DUMP_PASS=2 gives pass 2 its own budget (draws and blob bytes) */
     setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "1", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1);
@@ -1573,6 +1591,7 @@ int main(void) {
         test_named_pass();
     test_composite_pass();
     test_composite_budgets();
+    test_composite_default_dependency_sizes();
     test_coord_lite();
     test_composite_dependency_match();
     test_coord_record();
