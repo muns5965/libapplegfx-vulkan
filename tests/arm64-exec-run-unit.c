@@ -1154,6 +1154,33 @@ split_case_done:;
             }
         puts("PASS: framebuffer fetch, indexed strips with primitive restart and face culling (restart at odd / even positions, two restarts, cull front / back): identical to the same triangles drawn as a list");
     }
+    {   /* framebuffer fetch WITH blending on, one draw of overlapping primitives (split on the legacy backend, one draw with rasterization order): the FS output o = dst + (0.5,0,0,0) is
+         * then blended ONE + ONE with the destination, so every primitive must see what the previous one left. Expected values from the sequential model, per primitive n (1..4):
+         * blue / alpha = 26 * 2^n (26/255 = the clear 0.1 stored as unorm8), red 0.5 after one primitive (128) and saturated after two, green 0. A draw whose primitives read the ORIGINAL destination would stay at 52. */
+        const double clr[4] = { 0, 0, 0.1, 0.1 };
+        for (int np = 1; np <= 4; np++) {
+            lagfx_protocol_t *q = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+            lagfx_task_entry_t *tq = def_task(q, 1);
+            build_objects();
+            { const uint16_t idx[6] = { 0, 1, 2, 0, 1, 2 }; va_write((uint64_t)VPN_IB << 14, idx, sizeof idx); }
+            lagfx_a64_exec_set_pipeline_resolver(q, resolver, NULL);
+            g_blend.fetch = 1;
+            g_blend.set = 1, g_blend.enable = 1, g_blend.sf = g_blend.df = g_blend.saf = g_blend.daf = VK_BLEND_FACTOR_ONE, g_blend.op = g_blend.aop = VK_BLEND_OP_ADD, g_blend.mask = 0xfu, g_blend.mask1 = 0xfu;
+            cb_reset(); cb_pass(REF_TEX, 2, clr); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE); cb_vbuf(REF_VB, 0);
+            cb_draw_indexed_prim(REF_IB, (uint32_t)np + 2u, 4);   /* strip of np + 2 indices: np primitives, all the same triangle */
+            exec(q, 1, cb_finish(), true);
+            assert(q->diag2.exec.run.submit_failed == 0 && q->diag2.exec.run.draws == 1);
+            assert(lagfx_a64_exec_readback_texture(q, tq, REF_TEX, img, sizeof img, &w, &h));
+            uint32_t v3 = px(img, 8, 8), want = 26u << np, wantr = np == 1 ? 128u : 255u;
+            if (want > 255u) want = 255u;
+            const uint32_t gb = v3 & 255, ga = v3 >> 24, gr = (v3 >> 16) & 255, gg = (v3 >> 8) & 255;
+            if ((uint32_t)abs((int)gb - (int)want) > 1 || (uint32_t)abs((int)ga - (int)want) > 1 || (uint32_t)abs((int)gr - (int)wantr) > 1 || gg != 0) fprintf(stderr, "fetch + blend, %d primitives: got A%u R%u G%u B%u, want A%u R%u G0 B%u\n", np, ga, gr, gg, gb, want, wantr, want);
+            assert((uint32_t)abs((int)gb - (int)want) <= 1 && (uint32_t)abs((int)ga - (int)want) <= 1 && (uint32_t)abs((int)gr - (int)wantr) <= 1 && gg == 0);
+            lagfx_a64_exec_drop_task(q, 1); lagfx_a64_exec_free(q); unmk(q);
+            g_blend.fetch = 0; g_blend.set = 0;
+        }
+        puts("PASS: framebuffer fetch with ONE + ONE blending, 1..4 overlapping primitives of one indexed strip draw: each primitive reads the previous one's blended result (sequential model)");
+    }
     /* two attachments: BGRA8 slot 0 + RGBA16F slot 1, FS reads BOTH (dest_0 / dest_1 told apart) and writes both */
     {
         lagfx_protocol_t *q = mk(LAGFX_PROTO_ARM64_VMAPPLE);
