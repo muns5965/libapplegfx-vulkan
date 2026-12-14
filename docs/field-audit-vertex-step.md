@@ -1,0 +1,57 @@
+# Vertex layout step function / step rate / stride: wire facts, audit and fix
+
+Branch `agent1-vertex`. Host evidence only (lavapipe, both render-pass backends); nothing here is a statement about a device. Tests: `tests/arm64-vertex-step-unit.c`.
+Marks: **[S]** read in this repository's source / tests / fixtures, **[API]** public Apple Metal API documentation by name (not checked against Apple hardware), **INFER** inferred, not established.
+
+## 1. What the records contain
+
+The vertex layout travels inside the serialized render pipeline descriptor (tag 0xe), not as a command. Grammar **[S]** (`src/protocol/arm64_pipeline.c`, comment above `entry_fields`; checked
+by `tests/arm64-vertex-desc-real-unit.c` against the 8 device-captured descriptors `tests/fixtures/vtxdesc_pso_{12,23,34,45,61,71,77,78}.bin`):
+
+* A field is `tag u8, 0x04, value u32 LE` (6 bytes). An entry is `u8 nfields` + fields. **Fields are addressed by tag, not by a fixed byte offset**; a property equal to its default is not serialized.
+* The descriptor root has tag 0 = offset of the attribute section, tag 1 = offset of the layout section (relative to the root). A section is `u32 n`, `u32 rel[n]`, then `n` entries.
+* Layout entry **[S]**: tag 0 = buffer index, **tag 1 = step function, tag 2 = step rate, tag 3 = stride**. Attribute entry: tag 0 location, 1 format, 2 offset, 3 buffer index.
+* Evidence about the values: in all 8 captured descriptors every layout entry has only tags 0 and 3 (e.g. `{0: 1, 3: 48}`), i.e. **absent tag 1 / tag 2 = the default** (these are ordinary per-vertex
+  pipelines). No captured descriptor in the repository has tag 1 or tag 2. The captured layout section has one (identical) entry per attribute, not per buffer **[S]** (scan of the fixtures).
+* Meaning of the values: **INFER / [API]** `MTLVertexStepFunction`: 0 constant, 1 perVertex (the default of `MTLVertexBufferLayoutDescriptor.stepFunction`), 2 perInstance, 3 perPatch, 4 perPatchControlPoint;
+  `stepRate` default 1. That the serializer writes the raw enum value is INFER (consistent with the default-omission seen in the fixtures; no sample of a non-default value exists here).
+* Constant: all vertices and instances read element 0 **[API]**; perInstance: element index = instance / stepRate, with the draw's base instance added **INFER** (Vulkan's formula
+  `floor((InstanceIndex - firstInstance) / divisor) + firstInstance` is what the device does, so this is also what the tests model).
+* Stride: layout tag 3 (per buffer). Separately, tags 165 / 166 (`setVertexBuffers... attributeStrides`) carry a guest stride **[S]** (`docs/agx-tag-correspondence.md`: `{ref u32, offset u64, stride u64}` x count),
+  sent only when the device reports `supportsDynamicAttributeStride`, which the device answer does not advertise. So a layout stride and a bound stride differ only for a guest that ignores the capability.
+
+## 2. Audit table (layout entry, before / after this branch)
+
+| Wire field | Parsed | Kept (pdesc / desc) | Used by Vulkan | Pipeline identity (`lagfx_pipeline_desc_hash`, bundle) | Non-default test |
+|---|---|---|---|---|---|
+| layout tag 0 buffer index | yes (selects the entry of the attributes' buffer) | `vertex_buffer_index` | which guest buffer slot is bound as binding 0 | no (slot is per-pipeline-object, not a Vulkan pipeline property) | slots 0, 1, 3 |
+| layout tag 1 step function | before: decoded by `entry_fields`, **dropped**. now `pdesc.step_func` | `desc.vtx_step_func_plus1` | before: `inputRate = VERTEX` constant. now VERTEX / INSTANCE, or the pipeline is refused | **now yes** (`k_fields`) | per-instance, constant, perPatch, perPatchControlPoint |
+| layout tag 2 step rate | before dropped. now `pdesc.step_rate` | `desc.vtx_step_rate_plus1` | now the instance-rate divisor (rate >= 2) | **now yes** | rates 1, 2, 3, 4; rate 0; perVertex with rate 3 |
+| layout tag 3 stride | yes | `desc.vtx_stride` | binding stride | yes (before) | strides 8, 16, 24, 32, 40 |
+| attribute offset / buffer / format | yes | `pso_attr_*` | attribute description | yes (before) | offsets 0, 4, 8 |
+| (device) divisor limit | - | `desc.vtx_divisor_max` | whether rate >= 2 can build | **yes** (a rate that builds on one device must not hit the cache of another) | `LAGFX_VK_NO_VERTEX_DIVISOR=1` run |
+
+## 3. Defect found and fixed
+
+**Reproduced** (lavapipe, both backends): a layout with step function perInstance, rate 1, single stream, was fetched per vertex (`pixel (1,0) got ff0000ff want ffff0000`; the shader's per-instance
+offset attribute was read at index `VertexIndex`). Input is valid for a guest (Metal allows a perInstance layout on any buffer). Fix, one commit: parser -> `lagfx_a64_pdesc_t` -> `lagfx_pipeline_desc_t` ->
+`vin_build` (`inputRate` INSTANCE; `VkVertexInputBindingDivisorDescription` for rate >= 2 only when the device enabled the divisor feature and the rate <= `maxVertexAttribDivisor`), identity hash, device creation
+(`VK_KHR/EXT_vertex_attribute_divisor` or core 1.4, only when the feature is present).
+
+## 4. What is not supported (precise limits; no fallback was invented)
+
+* **One vertex stream.** The executor binds one buffer as Vulkan binding 0 (`vertex_buffer_index`); a layout whose attributes name two buffers is refused (`rf_multi_stream`, unchanged). So the usual
+  "per-vertex positions in buffer 0, per-instance data in buffer 1" cannot run; only a whole stream per-vertex or per-instance. The mixed case is not tested because it cannot be expressed (the test says so).
+* **Constant** (step function 0): Vulkan has no constant rate; the divisor-0 form needs `vertexAttributeInstanceRateZeroDivisor` and reads at `firstInstance`, not element 0. Refused (`LAGFX_VIN_STEP_UNSUPPORTED`).
+* **perPatch / perPatchControlPoint**: tessellation is not implemented. Refused. **perVertex with a rate other than 1**, **a rate of 0**, **a rate above `maxVertexAttribDivisor`**, **rate >= 2 on a device without the divisor**: refused.
+* **Rate >= 2 together with a base instance != 0** needs `supportsNonZeroFirstInstance` (VK_KHR_vertex_attribute_divisor). **lavapipe on this host reports 0** (`maxVertexAttribDivisor` 4294967295, api 1.4), so such a draw is refused and
+  counted (`vtx_step_base_instance_skipped`, warning `g7-vtx-step`), as the draw valid usage requires. The EXT-only form does not report the property and is treated as 0. Rate 1 with a base instance works (tested).
+* **Dynamic stride (165 / 166)**: compared with the layout stride and counted, the layout stride fetches (pinned by a test). A stride different from the buffer's real layout would read the wrong bytes;
+  not reachable by a guest that respects the capability bits.
+* Refusal changes what a (hypothetical) guest sees: before, an unsupported function was silently read per vertex; now the pipeline fails (`LAGFX_ERR_PROTOCOL`, one `pipeline-build:` warning, draws skipped and counted as other failed pipelines).
+
+## 5. Not done / open
+
+* `arm64_capture.*` (capture and replay) records `vtx_stride` and the attribute list but has no step fields: a captured per-instance pipeline replays as per-vertex (file belongs to another agent; not edited).
+* `g7-gpu-*` diagnostic lines do not print `vtx_step_base_instance_skipped` (the counter is in `diag2.exec.run`).
+* No real guest descriptor with tag 1 / 2 exists in the repository; the numeric meaning of the values is INFER until one is captured.

@@ -25,7 +25,7 @@ Columns as in the render-pass audit: **Parsed** (read by the decoder / tag handl
 | vertex stride per binding (165 / 166) | yes | `vb[].stride` | **no**: compared with the pipeline's stride and counted only (`vbs_draws_*`) | no | yes (equal / differing counted) | known partial, `docs/agx-tag-correspondence.md`; no guest has sent it |
 | pipeline vertex stride | decoded from the vertex descriptor (layout tag 3) | `vtx_stride` | yes (binding stride) | in the pipeline object | yes (real descriptors) | |
 | attribute offset / format / buffer index | decoded (attribute tags 1 / 2 / 3) | `pdesc.attrs` | yes (offset, format); only the FIRST attribute's buffer index selects the one stream fed | in the pipeline object | yes | multi-stream vertex layouts are not fed (one `vertex_buffer_index`) |
-| **vertex step function (layout tag 1) and step rate (tag 2)** | **no** (`decode_vertex_desc` reads layout tags 0 and 3 only; `entry_fields` keeps tag 1 / 2 values that nothing uses) | no | **no**: `inputRate = VK_VERTEX_INPUT_RATE_VERTEX` is a constant (`pipeline_build.c`, binding description) | no | no | per-instance / constant attributes and step rates > 1 read as per-vertex. NOT reproduced: a pixel test needs a descriptor with step function 2 AND a second vertex stream (the instance data is a separate buffer in practice) AND the plumbing that does not exist; no real guest descriptor with a non-default step function is known (the 43 / 37 / 36 device descriptors of the older dumps were checked for the grammar, not for this value). Candidate fix is three layers (pdesc field, desc field, `inputRate` + `VK_EXT_vertex_attribute_divisor` for rates > 1), not minimal; left documented |
+| **vertex step function (layout tag 1) and step rate (tag 2)** | **since branch agent1-vertex: yes** (`pdesc.step_func` / `step_rate`; before, `decode_vertex_desc` read layout tags 0 and 3 only) | yes (`desc.vtx_step_func_plus1`, `vtx_step_rate_plus1`) | yes: `inputRate` VERTEX / INSTANCE, rate >= 2 as an instance-rate divisor; constant / patch / odd rates refuse the pipeline | yes (`lagfx_pipeline_desc_hash`) | `tests/arm64-vertex-step-unit.c` (per-instance rates 1..4, base instance, strides, refusals) | defect REPRODUCED (per-instance stream read per vertex) and fixed; limits (one stream, constant, patch, `supportsNonZeroFirstInstance`) in `docs/field-audit-vertex-step.md` |
 
 ## 2. Encoder-state records
 
@@ -70,7 +70,7 @@ Columns as in the render-pass audit: **Parsed** (read by the decoder / tag handl
 
 ## 5. Read-but-unused / replaced by a constant, not reproduced as a wrong result
 
-1. Vertex step function / step rate: dropped, `inputRate` constant VERTEX (section 1). Not reproducible without new plumbing; no guest evidence; documented only.
+1. Vertex step function / step rate: was dropped (`inputRate` constant VERTEX); reproduced and fixed, see `docs/field-audit-vertex-step.md`.
 2. Per-binding vertex stride (165 / 166): applied only as a diagnostic comparison (existing documented partial).
 3. Depth bias slope: forwarded but never tested with a non-zero value (sloped depth triangle needed).
 4. Sampler compare / lodAverage: ignored by design.
