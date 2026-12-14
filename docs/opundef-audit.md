@@ -152,3 +152,5 @@ Not run: the full meson suite, CI, any device, Adreno / Apple GPU, the translati
 3. `front_facing` / `sample_id` / `sample_mask` input: implement on the strength of one external spelling plus the MSAA feature plumbing, or wait for a guest sighting.
 4. Add a warning (or ledger counter) when a module has a non-empty `llvm.global_ctors` or `air.function_constants`, as a tripwire for guest changes.
 5. Add the constexpr-sampler MSL probe to the macOS compile-only job (section 3).
+
+See also `docs/air-math-extra-2026-12.md` (get_read_sampler re-checked: no change; static-init skip now warns).
