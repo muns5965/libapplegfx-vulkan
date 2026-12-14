@@ -22,7 +22,7 @@
 #include "arm64-fetch-split-shaders.h"
 #define FSPLIT_FIXED 1   /* 1 once the split path refuses what it cannot express (the counters below exist) */
 
-enum { VS_MIXED = 0, VS_II, VS_IB, VS_BV };   /* mixed: Location 0 per-vertex + Location 1 per-instance stream; ii: cell = InstanceIndex; ib: cell = InstanceIndex - BaseInstance; bv: cell = BaseVertex */
+enum { VS_MIXED = 0, VS_II, VS_IB, VS_BV, VS_BO, VS_MII, VS_MBV, VS_N };   /* mixed: Location 0 per-vertex + Location 1 per-instance stream; ii: cell = InstanceIndex; ib: cell = InstanceIndex - BaseInstance; bv: cell = BaseVertex; bo: cell = BaseInstance (InstanceIndex not read); mii / mbv: mixed + a zero-weighted read of InstanceIndex / BaseVertex */
 enum { E_DRAW = 0, E_STEPSKIP, E_BUILTIN, E_NZFI, E_NODIV };
 typedef struct {
     int vs;
@@ -31,9 +31,10 @@ typedef struct {
     const char *what;
 } fc_t;
 
-static VkShaderModule g_ff_fs, g_ff_vs[4]; static VkDescriptorSetLayout g_ff_dsl; static VkPipelineLayout g_ff_pl;
+static VkShaderModule g_ff_fs, g_ff_vs[VS_N]; static VkDescriptorSetLayout g_ff_dsl; static VkPipelineLayout g_ff_pl;
 static int g_fetch_on;     /* 1: the pipeline reads the colour attachment (framebuffer fetch), 0: plain fragment shader (RED) */
 static const fc_t *g_cur;
+static bool ismix(const fc_t *c) { return c->vs == VS_MIXED || c->vs == VS_MII || c->vs == VS_MBV; }   /* two vertex streams: per-vertex Location 0 + per-instance Location 1 */
 
 static VkShaderModule mkmod(struct lagfx_vk_state *vk, const uint32_t *code, size_t bytes) {
     VkShaderModule m; VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bytes, .pCode = code };
@@ -44,8 +45,9 @@ static bool resolver_f(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t
     (void)c; (void)t; (void)ref; (void)e;
     struct lagfx_vk_state *vk = ((lagfx_device_t *)p->dev)->vk;
     const fc_t *k = g_cur;
-    const uint32_t *vsp = k->vs == VS_MIXED ? k_vs_mixed_spv : k->vs == VS_II ? k_vs_fs_ii_spv : k->vs == VS_IB ? k_vs_fs_ib_spv : k_vs_fs_bv_spv;
-    const size_t vsz = k->vs == VS_MIXED ? sizeof k_vs_mixed_spv : k->vs == VS_II ? sizeof k_vs_fs_ii_spv : k->vs == VS_IB ? sizeof k_vs_fs_ib_spv : sizeof k_vs_fs_bv_spv;
+    static const uint32_t *const tab[VS_N] = { k_vs_mixed_spv, k_vs_fs_ii_spv, k_vs_fs_ib_spv, k_vs_fs_bv_spv, k_vs_fs_bo_spv, k_vs_fs_mii_spv, k_vs_fs_mbv_spv };
+    static const size_t tsz[VS_N] = { sizeof k_vs_mixed_spv, sizeof k_vs_fs_ii_spv, sizeof k_vs_fs_ib_spv, sizeof k_vs_fs_bv_spv, sizeof k_vs_fs_bo_spv, sizeof k_vs_fs_mii_spv, sizeof k_vs_fs_mbv_spv };
+    const uint32_t *vsp = tab[k->vs]; const size_t vsz = tsz[k->vs];
     if (!g_ff_vs[k->vs]) g_ff_vs[k->vs] = mkmod(vk, vsp, vsz);
     if (!g_ff_fs) {
         g_ff_fs = mkmod(vk, k_fs_fetch_spv, sizeof k_fs_fetch_spv);
@@ -82,7 +84,7 @@ static bool resolver_f(void *c, lagfx_protocol_t *p, const lagfx_task_entry_t *t
 
 static void layout_f(const fc_t *c) {
     memset(&g_s.A, 0, sizeof g_s.A), memset(&g_s.L, 0, sizeof g_s.L);
-    if (c->vs == VS_MIXED) {
+    if (ismix(c)) {
         g_s.na = g_s.nl = 2;
         g_s.A[0] = (sattr_t){ 0, 29, c->pv.off, c->pv.slot }, g_s.A[1] = (sattr_t){ 1, 29, c->pi.off, c->pi.slot };
         g_s.L[0] = (slay_t){ c->pv.slot, c->pv.stride, c->pv.func, c->pv.rate }, g_s.L[1] = (slay_t){ c->pi.slot, c->pi.stride, c->pi.func, c->pi.rate };
@@ -95,11 +97,11 @@ static void layout_f(const fc_t *c) {
 }
 static void data_f(const fc_t *c) {
     uint8_t buf[0x1000];
-    const uint32_t stride = c->vs == VS_MIXED ? c->pv.stride : 8u, off = c->vs == VS_MIXED ? c->pv.off : 0u, vbo = c->vs == VS_MIXED ? c->pv.vb_off : 0u;
+    const uint32_t stride = ismix(c) ? c->pv.stride : 8u, off = ismix(c) ? c->pv.off : 0u, vbo = ismix(c) ? c->pv.vb_off : 0u;
     for (uint32_t i = 0; i < sizeof buf; i += 4) memcpy(buf + i, &k_junk, 4);
     for (uint32_t e = 0; e < 9; e++) { v2 v = ndc_of_px((v2){ TRI[e / 3u][e % 3u][0], TRI[e / 3u][e % 3u][1] }); memcpy(buf + e * stride + off, &v, 8); }
     va_write(((uint64_t)VPN_VB << 14) + vbo, buf, 9u * stride + off + 8);
-    if (c->vs == VS_MIXED) {
+    if (ismix(c)) {
         for (uint32_t i = 0; i < sizeof buf; i += 4) memcpy(buf + i, &k_junk, 4);
         for (uint32_t e = 0; e < NELEM; e++) { v2 o = cell_origin_px(k_cellmap[e]); v2 v = { o.x / 8.0f, -o.y / 8.0f }; memcpy(buf + e * c->pi.stride + c->pi.off, &v, 8); }
         va_write(((uint64_t)VPN_CFG << 14) + c->pi.vb_off, buf, NELEM * c->pi.stride + c->pi.off + 8);
@@ -108,12 +110,13 @@ static void data_f(const fc_t *c) {
     if (c->indexed) for (uint32_t i = 0; i < c->count; i++) idx[c->ioff / 2u + i] = (uint16_t)i;
     va_write((uint64_t)VPN_IB << 14, idx, sizeof idx);
 }
-static uint32_t rate_of(const fc_t *c) { return c->vs == VS_MIXED && c->pi.func == 2 && c->pi.rate > 0 ? (uint32_t)c->pi.rate : 1u; }
+static uint32_t rate_of(const fc_t *c) { return ismix(c) && c->pi.func == 2 && c->pi.rate > 0 ? (uint32_t)c->pi.rate : 1u; }
 static uint32_t cell_of(const fc_t *c, uint32_t n) {
     switch (c->vs) {
-    case VS_MIXED: { const uint32_t ie = c->base + n / rate_of(c); assert(ie < NELEM); return k_cellmap[ie]; }
+    case VS_MIXED: case VS_MII: case VS_MBV: { const uint32_t ie = c->base + n / rate_of(c); assert(ie < NELEM); return k_cellmap[ie]; }
     case VS_II: return (c->base + n) & 15u;
     case VS_IB: return n & 15u;
+    case VS_BO: return c->base & 15u;   /* BaseInstance: the draw's, the same for every instance */
     default: return (c->indexed ? c->bvtx : c->first) & 15u;
     }
 }
@@ -140,13 +143,13 @@ static void fail(const char *fmt, const char *what, const char *mode, ...) { (vo
 
 static int expect_of(const fc_t *c, bool split, const struct lagfx_vk_state *vk) {
     const uint32_t nprim = c->count / 3u;
-    if (c->vs == VS_MIXED && rate_of(c) > 1u) {
+    (void)nprim;
+    if (ismix(c) && rate_of(c) > 1u) {
         if (!vk->vtx_divisor_max) return E_NODIV;
         if (c->base && !vk->vtx_divisor_nzfi) return E_NZFI;
-        if (split && c->instances > 1u) return E_STEPSKIP;
+        if (split && c->instances > 1u && c->vs == VS_MII) return E_STEPSKIP;   /* InstanceIndex (base + n) and the element (base + n / rate) need one firstInstance: refused, not implemented */
     }
-    if (split && c->vs == VS_IB && c->instances > 1u) return E_BUILTIN;
-    if (split && c->vs == VS_BV && !c->indexed && nprim * c->instances > 1u && nprim > 1u) return E_BUILTIN;
+    if (split && c->vs == VS_IB && c->instances > 1u) return E_BUILTIN;      /* InstanceIndex AND BaseInstance: refused, not implemented (needs shader-side substitution) */
     return E_DRAW;
 }
 
@@ -163,9 +166,9 @@ static void one(const fc_t *c, int fetch, const char *mode) {
     lagfx_a64_exec_set_pipeline_resolver(p, resolver_f, NULL);
     static const double blue[4] = { 0, 0, 1, 1 };
     cb_reset(); cb_pass(REF_TEX, 2, blue); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE);
-    const uint32_t s0 = c->vs == VS_MIXED ? c->pv.slot : 0u, o0 = c->vs == VS_MIXED ? c->pv.vb_off : 0u;
+    const uint32_t s0 = ismix(c) ? c->pv.slot : 0u, o0 = ismix(c) ? c->pv.vb_off : 0u;
     { uint8_t r[20]; p32(r, 0, s0), p32(r, 4, 1), p32(r, 8, REF_VB), p64(r, 12, o0); cb_cmd(125, r, 20); }
-    if (c->vs == VS_MIXED) { uint8_t r[20]; p32(r, 0, c->pi.slot), p32(r, 4, 1), p32(r, 8, REF_CFG), p64(r, 12, c->pi.vb_off); cb_cmd(125, r, 20); }
+    if (ismix(c)) { uint8_t r[20]; p32(r, 0, c->pi.slot), p32(r, 4, 1), p32(r, 8, REF_CFG), p64(r, 12, c->pi.vb_off); cb_cmd(125, r, 20); }
     if (c->indexed) { uint8_t r[20] = {0}; p16(r, 0, 3), p16(r, 2, 0), p32(r, 4, REF_IB), p16(r, 8, (uint16_t)c->ioff), p16(r, 10, (uint16_t)c->count), p16(r, 12, (uint16_t)c->instances), p16(r, 14, (uint16_t)c->bvtx), p16(r, 16, (uint16_t)c->base); cb_cmd(11, r, 20); }
     else { uint8_t r[12] = {0}; p16(r, 0, (uint16_t)c->first), p16(r, 2, (uint16_t)c->count), p16(r, 4, (uint16_t)c->instances), p16(r, 6, (uint16_t)c->base), p16(r, 8, 3); cb_cmd(5, r, 12); }
     exec(p, 1, cb_finish(), true);
@@ -253,7 +256,20 @@ int main(void) {
         /* BaseVertex */
         { .vs = VS_BV, .count = 3, .instances = 3, .first = 3,       .what = "BaseVertex non-indexed, 1 triangle x 3 instances, first vertex 3" },
         { .vs = VS_BV, .count = 6, .instances = 1, .first = 3,       .what = "BaseVertex non-indexed, 2 triangles, first vertex 3 (cell = first vertex)" },
+        { .vs = VS_BV, .count = 6, .instances = 2, .first = 3,       .what = "BaseVertex non-indexed, 2 triangles x 2 instances, first vertex 3" },
+        { .vs = VS_BV, .count = 9, .instances = 1, .first = 0,       .what = "BaseVertex non-indexed, 3 triangles, first vertex 0" },
         { .vs = VS_BV, .count = 6, .instances = 1, .indexed = true, .ioff = 2, .bvtx = 3, .what = "BaseVertex indexed, 2 triangles, base vertex 3 (cell = base vertex)" },
+        /* BaseInstance without InstanceIndex: the sub-draws keep firstInstance = base and move the instance-rate data */
+        { .vs = VS_BO, .count = 3, .instances = 4,                   .what = "BaseInstance only, 4 instances, base 0" },
+        { .vs = VS_BO, .count = 3, .instances = 4, .base = 3,        .what = "BaseInstance only, 4 instances, base instance 3 (cell = base for every instance: coverage 4)" },
+        { .vs = VS_BO, .count = 6, .instances = 3, .base = 5, .first = 3, .what = "BaseInstance only, 2 triangles x 3 instances, base 5, first vertex 3" },
+        { .vs = VS_BO, .count = 6, .instances = 2, .base = 9, .indexed = true, .ioff = 2, .bvtx = 3, .what = "BaseInstance only, indexed 2 triangles x 2 instances, base 9, base vertex 3" },
+        /* mixed streams + the built-ins that need the draw's logical values */
+        { .vs = VS_MBV, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, -1, 0), .count = 6, .instances = 3, .first = 3, .what = "mixed streams, BaseVertex read, rate 1, 2 triangles x 3 instances, first vertex 3" },
+        { .vs = VS_MBV, .pv = PV(8, 24, 0, 16), .pi = PI(4, 16, 1, 2, 8), .count = 6, .instances = 5, .first = 3, .what = "mixed streams, BaseVertex read, rate 2, strides 24 / 16, buffer offsets 16 / 8, 2 triangles x 5 instances, first vertex 3" },
+        { .vs = VS_MII, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, -1, 0), .count = 6, .instances = 4, .base = 2, .what = "mixed streams, InstanceIndex read, rate 1, base 2 (firstInstance = base + n, no data moved)" },
+        { .vs = VS_MII, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, 2, 0), .count = 3, .instances = 4, .what = "mixed streams, InstanceIndex read, rate 2, 4 instances: REFUSED when split" },
+        { .vs = VS_MII, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, 2, 0), .count = 6, .instances = 1, .what = "mixed streams, InstanceIndex read, rate 2, 1 instance: drawn" },
         /* vertex step: per-vertex + per-instance stream */
         { .vs = VS_MIXED, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, -1, 0), .count = 3, .instances = 4,                .what = "step rate 1 (implicit), 4 instances" },
         { .vs = VS_MIXED, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, 1, 0),  .count = 3, .instances = 5, .base = 6,      .what = "step rate 1, 5 instances, base instance 6" },
@@ -263,6 +279,8 @@ int main(void) {
         { .vs = VS_MIXED, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, 2, 0),  .count = 3, .instances = 4, .base = 3,      .what = "step rate 2, 4 instances, base instance 3" },
         { .vs = VS_MIXED, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, 2, 0),  .count = 6, .instances = 1,                .what = "step rate 2, 1 instance, 2 triangles (sub-draws of instance 0 only)" },
         { .vs = VS_MIXED, .pv = PV(0, 8, 0, 0), .pi = PI(4, 24, 1, 2, 8), .count = 6, .instances = 3, .indexed = true, .ioff = 6, .bvtx = 3, .what = "step rate 2, indexed (offset 6, base vertex 3), 2 triangles x 3 instances" },
+        { .vs = VS_MIXED, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, 2, 0),  .count = 6, .instances = 5,                .what = "step rate 2, 5 instances, 2 triangles (elements 0,0,1,1,2)" },
+        { .vs = VS_MIXED, .pv = PV(8, 24, 0, 16), .pi = PI(4, 16, 1, 3, 8), .count = 6, .instances = 7, .first = 3,   .what = "step rate 3, 7 instances, 2 triangles, first vertex 3, strides 24 / 16, buffer offsets 16 / 8 (elements 0,0,0,1,1,1,2)" },
         { .vs = VS_MIXED, .pv = PV(0, 8, 0, 0), .pi = PI(0, 8, 1, 4, 0),  .count = 3, .instances = 2,                .what = "step rate 4, 2 instances (both element 0: coverage twice)" },
     };
     for (uint32_t i = 0; i < sizeof L / sizeof *L; i++) {

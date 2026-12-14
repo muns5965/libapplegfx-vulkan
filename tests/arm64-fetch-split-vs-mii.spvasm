@@ -1,0 +1,41 @@
+; vertex shader mii (fetch-split test; the mixed layout shader M plus a read of InstanceIndex whose value is multiplied by 0: only the built-in's USE differs from M): Location 0 = vec2 from the per-vertex stream, Location 1 = vec2 from the per-instance stream; gl_Position = vec4(a + b, 0, 1)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %a %b %pos %bi
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %bi BuiltIn InstanceIndex
+               OpDecorate %a Location 0
+               OpDecorate %b Location 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+        %pu = OpTypePointer Input %uint
+         %v2 = OpTypeVector %float 2
+         %v4 = OpTypeVector %float 4
+        %pv2 = OpTypePointer Input %v2
+        %pvo = OpTypePointer Output %v4
+          %a = OpVariable %pv2 Input
+          %b = OpVariable %pv2 Input
+        %pos = OpVariable %pvo Output
+         %bi = OpVariable %pu Input
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %av = OpLoad %v2 %a
+         %bv = OpLoad %v2 %b
+         %ax = OpCompositeExtract %float %av 0
+         %ay = OpCompositeExtract %float %av 1
+         %bx = OpCompositeExtract %float %bv 0
+         %by = OpCompositeExtract %float %bv 1
+         %iv = OpLoad %uint %bi
+        %ivf = OpConvertUToF %float %iv
+         %z0 = OpFMul %float %ivf %f0
+         %x0 = OpFAdd %float %ax %bx
+          %x = OpFAdd %float %x0 %z0
+          %y = OpFAdd %float %ay %by
+          %p = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd
