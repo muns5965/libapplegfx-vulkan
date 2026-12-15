@@ -2637,6 +2637,19 @@ if fs.is_file(meson.current_source_dir() / 'air2spv-texture-sample-lavapipe.c') 
     workdir : meson.current_source_dir() / '..')
 endif
 
+# P1 same-input measurement (Apple A17 Pro reference in tests/fixtures/metal-ref): R32_UINT image sampled through hand-written AIR declared texture2d<half>. Prints raw bits; no pass/fail. Skips (77) without a device.
+if fs.is_file(meson.current_source_dir() / 'p1-r32uint-half-lavapipe.c') and vulkan_dep.found()
+  p1_half_vk_test = executable('p1-r32uint-half-lavapipe',
+    'p1-r32uint-half-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DSRCDIR="' + meson.current_source_dir() + '"'],
+    build_by_default : true,
+  )
+  test('p1 r32uint sampled as half on lavapipe', p1_half_vk_test,
+    workdir : meson.current_source_dir() / '..')
+endif
+
 # S06 robustness: discard in nested loops / around an OpPhi merge / before a buffer store, image store and atomic, kill and demote, executed on a Vulkan 1.3 device (lavapipe) against a CPU reference.
 # Skips (77) without a device. Fixtures: tests/fixtures/gen-discard-robust-fixtures.sh, gen-discard-atomic-spv.sh.
 if fs.is_file(meson.current_source_dir() / 'air2spv-discard-robust-lavapipe.c') and vulkan_dep.found()
