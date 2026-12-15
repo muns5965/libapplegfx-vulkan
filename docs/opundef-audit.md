@@ -154,3 +154,5 @@ Not run: the full meson suite, CI, any device, Adreno / Apple GPU, the translati
 5. Add the constexpr-sampler MSL probe to the macOS compile-only job (section 3).
 
 See also `docs/air-math-extra-2026-12.md` (get_read_sampler re-checked: no change; static-init skip now warns).
+
+Update 2026-12-15: section 4 above is historical. `air.front_facing`, `air.sample_id` and the `air.sample_mask` input are translated now (see `docs/air-math-extra-2026-12.md`), `air.{,fast_,precise_}{asinh,acosh,atanh}` lower with the repairs listed there; the KNOWN-GAP lines of `air2spv-msaa-builtins-unit` are gone.
