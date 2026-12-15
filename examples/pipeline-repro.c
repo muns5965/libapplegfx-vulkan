@@ -20,6 +20,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--save-image") && i + 2 < argc) { save_k = (unsigned)atoi(argv[i + 1]); save_ppm = argv[i + 2]; i += 2; o.flags |= LAGFX_PIPELINE_REPRO_DRAW; }
         else if (!strcmp(argv[i], "--matrix")) o.flags |= LAGFX_PIPELINE_REPRO_MATRIX;
         else if (!strcmp(argv[i], "--m13")) o.flags |= LAGFX_PIPELINE_REPRO_M13;
+        else if (!strcmp(argv[i], "--vsx")) o.flags |= LAGFX_PIPELINE_REPRO_VSX;   /* the VX vertex-interface rows (env LAGFX_PIPELINE_VSX_FS / _DUMP / _ONLY / _REPEAT) */
         else if (!strcmp(argv[i], "--draw")) o.flags |= LAGFX_PIPELINE_REPRO_DRAW;
         else if (!strcmp(argv[i], "--list-capture-draws")) o.flags |= LAGFX_PIPELINE_REPRO_LIST_CAPTURE, list = 1;
         else if (!strcmp(argv[i], "--draw-timeout") && i + 1 < argc) o.draw_timeout_ms = (uint32_t)atoi(argv[++i]);
