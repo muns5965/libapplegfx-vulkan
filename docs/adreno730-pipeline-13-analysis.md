@@ -215,3 +215,7 @@ Proposed only (not implemented):
 5. Does the 23:27 id mapping hold, and can the missing 23:27 logs be supplied?
 6. Optionally, in a separate run, VkPipelineCreationFeedback and executable
    statistics for passing pipelines to compare against failing structure.
+
+## 8. Update from the Y700 run 20261215-081320 (APK 0.2 + b90edc2)
+
+See `docs/y700-0813-mapped-view-and-adreno13.md` section 2. Short form: first pipefail bundles (8: 2 Uber, 6 class S) are valid SPIR-V (spirv-val vulkan1.1spv1.4) and do NOT reproduce on lavapipe (pipeline-repro x3 each); `g7-pipe-spvfeat` also prints passing pipelines, and across 77 distinct (vs, fs, result) rows a VS with exactly two unread Location inputs failed 19/19 while one unread input passed 21/21 (class S is a VS-side effect, independent of FS size, also with a 128-byte stub FS); FS modules with 2 loops (8 KB, block-dispatch lowering) build, so loops alone do not trigger class U; three `vk=0` spvfeat rows that show the 286 KB module are spec-rt builds whose log fields kept the original SPIR-V.
