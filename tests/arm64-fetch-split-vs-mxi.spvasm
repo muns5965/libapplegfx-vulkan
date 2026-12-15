@@ -1,0 +1,48 @@
+; vertex shader mxi (fetch-split test, instance / base push-constant path): the mixed layout of mib (Location 0 per-vertex, Location 1 per-instance), the cell moved by InstanceIndex ALONE: +2 cells in x * (InstanceIndex & 1), +2 cells in y * ((InstanceIndex >> 1) & 1).
+; (InstanceIndex = base instance + n: a per-instance step rate >= 2 stream is read at element base + n / rate, a different value.)
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %a %b %pos %inst
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %a Location 0
+               OpDecorate %b Location 1
+               OpDecorate %inst BuiltIn InstanceIndex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+         %v2 = OpTypeVector %float 2
+         %v4 = OpTypeVector %float 4
+        %pv2 = OpTypePointer Input %v2
+       %pvo = OpTypePointer Output %v4
+      %puin = OpTypePointer Input %uint
+          %a = OpVariable %pv2 Input
+          %b = OpVariable %pv2 Input
+        %pos = OpVariable %pvo Output
+       %inst = OpVariable %puin Input
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+         %u1 = OpConstant %uint 1
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %iv = OpLoad %uint %inst
+         %s1 = OpBitwiseAnd %uint %iv %u1
+         %sh = OpShiftRightLogical %uint %iv %u1
+         %s2 = OpBitwiseAnd %uint %sh %u1
+        %s1f = OpConvertUToF %float %s1
+        %s2f = OpConvertUToF %float %s2
+        %oy0 = OpFNegate %float %s2f
+         %av = OpLoad %v2 %a
+         %bw = OpLoad %v2 %b
+         %ax = OpCompositeExtract %float %av 0
+         %ay = OpCompositeExtract %float %av 1
+         %bx = OpCompositeExtract %float %bw 0
+         %by = OpCompositeExtract %float %bw 1
+         %x0 = OpFAdd %float %ax %bx
+          %x = OpFAdd %float %x0 %s1f
+         %y0 = OpFAdd %float %ay %by
+          %y = OpFAdd %float %y0 %oy0
+          %p = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd

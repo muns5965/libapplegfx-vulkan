@@ -76,13 +76,15 @@ static void test_binding_cap(void) {
  * Direct execution (rr_run of a scene, capture on) -> capture directory -> cap_replay_pass rebuilds the scene from the capture ONLY (draw arguments incl. base instance / base vertex, the buffers of
  * every vertex stream, the layout comes from the resolver as the PSO dump would give it) -> rr_run -> byte compare with the captured post image = the direct execution's pixels. The direct picture is
  * also checked against an expected image computed here from the draw arguments (the cell each instance lands in), not by the executor. Metal semantics of base instance (element = base + n / rate) are INFER. */
-typedef struct { const char *what; int vs; /* 0 mixed (two streams), 1 InstanceIndex, 2 BaseInstance */ bool fetch, indexed; uint32_t pvslot, pislot, pvstride, pistride, pvoff, pioff, pvbo, pibo, rate, instances, base, first, bvtx; } rt_cfg_t;
-static const rt_cfg_t *g_rtc; static VkShaderModule g_rt_m[5]; static VkDescriptorSetLayout g_rt_dsl; static VkPipelineLayout g_rt_pl;
-static const uint8_t k_rt_cell[16] = { 0, 5, 10, 15, 3, 6, 9, 12, 1, 4, 7, 11, 2, 8, 13, 14 };   /* element e of the per-instance stream names the cell it draws in */
+typedef struct { const char *what; int vs; /* 0 mixed (two streams), 1 InstanceIndex, 2 BaseInstance, 3 InstanceIndex - BaseInstance (ib), 4 mib (two streams, per-instance cells moved by (InstanceIndex - BaseInstance) and BaseInstance), 5 mxi (two streams, moved by InstanceIndex) */ bool fetch, indexed; uint32_t pvslot, pislot, pvstride, pistride, pvoff, pioff, pvbo, pibo, rate, instances, base, first, bvtx; } rt_cfg_t;
+static const rt_cfg_t *g_rtc; static VkShaderModule g_rt_m[12];
+static bool rt_two(int vs) { return vs == 0 || vs == 4 || vs == 5; }   /* shaders with a second (per-instance) stream */ static VkDescriptorSetLayout g_rt_dsl; static VkPipelineLayout g_rt_pl;
+static const uint8_t k_rt_cell[16] = { 0, 5, 10, 15, 3, 6, 9, 12, 1, 4, 7, 11, 2, 8, 13, 14 };
+static const uint8_t k_rt_cm2[16] = { 0, 5, 1, 4, 4, 1, 5, 0, 5, 0, 4, 1, 1, 4, 0, 5 };   /* mib / mxi: element e names a cell of the 2x2 corner region; the built-ins move it by 0 / 2 cells in x and y */   /* element e of the per-instance stream names the cell it draws in */
 static uint32_t rt_pf(uint8_t *b, uint32_t o, uint8_t tag, uint32_t v) { b[o] = tag, b[o + 1] = 4; memcpy(b + o + 2, &v, 4); return o + 6; }
 static uint32_t rt_blob(uint8_t *b, const rt_cfg_t *c) {   /* serialized MTLVertexDescriptor: attributes (loc, Float2 = 29, offset, buffer) and one layout entry per buffer (buffer, step function, step rate, stride); grammar of tests/arm64-vertex-mixed-unit.c */
     memset(b, 0, 512);
-    const uint32_t na = c->vs == 0 ? 2u : 1u; uint32_t o = 16;
+    const uint32_t na = rt_two(c->vs) ? 2u : 1u; uint32_t o = 16;
     b[o++] = 1; o = rt_pf(b, o, 3, 7);
     uint8_t asec[200] = { 0 }, lsec[200] = { 0 }; uint32_t sa = 4u + 4u * na, sl = 4u + 4u * na;
     memcpy(asec, &na, 4), memcpy(lsec, &na, 4);
@@ -115,13 +117,15 @@ static VkShaderModule rt_mod(struct lagfx_vk_state *vk, int k, const uint32_t *c
 static bool rt_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *t, uint32_t ref, const uint32_t e[3], lagfx_a64_pipeline_src_t *out) {
     (void)ctx; (void)t; (void)ref; (void)e;
     struct lagfx_vk_state *vk = ((lagfx_device_t *)p->dev)->vk; const rt_cfg_t *c = g_rtc;
-    const uint32_t *vsp = c->vs == 0 ? k_vs_mixed_spv : c->vs == 1 ? k_vs_fs_ii_spv : k_vs_fs_bo_spv; const size_t vsz = c->vs == 0 ? sizeof k_vs_mixed_spv : c->vs == 1 ? sizeof k_vs_fs_ii_spv : sizeof k_vs_fs_bo_spv;
+    static const uint32_t *const tab[6] = { k_vs_mixed_spv, k_vs_fs_ii_spv, k_vs_fs_bo_spv, k_vs_fs_ib_spv, k_vs_fs_mib_spv, k_vs_fs_mxi_spv };
+    static const size_t tsz[6] = { sizeof k_vs_mixed_spv, sizeof k_vs_fs_ii_spv, sizeof k_vs_fs_bo_spv, sizeof k_vs_fs_ib_spv, sizeof k_vs_fs_mib_spv, sizeof k_vs_fs_mxi_spv };
+    const uint32_t *vsp = tab[c->vs]; const size_t vsz = tsz[c->vs];
     uint8_t blob[512]; lagfx_a64_pdesc_t pd; const uint32_t n = rt_blob(blob, c);
     if (!lagfx_a64_pdesc_decode(blob, n, NULL, NULL, &pd)) return false;
     memset(out, 0, sizeof *out);
     out->desc.vertex_shader = rt_mod(vk, c->vs, vsp, vsz); out->desc.vertex_spv = vsp, out->desc.vertex_spv_bytes = vsz;
     if (c->fetch) {
-        out->desc.fragment_shader = rt_mod(vk, 3, k_fs_fetch_spv, sizeof k_fs_fetch_spv);
+        out->desc.fragment_shader = rt_mod(vk, 10, k_fs_fetch_spv, sizeof k_fs_fetch_spv);
         if (!g_rt_dsl) {
             VkDescriptorSetLayoutBinding lb = { .binding = 24, .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
             VkDescriptorSetLayoutCreateInfo dl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &lb };
@@ -132,9 +136,9 @@ static bool rt_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t
         out->desc.layout = g_rt_pl, out->dsl = g_rt_dsl; out->desc.fragment_spv = k_fs_fetch_spv, out->desc.fragment_spv_bytes = sizeof k_fs_fetch_spv;
         out->n_bind = 1, out->bind[0].binding = 24, out->bind[0].kind = LAGFX_A64_BIND_INPUT, out->bind[0].stage = 1, out->bind[0].metal_index = 0;
     } else {
-        out->desc.fragment_shader = rt_mod(vk, 4, k_fs_spv, sizeof k_fs_spv); out->desc.layout = vk->empty_layout; out->desc.fragment_spv = k_fs_spv, out->desc.fragment_spv_bytes = sizeof k_fs_spv;
+        out->desc.fragment_shader = rt_mod(vk, 11, k_fs_spv, sizeof k_fs_spv); out->desc.layout = vk->empty_layout; out->desc.fragment_spv = k_fs_spv, out->desc.fragment_spv_bytes = sizeof k_fs_spv;
     }
-    const uint32_t nin = c->vs == 0 ? 2u : 1u; out->desc.n_vtx_inputs = (uint8_t)nin;
+    const uint32_t nin = rt_two(c->vs) ? 2u : 1u; out->desc.n_vtx_inputs = (uint8_t)nin;
     for (uint32_t a = 0; a < nin; a++) {
         out->desc.vtx_in_loc[a] = (uint8_t)a, out->desc.vtx_in_comp[a] = 2; out->desc.vtx_in_src_known[a] = 1, out->desc.vtx_in_buf_known[a] = 1;
         out->desc.vtx_in_src_off[a] = a ? c->pioff : c->pvoff, out->desc.vtx_in_buf[a] = a ? c->pislot : c->pvslot;
@@ -144,7 +148,17 @@ static bool rt_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t
     out->desc.vtx_divisor_max = vk->vtx_divisor_max;
     return true;
 }
-static uint32_t rt_cell(const rt_cfg_t *c, uint32_t n) { return c->vs == 0 ? k_rt_cell[c->base + n / (c->rate ? c->rate : 1u)] : c->vs == 1 ? (c->base + n) & 15u : c->base & 15u; }
+static uint32_t rt_cell(const rt_cfg_t *c, uint32_t n) {   /* the cell instance n lands in, from the draw arguments (Metal, INFER: InstanceIndex = base + n, BaseInstance = base, element = base + n / rate) */
+    const uint32_t ie = c->base + n / (c->rate ? c->rate : 1u), ii = c->base + n;
+    switch (c->vs) {
+    case 0: return k_rt_cell[ie];
+    case 1: return ii & 15u;
+    case 3: return n & 15u;
+    case 4: return k_rt_cm2[ie] + 2u * (n & 1u) + 8u * (c->base & 1u);
+    case 5: return k_rt_cm2[ie] + 2u * (ii & 1u) + 8u * ((ii >> 1) & 1u);
+    default: return c->base & 15u;
+    }
+}
 static int rt_one(const rt_cfg_t *c, const char *mode) {
     static rr_scene_t s; static uint8_t vbuf[0x1000], cbuf[0x1000], ibuf[64];
     memset(&s, 0, sizeof s); s.name = "rt"; s.w = s.h = 16; s.vb_override = -1; s.ntarget = 1; s.target_ref[0] = REF_RT0; s.load[0] = 2; s.clear[0][2] = 1.0, s.clear[0][3] = 1.0;
@@ -154,7 +168,7 @@ static int rt_one(const rt_cfg_t *c, const char *mode) {
     memset(vbuf, 0x77, sizeof vbuf); memset(cbuf, 0x77, sizeof cbuf);
     const uint32_t vs0 = c->indexed ? c->bvtx : c->first;
     for (uint32_t i = 0; i < 6; i++) { float v[2] = { quad[i][0] / 8.0f - 1.0f, 1.0f - quad[i][1] / 8.0f }; memcpy(vbuf + c->pvbo + (vs0 + i) * c->pvstride + c->pvoff, v, 8); }
-    for (uint32_t e = 0; e < 16; e++) { const uint32_t cl = k_rt_cell[e]; float v[2] = { 0.5f * (float)(cl & 3u), -0.5f * (float)(cl >> 2) }; memcpy(cbuf + c->pibo + e * c->pistride + c->pioff, v, 8); }
+    for (uint32_t e = 0; e < 16; e++) { const uint32_t cl = (c->vs == 4 || c->vs == 5) ? k_rt_cm2[e] : k_rt_cell[e]; float v[2] = { 0.5f * (float)(cl & 3u), -0.5f * (float)(cl >> 2) }; memcpy(cbuf + c->pibo + e * c->pistride + c->pioff, v, 8); }
     for (uint32_t i = 0; i < 6; i++) { uint16_t v = (uint16_t)i; memcpy(ibuf + 2 * i, &v, 2); }
     scene_add(&s, (rr_obj_t){ .ref = REF_VTX, .kind = RR_BUF, .data = vbuf, .len = sizeof vbuf, .alloc = 0x4000 });
     scene_add(&s, (rr_obj_t){ .ref = REF_UNI, .kind = RR_BUF, .data = cbuf, .len = sizeof cbuf, .alloc = 0x4000 });
@@ -164,7 +178,7 @@ static int rt_one(const rt_cfg_t *c, const char *mode) {
     dr->pso = 3020u; dr->count = 6; dr->instances = c->instances; dr->start = c->first; dr->base_instance = c->base; dr->base_vertex = (int32_t)c->bvtx; dr->has_vp = true; dr->vp[2] = 16, dr->vp[3] = 16, dr->vp[5] = 1;
     if (c->indexed) dr->index_ref = REF_IDX; else dr->base_vertex = 0;
     dr->vb[dr->nvb++] = (rr_slot_t){ c->pvslot, REF_VTX, c->pvbo };
-    if (c->vs == 0) dr->vb[dr->nvb++] = (rr_slot_t){ c->pislot, REF_UNI, c->pibo };
+    if (rt_two(c->vs)) dr->vb[dr->nvb++] = (rr_slot_t){ c->pislot, REF_UNI, c->pibo };
     g_rr_resolver = rt_resolver;
     char tmp[] = "/tmp/rr-rt-XXXXXX"; assert(mkdtemp(tmp));
     setenv("LAGFX_ARM64_DUMP_DIR", tmp, 1); lagfx_a64_dump_reset(); lagfx_a64_capture_reset(); setenv("LAGFX_ARM64_DUMP", "1", 1); setenv("LAGFX_ARM64_DUMP_DATA", "1", 1);
@@ -189,11 +203,11 @@ static int rt_one(const rt_cfg_t *c, const char *mode) {
     static dump_t nodump; uint32_t ncmp = 0, nbd = 0;
     int rc = cap_replay_pass(cap, &nodump, &cap->passes[0], NULL, &ncmp, &nbd);
     if (rc != 0 || ncmp < 256u || nbd) { printf("FAIL [%s] %s: replay rc %d, %u compared, %u differ\n", mode, c->what, rc, ncmp, nbd); bad = 1; }
-    if (c->base || c->vs == 0) {   /* negative tests: the replay really uses base instance / the second stream's buffer */
+    if (c->base || rt_two(c->vs)) {   /* negative tests: the replay really uses base instance / the second stream's buffer */
         char path[400]; snprintf(path, sizeof path, "%s/index.txt", tmp);
         FILE *f = fopen(path, "rb"); static char txt[1 << 18]; size_t n = f ? fread(txt, 1, sizeof txt - 1, f) : 0; if (f) fclose(f); txt[n] = 0;
         char bi[40]; snprintf(bi, sizeof bi, " base_instance=%u ", c->base); char *q = c->base ? strstr(txt, bi) : NULL;
-        if (c->base && c->vs != 0 && q) {   /* another base instance in the capture: the replay must now differ from the captured post image */
+        if (c->base && !rt_two(c->vs) && c->vs != 3 && q) {   /* (vs 3 shows InstanceIndex - BaseInstance = n: its picture does not depend on the base instance, so a changed base cannot be seen in it by design)   /* another base instance in the capture: the replay must now differ from the captured post image */
             char t2[1 << 18]; snprintf(t2, sizeof t2, "%.*s base_instance=%u %s", (int)(q - txt), txt, c->base + 1u, q + strlen(bi));
             FILE *g = fopen(path, "wb"); fwrite(t2, 1, strlen(t2), g); fclose(g);
             lagfx_cap_t *c2 = lagfx_cap_load(tmp, &err); uint32_t n2 = 0, b2 = 0; int rc2 = c2 ? cap_replay_pass(c2, &nodump, &c2->passes[0], NULL, &n2, &b2) : 2;
@@ -201,7 +215,7 @@ static int rt_one(const rt_cfg_t *c, const char *mode) {
             if (c2) lagfx_cap_free(c2);
             FILE *h = fopen(path, "wb"); fwrite(txt, 1, n, h); fclose(h);
         }
-        if (c->vs == 0) {   /* drop the kind=vertex line: SKIP (77), never a replay with one stream fewer */
+        if (rt_two(c->vs)) {   /* drop the kind=vertex line: SKIP (77), never a replay with one stream fewer */
             char *kv = strstr(txt, "kind=vertex"); if (kv) { char *ls = kv; while (ls > txt && ls[-1] != '\n') ls--; char *le = strchr(kv, '\n'); char t3[1 << 18]; snprintf(t3, sizeof t3, "%.*s%s", (int)(ls - txt), txt, le ? le + 1 : "");
                 FILE *g = fopen(path, "wb"); fwrite(t3, 1, strlen(t3), g); fclose(g);
                 lagfx_cap_t *c3 = lagfx_cap_load(tmp, &err); uint32_t n3 = 0, b3 = 0; int rc3 = c3 && c3->ndraws == 1 ? cap_replay_pass(c3, &nodump, &c3->passes[0], NULL, &n3, &b3) : 2;
@@ -227,12 +241,21 @@ static int test_capture_roundtrip(void) {
         { .what = "FETCH, two streams, rate 2, 5 instances (elements 0,0,1,1,2)", .vs = 0, .fetch = true, .pvslot = 0, .pislot = 1, .pvstride = 8, .pistride = 8, .rate = 2, .instances = 5 },
         { .what = "FETCH, two streams, rate 1, base instance 4, 3 instances", .vs = 0, .fetch = true, .pvslot = 0, .pislot = 1, .pvstride = 8, .pistride = 8, .rate = 1, .instances = 3, .base = 4 },
         { .what = "FETCH, single stream, BaseInstance only, base 6, 4 instances", .vs = 2, .fetch = true, .pvstride = 8, .instances = 4, .base = 6 },
+        /* the combinations of the instance / base push-constant path (docs/field-audit-fetch-split.md section 7): the capture keeps base instance / vertex streams, the replay (split again) reproduces the values the shader sees */
+        { .what = "single stream, InstanceIndex - BaseInstance, base 3, 4 instances", .vs = 3, .pvstride = 8, .instances = 4, .base = 3 },
+        { .what = "FETCH, single stream, InstanceIndex - BaseInstance, base 3, 4 instances", .vs = 3, .fetch = true, .pvstride = 8, .instances = 4, .base = 3 },
+        { .what = "FETCH, single stream, InstanceIndex - BaseInstance, indexed, base instance 5, base vertex 3, 3 instances", .vs = 3, .fetch = true, .pvstride = 8, .instances = 3, .base = 5, .indexed = true, .bvtx = 3 },
+        { .what = "two streams, mib (InstanceIndex - BaseInstance and BaseInstance), rate 1, base 1, 4 instances", .vs = 4, .pvslot = 0, .pislot = 1, .pvstride = 8, .pistride = 8, .rate = 1, .instances = 4, .base = 1 },
+        { .what = "FETCH, two streams, mib, rate 1, base 1, 4 instances", .vs = 4, .fetch = true, .pvslot = 0, .pislot = 1, .pvstride = 8, .pistride = 8, .rate = 1, .instances = 4, .base = 1 },
+        { .what = "FETCH, two streams (slots 2 / 1, strides 24 / 16, attr offsets 8 / 4, buffer offsets 16 / 8), mib, rate 2, base 3, 5 instances", .vs = 4, .fetch = true, .pvslot = 2, .pislot = 1, .pvstride = 24, .pistride = 16, .pvoff = 8, .pioff = 4, .pvbo = 16, .pibo = 8, .rate = 2, .instances = 5, .base = 3 },
+        { .what = "FETCH, two streams, mxi (InstanceIndex), rate 2, base 2, 5 instances, first vertex 3", .vs = 5, .fetch = true, .pvslot = 0, .pislot = 1, .pvstride = 8, .pistride = 8, .rate = 2, .instances = 5, .base = 2, .first = 3 },
+        { .what = "FETCH, two streams, mxi, rate 3, indexed (base vertex 3), 7 instances", .vs = 5, .fetch = true, .pvslot = 0, .pislot = 3, .pvstride = 16, .pistride = 24, .pioff = 8, .rate = 3, .instances = 7, .indexed = true, .bvtx = 3 },
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof L / sizeof *L; i++) {
         const rt_cfg_t *c = &L[i];
-        if (c->vs == 0 && c->rate > 1u && !g_dev->vk->vtx_divisor_max) { printf("SKIP %s: no instance-rate divisor\n", c->what); continue; }
-        if (c->vs == 0 && c->rate > 1u && c->base && !g_dev->vk->vtx_divisor_nzfi) { printf("SKIP %s: no supportsNonZeroFirstInstance\n", c->what); continue; }
+        if (rt_two(c->vs) && c->rate > 1u && !g_dev->vk->vtx_divisor_max) { printf("SKIP %s: no instance-rate divisor\n", c->what); continue; }
+        if (rt_two(c->vs) && c->rate > 1u && c->base && !g_dev->vk->vtx_divisor_nzfi && !(c->fetch && !lagfx_vk_raster_order(g_dev->vk))) {   /* a split fetch draw takes firstInstance 0 (instance / base push-constant path): drawn without supportsNonZeroFirstInstance */ printf("SKIP %s: no supportsNonZeroFirstInstance\n", c->what); continue; }
         bad += rt_one(c, mode);
     }
     rr_close();
