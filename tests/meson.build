@@ -1803,6 +1803,8 @@ if fs.is_file(meson.current_source_dir() / 'arm64-fetch-split-unit.c') and vulka
   test('arm64 fetch split vs instance / step / base values, split, dynamic rendering (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1'])
   test('arm64 fetch split vs instance / step / base values, split, legacy render pass (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'])
   test('arm64 fetch split vs instance / step / base values, split, no instance-rate divisor (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1', 'LAGFX_VK_NO_VERTEX_DIVISOR=1'])
+  test('arm64 fetch split, instance / base push-constant path OFF (the combinations it covers are refused as before), dynamic rendering (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_NO_RASTER_ORDER=1', 'LAGFX_FBF_NO_INSTBASE=1'])
+  test('arm64 fetch split, instance / base push-constant path OFF (the combinations it covers are refused as before), legacy render pass (unit, lavapipe)', fsplit_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1', 'LAGFX_FBF_NO_INSTBASE=1'])
 endif
 
 # Compute dispatch field audit (docs/field-audit-compute.md): grid / threadgroup sizes, dispatchThreads, buffer offsets (203 / 207), threadgroup memory (211), indirect: CPU model, hand-written SPIR-V kernels.
@@ -2744,6 +2746,15 @@ spv_variants_test = executable('spv-variants-unit',
   build_by_default : true,
 )
 test('spv diagnostic variants (unit)', spv_variants_test)
+
+# The instance / base push-constant rewrite of the framebuffer-fetch split path (production code in spv_variants.c).
+spv_instbase_test = executable('spv-instbase-unit',
+  'spv-instbase-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('spv instance / base push-constant rewrite (unit)', spv_instbase_test)
 
 spv_body_variants_test = executable('spv-body-variants-unit',
   'spv-body-variants-unit.c',

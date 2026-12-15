@@ -715,7 +715,8 @@ typedef struct lagfx_protocol {
                 uint64_t blend_off_format;             /* pipeline slots built with blending OFF because the attachment format has no COLOR_ATTACHMENT_BLEND feature (VUID-vkCmdDraw-blendEnable-04727) */
                 uint64_t target_not_attachable;        /* a pass named a texture whose format/usage cannot be a colour attachment on this device */
                 uint64_t fbf_class_mismatch;           /* draws skipped: the fragment shader reads an input attachment as float/uint/sint but the attachment format is another class (VUID-vkCmdDraw-format-07753) */
-                uint64_t fbf_split_draws, fbf_split_subdraws, fbf_split_capped, fbf_split_unsupported;   /* framebuffer-fetch draws without rasterization-order access: draws recorded one primitive at a time / the sub-draws made / draws over the cap (drawn whole) / topologies not split (drawn whole) */
+                uint64_t fbf_split_draws, fbf_split_subdraws, fbf_split_capped, fbf_split_unsupported;
+                uint64_t fbf_ibr_draws, fbf_ibr_variants, fbf_ibr_refused;   /* split draws recorded with the instance / base push-constant vertex variant / such variants made (one per pipeline object) / draws that needed it and were refused (no vertex SPIR-V, rewrite does not apply, a vertex module already replaced, layout) */   /* framebuffer-fetch draws without rasterization-order access: draws recorded one primitive at a time / the sub-draws made / draws over the cap (drawn whole) / topologies not split (drawn whole) */
                 uint64_t msaa_refused;                 /* textures refused because the guest descriptor names more than one sample (PVG sample-count field is not wired to the Vulkan multisample path: see src/vulkan/msaa.h) */
                 uint64_t devinfo_msaa_clamped;         /* guest device-info MSAASamples lowered because the host cannot do the advertised count */
             } fmt;

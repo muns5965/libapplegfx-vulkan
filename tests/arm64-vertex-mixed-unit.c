@@ -70,7 +70,7 @@ static uint32_t build_blob(uint8_t *b, size_t cap, const sattr_t *A, uint32_t na
 
 /* ---- the pipeline ---- */
 typedef struct { uint32_t off, stride, slot; int func; int64_t rate; uint32_t vb_off; } st_t;   /* one stream: attribute offset, layout stride, Metal buffer slot, step function / rate (-1 = not serialized), buffer offset */
-static struct { sattr_t A[8]; uint32_t na; slay_t L[8]; uint32_t nl; uint32_t in_off[2], in_buf[2]; uint32_t n_in; VkShaderModule m[3]; bool refused_decode; } g_s;
+static struct { sattr_t A[8]; uint32_t na; slay_t L[8]; uint32_t nl; uint32_t in_off[4], in_buf[4]; uint32_t n_in; VkShaderModule m[3]; bool refused_decode; } g_s;
 static VkShaderModule mod(struct lagfx_vk_state *vk, int slot, const uint32_t *code, size_t bytes) {
     if (!g_s.m[slot]) {
         VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bytes, .pCode = code };

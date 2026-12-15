@@ -1,0 +1,52 @@
+; vertex shader sib (fetch-split test, instance / base push-constant path): ib with the built-ins declared as SIGNED 32-bit integers (OpTypeInt 32 1): cell = InstanceIndex - BaseInstance
+; (the original ib comment follows): Location 0 = vec2 (NDC position of the triangle in cell 0); the triangle is moved to cell C (offset ((C&3)*0.5, -((C>>2)&3)*0.5), the cell origin of the 4x4 grid on a 16x16 target)
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpExtension "SPV_KHR_shader_draw_parameters"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %a %pos %inst %binst
+               OpDecorate %pos BuiltIn Position
+               OpDecorate %a Location 0
+               OpDecorate %inst BuiltIn InstanceIndex
+               OpDecorate %binst BuiltIn BaseInstance
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+         %v2 = OpTypeVector %float 2
+         %v4 = OpTypeVector %float 4
+        %pv2 = OpTypePointer Input %v2
+       %pvo = OpTypePointer Output %v4
+      %puin = OpTypePointer Input %int
+          %a = OpVariable %pv2 Input
+        %pos = OpVariable %pvo Output
+       %inst = OpVariable %puin Input
+      %binst = OpVariable %puin Input
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+        %fh = OpConstant %float 0.5
+         %u2 = OpConstant %int 2
+         %u3 = OpConstant %int 3
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %iv = OpLoad %int %inst
+         %bv = OpLoad %int %binst
+       %cell = OpISub %int %iv %bv
+         %cx = OpBitwiseAnd %int %cell %u3
+         %cs = OpShiftRightLogical %int %cell %u2
+         %cy = OpBitwiseAnd %int %cs %u3
+        %cxf = OpConvertSToF %float %cx
+        %cyf = OpConvertSToF %float %cy
+         %ox = OpFMul %float %cxf %fh
+        %oy0 = OpFMul %float %cyf %fh
+         %oy = OpFNegate %float %oy0
+         %av = OpLoad %v2 %a
+         %ax = OpCompositeExtract %float %av 0
+         %ay = OpCompositeExtract %float %av 1
+          %x = OpFAdd %float %ax %ox
+          %y = OpFAdd %float %ay %oy
+          %p = OpCompositeConstruct %v4 %x %y %f0 %f1
+               OpStore %pos %p
+               OpReturn
+               OpFunctionEnd

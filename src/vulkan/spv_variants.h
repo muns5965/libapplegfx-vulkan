@@ -58,6 +58,12 @@ int lagfx_spv_variant_drop_unused_inputs(const uint32_t *in, size_t words, uint3
 int lagfx_spv_variant_float_inputs_as_int(const uint32_t *in, size_t words, uint32_t u_mask, uint32_t s_mask, uint32_t **out, size_t *out_words, char *info, size_t cap);
 int lagfx_spv_variant_float_inputs_as_uint(const uint32_t *in, size_t words, uint32_t loc_mask, uint32_t **out, size_t *out_words, char *info, size_t cap);
 
+
+/* PRODUCTION (framebuffer-fetch split, docs/field-audit-fetch-split.md section 7): OpLoad of the InstanceIndex / BaseInstance / BaseVertex built-ins read a PushConstant block { uint inst_add, base_instance, base_vertex } instead:
+ * InstanceIndex -> (load) + inst_add, BaseInstance -> base_instance, BaseVertex -> base_vertex. Returns the number of loads rewritten, 0 = none read (no output), -1 = does not apply (reason in info; no output). */
+#define LAGFX_IBR_PC_BYTES 12u
+int lagfx_spv_variant_instbase(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap);
+
 /* Minimal valid stage stubs ("main"; vertex writes gl_Position = (0,0,0,1) and has no inputs / outputs; fragment writes nothing). */
 extern const uint32_t lagfx_stub_vs_spv[67], lagfx_stub_fs_spv[32];
 

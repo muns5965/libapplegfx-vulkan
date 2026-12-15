@@ -1,7 +1,7 @@
 # Framebuffer-fetch split draws: which logical Metal values a sub-draw keeps, per combination
 
-Branch `a1d-fbf` (base 259fe90). Host evidence only (lavapipe, Vulkan 1.4, no GPU, no Metal): nothing here is a statement about a device or about Apple hardware.
-Code: `fbf_split_plan` / `fbf_draw_split` in `src/protocol/arm64_exec_run.c`. Tests: `tests/arm64-fetch-split-unit.c` (split vs non-split, independent coverage model), `tests/arm64-replay-unit.c` (capture -> replay round trip).
+Branches `a1d-fbf` (base 259fe90; sections 1 - 6) and `a1e-instbase` (base 7bdba4f; section 7, option A built for the combinations below). Host evidence only (lavapipe, Vulkan 1.4, no GPU, no Metal): nothing here is a statement about a device or about Apple hardware.
+Code: `fbf_split_plan` / `fbf_draw_split` / `fbf_ibr_wanted` / `ibr_variant` in `src/protocol/arm64_exec_run.c`, the SPIR-V rewrite `lagfx_spv_variant_instbase` in `src/vulkan/spv_variants.c`. Tests: `tests/arm64-fetch-split-unit.c` (split vs non-split, independent coverage model), `tests/spv-instbase-unit.c` (the rewrite), `tests/arm64-replay-unit.c` (capture -> replay round trip).
 Companion: `docs/field-audit-vertex-step.md` (wire facts of the step function / rate, the first defect report).
 
 ## 0. Status classes (kept distinct everywhere; a refusal is never recorded as a fix)
@@ -44,17 +44,17 @@ Chosen: **C**. In `fbf_shift_t`: `inst_shift` (firstInstance = base for every su
 | # | Combination | Class | Evidence / counter |
 |---|---|---|---|
 | 1 | perInstance rate 2..4, more than one instance, shader reads neither InstanceIndex nor BaseInstance, base instance 0 | **정상 구현** | `arm64-fetch-split-unit`: "step rate 2/3/4 ..." configs (elements 0,0,1,1,2 / 0,0,0,1,1,1,2), strides 24/16, buffer offsets 16/8, indexed + base vertex; 3 modes, 0 failures; mutation check (disabling the rebind) makes 10 configs fail |
-| 2 | the same with base instance != 0 | **임시 안전조치** on lavapipe (`supportsNonZeroFirstInstance` = 0: the pre-split check refuses it, split or not, `vtx_step_base_instance_skipped`). On a device that reports the property the split code is the same path as row 1 with `firstInstance = base`; **미검증** (no such device here) | `arm64-fetch-split-unit` expects the refusal on lavapipe |
-| 3 | perInstance rate >= 2, more than one instance, shader reads **InstanceIndex** (or no SPIR-V to check) | **임시 안전조치**; design D/A diagnosed | `vtx_step_split_skipped`; `mii` shader config "REFUSED when split" |
+| 2 | the same with base instance != 0 | **정상 구현** for a split draw (section 7: `firstInstance` 0, data moved by `base + n / rate`; needs no `supportsNonZeroFirstInstance`; lavapipe, 3 render modes). **임시 안전조치** remains for a draw that is NOT split (one primitive, one instance, or rasterization order available) on a device without `supportsNonZeroFirstInstance` (`vtx_step_base_instance_skipped`, unchanged). On a device that reports the property the old path is not used for these draws either: **미검증** on such a device (none here) | `arm64-fetch-split-unit` "mib: step rate 2 ... base 3", "m4 ... base 3"; refusal kept under `LAGFX_FBF_NO_INSTBASE=1` |
+| 3 | perInstance rate >= 2, more than one instance, shader reads **InstanceIndex** | **정상 구현** (section 7; lavapipe, 3 render modes). **임시 안전조치** (`vtx_step_split_skipped`, unchanged) only when the vertex SPIR-V is missing / cannot be rewritten (`fbf_ibr_refused`), or with `LAGFX_FBF_NO_INSTBASE=1` | `mii`, `mxi`, `mib`, `m4` configs |
 | 4 | shader reads **BaseInstance only**, more than one instance (any base) | **정상 구현** | `bo` shader configs (base 0 / 3 / 5 / 9, non-indexed, indexed, first vertex): each instance lands in the cell named by the draw's base instance; mutation check (firstInstance = base + n) makes them fail |
-| 5 | shader reads **InstanceIndex AND BaseInstance** (the `InstanceIndex - BaseInstance` idiom), more than one instance | **임시 안전조치**; option A **진단 완료**, 미구현 | `fbf_split_unsupported`; `ib` shader configs |
+| 5 | shader reads **InstanceIndex AND BaseInstance** (the `InstanceIndex - BaseInstance` idiom), more than one instance | **정상 구현** (section 7; unsigned and signed 32-bit built-in types). **임시 안전조치** (`fbf_split_unsupported`) only when the rewrite is not possible, or with `LAGFX_FBF_NO_INSTBASE=1` | `ib`, `sib`, `mib`, `m4` configs |
 | 6 | shader reads **BaseVertex** of a non-indexed draw with more than one primitive, no `VertexIndex` | **정상 구현** | `bv` and `mbv` configs: 2 / 3 triangles, with 1..5 instances, first vertex 0 / 3; mixed streams with rate 1 and 2 |
-| 7 | the same, shader also reads `VertexIndex` | **임시 안전조치** (VertexIndex would be `first + i`, Metal's `first + k*step + i`); option A **진단 완료** | `fbf_split_unsupported` (no test shader exists for this one: covered by code reading only) |
+| 7 | the same, shader also reads `VertexIndex` | **정상 구현** (section 7: firstVertex stays `first + k*step`, so `VertexIndex` is Metal's `first + k*step + i`; only `BaseVertex` is replaced by the push constant `first`; lavapipe, 3 render modes). 임시 안전조치 only without a rewritable SPIR-V / with `LAGFX_FBF_NO_INSTBASE=1` | `bvx` configs |
 | 8 | indexed draw, BaseVertex | unchanged: **정상 구현** (Vulkan `vertexOffset` is the logical value in every sub-draw) | `bv` indexed config, `ii` indexed config |
 | 9 | InstanceIndex only / no built-in, instance-rate streams of rate 1, base instance, first vertex | unchanged: **정상 구현** (`firstInstance = base + n`, no rebinding) | existing configs of `arm64-fetch-split-unit` |
 | 10 | the shifted offset would leave its buffer / unknown stride / more bindings than the decoder reports | **임시 안전조치** | `fbf_split_unsupported`; code reading only (no test) |
 | 11 | two vertex streams (one per-vertex + one per-instance), different strides / slots / attribute and buffer offsets | **정상 구현** for the configs tested (rows 1, 4, 6) | `mbv` / `mixed` configs |
-| 12 | three or four streams in a split draw with a shift | **진단 완료** (the code loops over all bindings; no test with three streams exists) | none |
+| 12 | three or four streams in a split draw with a shift | **정상 구현** for the section 7 combinations (3 streams: first-stream attribute interleaved; 4 streams: per-vertex, per-instance x2, per-vertex; rates 1 / 1, 2 / 3, 3 / 2; strides 24 / 16, buffer offsets 16 / 8; indexed). The old (non-section-7) shift modes with 3 - 4 streams are not tested | `m4` configs |
 | 13 | `PrimitiveId` in the fragment shader, strips below Vulkan 1.3 with cull / stencil, split over the 16384 cap | unchanged: **임시 안전조치** (`fbf_split_unsupported` / `fbf_split_capped`) | not touched here |
 
 ## 5. Capture / replay
@@ -74,3 +74,62 @@ Chosen: **C**. In `fbf_shift_t`: `inst_shift` (firstInstance = base for every su
 * No device run (Adreno / Mali / Apple). Only lavapipe, `supportsNonZeroFirstInstance` = 0, so the base-instance-with-divisor path (row 2) has never executed here.
 * Sub-draw cap (16384), PrimitiveId, strip facing and the other refusals are not part of this change.
 * Behaviour change: every draw this branch draws was refused before (rows 1, 4, 6); no previously drawn draw takes another path (rate-1 / InstanceIndex-only draws never set `inst_shift` / `vtx_shift`, so they record exactly the sub-draws they did). The refusal set only shrank.
+
+## 7. Instance / base push-constant path (branch `a1e-instbase`, base 7bdba4f)
+
+Everything in this section is host evidence on lavapipe (Vulkan 1.4, no GPU, no Apple hardware). The Metal values it reproduces are the section 1 INFER values, none verified.
+
+### 7.1 What it is
+
+`fbf_ibr_wanted` (evaluated BEFORE the pipeline is chosen, from the draw and the vertex SPIR-V the pipeline carries) says yes only for a draw that must be split (fetch, no rasterization order, more than one sub-draw, within the cap, no `PrimitiveId`) AND that needs one of the combinations the data-movement scheme of section 3 option C refused:
+
+| Condition | Why option C cannot do it |
+|---|---|
+| more than one instance, shader reads `InstanceIndex` and `BaseInstance` | equal in Vulkan, differ by n in Metal |
+| more than one instance, step rate >= 2, shader reads `InstanceIndex` | `firstInstance = base + n` would need a negative binding offset |
+| step rate >= 2 and base instance != 0 on a device without `supportsNonZeroFirstInstance` | a divisor pipeline with `firstInstance != 0` is invalid; option C keeps `firstInstance = base` |
+| non-indexed, more than one primitive, shader reads `BaseVertex` and `VertexIndex` | `firstVertex = first` would show `VertexIndex = first + i` |
+
+For such a draw:
+
+* every sub-draw has `firstInstance = 0` (and the natural `firstVertex = first + k * step`, `vertexOffset = base vertex`);
+* every instance-rate binding is rebound `base_instance + n / rate` elements further (rate 1: `base + n`), the same `vkCmdBindVertexBuffers` mechanism as option C, range-checked at plan time (a shift that would leave its buffer refuses the draw: `fbf_split_unsupported`);
+* when the shader reads `InstanceIndex` / `BaseInstance` / `BaseVertex` (`fbf_ibr_pc`), the vertex module is the rewritten variant and each instance pushes `{ inst_add = base + n, base_instance = base, base_vertex = (indexed ? base vertex : first vertex) }` (12 bytes, vertex stage, offset 0) before its sub-draws. A shader that reads none of them (the step-rate-with-base case) needs no variant: only `firstInstance = 0` and the moved data.
+
+SPIR-V rewrite (`lagfx_spv_variant_instbase`): every `OpLoad` of the `InstanceIndex` built-in becomes the same load plus `OpIAdd` of the member 0; `BaseInstance` / `BaseVertex` loads become loads of member 1 / 2 (32-bit unsigned or signed result types, signed through `OpBitcast`). The three Input variables stay declared and unused. SPIR-V 1.4+ gets the new variable in every `OpEntryPoint` interface. Refused (no output): malformed module, a PushConstant variable already present, a built-in variable of another type, any use of a built-in variable other than `OpLoad`.
+
+### 7.2 Layout, caches and identity
+
+* **Push-constant ranges.** Before this change no guest-derived graphics pipeline layout (`lagfx_build_pipeline_layout_from_spv`, `src/protocol/arm64_pipeline.c`) had a push-constant range (checked: no `pPushConstantRanges` in the draw path; the only graphics layouts with a range are the library's own passthrough layout in `pipeline.c`, which is not used by guest pipelines). The variant's layout is made per pipeline object from the SAME descriptor set layout (`src.dsl`; an empty layout when the pipeline has none) plus one VERTEX range, only for pipelines that need it. A pipeline layout with another push range is not compatible for descriptor sets with the original (Vulkan: compatibility needs identical push ranges), so the descriptor set is bound again with the variant's layout (`bind_descriptors` uses it for exactly those draws). The unaffected pipelines keep their layout and their handles.
+* **Pipeline cache key.** Bit 10 of the key (`A64_KEY_IBR`; the topology is bits 0..3, the fragment-variant index bits 4..9, the index read through `A64_KEY_VARIANT`) selects the variant: the object's `VkPipeline` cache keeps the plain and the variant pipeline apart (test: one pipeline object, draws with 1 / 4 / 1 instances build exactly two `VkPipeline`s). The async build key and the learned-quarantine key include the key / the `ident_extra` hash of the rewritten module (hash value of every other pipeline unchanged: the extra mixing runs only under bit 10).
+* **A draw that already carries a replaced vertex module** (an unnormalized-sampler vertex rewrite in `fv[].vm`) is NOT rewritten a second time: refused, counted `fbf_ibr_refused` + `fbf_split_unsupported`.
+* **Fallback pipelines** (value-preserving variants after a failed build) rewrite from `desc.vertex_spv`, which is the rewritten module for such a draw; the specialized-fragment fallback is not used for these draws.
+* **No effect on unaffected draws**: the counters `fbf_ibr_draws` / `fbf_ibr_variants` stay 0 for every other configuration of `arm64-fetch-split-unit` (it checks that for all runs), and the pipeline's shaders, layout and sub-draw sequence are the ones of section 3 option C / the plain split.
+* `LAGFX_FBF_NO_INSTBASE=1` switches the path off (for A/B comparison): the covered draws are refused again and counted as before. Two test runs use it.
+
+### 7.3 Counters (diag line `g7-gpu-fmt`, `fbf_ibr[draws variants refused]`)
+
+`fbf_ibr_draws` split draws recorded with this path; `fbf_ibr_variants` push-constant variants made (one per pipeline object that needed one); `fbf_ibr_refused` draws that needed it and could not get it (no vertex SPIR-V, rewrite does not apply, capability, layout / module creation, a vertex module already replaced). A refusal also counts `draws_skipped` and `fbf_split_unsupported`.
+
+### 7.4 Status per combination (host: lavapipe, `supportsNonZeroFirstInstance` = 0)
+
+| Combination | Class | Evidence |
+|---|---|---|
+| InstanceIndex AND BaseInstance, rate 1, > 1 instance, base 0 / != 0, non-indexed / indexed / first vertex (unsigned and signed types) | **정상 구현** | `ib`, `sib`, `mib`, `m4`; 3 render modes; mutations (no push, `inst_add` without base, no `base` in the rebinding, wrong `OpIAdd` operand) fail 21 / 9 / 11 / 20 runs |
+| InstanceIndex with step rate 2 / 3 (and 1), base 0 / != 0, > 1 instance | **정상 구현** | `mii`, `mxi`, `mib`, `m4` |
+| step rate >= 2 with base != 0, split, no `supportsNonZeroFirstInstance`, also one instance x several primitives | **정상 구현** (host); **미검증** on a device that reports `supportsNonZeroFirstInstance` (the path is taken there too; the old path is no longer used for these draws) | `mib` / `m4` base 3 / 5, 1 instance x 2 triangles |
+| non-indexed BaseVertex AND VertexIndex, > 1 primitive, 1 - 3 triangles, 1 - 3 instances, first vertex 0 / 3 | **정상 구현** | `bvx` |
+| indexed BaseVertex with VertexIndex | unchanged **정상 구현** (not a combination that needed a change) | `bvx` indexed config |
+| two / three / four vertex streams in these draws (rates 1 / 1, 2 / 3, 3 / 2; slots, strides 24 / 16, attribute and buffer offsets, indexed) | **정상 구현** | `m4` (3 streams: attribute interleaved into stream 0; 4 streams) |
+| split vs non-split output | **정상 구현**: the non-split run of the same configuration (rasterization-order default mode, and the plain-fragment-shader twin of every config) equals the same independent CPU model | all configs x 3 modes |
+| capture -> replay | **정상 구현** (lavapipe): capture keeps base instance / base vertex / first vertex / streams / step (the values the push constants are derived from; nothing new is stored); the replay, split again, reproduces the direct picture and the model picture for `ib`, `mib`, `mxi` configs (base != 0, rates 1 / 2 / 3, indexed, offsets / strides / slots) | `arm64-replay-unit` round trip |
+| device **without** the section 7 conditions (no `InstanceIndex` / `BaseInstance` / `BaseVertex` read, rate 1, ...) | unchanged | counters 0 in every other config |
+| no vertex SPIR-V, a rewrite that does not apply, a vertex module already replaced, shifted offset past its buffer, cap, `PrimitiveId`, strip below Vulkan 1.3 | **임시 안전조치** (refusal + counter, not a fix) | code reading + `LAGFX_FBF_NO_INSTBASE=1` runs; **no test forces the rewrite-failure refusal on a real pipeline** |
+| Metal semantics of any of this | **INFER, 미검증** | no Metal oracle |
+
+### 7.5 Not shown / risks
+
+* Not run on Adreno / Mali / Apple, nor with `VK_EXT_rasterization_order_attachment_access` absent on a real device; lavapipe only. Push constants of 12 bytes are within the guaranteed minimum (128 B).
+* A real guest shader may read `InstanceIndex` / `BaseVertex` in a form the rewrite refuses (e.g. through an `OpAccessChain` or `OpCopyObject` of the variable): the draw is then refused as before, counted `fbf_ibr_refused`. The translator output (`air2spv`) was not scanned for such uses in this change (no real module was available); the unit shaders use plain `OpLoad`.
+* One extra `VkPipeline` + `VkShaderModule` + `VkPipelineLayout` per pipeline object that uses the path.
+* The validation layer installed here predates `VK_KHR_dynamic_rendering_local_read`: its pre-existing messages (`renderPass-06061`, `04151`, `vkCmdPipelineBarrier-None-08719`) appear in the same kinds and are not new; no push-constant / layout-compatibility message appears.
