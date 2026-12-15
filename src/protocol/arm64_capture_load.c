@@ -53,6 +53,7 @@ static unsigned ulist(const char *v, uint32_t *dst, unsigned max, unsigned strid
 void lagfx_cap_free(lagfx_cap_t *c) {
     if (!c) return;
     free(c->blobs), free(c->passes), free(c->atts), free(c->imgs), free(c->bufs), free(c->samps), free(c->draws), free(c->binds);
+    free(c->cdisps), free(c->cbufs), free(c->ctexs), free(c->csnaps), free(c->csamps);
     free(c);
 }
 
@@ -67,7 +68,7 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
     lagfx_cap_t *c = calloc(1, sizeof *c);
     if (!c) { fclose(f); if (err) *err = "out of memory"; return NULL; }
     snprintf(c->dir, sizeof c->dir, "%s", dir);
-    size_t cb = 0, cp = 0, ca = 0, ci = 0, cu = 0, cs = 0, cd = 0, cn = 0;
+    size_t cb = 0, cp = 0, ca = 0, ci = 0, cu = 0, cs = 0, cd = 0, cn = 0, kd = 0, kb = 0, kt = 0, ks = 0, km = 0;
     bool have_header = false;
     char *line = malloc(1 << 16);
     if (!line) goto oom;
@@ -79,9 +80,10 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
         unsigned n = split(line, kv);
         if (!strcmp(kind, "cap_header")) {   /* a new run: drop everything parsed so far */
             free(c->blobs), free(c->passes), free(c->atts), free(c->imgs), free(c->bufs), free(c->samps), free(c->draws), free(c->binds);
+            free(c->cdisps), free(c->cbufs), free(c->ctexs), free(c->csnaps), free(c->csamps);
             char d[512]; memcpy(d, c->dir, sizeof d);
             memset(c, 0, sizeof *c); memcpy(c->dir, d, sizeof d);
-            cb = cp = ca = ci = cu = cs = cd = cn = 0;
+            cb = cp = ca = ci = cu = cs = cd = cn = kd = kb = kt = ks = km = 0;
             c->version = (uint32_t)u(kv, n, "version");
             have_header = true;
             continue;
@@ -179,6 +181,12 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
                   if (good) d->n_stream = k; else d->has_vtx_step = false, d->n_stream = 0u;
               }
               d->has_vtx_attr_slot = ulist(get(kv, n, "vtx_attr_slot"), d->vtx_attr_slot, 8, 0, NULL) > 0u; }
+            { const char *fr = get(kv, n, "fs_run");
+              if (fr && strcmp(fr, "-")) {   /* <hex id>:<bytes>:<src> (src may contain ':' as in tbl:name) */
+                  char *e1 = NULL; d->fs_run_id = strtoull(fr, &e1, 16);
+                  if (e1 && *e1 == ':') { char *e2 = NULL; d->fs_run_bytes = strtoull(e1 + 1, &e2, 10); if (e2 && *e2 == ':') { snprintf(d->fs_run_src, sizeof d->fs_run_src, "%s", e2 + 1); d->has_fs_run = true; } }
+              } else if (fr) d->has_fs_run = true;   /* "-": recorded, not executed (fs_run_src empty) */
+              d->fs_run_spv = (uint32_t)u(kv, n, "fs_run_spv"); }
             const char *sk = get(kv, n, "skip"); snprintf(d->skip, sizeof d->skip, "%s", sk && strcmp(sk, "-") ? sk : "");
             d->nbind = 0, d->first_bind = (uint32_t)c->nbinds;
         } else if (!strcmp(kind, "cap_bind")) {
@@ -187,6 +195,46 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
             b->buf = (uint32_t)u(kv, n, "buf"), b->img = (uint32_t)u(kv, n, "img"), b->samp = (uint32_t)u(kv, n, "samp"), b->off = u(kv, n, "off"), b->range = u(kv, n, "range");
             str(kv, n, "kind", b->kind, sizeof b->kind), str(kv, n, "stage", b->stage, sizeof b->stage);
             if (c->ndraws && c->draws[c->ndraws - 1].n == b->draw) c->draws[c->ndraws - 1].nbind++;   /* binds follow their draw line */
+        } else if (!strcmp(kind, "cap_ccfg")) {
+            c->ccap.present = true; c->ccap.max = u(kv, n, "max"); str(kv, n, "dump", c->ccap.mode, sizeof c->ccap.mode);
+        } else if (!strcmp(kind, "cap_ccap_sum")) {
+            c->ccap.present = true;
+            c->ccap.seen = u(kv, n, "seen"), c->ccap.recorded = u(kv, n, "recorded"), c->ccap.ran = u(kv, n, "ran"), c->ccap.skipped = u(kv, n, "skipped"), c->ccap.snap_full = u(kv, n, "snap_full");
+            c->ccap.snap_rows = u(kv, n, "snap_rows"), c->ccap.snap_skipped = u(kv, n, "snap_skipped"), c->ccap.bytes = u(kv, n, "bytes");
+            if (u(kv, n, "max")) c->ccap.max = u(kv, n, "max");
+        } else if (!strcmp(kind, "cap_cdisp")) {
+            lagfx_cap_cdisp_t *q = PUSH(c->cdisps, c->ncdisps, kd, lagfx_cap_cdisp_t);
+            q->id = (uint32_t)u(kv, n, "id"), q->exec = (uint32_t)u(kv, n, "exec"), q->task = (uint32_t)u(kv, n, "task"), q->seq = (uint32_t)u(kv, n, "seq"), q->pipe_ref = (uint32_t)u(kv, n, "pipe_ref");
+            q->threads = (uint32_t)u(kv, n, "threads"), q->nbuf = (uint32_t)u(kv, n, "nbuf"), q->ntex = (uint32_t)u(kv, n, "ntex"), q->nsamp = (uint32_t)u(kv, n, "nsamp"), q->dispatch_type = (uint32_t)u(kv, n, "dispatch_type");
+            ulist(get(kv, n, "grid"), q->grid, 3, 0, NULL), ulist(get(kv, n, "tg"), q->tg, 3, 0, NULL);
+            str(kv, n, "status", q->status, sizeof q->status), str(kv, n, "reason", q->reason, sizeof q->reason), str(kv, n, "kernel", q->kernel, sizeof q->kernel), str(kv, n, "fn", q->fn, sizeof q->fn);
+            q->spv_hash = hx(kv, n, "spv_hash"), q->blob_hash = hx(kv, n, "blob_hash"), q->lib_hash = hx(kv, n, "lib_hash");
+        } else if (!strcmp(kind, "cap_cbuf")) {
+            lagfx_cap_cbuf_t *q = PUSH(c->cbufs, c->ncbufs, kb, lagfx_cap_cbuf_t);
+            q->disp = (uint32_t)u(kv, n, "disp"), q->binding = (uint32_t)u(kv, n, "binding"), q->idx = (uint32_t)u(kv, n, "idx"), q->ref = (uint32_t)u(kv, n, "ref"), q->writable = (uint32_t)u(kv, n, "writable");
+            q->gen = u(kv, n, "gen"), q->off = u(kv, n, "off"), q->length = u(kv, n, "length"), q->len = u(kv, n, "len"), q->hash = hx(kv, n, "hash");
+            str(kv, n, "file", q->file, sizeof q->file), str(kv, n, "note", q->note, sizeof q->note);
+        } else if (!strcmp(kind, "cap_ctex")) {
+            lagfx_cap_ctex_t *q = PUSH(c->ctexs, c->nctexs, kt, lagfx_cap_ctex_t);
+            q->disp = (uint32_t)u(kv, n, "disp"), q->binding = (uint32_t)u(kv, n, "binding"), q->idx = (uint32_t)u(kv, n, "idx"), q->ref = (uint32_t)u(kv, n, "ref"), q->mapping = (uint32_t)u(kv, n, "mapping");
+            q->mtlfmt = (uint32_t)u(kv, n, "mtlfmt"), q->vkfmt = (uint32_t)u(kv, n, "vkfmt"), q->w = (uint32_t)u(kv, n, "w"), q->h = (uint32_t)u(kv, n, "h"), q->bpp = (uint32_t)u(kv, n, "bpp");
+            q->desc_w = (uint32_t)u(kv, n, "desc_w"), q->desc_h = (uint32_t)u(kv, n, "desc_h"), q->writable = (uint32_t)u(kv, n, "writable"), q->plane = (uint32_t)u(kv, n, "plane");
+            q->surf_fourcc = (uint32_t)hx(kv, n, "surf_fourcc"), q->surf_w = (uint32_t)u(kv, n, "surf_w"), q->surf_h = (uint32_t)u(kv, n, "surf_h"), q->surf_first = (uint32_t)u(kv, n, "surf_first"), q->c_first = (uint32_t)u(kv, n, "c_first");
+            q->gen = u(kv, n, "gen"), q->surf_row = u(kv, n, "surf_row"), q->surf_alloc = u(kv, n, "surf_alloc"), q->c_row = u(kv, n, "c_row");
+            str(kv, n, "role", q->role, sizeof q->role), str(kv, n, "note", q->note, sizeof q->note);
+        } else if (!strcmp(kind, "cap_csnap")) {
+            lagfx_cap_csnap_t *q = PUSH(c->csnaps, c->ncsnaps, ks, lagfx_cap_csnap_t);
+            q->disp = (uint32_t)u(kv, n, "disp"), q->binding = (uint32_t)u(kv, n, "binding"), q->y0 = (uint32_t)u(kv, n, "y0"), q->rows = (uint32_t)u(kv, n, "rows"), q->w = (uint32_t)u(kv, n, "w"), q->h = (uint32_t)u(kv, n, "h"), q->bpp = (uint32_t)u(kv, n, "bpp");
+            q->bytes = u(kv, n, "bytes"), q->full = u(kv, n, "full"), q->hash = hx(kv, n, "hash");
+            str(kv, n, "when", q->when, sizeof q->when), str(kv, n, "scope", q->scope, sizeof q->scope), str(kv, n, "status", q->status, sizeof q->status), str(kv, n, "reason", q->reason, sizeof q->reason), str(kv, n, "file", q->file, sizeof q->file);
+        } else if (!strcmp(kind, "cap_csamp")) {
+            lagfx_cap_csamp_t *q = PUSH(c->csamps, c->ncsamps, km, lagfx_cap_csamp_t);
+            q->disp = (uint32_t)u(kv, n, "disp"), q->binding = (uint32_t)u(kv, n, "binding"), q->idx = (uint32_t)u(kv, n, "idx"), q->table_ref = (uint32_t)u(kv, n, "table_ref"), q->raw_len = (uint32_t)u(kv, n, "raw_len"), q->decoded = (uint32_t)u(kv, n, "decoded");
+            q->min_f = (uint32_t)u(kv, n, "min"), q->mag_f = (uint32_t)u(kv, n, "mag"), q->mip_f = (uint32_t)u(kv, n, "mip"), q->addr_u = (uint32_t)u(kv, n, "addr_u"), q->addr_v = (uint32_t)u(kv, n, "addr_v"), q->addr_w = (uint32_t)u(kv, n, "addr_w");
+            q->border = (uint32_t)u(kv, n, "border"), q->unnorm = (uint32_t)u(kv, n, "unnorm"), q->aniso = (uint32_t)u(kv, n, "aniso");
+            { const char *v; q->lod_min = (v = get(kv, n, "lod_min")) ? strtof(v, NULL) : 0.0f, q->lod_max = (v = get(kv, n, "lod_max")) ? strtof(v, NULL) : 0.0f; }
+            str(kv, n, "source", q->source, sizeof q->source);
+            { const char *hxs = get(kv, n, "raw_hex"); while (hxs && hxs[0] && hxs[1] && q->nraw < 32u) { char t[3] = { hxs[0], hxs[1], 0 }; q->raw[q->nraw++] = (uint8_t)strtoul(t, NULL, 16); hxs += 2; } }
         } else if (!strcmp(kind, "cap_end")) {   /* the run was closed by lagfx_device_free (lagfx_a64_capture_end_run): no such line = the process died or was killed = incomplete */
             c->ended = true, c->end_complete = u(kv, n, "complete") != 0;
             str(kv, n, "reason", c->end_reason, sizeof c->end_reason);
@@ -210,6 +258,7 @@ FIND(lagfx_cap_find_img, lagfx_cap_img_t, imgs, nimgs)
 FIND(lagfx_cap_find_buf, lagfx_cap_buf_t, bufs, nbufs)
 FIND(lagfx_cap_find_samp, lagfx_cap_samp_t, samps, nsamps)
 FIND(lagfx_cap_find_pass, lagfx_cap_pass_t, passes, npasses)
+FIND(lagfx_cap_find_cdisp, lagfx_cap_cdisp_t, cdisps, ncdisps)
 
 uint8_t *lagfx_cap_read_blob(const lagfx_cap_t *c, uint32_t id, size_t *len) {
     const lagfx_cap_blob_t *b = lagfx_cap_find_blob(c, id);
@@ -222,6 +271,22 @@ uint8_t *lagfx_cap_read_blob(const lagfx_cap_t *c, uint32_t id, size_t *len) {
     size_t got = buf ? fread(buf, 1, b->bytes, f) : 0;
     fclose(f);
     if (!buf || got != b->bytes) { free(buf); return NULL; }
+    if (len) *len = got;
+    return buf;
+}
+
+uint8_t *lagfx_cap_read_file(const lagfx_cap_t *c, const char *file, size_t *len) {
+    if (!c || !file || !file[0] || !strcmp(file, "-") || strchr(file, '/')) return NULL;
+    char path[700];
+    snprintf(path, sizeof path, "%s/%s", c->dir, file);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 0) { fclose(f); return NULL; }
+    uint8_t *buf = malloc((size_t)n);
+    size_t got = buf ? fread(buf, 1, (size_t)n, f) : 0;
+    fclose(f);
+    if (!buf || got != (size_t)n) { free(buf); return NULL; }
     if (len) *len = got;
     return buf;
 }

@@ -96,6 +96,14 @@
  *       actually bound). Exactly one of buf / img / samp is present (input: the attachment index is idx, no data: the contents are cap_att pre + earlier draws of the pass).
  *       An unresolved binding has 0 (the executor skips such draws, so normally all are set).
  *
+ *   cap_draw ... fs_run=<hex id>:<bytes>:<orig|rt|tbl:<name>|var> fs_run_spv=<blob id|0>   (ADDED later, additive: absent in older captures; "-" = the draw did not execute)
+ *       The fragment module that was EXECUTED (not the original in fs_spv when the original pipeline could not be built): orig = fs_spv itself, rt = runtime-specialized (id = hash of its SPIR-V), tbl:<name> = pre-built table module,
+ *       var = unnormalized-sampler / msfetch / swizzle variant (id 0, bytes 0: not retained). fs_run_spv = the executed SPIR-V as a blob, only with LAGFX_ARM64_DUMP_EXEC_SPV=1 or LAGFX_ARM64_DUMP_COMPUTE set, from its own
+ *       budget LAGFX_ARM64_DUMP_EXEC_SPV_MAX (default 16 MiB; the render total cap never drops it); `cap_xspv enabled=1 bytes= max= dropped=` (last line wins) reports it.
+ *   cap_ccfg / cap_cdisp / cap_cbuf / cap_ctex / cap_csnap / cap_csamp / cap_ccap_sum   (ADDED later, additive, header version stays 1): the compute dispatch capture (LAGFX_ARM64_DUMP_COMPUTE=vtmts|all|<substring>,
+ *       needs LAGFX_ARM64_EXEC=1 LAGFX_ARM64_COMPUTE=1 LAGFX_ARM64_DUMP=1 and an open LAGFX_ARM64_DUMP_DIR; it does NOT need LAGFX_ARM64_DUMP_DATA). Own budget LAGFX_ARM64_DUMP_COMPUTE_MAX (default 128 MiB), own blob files
+ *   ccap_<fnv1a64 of the stored bytes>.bin. Full description of every key: docs/vtmts-capture-extension.md. A reader that does not know these kinds must ignore them (lines_unknown).
+ *
  * ===== SYNC ASSUMPTIONS (read before trusting the data) ================================================================================================
  *  1. One exec = one command buffer. Buffers / images are snapshotted with GPU copies recorded OUTSIDE the render pass: the attachments' `pre` copy right before
  *     vkCmdBeginRendering, the `post` copy after the pass has ended, every sampled / bound buffer or texture right after the pass has ended. The data is read on the host only
@@ -171,9 +179,30 @@ typedef struct {
     uint32_t n_stream;                             /* vertex streams: 1 = the single stream vtx_buf_slot / vtx_buf / vtx_off / vtx_stride (+ vtx_step_*); >= 2 = vtx_stream[] (stream 0 first; streams 1.. have their buffer in a cap_bind kind=vertex line, binding = stream index, idx = slot) */
     struct { uint32_t slot, stride, step_func, step_rate; } stream[4];
     bool has_vtx_attr_slot; uint32_t vtx_attr_slot[8];   /* Metal buffer slot of each vtx_attrs entry (multi-stream captures only) */
+    bool has_fs_run; uint64_t fs_run_id, fs_run_bytes; char fs_run_src[48]; uint32_t fs_run_spv;   /* fs_run=<hex id>:<bytes>:<orig|rt|tbl:name|var> fs_run_spv=<blob id|0> (ADDED later: absent in older captures -> has_fs_run false = which module ran is UNKNOWN; "-" = not executed) */
     char skip[24];                                 /* "" = executed */
     uint32_t nbind, first_bind;                    /* binds[first_bind .. first_bind + nbind) of lagfx_cap_t belong to this draw */
 } lagfx_cap_draw_t;
+
+/* ---- compute dispatch capture records (ADDED later, additive; a loader without them counts the lines in lines_unknown). Format: docs/vtmts-capture-extension.md ---- */
+typedef struct {
+    uint32_t id, exec, task, seq, pipe_ref, grid[3], tg[3], threads, nbuf, ntex, nsamp, dispatch_type;
+    char status[12], reason[48], kernel[48], fn[64];    /* status ran | skipped; reason "ok" or the skip reason (skip_tex:<why>, skip_kernel_diag, ...) */
+    uint64_t spv_hash, blob_hash, lib_hash;
+} lagfx_cap_cdisp_t;
+typedef struct {
+    uint32_t disp, binding, idx, ref, writable; uint64_t gen, off, length, len, hash; char file[96], note[48];   /* len = stored bytes (<= the per-binding cap), hash = of the stored bytes, file "-" = not stored */
+} lagfx_cap_cbuf_t;
+typedef struct {
+    uint32_t disp, binding, idx, ref, mapping, mtlfmt, vkfmt, w, h, bpp, desc_w, desc_h, writable, plane, surf_fourcc, surf_w, surf_h, surf_first, c_first; uint64_t gen, surf_row, surf_alloc, c_row;
+    char role[12], note[48];    /* role sampled | stored | mview4 | unresolved */
+} lagfx_cap_ctex_t;
+typedef struct {
+    uint32_t disp, binding, y0, rows, w, h, bpp; char when[8], scope[12], status[12], reason[48], file[96]; uint64_t bytes, full, hash;   /* scope full | rows | raw_y | raw_c | desc | none; status ok | skipped; hash / bytes of the STORED bytes */
+} lagfx_cap_csnap_t;
+typedef struct {
+    uint32_t disp, binding, idx, table_ref, raw_len, nraw, decoded, min_f, mag_f, mip_f, addr_u, addr_v, addr_w, border, unnorm, aniso; char source[28]; uint8_t raw[32]; float lod_min, lod_max;   /* source table | constexpr | default_unset | default_unreadable | default_cache_full | default_state */
+} lagfx_cap_csamp_t;
 
 typedef struct lagfx_cap {
     char dir[512];
@@ -186,6 +215,12 @@ typedef struct lagfx_cap {
     lagfx_cap_samp_t *samps; size_t nsamps;
     lagfx_cap_draw_t *draws; size_t ndraws;
     lagfx_cap_bind_t *binds; size_t nbinds;
+    lagfx_cap_cdisp_t *cdisps; size_t ncdisps;     /* compute dispatch capture (LAGFX_ARM64_DUMP_COMPUTE); empty in older captures */
+    lagfx_cap_cbuf_t *cbufs; size_t ncbufs;
+    lagfx_cap_ctex_t *ctexs; size_t nctexs;
+    lagfx_cap_csnap_t *csnaps; size_t ncsnaps;
+    lagfx_cap_csamp_t *csamps; size_t ncsamps;
+    struct { bool present; uint64_t seen, recorded, ran, skipped, snap_full, snap_rows, snap_skipped, bytes, max; char mode[32]; } ccap;   /* cap_ccfg (mode, max) + the last cap_ccap_sum line */
     uint64_t lines_unknown;                        /* cap_* lines of an unknown kind (ignored) */
     bool ended, end_complete; char end_reason[24]; /* cap_end line of the run: ended=false means the run was never closed (killed process / crash): treat the data as possibly incomplete */
 } lagfx_cap_t;
@@ -200,6 +235,9 @@ const lagfx_cap_img_t *lagfx_cap_find_img(const lagfx_cap_t *c, uint32_t id);
 const lagfx_cap_buf_t *lagfx_cap_find_buf(const lagfx_cap_t *c, uint32_t id);
 const lagfx_cap_samp_t *lagfx_cap_find_samp(const lagfx_cap_t *c, uint32_t id);
 const lagfx_cap_pass_t *lagfx_cap_find_pass(const lagfx_cap_t *c, uint32_t id);
+const lagfx_cap_cdisp_t *lagfx_cap_find_cdisp(const lagfx_cap_t *c, uint32_t id);   /* compute dispatch capture record by id */
+/* Reads a compute capture blob file (ccap_<hash>.bin, name from a cap_cbuf / cap_csnap line) completely into a malloc'd buffer; *len = its size. NULL if "-" / unreadable / the name has a '/'. */
+uint8_t *lagfx_cap_read_file(const lagfx_cap_t *c, const char *file, size_t *len);
 /* Reads blob `id` completely into a malloc'd buffer (caller frees); *len = the file size (may be < the blob's `full`). NULL if blob 0 / unknown / unreadable. */
 uint8_t *lagfx_cap_read_blob(const lagfx_cap_t *c, uint32_t id, size_t *len);
 

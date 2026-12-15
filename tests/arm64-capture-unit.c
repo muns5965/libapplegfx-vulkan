@@ -484,6 +484,8 @@ static void test_capture_basic(void) {
     assert(vs && n == sizeof k_vs_spv && !memcmp(vs, k_vs_spv, n)); free(vs);
     uint8_t *fs = lagfx_cap_read_blob(c, d0->fs_spv, &n);
     assert(fs && n == sizeof k_fs_spv && !memcmp(fs, k_fs_spv, n)); free(fs);
+    /* fs_run: which fragment module actually ran = the original pipeline (id = SPIR-V hash, bytes = its size); no executed-SPV blob unless asked for */
+    assert(d0->has_fs_run && !strcmp(d0->fs_run_src, "orig") && d0->fs_run_id == lagfx_pipeline_spv_hash(k_fs_spv, sizeof k_fs_spv) && d0->fs_run_bytes == sizeof k_fs_spv && d0->fs_run_spv == 0 && c->ncdisps == 0 && !c->ccap.present);
     /* vertex buffer snapshot = the guest bytes (first 32 bytes of the vertex page) + object generation recorded */
     const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, d0->vtx_buf);
     assert(vb && vb->ref == REF_VB && vb->gen > 0 && vb->length == 0x4000 && vb->off == 0 && vb->len == 0x4000);
@@ -728,6 +730,56 @@ static void test_capture_loader_unknown(void) {
     assert(!lagfx_cap_load("/nonexistent-dir-xyz", &err) && err && err[0]);
     cap_env_off();
     puts("PASS: capture loader ignores unknown kinds / keys");
+}
+
+/* fs_run=<id>:<bytes>:<src> + the executed-SPIR-V blob (LAGFX_ARM64_DUMP_EXEC_SPV=1) + old / new index compatibility */
+static void test_capture_fs_run_and_compat(void) {
+    /* executed SPIR-V blob stored, and in its own budget: the render budget (1 byte) does not drop it */
+    fresh_dir(); cap_env(NULL, NULL, "1"); setenv("LAGFX_ARM64_DUMP_EXEC_SPV", "1", 1);
+    lagfx_protocol_t *p = two_execs(); (void)p;
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->ndraws == 2);
+    for (size_t i = 0; i < c->ndraws; i++) {
+        const lagfx_cap_draw_t *d = &c->draws[i];
+        assert(d->has_fs_run && !strcmp(d->fs_run_src, "orig") && d->fs_run_spv && (i || d->fs_spv == 0));   /* render budget exhausted: draw 0 has no fs_spv, but the executed module is stored; later draws may share that (deduplicated) blob */
+        size_t n; uint8_t *x = lagfx_cap_read_blob(c, d->fs_run_spv, &n);
+        assert(x && n == sizeof k_fs_spv && !memcmp(x, k_fs_spv, n) && lagfx_pipeline_spv_hash(x, n) == d->fs_run_id); free(x);
+    }
+    lagfx_cap_free(c);
+    unsetenv("LAGFX_ARM64_DUMP_EXEC_SPV"); cap_env_off();
+    /* default (no EXEC_SPV): fs_run present, no fs_run_spv, and no cap_xspv line */
+    fresh_dir(); cap_env(NULL, NULL, NULL);
+    two_execs();
+    c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->draws[0].has_fs_run && c->draws[0].fs_run_spv == 0 && c->ncdisps == 0);
+    lagfx_cap_free(c); cap_env_off();
+    /* OLD-format index (no fs_run, no cap_c*): loads, new fields empty */
+    fresh_dir();
+    char path[300]; snprintf(path, sizeof path, "%s/index.txt", g_dir);
+    FILE *f = fopen(path, "w");
+    fputs("cap_header version=1 byte_order=le\ncap_draw seq=2 n=0 exec=1 prim=3 count=3 instances=1 indexed=0 pipe_ref=7 pipe_hash=1234\n", f); fclose(f);
+    c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->ndraws == 1 && !c->draws[0].has_fs_run && c->draws[0].fs_run_spv == 0 && c->ncdisps == 0 && c->ncbufs == 0 && c->nctexs == 0 && c->ncsnaps == 0 && c->ncsamps == 0 && !c->ccap.present);
+    lagfx_cap_free(c);
+    /* NEW-format index with future keys: parsed, unknown keys ignored */
+    f = fopen(path, "w");
+    fputs("cap_header version=1 byte_order=le\n"
+          "cap_ccfg mode=vtmts max=134217728 rows=64 rows_max=67108864 buf_max=65536 buf_total=33554432 future=1\n"
+          "cap_cdisp id=1 exec=3 task=1 seq=5 status=skipped reason=skip_kernel_diag kernel=main fn=VTMTSComputeFunction spv_hash=00000000000000aa blob_hash=00000000000000bb lib_hash=00000000000000cc pipe_ref=9 grid=1,2,3 tg=32,16,1 threads=0,0,0 dispatch_type=0 nbuf=1 ntex=1 nsamp=1 zzz=9\n"
+          "cap_ctex disp=1 binding=0 idx=0 ref=4 gen=2 mapping=2 mtlfmt=541 vkfmt=0 w=1920 h=1080 bpp=0 role=unresolved note=prepare_sampled future2=x\n"
+          "cap_csnap disp=1 binding=0 when=pre scope=none status=skipped reason=unsupported_fmt_541 y0=0 rows=0 w=0 h=0 bpp=0 bytes=0 full=0 hash=0000000000000000 file=-\n"
+          "cap_ccap_sum seen=1 recorded=1 ran=0 skipped=1 snap_full=0 snap_rows=0 snap_skipped=1 bytes=0 max=134217728 mode=vtmts\n"
+          "cap_draw seq=2 n=0 exec=1 prim=3 count=3 instances=1 indexed=0 pipe_ref=7 pipe_hash=1234 fs_run=00000000000000ab:456:tbl:foo fs_run_spv=77 future3=1\n", f);
+    fclose(f);
+    c = lagfx_cap_load(g_dir, NULL);
+    assert(c && c->ncdisps == 1 && c->nctexs == 1 && c->ncsnaps == 1 && c->ccap.present && c->ccap.recorded == 1 && c->ccap.snap_skipped == 1);
+    assert(!strcmp(c->cdisps[0].status, "skipped") && !strcmp(c->cdisps[0].reason, "skip_kernel_diag") && c->cdisps[0].grid[2] == 3 && c->cdisps[0].tg[1] == 16 && c->cdisps[0].spv_hash == 0xaa && c->cdisps[0].lib_hash == 0xcc);
+    assert(c->nctexs == 1 && c->ctexs[0].mtlfmt == 541 && !strcmp(c->ctexs[0].role, "unresolved") && !strcmp(c->csnaps[0].reason, "unsupported_fmt_541"));
+    assert(c->ndraws == 1 && c->draws[0].has_fs_run && c->draws[0].fs_run_id == 0xab && c->draws[0].fs_run_bytes == 456 && !strcmp(c->draws[0].fs_run_src, "tbl:foo") && c->draws[0].fs_run_spv == 77);
+    assert(lagfx_cap_find_cdisp(c, 1) == &c->cdisps[0]);
+    lagfx_cap_free(c);
+    cap_env_off();
+    puts("PASS: capture fs_run + executed-SPV blob (own budget) + old-format index loads empty + new compute records / future keys round-trip");
 }
 
 
@@ -1585,6 +1637,7 @@ int main(void) {
         test_capture_viewport_not_carried();
         test_capture_skipped_draw();
         test_capture_loader_unknown();
+        test_capture_fs_run_and_compat();
         test_reshist();
     test_reshist_reserve();
         test_census_st_surr();
