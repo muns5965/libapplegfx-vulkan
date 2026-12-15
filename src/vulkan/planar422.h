@@ -92,12 +92,12 @@ bool lagfx_p422_convert_rgba8(const lagfx_p422_csc_t *c, uint32_t width, uint32_
 bool lagfx_p422_read_rgba8(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layout_t *l, const lagfx_p422_csc_t *c, bool bgra, uint8_t *out, size_t out_bytes);
 
 /* ---- Metal pixel format 541 over a '422f' surface: ONE RGB texture over BOTH planes (opt-in compatibility path, LAGFX_422F_RGB541=1) ----
- * What is known: on a device run the guest asked 160 times for a mapped texture of Metal pixel format 541 on a 3840x2160 '422f' surface. A public reverse-engineered enum list (not an
+ * What is known: on a device run the guest asked 160 times for a mapped texture of Metal pixel format 541 on a 512x512 '422f' surface (S26 13:19 log: mappings 1 / 6 / 7 / 8 / 15, row 512, alloc 524288; the 3840x2160 surface of those dispatches is the BGRA DESTINATION, mapping 2). A public reverse-engineered enum list (not an
  * official header) names 541 MTLPixelFormatRGB8_422_2P ("RGB8, 4:2:2, 2 planes"; 540 = ..._420_2P, 542 = ..._444_2P, 502 = YCBCR8_422_2P). What is ASSUMED from that name and NOT
  * verified against a guest capture: a 541 texture covers both planes and a sample of it is RGB (the GPU converts), so the mirror is one 4-channel 8-bit image of the luma size that is
  * filled by converting the two guest planes on the CPU at upload. Every parameter of that conversion is an assumption too (nothing in the 0x64-byte surface descriptor says):
  *   range   FULL (the FourCC's "FullRange"; LAGFX_422F_RANGE=video selects 16..235 / 16..240),
- *   matrix  BT.601, the default of lagfx_p422_csc_from_env (LAGFX_422F_MATRIX=709 selects BT.709); a 3840x2160 surface would conventionally be BT.709, which is NOT assumed here,
+ *   matrix  BT.601, the default of lagfx_p422_csc_from_env (LAGFX_422F_MATRIX=709 selects BT.709); the matrix is not recorded anywhere; BT.709 is NOT assumed here,
  *   chroma  4:2:2: one (Cb, Cr) sample per two pixels of a row, CO-SITED with the LEFT (even) pixel of the pair. LAGFX_422F_CHROMA = nearest | linear (read at every call; anything
  *           else = nearest). nearest (default, the rule lagfx_p422_convert_rgba8 already has): pixel x takes chroma sample x / 2. linear: an even pixel 2k takes sample k unchanged, an
  *           odd pixel 2k + 1 takes the rounded mean of samples k and k + 1 (the last sample is repeated at the right edge): the linear reconstruction for left co-sited chroma,

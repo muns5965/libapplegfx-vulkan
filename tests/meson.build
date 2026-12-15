@@ -3931,6 +3931,16 @@ planar422_rgb541_test = executable('planar422-rgb541-unit',
   build_by_default : true,
 )
 test('422f format 541 (RGB over both planes, assumed): row-wise YCbCr->RGB vs textbook BT.601/709, all triples, odd width + padding, 4K timing (CPU)', planar422_rgb541_test, timeout : 120)
+
+# 541 expected values: what the VTMTS kernel (full-range BT.601 on (g, b-.5, r-.5)) makes of a raw (Cr, Y, Cb) sample vs of the opt-in path's RGB, black / white / out-of-range samples per address mode (CPU model, no Metal oracle).
+planar422_541_expected_test = executable('planar422-541-expected-unit',
+  'planar422-541-expected-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : [libapplegfx_vulkan_dep],
+  link_args : ['-lm'],
+  build_by_default : true,
+)
+test('422f format 541: independent expected values (kernel colour math, raw vs materialised sample, sampler edge modes; CPU model)', planar422_541_expected_test, timeout : 60)
 if fs.is_file(meson.current_source_dir() / 'arm64-mapped-541-unit.c') and vulkan_dep.found()
   mp541_test = executable('arm64-mapped-541-unit',
     'arm64-mapped-541-unit.c',
