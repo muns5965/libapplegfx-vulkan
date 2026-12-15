@@ -1448,6 +1448,7 @@ static uint32_t ix_3(xlate_ctx_t *c, uint32_t op, uint32_t ty, uint32_t into, ui
 static bool emit_bool_int_cast(xlate_ctx_t *c, int cast_op, uint32_t opval_id, uint32_t dest_ty, uint32_t result_spv, uint32_t opval_spv);
 static bool emit_inst_atomic_family(xlate_ctx_t *c, const lagfx_air_inst_t *inst, uint32_t result_value_id, uint32_t next_val_id);
 static uint32_t ix_glsl2(xlate_ctx_t *c, uint32_t ty, uint32_t into, uint32_t inst, uint32_t a, uint32_t b);
+static uint32_t ix_glsl1(xlate_ctx_t *c, uint32_t ty, uint32_t into, uint32_t inst, uint32_t a);
 static uint32_t value_air_type_idx(xlate_ctx_t *c, uint32_t value_id);
 /* Narrowing: a trunc / zext / sext whose two sides have the same SPIR-V width once i64 became 32 bits is an identity (OpUConvert / OpSConvert need differing widths). */
 static bool cast_same_width_narrowed(xlate_ctx_t *c, uint32_t src_value_id, uint32_t dest_air_ty, uint32_t dest_spv) {
@@ -1790,11 +1791,19 @@ static bool needs_default_sampler(const xlate_ctx_t *c) {
     return false;
 }
 
+/* CANDIDATE (default OFF, LAGFX_SAMPLE_UINT_HALF=1): a guest `texture2d<half>` that is bound to an R32Uint texture. A float sampled type on an R32_UINT image is invalid in Vulkan (the
+ * numeric class of the OpTypeImage sampled type must match the image view's format; VUID-vkCmdDraw-None-07753 family). Apple's A17 Pro was MEASURED (docs/p1-r32uint-half.md, 5 texels, not a Metal
+ * guarantee) to return, for a nearest sample, each channel as the LOW 16 BITS of the texel channel read as a half: r = half(0x3c00 + k), g = b = 0, a = half 0x0001 (an integer image's implicit
+ * alpha 1 as half bits). So with this switch every 2D sampled image of the module is declared with an UNSIGNED INTEGER sampled type, the sample returns uvec4 and each channel c becomes
+ * UnpackHalf2x16(c).x (low 16 bits as half) - alpha 1 -> 5.96e-8, not 1.0. Module-wide (every 2D sampled texture); valid only where every bound 2D texture is an unsigned-integer format and the
+ * sampler is NEAREST (an integer format cannot be filtered): never applied by the product without a per-binding decision. Read at every call; "1" enables. */
+static bool lagfx_samp2d_uint_half(void) { const char *v = getenv("LAGFX_SAMPLE_UINT_HALF"); return v && v[0] == '1' && v[1] == '\0'; }
+
 /* Shared OpTypeImage 2D float (Sampled=1, used with a sampler). */
 static uint32_t emit_type_image2d_f(xlate_ctx_t *c) {
     if (c->id_image_t) return c->id_image_t;
     uint32_t id = lagfx_spv_builder_alloc_id(c->b);
-    uint32_t ops[] = { id, emit_type_float32(c), LAGFX_SPV_DIM_2D,
+    uint32_t ops[] = { id, lagfx_samp2d_uint_half() ? emit_type_int_w(c, 32u, 0u) : emit_type_float32(c), LAGFX_SPV_DIM_2D,
                        0u /*Depth*/, 0u /*Arrayed*/, 0u /*MS*/,
                        1u /*Sampled=1*/, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_IMAGE, ops, 8);
@@ -8053,11 +8062,28 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                     LAGFX_LOG("sample_texture opts: kind=%s offset=%d stage=%s", lvl ? "level" : (lod_zero ? "plain" : "bias"), use_off ? 1 : 0,
                               c->stage == LAGFX_XLATE_STAGE_VERTEX ? "vertex" : "fragment");
                 uint32_t rgba = lagfx_spv_builder_alloc_id(c->b);
+                const bool uint_half = !is3d && !use_arr && lagfx_samp2d_uint_half();   /* only the plain 2D form follows the uint image type (emit_type_image2d_f) */
                 {
-                    uint32_t o[4 + 1 + 8] = { v4f, rgba, sampled, uv_spv };
+                    uint32_t u32t = uint_half ? emit_type_int_w(c, 32u, 0u) : 0u;
+                    uint32_t v4u = uint_half ? emit_type_vec(c, u32t, 4u) : 0u;
+                    uint32_t sampled_res = uint_half ? lagfx_spv_builder_alloc_id(c->b) : rgba;
+                    uint32_t o[4 + 1 + 8] = { uint_half ? v4u : v4f, sampled_res, sampled, uv_spv };
                     uint32_t no = 4u;
                     if (mask) { o[no++] = mask; for (uint32_t q = 0; q < nio; q++) o[no++] = iops[q]; }
                     lagfx_spv_builder_emit_op(c->b, sop, o, no);
+                    if (uint_half) {   /* each channel: low 16 bits read as a half (UnpackHalf2x16 = GLSL.std.450 62, .x), the alpha of an integer image (1) becomes half 0x0001 */
+                        uint32_t f32t = emit_type_float32(c), v2t = emit_type_vec2_f(c), ch[4];
+                        for (uint32_t k = 0; k < 4u; k++) {
+                            uint32_t ex[] = { u32t, 0u, sampled_res, k }; ex[1] = lagfx_spv_builder_alloc_id(c->b);
+                            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_EXTRACT, ex, 4);
+                            uint32_t up = ix_glsl1(c, v2t, 0u, 62u, ex[1]);
+                            uint32_t fx[] = { f32t, 0u, up, 0u }; fx[1] = lagfx_spv_builder_alloc_id(c->b);
+                            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_EXTRACT, fx, 4);
+                            ch[k] = fx[1];
+                        }
+                        uint32_t cc[] = { v4f, rgba, ch[0], ch[1], ch[2], ch[3] };
+                        lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_COMPOSITE_CONSTRUCT, cc, 6);
+                    }
                 }
 
                 /* Build the { vec4, i8 } result struct. The struct type +

@@ -197,7 +197,16 @@ static int run_case(const case_t *cs) {
             printf("apple-point texel %2d: %s (Apple: r=half 0x%04x, g=b=0, a=half 0x0001)\n", k, ok ? "SAME as Apple observation" : "DIFF from Apple observation", 0x3c00u + (unsigned)k);
         }
     }
-    printf("DONE: %s measured (no pass/fail: measurement)\n", cs->fixture);
+    { const char *ev = getenv("LAGFX_SAMPLE_UINT_HALF");
+      if (ev && ev[0] == '1' && !ev[1]) {   /* the CANDIDATE: uint image type + low 16 bits as half. A pass/fail only for THIS mode, against the A17 Pro observation of the 5 points and the same rule on all 16 texels (RGBA, alpha NOT replaced by 1.0) */
+          for (int k = 0; k < 16; k++) {
+              size_t o = ((size_t)(k / 4) * 2 * W + (size_t)(k % 4) * 2) * 4; const uint32_t *b = (const uint32_t *)(const void *)(px + o);
+              uint32_t h = 0x3c00u + (uint32_t)k; float rf = ldexpf(1.0f + (float)(h & 1023) / 1024.0f, (int)((h >> 10) & 31) - 15);
+              CHECK(px[o] == rf && b[1] == 0u && b[2] == 0u && b[3] == 0x33800000u, "candidate: texel %d r=%g (want %g) g=%08x b=%08x a=%08x (want 33800000)", k, px[o], rf, b[1], b[2], b[3]);
+          }
+          printf("PASS candidate (LAGFX_SAMPLE_UINT_HALF=1): all 16 texels = Apple-observed rule (r = low 16 bits as half, g = b = 0, a = half 0x0001), the 5 measured points identical\n");
+      } }
+    printf("DONE: %s measured (no pass/fail unless LAGFX_SAMPLE_UINT_HALF=1)\n", cs->fixture);
     vkUnmapMemory(dev, bmem);
     vkDestroyPipeline(dev, pipe, NULL); vkDestroyPipelineLayout(dev, pl, NULL); vkDestroyDescriptorPool(dev, dpool, NULL); vkDestroyDescriptorSetLayout(dev, dsl, NULL);
     vkDestroyShaderModule(dev, vs, NULL); vkDestroyShaderModule(dev, fs, NULL); vkDestroyCommandPool(dev, pool, NULL);

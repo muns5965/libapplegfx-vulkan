@@ -106,7 +106,10 @@ bool lagfx_p422_read_rgba8(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layo
  * range. It is row-wise and takes row strides, so guest rows with padding can be converted in place. */
 typedef enum { LAGFX_P422_CHROMA_NEAREST = 0, LAGFX_P422_CHROMA_LINEAR = 1 } lagfx_p422_chroma_t;
 lagfx_p422_chroma_t lagfx_p422_chroma_from_env(void);
-bool lagfx_p422_rgb541_enabled(void);   /* getenv("LAGFX_422F_RGB541") == "1", read at every call */
+bool lagfx_p422_rgb541_enabled(void);   /* mode != 0 */
+/* LAGFX_422F_RGB541: unset / 0 / anything else = 0 off; "1" = 1 converted RGB (the old opt-in); "raw" = 2 the guest kernel's own input (Cr, Y, Cb), unconverted. Read at every call. */
+int lagfx_p422_rgb541_mode(void);
+bool lagfx_p422_raw_rows(lagfx_p422_chroma_t chroma, uint32_t width, uint32_t height, const uint8_t *y, size_t y_stride, const uint8_t *cbcr, size_t c_stride, bool bgra, uint8_t *out, size_t out_stride);   /* getenv("LAGFX_422F_RGB541") == "1", read at every call */
 #define LAGFX_P422_MTL_RGB8_422_2P 541u
 /* y: `height` rows of `width` bytes, y_stride bytes apart; cbcr: `height` rows of 2 * ceil(width / 2) bytes (Cb, Cr interleaved), c_stride apart; out: 4 bytes per pixel (bgra: B G R A,
  * else R G B A; A = 255), out_stride apart. false on a NULL / zero size / a stride shorter than its row. */

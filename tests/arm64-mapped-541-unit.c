@@ -343,6 +343,22 @@ int main(void) {
       assert(CNT(p).p541_seen == seen && CNT(p).p541_created == 1 && CNT(p).p541_rejected_layout == rj + 2 && CNT(p).mapped_created == cr + 1);
       puts("PASS: alloc one row short / 16-byte alloc: refused (site 0 + p541_rejected_layout), by-site sum intact; 541 on a BGRA surface untouched by the path"); }
 
+    /* (d2) LAGFX_422F_RGB541=raw: the image holds the guest planes UNCONVERTED as one sample (R=Cr, G=Y, B=Cb, A=255) - what the guest kernel (VTMTSComputeFunction) converts itself. Execution of the object, not refusal. */
+    { setenv("LAGFX_422F_RGB541", "raw", 1);
+      const uint32_t r1[1][2] = { { REF_S, 1 } };
+      const uint64_t up = CNT(p).p541_uploads;
+      run_exec(p, ++stamp, r1, 1, 0, NULL);
+      assert(CNT(p).p541_uploads == up + 1 && lagfx_a64_res_readback(p, 1, REF_S, img, (size_t)SW * SH * 4u, &w, &h) && w == SW && h == SH);
+      const uint32_t cw = (SW + 1u) / 2u; (void)cw;
+      for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) {
+          const uint32_t k = x / 2u; const uint8_t *q = img + ((size_t)y * SW + x) * 4u;
+          assert(q[1] == *s_at(S_Y0 + (uint64_t)y * SROW + x) && q[0] == *s_at(S_C0 + (uint64_t)y * SROW + 2u * k) && q[2] == *s_at(S_C0 + (uint64_t)y * SROW + 2u * k + 1u) && q[3] == 255);
+      }
+      setenv("LAGFX_422F_RGB541", "1", 1);
+      run_exec(p, ++stamp, r1, 1, 0, NULL);   /* back to the converted opt-in: the converted image again (the selector is read at each upload) */
+      assert(lagfx_a64_res_readback(p, 1, REF_S, img, (size_t)SW * SH * 4u, &w, &h) && cmp_img(img, SW, SH, s_at, S_Y0, S_C0, SROW, 0, 0, true) <= 1);
+      puts("PASS: LAGFX_422F_RGB541=raw: object created and uploaded; GPU readback = (Cb,Y,Cr) bytes of the guest planes unconverted (padded rows, shuffled pages), alpha 255; =1 converts again"); }
+
     /* (e) 3840x2160 through the same path: time of one upload (guest read of both planes + conversion + staging copy) and of the conversion alone */
     { g_rng = 4242u;
       for (uint64_t i = 0; i < (uint64_t)KW * KH * 2u; i++) *k_at(i) = rnd();

@@ -203,6 +203,32 @@ lagfx_status_t lagfx_vk_render_target_to_guest_surface(struct lagfx_vk_state *vk
 
 uint32_t lagfx_guest_surface_fourcc(const uint8_t *desc, size_t len) { return desc && len >= LAGFX_SURF_DESC_BYTES ? lagfx_le32(desc + 4) : 0u; }
 
+bool lagfx_guest_surface_plane_field(const uint8_t *desc, size_t len, uint32_t index, lagfx_surf_plane_t *out) {
+    if (!desc || !out || len < 0x80u || index >= 4u) return false;
+    const uint32_t count = desc[0x3e];
+    if (count > 4u || index >= count || len < 0x80u + 0x80u * (size_t)(index + 1u)) return false;
+    const uint8_t *pl = desc + 0x80u + 0x80u * (size_t)index;
+    out->off = lagfx_le64(pl + 8), out->size = lagfx_le64(pl + 0x18), out->w = lagfx_le64(pl + 0x20), out->h = lagfx_le64(pl + 0x28), out->row = lagfx_le64(pl + 0x30);
+    out->bpe = (uint16_t)(pl[0x38] | (pl[0x39] << 8));
+    return true;
+}
+
+/* 1: both planes of a '422f' descriptor carry fields that are consistent with the surface (Y: 1 byte per element, luma size; CbCr: 2 bytes per element, ceil(width / 2) x height; rows hold the payload;
+ * offsets are relative to `first`): *l is built from THEM. 0: the fields are absent or not consistent (reason in *why): the caller keeps the long-standing assumed layout. */
+static int p422_layout_from_fields(const uint8_t *desc, size_t len, uint32_t first, uint64_t alloc, uint64_t sw, uint64_t sh, lagfx_p422_layout_t *l, const char **why) {
+    lagfx_surf_plane_t a, b;
+    *why = "";
+    if (!lagfx_guest_surface_plane_field(desc, len, 0, &a) || !lagfx_guest_surface_plane_field(desc, len, 1, &b)) { *why = "fewer than two plane fields (plane count / slot too short): assumed layout kept"; return 0; }
+    const uint64_t cw = lagfx_p422_chroma_width((uint32_t)sw);
+    if (a.bpe != 1u || a.w != sw || a.h != sh || a.row < sw) { *why = "plane 0 is not Y (bpe 1, luma size, row >= width): assumed layout kept"; return 0; }
+    if (b.bpe != 2u || b.w != cw || b.h != sh || b.row < 2u * cw) { *why = "plane 1 is not CbCr (bpe 2, ceil(width/2) x height, row >= 2*chroma width): assumed layout kept"; return 0; }
+    l->width = (uint32_t)sw, l->height = (uint32_t)sh;
+    l->y_off = (uint64_t)first + a.off, l->y_pitch = a.row;
+    l->c_off = (uint64_t)first + b.off, l->c_pitch = b.row;
+    l->alloc = (uint64_t)first + alloc;
+    return 1;
+}
+
 lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t len, uint32_t plane, lagfx_guest_surface_t *out) {
     if (!desc || !out || len < LAGFX_SURF_DESC_BYTES || (plane != 1u && plane != 2u) || lagfx_le32(desc + 4) != LAGFX_P422_FOURCC) return LAGFX_ERR_INVALID_ARG;
     uint32_t list = lagfx_le32(desc), first = lagfx_le32(desc + 0x60);
@@ -211,7 +237,22 @@ lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t
     uint64_t length = (alloc + first + 0x3fffull) & ~0x3fffull, npages = length >> LAGFX_SURF_PAGE_SHIFT;
     if (!npages || npages > 4096) return LAGFX_ERR_INVALID_ARG;
     lagfx_p422_layout_t l = { .width = (uint32_t)sw, .height = (uint32_t)sh, .y_off = first, .y_pitch = row, .c_off = 0, .c_pitch = row, .alloc = (uint64_t)first + alloc };   /* ASSUMED, see the header */
-    { uint32_t xm = 0; lagfx_p422_cbcr_mode_t md = lagfx_p422_cbcr_mode_from_env();
+    bool from_fields = false;
+    { lagfx_p422_layout_t fl; const char *why = ""; static uint64_t fseen[8]; static unsigned nfseen;
+      const int ok = p422_layout_from_fields(desc, len, first, alloc, sw, sh, &fl, &why);
+      const uint64_t fkey = sw << 40 ^ sh << 24 ^ row << 8 ^ alloc * 0x9e3779b97f4a7c15ull ^ (uint64_t)ok; bool fknown = false;
+      for (unsigned i = 0; i < nfseen; i++) fknown |= fseen[i] == fkey;
+      if (!fknown && nfseen < 8u) {
+          fseen[nfseen++] = fkey;
+          lagfx_surf_plane_t a = {0}, b = {0}; const bool ha = lagfx_guest_surface_plane_field(desc, len, 0, &a), hb = lagfx_guest_surface_plane_field(desc, len, 1, &b);
+          LAGFX_WARN("g7-422f-planes: %llux%llu row %llu first %u alloc %llu desc_bytes %zu plane_count %u; plane0 %s off %llu size %llu %llux%llu row %llu bpe %u; plane1 %s off %llu size %llu %llux%llu row %llu bpe %u; %s",
+                     (unsigned long long)sw, (unsigned long long)sh, (unsigned long long)row, first, (unsigned long long)alloc, len, len > 0x3eu ? (unsigned)desc[0x3e] : 0u,
+                     ha ? "read" : "absent", (unsigned long long)a.off, (unsigned long long)a.size, (unsigned long long)a.w, (unsigned long long)a.h, (unsigned long long)a.row, (unsigned)a.bpe,
+                     hb ? "read" : "absent", (unsigned long long)b.off, (unsigned long long)b.size, (unsigned long long)b.w, (unsigned long long)b.h, (unsigned long long)b.row, (unsigned)b.bpe,
+                     ok ? "layout taken FROM THE DESCRIPTOR'S plane fields" : why);
+      }
+      if (ok) { l = fl; from_fields = true; } }
+    if (!from_fields) { uint32_t xm = 0; lagfx_p422_cbcr_mode_t md = lagfx_p422_cbcr_mode_from_env();
       l.c_off = lagfx_p422_cbcr_offset(md, first, row, (uint32_t)sw, (uint32_t)sh, l.alloc, &xm);
       if (lagfx_p422_layout_mode_from_env() == LAGFX_P422_LAYOUT_CONSISTENT) {   /* LAGFX_422F_LAYOUT=consistent: strict packed Y + full-height CbCr (planar422.h); a surface it cannot place is refused, not guessed */
           lagfx_p422_layout_t cl;
@@ -236,6 +277,6 @@ lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t
     const bool y = plane == 1u;
     out->fourcc = LAGFX_P422_FOURCC; out->plane = plane;
     out->width = y ? (uint32_t)sw : lagfx_p422_chroma_width((uint32_t)sw); out->height = (uint32_t)sh; out->bpp = y ? 1u : 2u;
-    out->first_offset = (uint32_t)(y ? l.y_off : l.c_off); out->npages = (uint32_t)npages; out->row_bytes = row; out->alloc = alloc; out->page_list_gpa = (uint64_t)(list & ~1u) << 12;
+    out->first_offset = (uint32_t)(y ? l.y_off : l.c_off); out->npages = (uint32_t)npages; out->row_bytes = from_fields ? (y ? l.y_pitch : l.c_pitch) : row; out->alloc = alloc; out->page_list_gpa = (uint64_t)(list & ~1u) << 12;
     return LAGFX_OK;
 }

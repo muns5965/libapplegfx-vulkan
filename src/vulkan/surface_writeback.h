@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #define LAGFX_SURF_DESC_BYTES   0x64u
+#define LAGFX_SURF_DESC_FULL    0x400u   /* the whole macOS 15 descriptor slot (header 0x80 + planes 0x80 apart); the shell copies min(cap, 0x400) */
 #define LAGFX_SURF_PAGE_SHIFT   14u
 #define LAGFX_FOURCC_BGRA       0x42475241u
 #define LAGFX_FOURCC_422F       0x34323266u   /* '422f': 8-bit bi-planar 4:2:2, see planar422.h */
@@ -47,7 +48,7 @@ lagfx_status_t lagfx_guest_surface_decode_any(const uint8_t *desc, size_t desc_l
 uint32_t lagfx_guest_surface_fourcc(const uint8_t *desc, size_t desc_len);
 
 /* One PLANE of a '422f' (8-bit bi-planar 4:2:2, planar422.h) surface as a lagfx_guest_surface_t that lagfx_guest_surface_xfer moves like any other: Y = 1 byte per pixel (width x height),
- * CbCr = 2 bytes per chroma sample (ceil(width / 2) x height). ASSUMED LAYOUT: the descriptor's own plane fields are not known, so the Y plane starts at first_offset with the surface's row
+ * CbCr = 2 bytes per chroma sample (ceil(width / 2) x height). LAYOUT: when the 0x400-byte descriptor carries two consistent plane fields (lagfx_guest_surface_plane_field) it is taken FROM THEM (log g7-422f-planes); otherwise (absent / a 256-byte copy / inconsistent) the old ASSUMPTION applies: the Y plane starts at first_offset with the surface's row
  * pitch and the CbCr plane follows it with the same pitch (y_off = 0, c_off = pitch * height): the layout the S8 log's single 422f surface (512x512, row 512, alloc 524288) fits EXACTLY.
  * EVIDENCE STATUS (re-checked against henge/docs/research, follow-ups 27/28/57/59): the ONLY facts are fourcc '422f' = kCVPixelFormatType_422YpCbCr8BiPlanarFullRange and one S8-log descriptor
  * (512x512, row 512, alloc 524288 = Y 262144 + CbCr 262144). No document or log records a per-plane offset / pitch field of the descriptor, so contiguous-planes-with-one-pitch stays an UNVERIFIED
@@ -55,6 +56,12 @@ uint32_t lagfx_guest_surface_fourcc(const uint8_t *desc, size_t desc_len);
  * never reinterpreted. Device-only unknown: the real plane offset / pitch fields (needs a descriptor header-word dump from the device).
  * Anything that does not fit (planar422.h layout check: bounds, pitch, overlap) is refused. LAGFX_ERR_INVALID_ARG on a refusal. */
 lagfx_status_t lagfx_guest_surface_decode_422f_plane(const uint8_t *desc, size_t desc_len, uint32_t plane, lagfx_guest_surface_t *out);
+
+/* The descriptor's OWN plane fields (macOS 15 layout, as Henge's make_iosurface / pvg_lite.c read them): plane count = u8 at 0x3e; plane i at 0x80 + i * 0x80: offset u64 +8 (relative to the
+ * first visible byte, desc + 0x60), size u64 +0x18, width u64 +0x20, height u64 +0x28, row u64 +0x30, bytes per element u16 +0x38. Needs the whole slot (len >= 0x80 + 0x80 * (i + 1)): a
+ * 256-byte copy holds plane 0 only. false when the plane is not described (index >= count, count > 4, or the slot is too short). Values are NOT validated here. */
+typedef struct { uint64_t off, size, w, h, row; uint16_t bpe; } lagfx_surf_plane_t;
+bool lagfx_guest_surface_plane_field(const uint8_t *desc, size_t desc_len, uint32_t index, lagfx_surf_plane_t *out);
 
 /* Write w x h BGRA pixels (src, src_stride bytes per row) at the top-left of the surface: min(w, surface width) x min(h, surface height).
  * Reads the page list with shell->read_memory, then writes row by row with shell->write_memory (a row may straddle pages). Every page that will be

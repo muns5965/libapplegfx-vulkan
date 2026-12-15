@@ -2648,6 +2648,8 @@ if fs.is_file(meson.current_source_dir() / 'p1-r32uint-half-lavapipe.c') and vul
   )
   test('p1 r32uint sampled as half on lavapipe', p1_half_vk_test,
     workdir : meson.current_source_dir() / '..')
+  test('p1 r32uint sampled as half: CANDIDATE uint image type + low16-as-half (LAGFX_SAMPLE_UINT_HALF=1), RGBA = Apple observation', p1_half_vk_test,
+    env : ['LAGFX_SAMPLE_UINT_HALF=1'], workdir : meson.current_source_dir() / '..')
 endif
 
 # S06 robustness: discard in nested loops / around an OpPhi merge / before a buffer store, image store and atomic, kill and demote, executed on a Vulkan 1.3 device (lavapipe) against a CPU reference.
@@ -3961,6 +3963,15 @@ planar422_541_expected_test = executable('planar422-541-expected-unit',
   build_by_default : true,
 )
 test('422f format 541: independent expected values (kernel colour math, raw vs materialised sample, sampler edge modes; CPU model)', planar422_541_expected_test, timeout : 60)
+# '422f' descriptor plane fields (0x400 slot, Henge's make_iosurface positions) + raw (Cr, Y, Cb) rows; decoder facts only.
+surface_422f_planes_test = executable('surface-422f-planes-unit',
+  'surface-422f-planes-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  link_args : ['-lm'],
+  build_by_default : true,
+)
+test('422f descriptor plane fields: 0x400 slot, layout from the descriptor vs 256-byte copy, inconsistent fields keep the assumed layout, raw rows', surface_422f_planes_test, timeout : 60)
 if fs.is_file(meson.current_source_dir() / 'arm64-mapped-541-unit.c') and vulkan_dep.found()
   mp541_test = executable('arm64-mapped-541-unit',
     'arm64-mapped-541-unit.c',

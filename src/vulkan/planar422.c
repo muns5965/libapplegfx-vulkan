@@ -86,7 +86,28 @@ bool lagfx_p422_read_rgba8(lagfx_p422_rw_fn rw, void *ctx, const lagfx_p422_layo
 }
 
 lagfx_p422_chroma_t lagfx_p422_chroma_from_env(void) { const char *e = getenv("LAGFX_422F_CHROMA"); return e && !strcmp(e, "linear") ? LAGFX_P422_CHROMA_LINEAR : LAGFX_P422_CHROMA_NEAREST; }
-bool lagfx_p422_rgb541_enabled(void) { const char *e = getenv("LAGFX_422F_RGB541"); return e && !strcmp(e, "1"); }
+int lagfx_p422_rgb541_mode(void) { const char *e = getenv("LAGFX_422F_RGB541"); return !e ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "raw") ? 2 : 0; }
+bool lagfx_p422_rgb541_enabled(void) { return lagfx_p422_rgb541_mode() != 0; }
+/* RAW: the kernel (VTMTSComputeFunction) forms (g, b - .5, r - .5) and converts itself, so a sample must carry the unconverted (Cr, Y, Cb); nothing here depends on range / matrix. */
+bool lagfx_p422_raw_rows(lagfx_p422_chroma_t chroma, uint32_t width, uint32_t height, const uint8_t *yp, size_t y_stride, const uint8_t *cp, size_t c_stride, bool bgra, uint8_t *out, size_t out_stride) {
+    const uint32_t cw = lagfx_p422_chroma_width(width), pairs = width / 2u;
+    if (!width || !height || !yp || !cp || !out || y_stride < width || c_stride < 2u * (size_t)cw || out_stride < 4u * (size_t)width) return false;
+    const int ri = bgra ? 2 : 0, bi = bgra ? 0 : 2;
+    const bool lin = chroma == LAGFX_P422_CHROMA_LINEAR;
+    for (uint32_t row = 0; row < height; row++) {
+        const uint8_t *y = yp + (size_t)row * y_stride, *cc = cp + (size_t)row * c_stride;
+        uint8_t *o = out + (size_t)row * out_stride;
+        for (uint32_t k = 0; k < pairs; k++, y += 2, cc += 2, o += 8) {
+            const uint32_t cb = cc[0], cr = cc[1];
+            o[ri] = (uint8_t)cr, o[1] = y[0], o[bi] = (uint8_t)cb, o[3] = 255u;
+            if (lin && k + 1u < cw) o[4 + ri] = (uint8_t)((cr + cc[3] + 1u) >> 1), o[5] = y[1], o[4 + bi] = (uint8_t)((cb + cc[2] + 1u) >> 1);
+            else o[4 + ri] = (uint8_t)cr, o[5] = y[1], o[4 + bi] = (uint8_t)cb;
+            o[7] = 255u;
+        }
+        if (width & 1u) o[ri] = cc[1], o[1] = y[0], o[bi] = cc[0], o[3] = 255u;
+    }
+    return true;
+}
 
 /* The format-541 conversion (planar422.h): 16.16 fixed point through tables, so the inner loop is two table sums and a clamp per channel. ty carries the rounding half. */
 typedef struct { int32_t ty[256], cr_r[256], cb_g[256], cr_g[256], cb_b[256]; } p422_lut_t;

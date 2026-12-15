@@ -932,7 +932,7 @@ void lagfx_a64_mdu_test(const uint8_t *d, size_t n, uint32_t mtl, uint32_t plane
 static bool ms_desc_m(lagfx_protocol_t *p, uint32_t mapping, uint32_t plane, uint32_t mtl, lagfx_guest_surface_t *gs) {
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
-    uint8_t d[256];
+    uint8_t d[LAGFX_SURF_DESC_FULL];
     size_t n = 0;
     memset(d, 0, sizeof d);
     if (!sh || !dev->shell_ext.get_surface_desc || !dev->shell_ext.get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) || n < LAGFX_SURF_DESC_BYTES || n > sizeof d) { MRUN(p).mapped_no_desc++; return false; }
@@ -948,7 +948,7 @@ static uint32_t ms_plane_for(uint32_t mtl) { return mtl == 10u || mtl == 1u ? 1u
 static bool ms_desc_for_fmt(lagfx_protocol_t *p, uint32_t mapping, uint32_t mtl, lagfx_guest_surface_t *gs) {
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
-    uint8_t d[256];
+    uint8_t d[LAGFX_SURF_DESC_FULL];
     size_t n = 0;
     memset(d, 0, sizeof d);
     if (sh && dev->shell_ext.get_surface_desc && dev->shell_ext.get_surface_desc(sh->opaque, mapping, d, sizeof d, &n) && n >= LAGFX_SURF_DESC_BYTES && n <= sizeof d && lagfx_guest_surface_fourcc(d, n) == LAGFX_FOURCC_422F) {
@@ -979,16 +979,16 @@ static bool ms_desc_for_fmt(lagfx_protocol_t *p, uint32_t mapping, uint32_t mtl,
  * bytes into them on an unverified assumption would corrupt guest memory; not writing loses at most a frame the host could not have produced correctly anyway). Counted:
  * p541_write_use (execs naming the texture with flag 2 / 4, or attaching it as a colour target) and p541_writes_not_written_back (write-backs skipped: flag 2 / 4 at exec end, a
  * synchronize of it). A later flag 0x01 replaces the image with the guest's planes again, as for any surface. */
-static bool ms_get_desc(lagfx_protocol_t *p, uint32_t mapping, uint8_t d[256], size_t *n) {
+static bool ms_get_desc(lagfx_protocol_t *p, uint32_t mapping, uint8_t d[LAGFX_SURF_DESC_FULL], size_t *n) {
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
-    memset(d, 0, 256); *n = 0;
-    return sh && dev->shell_ext.get_surface_desc && dev->shell_ext.get_surface_desc(sh->opaque, mapping, d, 256, n) && *n >= LAGFX_SURF_DESC_BYTES && *n <= 256u;
+    memset(d, 0, LAGFX_SURF_DESC_FULL); *n = 0;
+    return sh && dev->shell_ext.get_surface_desc && dev->shell_ext.get_surface_desc(sh->opaque, mapping, d, LAGFX_SURF_DESC_FULL, n) && *n >= LAGFX_SURF_DESC_BYTES && *n <= LAGFX_SURF_DESC_FULL;
 }
 /* 1: gs (the RGB surface: luma size, bpp 4, plane MS_PLANE_RGB541, identity fields of the Y plane), gy and gc (the two planes, movable by lagfx_guest_surface_xfer) are set.
  * 0: the surface is '422f' but its planes do not decode / check: counted (site 0 + p541_rejected_layout), logged per kind. -1: no descriptor or not a '422f' surface (nothing counted). */
 static int ms_desc_541(lagfx_protocol_t *p, uint32_t mapping, lagfx_guest_surface_t *gs, lagfx_guest_surface_t *gy, lagfx_guest_surface_t *gc) {
-    uint8_t d[256]; size_t n;
+    uint8_t d[LAGFX_SURF_DESC_FULL]; size_t n;
     if (!ms_get_desc(p, mapping, d, &n) || lagfx_guest_surface_fourcc(d, n) != LAGFX_FOURCC_422F) return -1;
     int rc = (int)lagfx_guest_surface_decode_422f_plane(d, n, 1u, gy);
     if (rc == (int)LAGFX_OK) rc = (int)lagfx_guest_surface_decode_422f_plane(d, n, 2u, gc);
@@ -1115,7 +1115,7 @@ static void p541_skip_wb(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
 static bool ms_pull_541(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t *ms) {
     lagfx_guest_surface_t gs, gy, gc;
     const int r = ms_desc_541(p, ms->mapping, &gs, &gy, &gc);
-    if (r < 0) { uint8_t d[256]; size_t n; if (ms_get_desc(p, ms->mapping, d, &n)) MAPUNS(p, 1); else MRUN(p).mapped_no_desc++; return false; }   /* no descriptor now (retried by the next exec) / the guest re-made the surface with another format */
+    if (r < 0) { uint8_t d[LAGFX_SURF_DESC_FULL]; size_t n; if (ms_get_desc(p, ms->mapping, d, &n)) MAPUNS(p, 1); else MRUN(p).mapped_no_desc++; return false; }   /* no descriptor now (retried by the next exec) / the guest re-made the surface with another format */
     if (!r) return false;   /* counted by ms_desc_541 */
     if (gs.width != ms->w || gs.height != ms->h) { MAPUNS(p, 1); return false; }
     const uint32_t cw = lagfx_p422_chroma_width(ms->w);
@@ -1126,7 +1126,9 @@ static bool ms_pull_541(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msur
     const lagfx_p422_csc_t csc = lagfx_p422_csc_from_env();
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (!lagfx_p422_convert_rows(&csc, lagfx_p422_chroma_from_env(), ms->w, ms->h, ms->p541_y, ms->w, ms->p541_c, (size_t)cw * 2u, true, ms->stage_map, (size_t)ms->w * 4u)) { MRUN(p).mapped_no_desc++; return false; }
+    const bool raw541 = lagfx_p422_rgb541_mode() == 2;   /* LAGFX_422F_RGB541=raw: (Cr, Y, Cb) unconverted, the guest kernel converts */
+    if (!(raw541 ? lagfx_p422_raw_rows(lagfx_p422_chroma_from_env(), ms->w, ms->h, ms->p541_y, ms->w, ms->p541_c, (size_t)cw * 2u, true, ms->stage_map, (size_t)ms->w * 4u)
+                 : lagfx_p422_convert_rows(&csc, lagfx_p422_chroma_from_env(), ms->w, ms->h, ms->p541_y, ms->w, ms->p541_c, (size_t)cw * 2u, true, ms->stage_map, (size_t)ms->w * 4u))) { MRUN(p).mapped_no_desc++; return false; }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const uint64_t ns = (uint64_t)((int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec));
     MRUN(p).mapped_uploaded++, MRUN(p).mapped_bytes_up += sy.bytes + sc.bytes, MRUN(p).mapped_pages_skipped += sy.pages_skipped + sc.pages_skipped;
@@ -1555,7 +1557,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
     lagfx_guest_surface_t gs;
     bool p541 = false;
     if (fmt == LAGFX_P422_MTL_RGB8_422_2P) {   /* format 541: see the block above ms_desc_541 */
-        uint8_t sd[256]; size_t sn;
+        uint8_t sd[LAGFX_SURF_DESC_FULL]; size_t sn;
         const bool on = lagfx_p422_rgb541_enabled();
         if (ms_get_desc(p, (uint32_t)mapping, sd, &sn) && lagfx_guest_surface_fourcc(sd, sn) == LAGFX_FOURCC_422F) {
             ms_541_note(p, (uint32_t)mapping, tag, d, n - 20u, on);
@@ -2490,7 +2492,7 @@ bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj
     const uint8_t *d = h + 20;
     out->mtl_fmt = out->tag == 0x39u ? (uint32_t)(d[1] | d[2] << 8) : (uint32_t)(d[2] | d[3] << 8);
     out->ok = true;
-    uint8_t sd[256]; size_t sn = 0;
+    uint8_t sd[LAGFX_SURF_DESC_FULL]; size_t sn = 0;
     if (!ms_get_desc(p, out->mapping, sd, &sn)) return true;
     out->desc_n = (uint32_t)sn; out->desc_len = sn < sizeof out->desc ? (uint32_t)sn : (uint32_t)sizeof out->desc; memcpy(out->desc, sd, out->desc_len);
     out->fourcc = lagfx_guest_surface_fourcc(sd, sn);
@@ -3424,7 +3426,7 @@ bool lagfx_a64_res_diagnose(lagfx_protocol_t *p, uint32_t task, uint32_t ref, la
     if (type == 11) {   /* the surface behind the mapping id */
         lagfx_device_t *dev = (lagfx_device_t *)p->dev;
         const lagfx_shell_callbacks_t *sh = dev ? &dev->desc.shell : NULL;
-        uint8_t sd[256]; size_t sn = 0; lagfx_guest_surface_t gs;
+        uint8_t sd[LAGFX_SURF_DESC_FULL]; size_t sn = 0; lagfx_guest_surface_t gs;
         memset(sd, 0, sizeof sd);
         if (sh && dev->shell_ext.get_surface_desc && dev->shell_ext.get_surface_desc(sh->opaque, out->mapping, sd, sizeof sd, &sn) && sn >= LAGFX_SURF_DESC_BYTES && sn <= sizeof sd && lagfx_guest_surface_decode_any(sd, sn, &gs) == LAGFX_OK)
             out->width = gs.width, out->height = gs.height;
