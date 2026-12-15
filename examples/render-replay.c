@@ -29,6 +29,7 @@
 #include "protocol/arm64_pipeline.h"
 #include "protocol/arm64_capture.h"
 #include "protocol/arm64_dump.h"
+#include "protocol/spec_fs.h"
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #include <math.h>
@@ -43,7 +44,7 @@
 extern uint64_t lagfx_vk_validation_msg_count;
 
 /* ---------------------------------------------------------------- guest memory + device ---- */
-#define RR_NVPN     4000u          /* one 16 KiB leaf page maps at most 4096 pages */
+#define RR_NVPN     8000u          /* one 16 KiB leaf page maps 4096 pages (64 MiB): the second leaf (LEAF2_PFN, top entry 1) covers the rest (pass 14 of the S26 capture needs a 3840x2160 BGRA8 source + two 2184x1344 RGBA16F targets = 80 MB) */
 #define RR_MEM_SIZE ((32u + RR_NVPN) << 14)
 #define SHARED_PFN 1u
 #define TABLE_PFN  2u
@@ -51,6 +52,7 @@ extern uint64_t lagfx_vk_validation_msg_count;
 #define ROOT_PFN   16u
 #define TOP_PFN    17u
 #define LEAF_PFN   18u
+#define LEAF2_PFN  19u
 #define DATA_PFN0  32u
 #define VA_OBJ     0x100u          /* object table: ref * 12 (refs < 4096) */
 #define VA_HEAP    0x10000u        /* bump allocator start */
@@ -97,6 +99,7 @@ typedef struct {
     uint32_t ref, kind;
     const void *data; uint32_t len;     /* BUF: contents (len bytes, zero padded to len_alloc); FN: metallib; PSO: the serialized descriptor, tag 0xe; TEX: w*h*bpp pixels or NULL */
     uint32_t alloc;                     /* BUF: allocation size (>= len) */
+    bool tex3d;                         /* TEX: a 1-slice Dim3D texture (MTLTextureType3D, depth 1): the capture's cap_img does not record the image type, RR_TEX3D=ref,ref names them */
     uint32_t w, h, pixfmt;              /* TEX: MTLPixelFormat (70 RGBA8Unorm, 80 BGRA8Unorm, 115 RGBA16Float) */
     uint32_t samp_state;                /* SAMP: serialized state word (arm64_sampler.h) */
 } rr_obj_t;
@@ -162,7 +165,7 @@ static void mk_texture(const rr_obj_t *o) {
     uint32_t rec = 12 + 0x18 + 36, tag = 0x14;
     memcpy(t + rec, &tag, 4);
     uint8_t *d = t + rec + 12;
-    d[0] = 2; d[2] = (uint8_t)o->pixfmt;
+    d[0] = o->tex3d ? 7 : 2; d[2] = (uint8_t)o->pixfmt;
     uint32_t w = o->w, h = o->h, one = 1;
     memcpy(d + 4, &w, 4); memcpy(d + 8, &h, 4); memcpy(d + 12, &one, 4);
     d[16] = 1; d[18] = 1;
@@ -220,8 +223,8 @@ static lagfx_protocol_t *mk_protocol(void) {
     put32(d + 0x0c, 1); put32(d + 0x10, TABLE_PFN);
     for (uint32_t i = 0; i < 4; i++) put32(((uint64_t)TABLE_PFN << 14) + 4u * i, RING_PFN0 + i);
     put32((uint64_t)ROOT_PFN << 14, TOP_PFN); put32(((uint64_t)ROOT_PFN << 14) + 4, 2);
-    put32((uint64_t)TOP_PFN << 14, LEAF_PFN);
-    for (uint32_t v = 0; v < RR_NVPN; v++) put32(((uint64_t)LEAF_PFN << 14) + 4u * v, DATA_PFN0 + v);
+    put32((uint64_t)TOP_PFN << 14, LEAF_PFN); put32(((uint64_t)TOP_PFN << 14) + 4, LEAF2_PFN);
+    for (uint32_t v = 0; v < RR_NVPN; v++) put32((((uint64_t)(v < 4096u ? LEAF_PFN : LEAF2_PFN)) << 14) + 4u * (v & 4095u), DATA_PFN0 + v);
     lagfx_task_entry_t *t = lagfx_protocol_alloc_task_slot(p);
     t->id = 1; t->live = true; t->root_page_pfn = ROOT_PFN; t->lists_set = true; t->objects_addr = VA_OBJ; t->objects_len = 0;
     return p;
@@ -437,6 +440,11 @@ static void rr_run(const rr_scene_t *s, rr_result_t *res) {
         const __typeof__(p->diag2.exec.pipe) *P = &p->diag2.exec.pipe;
         fprintf(stderr, "rr: blend_decoded=%llu blend_off=%llu stub_blend=%llu pipes_built=%llu desc_sets=%llu desc_unbound=%llu no_target=%llu fbfetch_draws=%llu\n", (unsigned long long)P->blend_decoded, (unsigned long long)P->blend_off,
                 (unsigned long long)P->stub_blend, (unsigned long long)P->pipes_built, (unsigned long long)P->desc_sets, (unsigned long long)P->desc_unbound, (unsigned long long)R->no_target, (unsigned long long)P->fbfetch_draws);
+    }
+    if (getenv("RR_VERBOSE")) {
+        fprintf(stderr, "rr: spec counters: spec_draws=%llu spec_built=%llu spec_rt_built=%llu spec_rt_hit=%llu spec_rt_declined=%llu spec_rt_failed=%llu spec_cfg_unread=%llu spec_cfg_dirty=%llu spec_cfg_nomatch=%llu spec_cap_rejected=%llu spec_build_failed=%llu no_pipeline=%llu\n",
+                (unsigned long long)R->spec_draws, (unsigned long long)R->spec_built, (unsigned long long)R->spec_rt_built, (unsigned long long)R->spec_rt_hit, (unsigned long long)R->spec_rt_declined, (unsigned long long)R->spec_rt_failed,
+                (unsigned long long)R->spec_cfg_unread, (unsigned long long)R->spec_cfg_dirty, (unsigned long long)R->spec_cfg_nomatch, (unsigned long long)R->spec_cap_rejected, (unsigned long long)R->spec_build_failed, (unsigned long long)R->no_pipeline);
     }
     lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); free(p);
     res->val_msgs = lagfx_vk_validation_msg_count - v0;
@@ -778,6 +786,35 @@ static bool find_obj(const rr_scene_t *s, uint32_t ref) { for (uint32_t i = 0; i
 static uint8_t *g_state[RR_MAX_REF]; static uint32_t g_state_len[RR_MAX_REF];
 static uint8_t *state_get(uint32_t ref, size_t len) { if (ref < RR_MAX_REF && g_state[ref] && g_state_len[ref] == len) { uint8_t *p = malloc(len); memcpy(p, g_state[ref], len); return p; } return calloc(1, len); }
 static void state_put(uint32_t ref, const uint8_t *px, size_t len) { if (ref >= RR_MAX_REF) return; free(g_state[ref]); g_state[ref] = malloc(len); memcpy(g_state[ref], px, len); g_state_len[ref] = (uint32_t)len; }
+/* a5j-pass14: a texture the capture could not snapshot (cap_bind img=0, e.g. mapping 2 of the S26 run) can be supplied by the analyst:
+ *   RR_INJECT="idx=3 ref=81 w=3840 h=2160 bg=00000000 fg=00000000 rect=0,112,3584,2160"      (one injection per process; the texel bytes are the BGRA8 memory order b,g,r,a as 8 hex digits)
+ *   bg = texel outside rect, fg = texel inside rect (x0,y0,x1,y1; half open); file=PATH replaces the generated content with raw BGRA8 w*h*4 bytes.
+ * Nothing here is a model of what macOS wrote: every assumption is the caller's and is printed. */
+typedef struct { bool on; uint32_t idx, ref, w, h, bg, fg, x0, y0, x1, y1; char file[400]; } rr_inject_t;
+static rr_inject_t g_inj;
+static void inject_parse(void) {
+    const char *e = getenv("RR_INJECT"); if (!e || g_inj.on) return;
+    char *dup = strdup(e), *sv = NULL; g_inj.on = true; g_inj.w = g_inj.h = 0;
+    for (char *t = strtok_r(dup, " ", &sv); t; t = strtok_r(NULL, " ", &sv)) {
+        if (!strncmp(t, "idx=", 4)) g_inj.idx = (uint32_t)strtoul(t + 4, NULL, 0);
+        else if (!strncmp(t, "ref=", 4)) g_inj.ref = (uint32_t)strtoul(t + 4, NULL, 0);
+        else if (!strncmp(t, "w=", 2)) g_inj.w = (uint32_t)strtoul(t + 2, NULL, 0);
+        else if (!strncmp(t, "h=", 2)) g_inj.h = (uint32_t)strtoul(t + 2, NULL, 0);
+        else if (!strncmp(t, "bg=", 3)) g_inj.bg = (uint32_t)strtoul(t + 3, NULL, 16);
+        else if (!strncmp(t, "fg=", 3)) g_inj.fg = (uint32_t)strtoul(t + 3, NULL, 16);
+        else if (!strncmp(t, "rect=", 5)) sscanf(t + 5, "%u,%u,%u,%u", &g_inj.x0, &g_inj.y0, &g_inj.x1, &g_inj.y1);
+        else if (!strncmp(t, "file=", 5)) snprintf(g_inj.file, sizeof g_inj.file, "%s", t + 5);
+    }
+    free(dup);
+    fprintf(stderr, "rr: INJECT texture ref %u (cap_bind idx %u) %ux%u BGRA8 bg=%08x fg=%08x rect=%u,%u,%u,%u file=%s\n", g_inj.ref, g_inj.idx, g_inj.w, g_inj.h, g_inj.bg, g_inj.fg, g_inj.x0, g_inj.y0, g_inj.x1, g_inj.y1, g_inj.file[0] ? g_inj.file : "-");
+}
+static uint8_t *inject_make(void) {
+    size_t n = (size_t)g_inj.w * g_inj.h * 4u; uint8_t *px = malloc(n);
+    if (g_inj.file[0]) { FILE *f = fopen(g_inj.file, "rb"); size_t r = f ? fread(px, 1, n, f) : 0; if (f) fclose(f); if (r != n) { fprintf(stderr, "rr: INJECT file %s: %zu of %zu bytes\n", g_inj.file, r, n); exit(2); } return px; }
+    uint8_t bg[4], fg[4]; for (int i = 0; i < 4; i++) bg[i] = (uint8_t)(g_inj.bg >> (24 - 8 * i)), fg[i] = (uint8_t)(g_inj.fg >> (24 - 8 * i));
+    for (uint32_t y = 0; y < g_inj.h; y++) for (uint32_t x = 0; x < g_inj.w; x++) memcpy(px + ((size_t)y * g_inj.w + x) * 4u, (x >= g_inj.x0 && x < g_inj.x1 && y >= g_inj.y0 && y < g_inj.y1) ? fg : bg, 4);
+    return px;
+}
 static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_cap_pass_t *ps, const char *outdir, uint32_t *ncmp, uint32_t *nbad) {
     static rr_scene_t s; memset(&s, 0, sizeof s);
     char nm[48]; snprintf(nm, sizeof nm, "cap_pass%u", ps->id); s.name = strdup(nm); s.w = ps->w; s.h = ps->h; s.vb_override = -1;
@@ -797,7 +834,8 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
         uint8_t *pre = a->load == 1 ? state_get(a->ref, len) : calloc(1, len);   /* Load: chained state; Clear / DontCare start from zero (a Clear is applied by the pass itself) */
         if (pb) { memcpy(pre, pb, plen < len ? plen : len); }
         free(pb);
-        s.target_ref[k] = a->ref; s.load[k] = (uint16_t)a->load;
+        if (k == 0 && getenv("RR_PRE0")) { FILE *pf = fopen(getenv("RR_PRE0"), "rb"); size_t got = pf ? fread(pre, 1, len, pf) : 0; if (pf) fclose(pf); if (got != len) { printf("SKIP %s: RR_PRE0 %s: %zu of %zu bytes\n", nm, getenv("RR_PRE0"), got, len); return 77; } fprintf(stderr, "rr: slot 0 pre-state = %s, load action forced to Load\n", getenv("RR_PRE0")); }
+        s.target_ref[k] = a->ref; s.load[k] = (uint16_t)((k == 0 && getenv("RR_PRE0")) ? 1 : a->load);
         for (int q = 0; q < 4; q++) s.clear[k][q] = a->clear[q];
         scene_add(&s, (rr_obj_t){ .ref = a->ref, .kind = RR_TEX, .data = pre, .len = (uint32_t)len, .w = a->w, .h = a->h, .pixfmt = fmt });
     }
@@ -805,6 +843,7 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
     for (size_t di = 0; di < c->ndraws; di++) {
         const lagfx_cap_draw_t *cd = &c->draws[di];
         if (cd->pass != ps->id || cd->skip[0]) continue;
+        if (getenv("RR_DRAWS")) { bool want = false; const char *e = getenv("RR_DRAWS"); while (*e) { char *en; unsigned long v = strtoul(e, &en, 10); if (en == e) break; if (v == cd->n) want = true; e = *en ? en + 1 : en; } if (!want) continue; }   /* analysis: replay only the named draws (cap_draw n=) */
         if (ndr >= 48) { printf("SKIP %s: more than 48 draws in the pass\n", nm); return 77; }
         if (cd->instances > 0xffff || cd->base_instance > 0xffff || cd->base_vertex < -0x8000 || cd->base_vertex > 0x7fff || (cd->base_vertex && !cd->indexed) || (cd->prim != 3 && cd->prim != 4) || cd->first_vertex > 0xffff || cd->count > 0xffff || cd->depth_test || cd->stencil_test) { printf("SKIP %s: draw %u needs more than 16-bit instances / base instance, a base vertex outside i16 or on a non-indexed draw, depth / stencil, or a non-triangle primitive (not emitted by this replay)\n", nm, cd->n); return 77; }
         if (cd->has_vtx_step && cd->n_stream >= 2u) {   /* streams 1.. are kind=vertex binds: every one must be there, else the draw would silently read fewer streams than it was captured with */
@@ -845,7 +884,9 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
                 const lagfx_cap_buf_t *bf = lagfx_cap_find_buf(c, bd->buf); if (!bf || bf->ref >= RR_MAX_REF) { printf("SKIP %s: buffer snapshot missing\n", nm); return 77; }
                 if (fs && dr->nfb < RR_MAXSLOT) dr->fb[dr->nfb++] = (rr_slot_t){ bd->idx, bf->ref, bd->off }; else if (!fs && dr->nvb < RR_MAXSLOT) dr->vb[dr->nvb++] = (rr_slot_t){ bd->idx, bf->ref, bd->off };
             } else if (!strcmp(bd->kind, "image")) {
-                const lagfx_cap_img_t *im = lagfx_cap_find_img(c, bd->img); if (!im || im->ref >= RR_MAX_REF) { printf("SKIP %s: texture snapshot missing\n", nm); return 77; }
+                const lagfx_cap_img_t *im = lagfx_cap_find_img(c, bd->img);
+                if (!im && !bd->img) { inject_parse(); if (g_inj.on && g_inj.idx == bd->idx && fs) { if (dr->nft < RR_MAXSLOT) dr->ft[dr->nft++] = (rr_slot_t){ bd->idx, g_inj.ref, 0 }; continue; } }
+                if (!im || im->ref >= RR_MAX_REF) { printf("SKIP %s: texture snapshot missing\n", nm); return 77; }
                 if (dr->nft < RR_MAXSLOT) dr->ft[dr->nft++] = (rr_slot_t){ bd->idx, im->ref, 0 };
             } else if (!strcmp(bd->kind, "sampler")) {
                 if (!bd->samp) { fprintf(stderr, "note %s: draw %u sampler binding %u idx %d has no sampler (left unbound)\n", nm, cd->n, bd->binding, (int)bd->idx); continue; }   /* replay-analysis: captured idx -1 / samp 0 = no sampler bound */
@@ -884,8 +925,11 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
             if (!im->mirror) memcpy(px, blob, n < tl ? n : tl);
             else for (uint32_t y = 0; y < im->h; y++) { uint64_t o = im->tex_base + im->mip[0].off + (uint64_t)y * im->mip[0].row; if (o + (uint64_t)im->w * im->bpp <= n) memcpy(px + (size_t)y * im->w * im->bpp, blob + o, (size_t)im->w * im->bpp); }
         }
-        free(blob); scene_add(&s, (rr_obj_t){ .ref = im->ref, .kind = RR_TEX, .data = px, .len = (uint32_t)tl, .w = im->w, .h = im->h, .pixfmt = fmt });
+        free(blob); { bool d3 = false; const char *e3 = getenv("RR_TEX3D"); while (e3 && *e3) { char *en; unsigned long v = strtoul(e3, &en, 10); if (en == e3) break; if (v == im->ref) d3 = true; e3 = *en ? en + 1 : en; }
+          scene_add(&s, (rr_obj_t){ .ref = im->ref, .kind = RR_TEX, .data = px, .len = (uint32_t)tl, .w = im->w, .h = im->h, .pixfmt = fmt, .tex3d = d3 }); }
     }
+    if (g_inj.on && !find_obj(&s, g_inj.ref)) { bool used = false; for (uint32_t k = 0; k < s.ndraw; k++) for (uint32_t q = 0; q < s.draw[k].nft; q++) used |= s.draw[k].ft[q].ref == g_inj.ref;
+        if (used) scene_add(&s, (rr_obj_t){ .ref = g_inj.ref, .kind = RR_TEX, .data = inject_make(), .len = g_inj.w * g_inj.h * 4u, .w = g_inj.w, .h = g_inj.h, .pixfmt = 80 }); }
     for (size_t i = 0; i < c->nsamps; i++) {
         const lagfx_cap_samp_t *sp = &c->samps[i]; if (find_obj(&s, sp->ref)) continue;
         bool used = false; for (uint32_t k = 0; k < s.ndraw; k++) for (uint32_t q = 0; q < s.draw[k].nfs; q++) used |= s.draw[k].fs[q].ref == sp->ref;
@@ -903,7 +947,8 @@ static int cap_replay_pass(const lagfx_cap_t *c, const dump_t *d, const lagfx_ca
         const lagfx_cap_att_t *a = att[k]; const lagfx_cap_img_t *post = lagfx_cap_find_img(c, a->post);
         size_t n = 0; uint8_t *want = post && post->blob ? lagfx_cap_read_blob(c, post->blob, &n) : NULL; size_t tl = (size_t)a->w * a->h * a->bpp;
         state_put(a->ref, r.px[k], tl);
-        if (outdir) { char path[700]; snprintf(path, sizeof path, "%s/%s_slot%u_replay.png", outdir, nm, k); save_png(path, r.px[k], a->w, a->h, a->bpp == 8 ? 115 : 80); }
+        if (outdir) { char path[700]; snprintf(path, sizeof path, "%s/%s_slot%u_replay.png", outdir, nm, k); save_png(path, r.px[k], a->w, a->h, a->bpp == 8 ? 115 : 80);
+            if (getenv("RR_RAW")) { snprintf(path, sizeof path, "%s/%s_slot%u_replay.raw", outdir, nm, k); FILE *rf = fopen(path, "wb"); if (rf) { fwrite(r.px[k], 1, tl, rf); fclose(rf); } } }
         if (!want) { mo += (size_t)snprintf(msg + mo, sizeof msg - mo, " slot%u: no captured post image (replay PNG only)", k); rc = rc ? rc : 77; continue; }
         /* replay-analysis: the captured post image is truncated to its first rows (8 MiB); compare those rows only */
         uint32_t rows = (uint32_t)(n / ((size_t)a->w * a->bpp)); if (rows > a->h) rows = a->h;
@@ -1067,6 +1112,7 @@ int main(int argc, char **argv) {
         av[na++] = argv[i];
     }
     if (na < 1) { fprintf(stderr, "usage: %s synth <scene|all|list> [outdir] | dump [task ref] | capture <dir>   [--dump DIR]\n", argv[0]); return 2; }
+    if (getenv("RR_FAIL_ORIGINAL")) { lagfx_specfs_test_fail_original = 1; fprintf(stderr, "rr: RR_FAIL_ORIGINAL: the original fragment module is treated as unbuildable (the library's own unit-test hook), so the draw takes the spec-table / runtime-specialization path exactly as on the S26\n"); }
     if (!strcmp(av[0], "capture") && na >= 2 && strcmp(av[1], "--selftest")) { if (!rr_open()) { puts("SKIP: no Vulkan device"); return 77; } int rc = run_capture(av[1], na >= 3 ? av[2] : NULL); rr_close(); return rc; }
     if (!strcmp(av[0], "synth") && na >= 2 && !strcmp(av[1], "list")) { for (size_t i = 0; i < sizeof g_scenes / sizeof g_scenes[0]; i++) puts(g_scenes[i].name); return 0; }
     if (!rr_open()) { puts("SKIP: no Vulkan device"); return 77; }
