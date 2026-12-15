@@ -1654,19 +1654,21 @@ static bool frag_arg_is_primitive_id(const xlate_ctx_t *c, uint32_t i) {
     return false;
 }
 
-/* A fragment `[[front_facing]]` (key "air.front_facing", a bool = AIR i1) or `[[sample_id]]` (key "air.sample_id", a 32-bit uint) argument: BuiltIn FrontFacing (17) / SampleId (18).
- * Both spellings come from air2ir3 (MIT, translator_args.cpp:263-267) and the Metal Shading Language attribute names; no guest module of the repos uses them (UNVERIFIED by a real sighting).
- * Needs the paired keys like every keyed argument. A wrong type is refused (never read as undefined). Returns the BuiltIn number, 0 when the argument is neither. */
+/* A fragment `[[front_facing]]` (key "air.front_facing", a bool = AIR i1), `[[sample_id]]` (key "air.sample_id", a 32-bit uint) or `[[sample_mask]]` INPUT (key "air.sample_mask",
+ * a 32-bit uint) argument: BuiltIn FrontFacing (17) / SampleId (18) / SampleMask (20).
+ * The first two spellings come from air2ir3 (MIT, translator_args.cpp:263-267) and the Metal Shading Language attribute names; air2ir3 uses "air.sample_mask" only for the OUTPUT, so the
+ * INPUT spelling is INFERRED from the output spelling and the MSL attribute name; no guest module of the repos uses any of them (UNVERIFIED by a real sighting).
+ * Needs the paired keys like every keyed argument. A wrong type is refused (never read as undefined). Returns the BuiltIn number, 0 when the argument is none of them. */
 static uint32_t frag_arg_face_sample_builtin(const xlate_ctx_t *c, uint32_t i) {
     const lagfx_stage_keys_t *own = c->iface_own_in;
     if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n || i >= c->num_args) return 0u;
-    const bool ff = strcmp(own->key[i], "air.front_facing") == 0, sid = strcmp(own->key[i], "air.sample_id") == 0;
-    if (!ff && !sid) return 0u;
+    const bool ff = strcmp(own->key[i], "air.front_facing") == 0, sid = strcmp(own->key[i], "air.sample_id") == 0, smk = strcmp(own->key[i], "air.sample_mask") == 0;
+    if (!ff && !sid && !smk) return 0u;
     uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
     uint32_t ty = c->arg_air_type_ids[i];
     const uint32_t want_w = ff ? 1u : 32u;
-    if (ty < n && ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == want_w) return ff ? 17u : 18u;
-    iface_refuse(ff ? "fragment [[front_facing]] argument is not a bool" : "fragment [[sample_id]] argument is not a 32-bit integer");
+    if (ty < n && ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == want_w) return ff ? 17u : sid ? 18u : 20u;
+    iface_refuse(ff ? "fragment [[front_facing]] argument is not a bool" : sid ? "fragment [[sample_id]] argument is not a 32-bit integer" : "fragment [[sample_mask]] argument is not a 32-bit integer");
     return 0u;
 }
 
@@ -3227,12 +3229,13 @@ static void emit_prologue(xlate_ctx_t *c) {
                 loc--;
                 continue;
             }
-            /* [[front_facing]] / [[sample_id]]: BuiltIn FrontFacing (bool, no Flat) / SampleId (uint, Flat; Capability SampleRateShading, emitted with the variable). */
+            /* [[front_facing]] / [[sample_id]] / [[sample_mask]]: BuiltIn FrontFacing (bool, no Flat) / SampleId (uint, Flat; Capability SampleRateShading, emitted with the variable) / SampleMask (an Input
+             * ARRAY uint[1], Flat, no capability and no device feature beyond Shader). */
             { uint32_t fsb = frag_arg_face_sample_builtin(c, i);
               if (fsb) {
                 uint32_t bops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_BUILTIN, fsb };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, bops, 3);
-                if (fsb == 18u) { uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2); }
+                if (fsb == 18u || fsb == 20u) { uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2); }
                 loc--;
                 continue;
               } }
@@ -3493,6 +3496,12 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
             if (input_var_is_dup(c, i)) continue;
             uint32_t elem_spv = iface_var_type(c, c->arg_air_type_ids[i],
                                     emit_air_type(c, c->arg_air_type_ids[i]));
+            if (frag_arg_face_sample_builtin(c, i) == 20u) {   /* BuiltIn SampleMask is an array of one 32-bit word (up to 32 samples); element 0 is the AIR value */
+                uint32_t arr = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t aops[] = { arr, emit_type_int_w(c, 32u, 0u), emit_const_uint32(c, 1u) };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_ARRAY, aops, 3);
+                elem_spv = arr;
+            }
             if (c->arg_link[i] == 1u) {   /* linker: the Input has the vertex output's type */
                 elem_spv = iface_f32_type(c, c->arg_link_lanes[i]);
                 uint32_t fl = 0; uint8_t fk;
@@ -3746,7 +3755,17 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
                                         emit_air_type(c, c->arg_air_type_ids[i]));
             if (c->arg_link[i] == 1u) elem_spv = iface_f32_type(c, c->arg_link_lanes[i]);
             uint32_t id_load = lagfx_spv_builder_alloc_id(c->b);
-            uint32_t ops[] = { elem_spv, id_load, c->arg_input_var_ids[i] };
+            uint32_t src = c->arg_input_var_ids[i];
+            if (k != LAGFX_VARG_VID && frag_arg_face_sample_builtin(c, i) == 20u) {   /* SampleMask[0] */
+                uint32_t pty = lagfx_spv_builder_alloc_id(c->b), u32 = emit_type_int_w(c, 32u, 0u);
+                uint32_t pt[] = { pty, LAGFX_SPV_STORAGE_INPUT, u32 };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_POINTER, pt, 3);
+                src = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t ac[] = { pty, src, c->arg_input_var_ids[i], emit_const_uint32(c, 0u) };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_ACCESS_CHAIN, ac, 4);
+                elem_spv = u32;
+            }
+            uint32_t ops[] = { elem_spv, id_load, src };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, ops, 3);
             if (c->arg_link[i] == 1u) {
                 uint8_t fk, fl8; frag_in_shape(c, c->arg_air_type_ids[i], &fk, &fl8);
@@ -5021,16 +5040,40 @@ static void atan2_zero_fixup(xlate_ctx_t *c, uint32_t lanes, bool half, uint32_t
     (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, cond, zres, raw);
 }
 
-/* acosh(x) for x < 1 must be NaN (C99, domain error). The driver's formula log(x + sqrt(x * x - 1)) answers NaN only while sqrt(x * x - 1) differs from |x| after rounding; for
- * x < -1 with |x| large (f32: |x| >~ 2^12, f16: |x| >~ 2^5) x + sqrt(..) cancels to 0 and the answer is -Inf (measured: tests/air2spv-mathx-lavapipe.c). The domain rule is applied per
- * lane with an ORDERED compare, so a NaN operand is not selected here (it keeps the driver's NaN); the NaN written is the canonical quiet NaN, nothing is clamped. */
-static void acosh_domain_fixup(xlate_ctx_t *c, uint32_t lanes, bool half, uint32_t rty, uint32_t x, uint32_t raw, uint32_t out) {
+/* asinh / acosh / atanh: repairs of the driver's GLSL.std.450 Asinh / Acosh / Atanh (Mesa: log(x + sqrt(x * x + 1)) and friends; measured on lavapipe: tests/air2spv-mathx-lavapipe.c).
+ * Deviations of the driver formulas from C99 (which Metal's asinh / acosh / atanh are assumed to follow [INFER: no Metal run; the specification only names the functions]):
+ *   (a) x * x overflows: asinh(+-x) and acosh(x) answer +-Inf for finite |x| > sqrt(FLT_MAX) (f32 1.8e19, f16 255). Fixed for |x| >= T by the stable asymptote
+ *       asinh(|x|) = acosh(|x|) = log(|x|) + ln 2 (+ 1 / (4 x^2), below half an ULP for |x| >= T: f32 T = 2^16, relative 2^-34 ... f16 T = 64, 1.5e-5 against an ULP of 4e-3 at 5.5);
+ *       log(+Inf) + ln 2 = +Inf, so the infinities stay right. NaN: ordered compares are false, the driver's NaN passes through unchanged (nothing is clamped or replaced).
+ *   (b) asinh(-0) / atanh(-0) lose the sign of the zero (log(1) = +0): the zero is returned as the operand itself (C99: asinh(+-0) = +-0, atanh(+-0) = +-0).
+ *   (c) odd symmetry: asinh and atanh are evaluated on |x| and negated for x < 0 (ordered compare; -0 and NaN are not negated here), so f(-x) == -f(x) bit for bit for every x.
+ *   (d) acosh(x < 1) must be NaN: the driver answers NaN only while sqrt(x * x - 1) differs from |x| after rounding; for x < -1 with large |x| it gives -Inf. TEMPORARY SAFETY MEASURE
+ *       for a driver deviation: the domain rule is applied per lane with an ORDERED compare and the canonical quiet NaN is written for x < 1 (a NaN operand keeps the driver's NaN).
+ * kind: 0 asinh, 1 acosh, 2 atanh. `x` is the operand; for asinh and atanh the driver was called on `ax` = FAbs(x) (raw is its result), for acosh on x. */
+static void hyp_fixup(xlate_ctx_t *c, int kind, uint32_t lanes, bool half, uint32_t rty, uint32_t x, uint32_t ax, uint32_t raw, uint32_t out) {
     ix_t X = { c, lanes, 32u, 0u };
     uint32_t bty = ix_bty(&X);
-    uint32_t one = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x3C00u) : emit_const_float32(c, 1.0f), lanes);
-    uint32_t nan = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x7E00u) : emit_const_bits_cached(c, emit_type_float32(c), 0x7FC00000u), lanes);
-    uint32_t lt = ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, bty, 0u, x, one);
-    (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, lt, nan, raw);
+    uint32_t zero = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0u) : emit_const_float32(c, 0.0f), lanes);
+    uint32_t r = raw;
+    if (kind == 0 || kind == 1) {
+        uint32_t T = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x5400u /* 64 */) : emit_const_float32(c, 65536.0f), lanes);
+        uint32_t ln2 = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x398Cu /* ln 2 rounded to half */) : emit_const_float32(c, 0.693147180559945309f), lanes);
+        uint32_t m = kind ? x : ax;
+        uint32_t big = ix_2(c, 190u /* OpFOrdGreaterThanEqual */, bty, 0u, m, T);
+        uint32_t lg = ix_2(c, LAGFX_SPV_OP_FADD, rty, 0u, ix_glsl1(c, rty, 0u, LAGFX_SPV_GLSL_LOG, m), ln2);
+        r = ix_3(c, LAGFX_SPV_OP_SELECT, rty, 0u, big, lg, r);
+    }
+    if (kind == 1) {
+        uint32_t one = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x3C00u) : emit_const_float32(c, 1.0f), lanes);
+        uint32_t nan = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x7E00u) : emit_const_bits_cached(c, emit_type_float32(c), 0x7FC00000u), lanes);
+        uint32_t lt = ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, bty, 0u, x, one);
+        (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, lt, nan, r);
+        return;
+    }
+    uint32_t neg = ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, bty, 0u, x, zero);
+    r = ix_3(c, LAGFX_SPV_OP_SELECT, rty, 0u, neg, ix_1(c, LAGFX_SPV_OP_FNEGATE, rty, 0u, r), r);
+    uint32_t isz = ix_2(c, LAGFX_SPV_OP_FORD_EQUAL, bty, 0u, x, zero);
+    (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, isz, x, r);
 }
 
 /* clz of a 32-bit value (type u32 / vNu32): FindUMsb gives the bit index of the highest set bit, -1 for 0, so 31 - msb = clz with clz(0) = 32. */
@@ -8414,13 +8457,17 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
     if (glsl_inst == LAGFX_SPV_GLSL_ATAN2 && n_ops == 6u && result_ty_air != LAGFX_AIR_TYPE_NONE && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
         a2_y = ops[4]; a2_x = ops[5]; a2_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = a2_raw;   /* the driver's result goes to a fresh id; the zero cases are fixed up into result_spv */
     }
-    uint32_t ac_x = 0, ac_raw = 0;
-    if (glsl_inst == LAGFX_SPV_GLSL_ACOSH && n_ops == 5u && result_ty_air != LAGFX_AIR_TYPE_NONE && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
-        ac_x = ops[4]; ac_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = ac_raw;
+    int hy_kind = -1; uint32_t hy_x = 0, hy_ax = 0, hy_raw = 0;
+    if ((glsl_inst == LAGFX_SPV_GLSL_ASINH || glsl_inst == LAGFX_SPV_GLSL_ACOSH || glsl_inst == LAGFX_SPV_GLSL_ATANH) && n_ops == 5u && result_ty_air != LAGFX_AIR_TYPE_NONE
+        && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
+        hy_kind = glsl_inst == LAGFX_SPV_GLSL_ASINH ? 0 : glsl_inst == LAGFX_SPV_GLSL_ACOSH ? 1 : 2;
+        hy_x = ops[4]; hy_ax = hy_x;
+        if (hy_kind != 1) { hy_ax = ix_glsl1(c, result_spv_type, 0u, LAGFX_SPV_GLSL_FABS, hy_x); ops[4] = hy_ax; }   /* the driver sees |x|: odd symmetry by construction */
+        hy_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = hy_raw;
     }
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_EXT_INST, ops, n_ops);
     if (a2_raw) atan2_zero_fixup(c, a2_lanes, a2_half, result_spv_type, a2_y, a2_x, a2_raw, result_spv);
-    if (ac_raw) acosh_domain_fixup(c, a2_lanes, a2_half, result_spv_type, ac_x, ac_raw, result_spv);
+    if (hy_raw) hyp_fixup(c, hy_kind, a2_lanes, a2_half, result_spv_type, hy_x, hy_ax, hy_raw, result_spv);
 
     /* Bind result and record AIR type for downstream ops (value-number keyed). */
     bind_value_spv(c, result_value_id, result_spv);

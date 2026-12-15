@@ -15,7 +15,12 @@
  *    (half 0x3E00 / 0x4300). A once-per-pixel invocation cannot give both (it would give id * 1 for all four samples). Run with sampleShadingEnable = FALSE (Vulkan: a SampleId input
  *    implies sample shading with minSampleShading 1.0, so the pipeline builder need not set it) and with TRUE; where the device has no 4x RGBA16F colour attachment / resolve or no
  *    sampleRateShading, part B prints SKIP-B "host-unverifiable" and the test still passes on part A.
- * Scope: source + host lavapipe; nothing here is Adreno / Apple GPU evidence. SPDX-License-Identifier: MIT */
+ * C) sample_mask INPUT (BuiltIn SampleMask, `air.sample_mask`, spelling INFERRED): the same 4x MSAA RGBA16F target, one covering triangle, fragment function returning (float(mask), 0, 0, 0).
+ *    Independent expectation (Vulkan SPIR-V environment, BuiltIn SampleMask: bit i is set iff sample i is covered): with sampleShadingEnable = FALSE one invocation per pixel sees all four
+ *    samples covered, mask = 0xF = 15 on every sample, so every resolved pixel is R = 15 (half 0x4B80). With sampleShadingEnable = TRUE (minSampleShading 1.0) the invocation of sample i sees
+ *    only its own bit (Vulkan: "the SampleMask input ... for the samples being shaded", [INFER from the OpenGL ARB_sample_shading text, same as GLSL gl_SampleMaskIn]) -> masks 1, 2, 4, 8, resolved
+ *    R = 3.75 (half 0x4380). Only the rendered meaning on lavapipe is checked; the numbering of samples on Apple hardware is not.
+* Scope: source + host lavapipe; nothing here is Adreno / Apple GPU evidence. SPDX-License-Identifier: MIT */
 #include <vulkan/vulkan.h>
 #include <math.h>
 #include <stdint.h>
@@ -188,6 +193,45 @@ static int part_b(const uint32_t *fs, size_t fs_bytes, VkPhysicalDeviceFeatures 
     return 0;
 }
 
+static double h2f_exact(uint16_t h) {   /* half -> double (finite values only) */
+    int e = (h >> 10) & 31, m = h & 1023; double v = e == 0 ? ldexp(m, -24) : ldexp(1024 + m, e - 25); return (h & 0x8000) ? -v : v;
+}
+static int part_c(const uint32_t *fs, size_t fs_bytes, VkPhysicalDeviceFeatures feat) {
+    VkImageFormatProperties ifp; VkFormat f = VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (vkGetPhysicalDeviceImageFormatProperties(g_pd, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &ifp) != VK_SUCCESS || !(ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+        printf("SKIP-C: no 4x RGBA16F colour attachment: sample_mask rendering host-unverifiable\n"); return 0; }
+    rp_cfg_t rc = { f, VK_SAMPLE_COUNT_4_BIT, 1 }; VkRenderPass rp = mkrp(&rc); if (!rp) { printf("SKIP-C: no multisample resolve render pass: host-unverifiable\n"); return 0; }
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }; VkPipelineLayout pl; VKC(vkCreatePipelineLayout(g_dev, &pli, NULL, &pl));
+    const float clear[4] = { 0, 0, 0, 0 };
+    for (int sh = 0; sh < 2; sh++) {
+        if (sh && !feat.sampleRateShading) { printf("SKIP-C: sampleRateShading not supported: the per-sample half is host-unverifiable\n"); continue; }
+        pipe_cfg_t pc = { VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_SAMPLE_COUNT_4_BIT, sh ? VK_TRUE : VK_FALSE };
+        VkPipeline pipe = mkpipe(rp, pl, k_vs_full, sizeof k_vs_full, fs, fs_bytes, &pc); if (!pipe) { printf("FAIL: MSAA sample_mask pipeline (sampleShadingEnable = %d)\n", sh); g_fail++; continue; }
+        img_t msaa, res; if (mkimg(&msaa, f, VK_SAMPLE_COUNT_4_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return 1;
+        if (mkimg(&res, f, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return 1;
+        uint8_t px[W * H * 8]; if (render(rp, pipe, 3, clear, &msaa, &res, res.img, 8, px)) return 1;
+        if (getenv("LAGFX_FS_DUMP")) { for (int i = 0; i < W * H; i++) printf("%04x%s", px[i*8] | (px[i*8+1] << 8), (i & 15) == 15 ? "\n" : " "); }
+        /* Expected resolved R (half bits). Fully covered pixel, no sample shading: 15 (0x4B80). Sample shading: (1 + 2 + 4 + 8) / 4 = 3.75 (0x4380). The covering triangle extends past the viewport and
+         * is clipped into two triangles that share a diagonal; on the pixels of that diagonal the four samples may be split between the two primitives, each fragment seeing only the mask of ITS samples.
+         * Allowed values there (no sample shading): a subset S (mask m) shaded by one primitive, the rest (mask 15 - m) by the other: R = (m * |S| + (15 - m) * (4 - |S|)) / 4. Every other pixel: exactly 15. */
+        unsigned good = 0, diag = 0; char first[120] = "";
+        for (int i = 0; i < W * H; i++) {
+            uint16_t h = (uint16_t)(px[i * 8] | (px[i * 8 + 1] << 8)); int ok = 0; int on_diag = (i / W) == (i % W);
+            for (int k = 2; k < 8; k++) if (px[i * 8 + k]) ok = -1;   /* G = B = A = 0 */
+            if (ok == 0) {
+                if (sh) ok = h == 0x4380;
+                else if (!on_diag) ok = h == 0x4b80;
+                else { for (unsigned m = 0; m < 16 && !ok; m++) { unsigned n = (unsigned)__builtin_popcount(m); double v = (m * (double)n + (15 - m) * (double)(4 - n)) / 4.0; if (h2f_exact(h) == v) ok = 1; } diag += ok; }
+            } else ok = 0;
+            if (ok) good++; else if (!first[0]) snprintf(first, sizeof first, "pixel %d = %02x%02x %02x%02x %02x%02x %02x%02x", i, px[i*8+1], px[i*8], px[i*8+3], px[i*8+2], px[i*8+5], px[i*8+4], px[i*8+7], px[i*8+6]);
+        }
+        CHECK(good == (unsigned)(W * H), "4x MSAA, sampleShadingEnable = %d: %u of %d pixels resolve to R = %s (SampleMask input, %s; %u diagonal pixel(s) split between the two clipped triangles) %s", sh, good, W * H, sh ? "3.75 (masks 1 2 4 8)" : "15 (mask 0xF)", sh ? "per-sample reading INFERRED" : "fully covered pixel", diag, first);
+        rmimg(&msaa); rmimg(&res); vkDestroyPipeline(g_dev, pipe, NULL);
+    }
+    vkDestroyPipelineLayout(g_dev, pl, NULL); vkDestroyRenderPass(g_dev, rp, NULL);
+    return 0;
+}
+
 int main(void) {
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "face-sample", .apiVersion = VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
@@ -204,12 +248,15 @@ int main(void) {
     VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0 }; VKC(vkCreateCommandPool(g_dev, &cpi, NULL, &g_pool));
     lagfx_stage_keys_t vk; memset(&vk, 0, sizeof vk); lagfx_air_module_t *vm = open_fix("metalref-air/s3f_vtx_prims_apple.air.bc");
     if (!lagfx_air_stage_keys(vm, true, &vk)) { printf("FAIL: no vertex keys\n"); return 1; }
-    uint8_t *ff_spv = NULL, *sid_spv = NULL; size_t ff_n = 0, sid_n = 0;
+    uint8_t *ff_spv = NULL, *sid_spv = NULL, *sm_spv = NULL; size_t ff_n = 0, sid_n = 0, sm_n = 0;
     CHECK(lagfx_air2spv_translate_module_ex(open_fix("msaa_front_facing_fragment.air.bc"), &vk, &ff_spv, &ff_n) == LAGFX_OK && ff_spv, "front_facing fragment translates");
     CHECK(lagfx_air2spv_translate_module_ex(open_fix("face_sample_id_pack_fragment.air.bc"), &vk, &sid_spv, &sid_n) == LAGFX_OK && sid_spv, "sample_id (sid, sid * sid) fragment translates");
+    CHECK(lagfx_air2spv_translate_module_ex(open_fix("msaa_sample_mask_in_fragment.air.bc"), &vk, &sm_spv, &sm_n) == LAGFX_OK && sm_spv, "sample_mask (float(mask)) fragment translates");
+    if (getenv("LAGFX_FS_SPV")) { FILE *o = fopen(getenv("LAGFX_FS_SPV"), "wb"); if (o) { fwrite(sm_spv, 1, sm_n, o); fclose(o); } }
     if (g_fail) return 1;
     if (part_a((const uint32_t *)(const void *)ff_spv, ff_n)) return 1;
     if (part_b((const uint32_t *)(const void *)sid_spv, sid_n, have)) return 1;
+    if (part_c((const uint32_t *)(const void *)sm_spv, sm_n, have)) return 1;
     printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : 0;
 }

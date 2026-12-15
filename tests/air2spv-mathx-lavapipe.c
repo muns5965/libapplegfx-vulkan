@@ -217,7 +217,7 @@ static int64_t ord32(uint32_t b) { return (b & 0x80000000u) ? -(int64_t)(b & 0x7
 static int64_t ord16(uint32_t b) { return (b & 0x8000u) ? -(int64_t)(b & 0x7fffu) : (int64_t)b; }
 static double minnorm(int h) { return h ? ldexp(1.0, -14) : ldexp(1.0, -126); }
 
-typedef struct { int skip; double ref; double ulp, abs_; int zsign; int alt_inf; const char *tag; } ex_t;   /* alt_inf = +1 / -1: an infinity of that sign is ALSO accepted (a stated, counted driver deviation) */
+typedef struct { int skip; double ref; double ulp, abs_; int zsign; const char *tag; } ex_t;
 static int g_measure;   /* LAGFX_MATHX_MEASURE=1: ULP tolerances off, only the maximum error is reported */
 
 /* one result element: 1 = ok, 0 = mismatch; *dist = ULP distance when both are finite normal and nonzero (else -1) */
@@ -225,7 +225,6 @@ static int compare(int h, uint32_t gw, const ex_t *e, double *dist, int *dev, ch
     *dist = -1; *dev = 0;
     double g = h ? (double)h2f((uint16_t)gw) : (double)f2fl(gw);
     double ref = e->ref;
-    if (e->alt_inf && isinf(g) && (g > 0) == (e->alt_inf > 0)) { *dev = 1; return 1; }
     if (isnan(ref)) { if (!isnan(g)) { snprintf(why, wn, "got %.9g (0x%x) want NaN", g, gw); return 0; } return 1; }
     double rf = rnd_to(ref, h);
     if (isinf(rf)) { if (!(isinf(g) && (g > 0) == (rf > 0))) { snprintf(why, wn, "got %.9g (0x%x) want %g", g, gw, rf); return 0; } return 1; }
@@ -295,18 +294,19 @@ static int reference(const probe_t *p, const uint32_t *c, int t, ex_t *ex, int *
         return 1;
     }
     if (!strcmp(op, "asinh") || !strcmp(op, "acosh") || !strcmp(op, "atanh")) {
-        /* Driver deviations of the GLSL.std.450 Asinh / Acosh / Atanh as lowered by Mesa (lavapipe; Turnip shares the lowering) [measured here, see docs/air-math-extra-2026-12.md]:
-         *   (1) absolute error ~ u near zero: log(1 + small) is evaluated with 1 + small rounded -> tolerance floor 4 u absolute (u = 2^-24 f32, 2^-11 f16), plus the ULP bound;
-         *   (2) x * x overflows for |x| > sqrt(max) (f32 1.8e19, f16 255): asinh / acosh answer +-Inf for a finite result: +-Inf of the right sign is ACCEPTED for those lanes
-         *       and counted as a known deviation (NaN / finite / the wrong infinity still fail). acosh(x < 1) = NaN is NOT a deviation: the translator applies the domain rule itself
-         *       (the driver's log(x + sqrt(x^2 - 1)) cancels to -Inf for large negative x);
-         *   (3) the sign of a zero result (asinh(-0), atanh(-0)) is lost: not asserted, counted. */
-        const double u = h ? HALF_U : FLT_U, big = h ? 255.0 : 1.8446744e19;
+        /* Behaviour of the GLSL.std.450 Asinh / Acosh / Atanh as lowered by Mesa (lavapipe; Turnip shares the lowering) [measured, see docs/air-math-extra-2026-12.md]:
+         *   (1) absolute error ~ u near zero: log(1 + small) is evaluated with 1 + small rounded -> tolerance floor 4 u absolute (u = 2^-24 f32, 2^-11 f16), plus the ULP bound
+         *       (a stated tolerance of the driver, NOT a translator repair);
+         *   (2) x * x overflow for |x| > sqrt(max) (f32 1.8e19, f16 255): REPAIRED in the translator (log |x| + ln 2). Since that repair the reference is exact here: a finite result must be
+         *       finite (no alternative infinity is accepted any more), +-Inf operands give +-Inf (asinh) / +Inf (acosh) per C99;
+         *   (3) the sign of a zero result (asinh(-0), atanh(-0)) was lost: REPAIRED, the zero sign is asserted (zsign = 1);
+         *   (4) acosh(x < 1) = NaN: the translator applies the domain rule itself (temporary safety measure: the driver cancels to -Inf for large negative x).
+         * Odd symmetry of asinh / atanh is checked bit for bit in main(). */
+        const double u = h ? HALF_U : FLT_U;
         for (int l = 0; l < L; l++) {
             double x = a[0][l]; ex_t *E = &ex[l];
             if (lax && !isfinite(x)) { E->skip = 1; E->tag = "non-finite operand (fast)"; continue; }
-            E->ref = ref_hyp(op, x); E->ulp = h ? TOL_HYP_F16 : TOL_HYP_F32; E->abs_ = 4.0 * u; E->zsign = 0;
-            if (isfinite(x) && fabs(x) > big && (!strcmp(op, "asinh") || (!strcmp(op, "acosh") && x > 0))) E->alt_inf = (!strcmp(op, "asinh") && x < 0) ? -1 : 1;
+            E->ref = ref_hyp(op, x); E->ulp = h ? TOL_HYP_F16 : TOL_HYP_F32; E->abs_ = 4.0 * u; E->zsign = 1;
         }
         return 1;
     }
@@ -394,6 +394,23 @@ int main(void) {
                     if (!compare(rt.h, gw, &ex[e], &d, &dv, why, sizeof why)) { if (!mism) snprintf(first, sizeof first, "lane %d (a0=0x%x a1=0x%x a2=0x%x): %s", t, c.p[t], c.p[N + t], c.p[2 * N + t], why); mism++; }
                     else { if (d > maxd) maxd = d; devs += (unsigned)dv; }
                 }
+            }
+            if ((!strncmp(p->name + 4, "asinh", 5) || !strncmp(p->name + 4, "atanh", 5) || !strncmp(p->name + 4, "fast_asinh", 10) || !strncmp(p->name + 4, "fast_atanh", 10)
+                 || !strncmp(p->name + 4, "precise_asinh", 13) || !strncmp(p->name + 4, "precise_atanh", 13)) && rt.lanes == 1 && p->na == 1) {
+                /* odd symmetry f(-x) == -f(x), bit for bit, over every pair of lanes whose operand words differ exactly by the sign bit and whose operand is finite
+                 * (plain / fast_ also skip non-finite operands). Results that are NaN are compared as NaN only. */
+                unsigned pairs = 0, asym = 0; char afirst[160] = "";
+                for (int t = 0; t < N; t++) for (int s2 = 0; s2 < N; s2++) {
+                    if (c.p[s2] != (c.p[t] ^ 0x80000000u)) continue;
+                    double xv = dec(c.p[t], rt.h);
+                    if (isnan(xv) || (!isfinite(xv) && strncmp(p->name + 4, "precise_", 8))) continue;
+                    uint32_t g1 = o.p[((size_t)(pi - m0) * N + t) * 4] & (rt.h ? 0xffffu : 0xffffffffu), g2 = o.p[((size_t)(pi - m0) * N + s2) * 4] & (rt.h ? 0xffffu : 0xffffffffu);
+                    uint32_t sg = rt.h ? 0x8000u : 0x80000000u; pairs++;
+                    if (g2 != (g1 ^ sg)) { if (!asym) snprintf(afirst, sizeof afirst, "x=0x%x: f(x)=0x%x f(-x)=0x%x", c.p[t], g1, g2); asym++; }
+                }
+                if (asym) { bad++; printf("MISMATCH %s: odd symmetry broken on %u of %u pairs, first: %s\n", p->name, asym, pairs, afirst); }
+                else if (pairs < 8) { bad++; printf("FAIL: %s odd symmetry checked on only %u pairs\n", p->name, pairs); }
+                else if (verbose) printf("ok %s: odd symmetry on %u pairs\n", p->name, pairs);
             }
             lanes_cmp += cmp_l; lanes_skip += skip_l; devs_total += devs;
             if (mism) { bad++; printf("MISMATCH %s: %u of %u compared elements differ, first: %s\n", p->name, mism, cmp_l, first); }
