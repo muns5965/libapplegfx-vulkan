@@ -88,12 +88,15 @@ bool lagfx_define_host_task(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr) 
         entry->id   = task_id;
         entry->live = true;
     }
-    if (entry->live && entry->root_page_pfn != 0u) {   /* diagnostics only: an existing task gets a new root; nothing else about it is reset here */
+    const bool redefined = entry->live && entry->root_page_pfn != 0u;
+    if (redefined) lagfx_diag_gapwatch_redef(p, 0, entry, root_page_pfn);   /* LAGFX_GAPWATCH=1 (default off): observation only */
+    if (redefined) {   /* diagnostics only: an existing task gets a new root; nothing else about it is reset here */
         LAGFX_LOG("CmdDefineHostTask: taskID=%u REDEFINED old_root_pfn=0x%llx new_root_pfn=0x%x (kept: lists_set=%d objects=0x%llx placement=0x%llx active_objects=%u)",
                   task_id, (unsigned long long)entry->root_page_pfn, root_page_pfn, (int)entry->lists_set,
                   (unsigned long long)entry->objects_addr, (unsigned long long)entry->placement_addr, (unsigned)entry->active_objects.count);
     }
     entry->root_page_pfn = (uint64_t)root_page_pfn;
+    if (redefined) lagfx_diag_gapwatch_redef(p, 1, entry, root_page_pfn);
     LAGFX_LOG("CmdDefineHostTask: taskID=%u root_page_pfn=0x%x skip=%u stamp=0x%08x",
               task_id, root_page_pfn, skip, hdr->stamp);
     return true;

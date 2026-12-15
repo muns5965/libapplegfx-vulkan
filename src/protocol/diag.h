@@ -23,6 +23,10 @@ void lagfx_diag_cmd(lagfx_protocol_t *p, int src, uint32_t chan, uint32_t rp, co
 void lagfx_diag_note_0x44(lagfx_protocol_t *p, uint32_t chan, uint32_t task);
 /* Guest MMIO access: counts it and prints the 10 s statistics line when due. */
 void lagfx_diag_mmio(lagfx_protocol_t *p, bool is_write);
+/* Same, plus the BAR offset for the gap watch (LAGFX_GAPWATCH=1; otherwise identical to lagfx_diag_mmio). */
+void lagfx_diag_mmio_at(lagfx_protocol_t *p, uint32_t offset, bool is_write);
+/* Gap watch: state of a re-defined task (phase 0 before the handler changes anything, 1 after). No-op unless LAGFX_GAPWATCH=1. */
+void lagfx_diag_gapwatch_redef(lagfx_protocol_t *p, int phase, const void *task_entry /* lagfx_task_entry_t */, uint64_t new_root_pfn);
 /* Timer-driven: prints the 10 s statistics even when the guest makes no MMIO accesses (idle in WFI). */
 void lagfx_diag_tick(lagfx_protocol_t *p);
 /* At device teardown: prints the cumulative statistics once. */
