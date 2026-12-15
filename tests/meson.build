@@ -3266,6 +3266,28 @@ if fs.is_file(meson.current_source_dir() / 'gap-diag-unit.c')
   test('idle-gap diagnostics (unit)', gap_diag_unit_test)
 endif
 
+# Gap watch (default-off host-state sampler while the guest is silent + task re-definition before/after): trigger rules, caps, line contents, OFF = silent (no device).
+if fs.is_file(meson.current_source_dir() / 'gapwatch-unit.c')
+  gapwatch_unit_test = executable('gapwatch-unit',
+    'gapwatch-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('gap watch (unit)', gapwatch_unit_test)
+endif
+
+# Gap watch wired into the protocol: same scenario OFF / ON leaves identical host state; only ON prints the sampler and the before/after of the redefinition.
+if fs.is_file(meson.current_source_dir() / 'gapwatch-integ-unit.c')
+  gapwatch_integ_test = executable('gapwatch-integ-unit',
+    'gapwatch-integ-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('gap watch wired into the protocol, OFF-invariance (unit)', gapwatch_integ_test)
+endif
+
 # MSAA coverage against a CPU reference (BGRA8 + RGBA16F, 2x/4x where reported), per-sample texel fetch, resolve by store action and by vkCmdResolveImage, injected-caps plan, validation negative control.
 msaa_cov_test = executable('vulkan-msaa-coverage-unit',
   'vulkan-msaa-coverage-unit.c',
