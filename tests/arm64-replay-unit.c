@@ -261,8 +261,28 @@ static int test_capture_roundtrip(void) {
     rr_close();
     return bad;
 }
+/* a5j-pass14: the analyst-supplied texture (RR_INJECT) and the 8000-page synthetic address space (second leaf page). Pure CPU. */
+static void test_inject_and_va(void) {
+    memset(&g_inj, 0, sizeof g_inj);
+    g_inj.on = true; g_inj.w = 8; g_inj.h = 4; g_inj.bg = 0x008700ffu; g_inj.fg = 0x112233ffu; g_inj.x0 = 0, g_inj.y0 = 0, g_inj.x1 = 6, g_inj.y1 = 3;   /* BGRA bytes b,g,r,a */
+    uint8_t *px = inject_make();
+    const uint8_t fg[4] = { 0x11, 0x22, 0x33, 0xff }, bg[4] = { 0x00, 0x87, 0x00, 0xff };
+    for (uint32_t y = 0; y < 4; y++) for (uint32_t x = 0; x < 8; x++) assert(!memcmp(px + ((size_t)y * 8 + x) * 4, (x < 6 && y < 3) ? fg : bg, 4));
+    assert(memcmp(fg, bg, 4));   /* negative: swapping fg / bg above would fail */
+    free(px);
+    g_inj.x1 = 0, g_inj.y1 = 0; px = inject_make(); for (uint32_t i = 0; i < 32; i++) assert(!memcmp(px + 4 * i, bg, 4)); free(px);   /* empty rect: everything is bg (case "zero margin": bg = 0 gives all-zero texels) */
+    memset(&g_inj, 0, sizeof g_inj);
+    /* second leaf: virtual page 4096.. maps through top entry 1 / LEAF2_PFN, and a write at page 5000 lands in the matching physical page */
+    g_mem = calloc(1, RR_MEM_SIZE); assert(g_mem);
+    lagfx_protocol_t *p = mk_protocol();
+    uint32_t t1, l0, l4095; memcpy(&t1, g_mem + ((uint64_t)TOP_PFN << 14) + 4, 4); memcpy(&l0, g_mem + ((uint64_t)LEAF2_PFN << 14), 4); memcpy(&l4095, g_mem + ((uint64_t)LEAF_PFN << 14) + 4u * 4095u, 4);
+    assert(t1 == LEAF2_PFN && l0 == DATA_PFN0 + 4096u && l4095 == DATA_PFN0 + 4095u);
+    const uint8_t mark[4] = { 1, 2, 3, 4 }; va_write((uint64_t)5000u << 14, mark, 4);
+    assert(!memcmp(g_mem + ((uint64_t)(DATA_PFN0 + 5000u) << 14), mark, 4));
+    free(p); free(g_mem); g_mem = NULL;
+}
 int main(void) {
-    test_f16(); test_png(); test_model(); test_binding_cap();
+    test_f16(); test_png(); test_model(); test_binding_cap(); test_inject_and_va();
     { int b = test_capture_roundtrip(); if (b) { printf("FAIL: %d capture round-trip configurations failed\n", b); return 1; } puts("PASS: capture -> replay round trip (base instance, base vertex, vertex streams)"); }
     const char *dumpdir = getenv("LAGFX_TEST_DUMP");
     if (!dumpdir) { puts("SKIP (scenes + capture): LAGFX_TEST_DUMP not set (real device shaders are not in the repo)"); return 0; }
