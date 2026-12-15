@@ -28,6 +28,8 @@ lagfx_sources += files(
   'repro_draw.c',
   'repro_replay.c',
   'spv_variants.c',
+  'spv_vsx.c',
+  'pipeline_vsx.c',       # pipeline-repro --vsx: the VX rows (vertex-interface controlled variables, Adreno -13 class S)            # controlled-variable rewrites of the vertex-input interface (pipeline-repro --vsx rows; diagnostic)
   'spv_feat.c',
   'spv_cause.c',
   'spv_iface.c',

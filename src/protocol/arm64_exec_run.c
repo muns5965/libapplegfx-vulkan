@@ -1231,6 +1231,7 @@ static bool descriptor_pool(a64_run_t *r) {
 
 static void tile_suspend(void *c);
 static bool tile_resume(void *c);
+static void tile_suspend(void *c);
 /* A storage-buffer range that starts at an offset the device cannot bind (not a multiple of minStorageBufferOffsetAlignment): the bytes [off, off + range) of the
  * mirror buffer are copied (host side, at record time) into an exec-owned scratch buffer and that is bound at offset 0. Reference: the independent pvg-vulkan
  * runtime does the same ("gather") for guest binds that are not zero-copyable. Limits: the copy is a snapshot taken at this draw: GPU writes recorded earlier in the
@@ -2688,6 +2689,10 @@ static void nan_note_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
     free(in);
 }
 static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n) {
+    if (r->nan_pass && r->rendering && lagfx_a64_nan_split_wanted(r->nan, r->ms.samples)) {   /* LAGFX_ARM64_NAN_ATTR_DRAWS (default off): copy the float attachments between two draws (suspend / resume as a tile dispatch does; a multisampled pass is refused and counted) */
+        tile_suspend(r); lagfx_a64_nan_mid(r->nan);
+        if (!tile_resume(r)) lagfx_a64_nan_split_result(r->nan, false, true);
+    }
     lagfx_a64_exec_trace("draw", "tag=%u pipe=%u executed_so_far=%llu skipped_so_far=%llu swaps=%llu", tag, r->pipe ? r->pipe->ref : r->pipe_req_ref, (unsigned long long)CNT(p).draws, (unsigned long long)CNT(p).draws_skipped, (unsigned long long)CNT(p).swap_events);
     if (!r->cap && !r->nan_pass) { draw_cmd_inner(r, p, tag, rec, n, NULL); return; }
     if (!r->cap) {   /* NaN attribution only: what the executed draw used (pipeline, blend, sampled textures), nothing else */

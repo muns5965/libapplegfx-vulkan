@@ -29,6 +29,7 @@ void lagfx_pipeline_repro_free_report(char *report) { free(report); }
 #include "pipeline_build.h"
 #include "pipeline_bundle.h"
 #include "pipeline_matrix.h"
+#include "pipeline_vsx.h"
 #include "pipeline_reduce.h"
 #include "repro_draw.h"
 #include "repro_replay.h"
@@ -359,6 +360,15 @@ lagfx_status_t lagfx_pipeline_repro_run(const char *bundle_dir, const lagfx_pipe
             rp(&rep, "\n-- the -13 matrix (DIAGNOSTIC: every row builds a COPY; rows M0..M10) --\n");
             lagfx_matrix_result_t mr;
             lagfx_pipeline_matrix_run(c.dev, &md, b.dsl, b.n_dsl, &me, &mr);
+        }
+        if (flags & LAGFX_PIPELINE_REPRO_VSX) {
+            const char *fsm = getenv("LAGFX_PIPELINE_VSX_FS");
+            lagfx_vsx_env_t ve = { .emit = m13_emit, .user = &rep, .fs_real = fsm && !strcmp(fsm, "real") };
+            lagfx_pipeline_desc_t vd = b.desc;
+            vd.layout = c.layout, vd.vertex_spv = vs, vd.vertex_spv_bytes = b.vs_bytes, vd.fragment_spv = fs, vd.fragment_spv_bytes = b.fs_bytes, vd.vertex_entry_point = b.vs_entry, vd.fragment_entry_point = b.fs_entry;
+            rp(&rep, "\n-- the vertex-interface rows VX (DIAGNOSTIC: every row builds a COPY with a rewritten vertex module; factor C control / N count / P position / L Location numbers / T type / S state vs declaration) --\n");
+            lagfx_vsx_result_t vr;
+            lagfx_pipeline_vsx_run(c.dev, &vd, &ve, &vr);
         }
         if (flags & LAGFX_PIPELINE_REPRO_REDUCE) {
             lagfx_reduce_cfg_t cfg;

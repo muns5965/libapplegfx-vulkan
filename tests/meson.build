@@ -2807,6 +2807,16 @@ pipeline_repro_test = executable('pipeline-repro-unit',
 test('pipeline repro (unit, lavapipe)', pipeline_repro_test, workdir : meson.current_source_dir() / '..')
 
 
+# The VX rows (pipeline-repro --vsx): controlled-variable rewrites of a class S shaped vertex module (Adreno 730 -13) on lavapipe.
+pipeline_vsx_test = executable('pipeline-vsx-unit',
+  'pipeline-vsx-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  c_args : ['-D_GNU_SOURCE'],
+  build_by_default : true,
+)
+test('pipeline vsx rows (unit, lavapipe)', pipeline_vsx_test, timeout : 120)
+
 # The -13 pipeline matrix (opt-in diagnostics) on lavapipe: rows, bounded output, M10 combinations, the LAGFX_PIPELINE_MATRIX production hook.
 pipeline_matrix_test = executable('pipeline-matrix-unit',
   'pipeline-matrix-unit.c',
@@ -4689,6 +4699,18 @@ if fs.is_file(meson.current_source_dir() / 'nan-attr-unit.c') and vulkan_dep.fou
   )
   test('arm64 NaN / Inf first-occurrence attribution (unit, lavapipe + validation)', nan_attr_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
   test('arm64 NaN / Inf first-occurrence attribution, legacy render pass forced (unit, lavapipe + validation)', nan_attr_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 120)
+endif
+
+# LAGFX_ARM64_NAN_ATTR_DRAWS (default off): per-draw state census inside one pass (before draw 1 / after draw 1 / after draw 2): created vs carried vs from a sampled input. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'nan-attr-draws-unit.c') and vulkan_dep.found()
+  nan_draws_test = executable('nan-attr-draws-unit',
+    'nan-attr-draws-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 NaN per-draw state census (unit, lavapipe + validation)', nan_draws_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 180)
+  test('arm64 NaN per-draw state census, legacy render pass forced (unit, lavapipe + validation)', nan_draws_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 180)
 endif
 
 # LAGFX_ARM64_DUMP_FINAL + LAGFX_ARM64_NAN_ATTR (+ DUMP_DATA, CAPTURE_ASYNC) together, through real swaps (lavapipe + validation, default and legacy render pass). Harness: final-dump-unit.c.
