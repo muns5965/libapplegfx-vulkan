@@ -64,18 +64,22 @@ static uint64_t cfg_max_rows(void) { return envu("LAGFX_ARM64_DUMP_COMPUTE_ROWS_
 static uint64_t cfg_rows(void) { return envu("LAGFX_ARM64_DUMP_COMPUTE_ROWS", 64); }
 static uint64_t cfg_buf_max(void) { return envu("LAGFX_ARM64_DUMP_COMPUTE_BUF_MAX", 64ull << 10); }
 static uint64_t cfg_buf_total(void) { return envu("LAGFX_ARM64_DUMP_COMPUTE_BUF_TOTAL", 32ull << 20); }
+/* LAGFX_ARM64_DUMP_COMPUTE_MARGIN=<K> (default unset / 0 = OFF = behaviour unchanged): a DESTINATION (stored / mview4) snapshot that does not fit the image budget is kept as its
+ * bottom K rows + right K columns (the margins the kernel's extents leave untouched) instead of head + tail rows; "1" = K 32. Bands identical to one already stored are not charged again. */
+static uint32_t cfg_margin(void) { const uint64_t v = envu("LAGFX_ARM64_DUMP_COMPUTE_MARGIN", 0); return v == 1 ? 32u : v > 0x7fffffffull ? 0x7fffffffu : (uint32_t)v; }
 
 static struct {
     pthread_mutex_t mu;
     uint64_t img_used, rows_used, buf_used;     /* bytes TAKEN (snapshots recorded), against the three budgets */
     uint32_t next_disp, next_exec; bool cfg_written;
+    uint64_t band_hash[512]; uint32_t nband;    /* margin mode: hashes of the bands stored so far (a repeated band costs nothing) */
     lagfx_a64_ccap_stats_t st;
 } G = { .mu = PTHREAD_MUTEX_INITIALIZER };
 void lagfx_a64_ccap_reset(void) { pthread_mutex_lock(&G.mu); pthread_mutex_t m = G.mu; memset(&G, 0, sizeof G); G.mu = m; pthread_mutex_unlock(&G.mu); }
 void lagfx_a64_ccap_stats(lagfx_a64_ccap_stats_t *o) { pthread_mutex_lock(&G.mu); *o = G.st; pthread_mutex_unlock(&G.mu); }
 
 typedef struct {
-    bool ok; char scope[12], when[5], reason[48]; uint32_t y0, rows; uint64_t bytes, full;
+    bool ok; char scope[12], when[5], reason[48]; uint32_t y0, rows, x0, cols; uint64_t bytes, full;
     const uint8_t *data; uint8_t *own;   /* data: the exec's snapshot buffer (valid until the finish hook returns) or own (a copy owned here) */
 } csn_t;
 typedef struct {
@@ -125,10 +129,11 @@ static const char *role_name(int r) { return r == LAGFX_A64_CCAP_ROLE_SAMPLED ? 
 static const char *src_name(int s) { static const char *const n[] = { "table", "constexpr", "default_unset", "default_unreadable", "default_cache_full", "default_state" }; return s >= 0 && s < 6 ? n[s] : "?"; }
 
 static void emit_snap(uint32_t disp, uint32_t binding, const ct_t *t, csn_t *s) {
-    char file[96]; uint64_t h; bool ok = put(s, file, sizeof file, &h);
-    line("cap_csnap disp=%u binding=%u when=%s scope=%s status=%s reason=%s y0=%u rows=%u w=%u h=%u bpp=%u bytes=%llu full=%llu hash=%016llx file=%s",
+    char file[96], xs[48]; uint64_t h; bool ok = put(s, file, sizeof file, &h);
+    snprintf(xs, sizeof xs, " x0=%u cols=%u", s->x0, s->cols);   /* column band (margin mode only): the extra keys; absent on every other record */
+    line("cap_csnap disp=%u binding=%u when=%s scope=%s status=%s reason=%s y0=%u rows=%u w=%u h=%u bpp=%u bytes=%llu full=%llu hash=%016llx file=%s%s",
          disp, binding, s->when, s->scope, ok ? "ok" : "skipped", ok ? "-" : (s->reason[0] ? s->reason : "none"), s->y0, s->rows, t ? t->w : 0u, t ? t->h : 0u, t ? t->bpp : 0u,
-         (unsigned long long)(ok ? s->bytes : 0u), (unsigned long long)s->full, (unsigned long long)h, file);
+         (unsigned long long)(ok ? s->bytes : 0u), (unsigned long long)s->full, (unsigned long long)h, file, s->cols ? xs : "");
 }
 static void write_exec(lagfx_a64_ccap_t *c) {
     lagfx_a64_capture_header();
@@ -137,8 +142,9 @@ static void write_exec(lagfx_a64_ccap_t *c) {
         G.cfg_written = true;
         char f[64]; int m = lagfx_a64_ccap_mode(f, sizeof f);
         const char *sk = getenv("LAGFX_ARM64_COMPUTE_SKIP_KERNEL");
-        line("cap_ccfg dump=%s max=%llu rows=%llu rows_max=%llu buf_max=%llu buf_total=%llu skip_kernel=%s (cap_c* records: docs/vtmts-capture-extension.md; own budgets, separate from the render capture)",
-             m == 2 ? "all" : f, (unsigned long long)cfg_max_img(), (unsigned long long)cfg_rows(), (unsigned long long)cfg_max_rows(), (unsigned long long)cfg_buf_max(), (unsigned long long)cfg_buf_total(), sk && sk[0] ? sk : "-");
+        char mg[24] = ""; if (cfg_margin()) snprintf(mg, sizeof mg, " margin=%u", cfg_margin());   /* only when the diagnostic is on: the default line is unchanged */
+        line("cap_ccfg dump=%s max=%llu rows=%llu rows_max=%llu buf_max=%llu buf_total=%llu skip_kernel=%s%s (cap_c* records: docs/vtmts-capture-extension.md; own budgets, separate from the render capture)",
+             m == 2 ? "all" : f, (unsigned long long)cfg_max_img(), (unsigned long long)cfg_rows(), (unsigned long long)cfg_max_rows(), (unsigned long long)cfg_buf_max(), (unsigned long long)cfg_buf_total(), sk && sk[0] ? sk : "-", mg);
     }
     pthread_mutex_unlock(&G.mu);
     uint32_t ran = 0, skipped = 0;
@@ -259,7 +265,7 @@ static csn_t *sn_add(ct_t *t, const char *when, const char *scope) {
 }
 static void sn_skip(csn_t *s, const char *why) { s->ok = false; snprintf(s->reason, sizeof s->reason, "%s", why); pthread_mutex_lock(&G.mu); G.st.snap_skipped++; pthread_mutex_unlock(&G.mu); }
 /* one image snapshot of o (tight level 0): the whole image if the image budget allows, else the head + tail bands (row budget), else a marker */
-static void tex_snap(lagfx_a64_ccap_t *c, ct_t *t, lagfx_a64_obj_t *o, const char *when) {
+static void tex_snap(lagfx_a64_ccap_t *c, ct_t *t, lagfx_a64_obj_t *o, const char *when, bool dst) {
     csn_t *s = sn_add(t, when, "full");
     if (!s) return;
     const uint64_t full = (uint64_t)o->width * o->height * o->bpp;
@@ -271,6 +277,30 @@ static void tex_snap(lagfx_a64_ccap_t *c, ct_t *t, lagfx_a64_obj_t *o, const cha
         if (!lagfx_a64_res_snap_texture(c->x, o, true, full, &sp) || sp.bytes != full) { sn_skip(s, "readback_failed"); return; }
         s->ok = true, s->data = sp.data, s->bytes = sp.bytes, s->y0 = 0, s->rows = o->height;
         pthread_mutex_lock(&G.mu); G.img_used += full; G.st.bytes_img += full; G.st.snap_full++; pthread_mutex_unlock(&G.mu);
+        return;
+    }
+    const uint32_t M = cfg_margin();
+    if (dst && M && 2ull * M < o->height && 2ull * M < o->width) {   /* margin mode: the bottom M rows + the right M columns of the destination */
+        const uint32_t x0s[2] = { 0, o->width - M }, y0s[2] = { o->height - M, 0 }, ws[2] = { o->width, M }, hs[2] = { M, o->height };
+        for (int b = 0; b < 2; b++) {
+            csn_t *q = b ? sn_add(t, when, "cols") : s;
+            if (!q) return;
+            snprintf(q->scope, sizeof q->scope, "%s", b ? "cols" : "rows");
+            q->full = full, q->y0 = y0s[b], q->rows = hs[b], q->x0 = x0s[b], q->cols = b ? M : 0;
+            lagfx_a64_snap_t bp;
+            if (!lagfx_a64_res_snap_texture_rect(c->x, o, x0s[b], y0s[b], ws[b], hs[b], &bp)) { sn_skip(q, "readback_failed"); continue; }
+            const uint64_t hsh = lagfx_a64_hash64_fast(bp.data, bp.bytes);
+            pthread_mutex_lock(&G.mu);
+            bool dup = false; for (uint32_t i = 0; i < G.nband && !dup; i++) dup = G.band_hash[i] == hsh;
+            const bool bfit = dup || G.rows_used + bp.bytes <= cfg_max_rows();
+            if (bfit) {
+                if (dup) G.st.snap_dup++; else { G.rows_used += bp.bytes; G.st.bytes_rows += bp.bytes; if (G.nband < sizeof G.band_hash / sizeof G.band_hash[0]) G.band_hash[G.nband++] = hsh; }
+                G.st.snap_rows++;
+            }
+            pthread_mutex_unlock(&G.mu);
+            if (!bfit) { sn_skip(q, "budget"); continue; }
+            q->ok = true, q->data = bp.data, q->bytes = bp.bytes;
+        }
         return;
     }
     snprintf(s->scope, sizeof s->scope, "rows");   /* over the image budget: the first and the last K rows */
@@ -312,7 +342,7 @@ void lagfx_a64_ccap_pre(lagfx_a64_ccap_t *c, int di) {
     for (uint32_t i = 0; i < d->nb; i++) buf_snap(c, &d->b[i], &d->b[i].pre, "pre");
     for (uint32_t i = 0; i < d->nt; i++) {
         ct_t *t = &d->t[i];
-        if (t->o) tex_snap(c, t, t->o, "pre");
+        if (t->o) tex_snap(c, t, t->o, "pre", t->role == LAGFX_A64_CCAP_ROLE_STORED || t->role == LAGFX_A64_CCAP_ROLE_MVIEW4);
         else {   /* the texture could not be made: say why its bytes are missing (never silently) */
             csn_t *s = sn_add(t, "pre", "none");
             if (s) { const bool is541 = t->mtlfmt == 541u; sn_skip(s, is541 ? "unsupported_fmt_541" : t->has_info ? "no_object" : "no_entry"); }
@@ -339,7 +369,7 @@ void lagfx_a64_ccap_post(lagfx_a64_ccap_t *c, int di) {
     if (!d || d->post_done) return;
     d->post_done = true;
     for (uint32_t i = 0; i < d->nb; i++) if (d->b[i].writable) { d->b[i].have_post = true; buf_snap(c, &d->b[i], &d->b[i].post, "post"); }
-    for (uint32_t i = 0; i < d->nt; i++) if (d->t[i].o && (d->t[i].role == LAGFX_A64_CCAP_ROLE_STORED || d->t[i].role == LAGFX_A64_CCAP_ROLE_MVIEW4)) tex_snap(c, &d->t[i], d->t[i].o, "post");
+    for (uint32_t i = 0; i < d->nt; i++) if (d->t[i].o && (d->t[i].role == LAGFX_A64_CCAP_ROLE_STORED || d->t[i].role == LAGFX_A64_CCAP_ROLE_MVIEW4)) tex_snap(c, &d->t[i], d->t[i].o, "post", true);
 }
 void lagfx_a64_ccap_end(lagfx_a64_ccap_t *c, int di, bool ran, const char *reason) {
     cd_t *d = get(c, di);

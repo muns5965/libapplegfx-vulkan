@@ -198,7 +198,7 @@ typedef struct {
     char role[12], note[48];    /* role sampled | stored | mview4 | unresolved */
 } lagfx_cap_ctex_t;
 typedef struct {
-    uint32_t disp, binding, y0, rows, w, h, bpp; char when[8], scope[12], status[12], reason[48], file[96]; uint64_t bytes, full, hash;   /* scope full | rows | raw_y | raw_c | desc | none; status ok | skipped; hash / bytes of the STORED bytes */
+    uint32_t disp, binding, y0, rows, w, h, bpp, x0, cols; char when[8], scope[12], status[12], reason[48], file[96]; uint64_t bytes, full, hash;   /* scope full | rows | cols (margin mode: x0 / cols set, rows = h) | raw_y | raw_c | desc | none; status ok | skipped; hash / bytes of the STORED bytes */
 } lagfx_cap_csnap_t;
 typedef struct {
     uint32_t disp, binding, idx, table_ref, raw_len, nraw, decoded, min_f, mag_f, mip_f, addr_u, addr_v, addr_w, border, unnorm, aniso; char source[28]; uint8_t raw[32]; float lod_min, lod_max;   /* source table | constexpr | default_unset | default_unreadable | default_cache_full | default_state */

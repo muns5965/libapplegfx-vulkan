@@ -13,6 +13,7 @@ Purpose: find out what VTMTSComputeFunction really receives when it writes the g
 | `LAGFX_ARM64_DUMP_COMPUTE_MAX` | 128 MiB | compute image budget (full snapshots, raw descriptors, raw 541 planes) |
 | `LAGFX_ARM64_DUMP_COMPUTE_ROWS` | 64 | K rows for head/tail bands when a snapshot does not fit the image budget |
 | `LAGFX_ARM64_DUMP_COMPUTE_ROWS_MAX` | 64 MiB | budget of those bands |
+| `LAGFX_ARM64_DUMP_COMPUTE_MARGIN` | off | `<K>` (`1` = 32): an over-budget DESTINATION snapshot (pre or post) is stored as its bottom K rows + right K columns instead of head / tail rows; a band equal to one already stored is not charged again (docs/vtmts-capture-budget-check.md) |
 | `LAGFX_ARM64_DUMP_COMPUTE_BUF_MAX` | 64 KiB | bytes kept per buffer binding (hash and size are of the stored bytes; `note=trunc`) |
 | `LAGFX_ARM64_DUMP_COMPUTE_BUF_TOTAL` | 32 MiB | total of stored buffer bytes |
 | `LAGFX_ARM64_DUMP_EXEC_SPV=1` | off | also store the EXECUTED fragment SPIR-V per draw (blob id in `fs_run_spv`); implied by `LAGFX_ARM64_DUMP_COMPUTE` |
@@ -33,7 +34,7 @@ Old loaders count the new kinds in `lines_unknown`; the new loader reads old fil
 - `cap_ctex disp binding idx ref gen mapping mtlfmt vkfmt w h bpp desc_w desc_h role plane surf_fourcc surf_w surf_h surf_row surf_first surf_alloc c_first c_row note`
   - `role` = `sampled` | `mview4` | `stored` | `unresolved`; `mtlfmt` is the Metal format (541 = '422f'); `surf_*` is the plane layout from the shell descriptor (stride, first-row offset, allocation).
 - `cap_csnap disp binding when scope status reason y0 rows w h bpp bytes full hash file`
-  - `scope` = `full` | `rows` (head/tail band starting at `y0`) | `desc` (raw surface descriptor) | `raw_y` / `raw_c` (541 planes, only with `LAGFX_422F_RGB541=1`) | `none`
+  - `scope` = `full` | `rows` (head/tail band starting at `y0`; in margin mode the bottom K rows) | `cols` (margin mode only: right K columns, `y0=0 rows=h`, extra keys `x0= cols=` at the end of the line; tight rows of `cols*bpp` bytes) | `desc` (raw surface descriptor) | `raw_y` / `raw_c` (541 planes, only with `LAGFX_422F_RGB541=1`) | `none`
   - `status=skipped` carries an explicit `reason`: `budget`, `unsupported_format`, `readback_failed`, `unsupported_fmt_541`, `no_object`, `no_entry`, `write_failed`; `file=-`.
   - Rows are tight (`w*bpp` bytes each), not the guest stride.
 - `cap_csamp disp binding idx source table_ref raw_len raw_hex decoded min mag mip addr_u addr_v addr_w border unnorm aniso lod_min lod_max`

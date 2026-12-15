@@ -2459,6 +2459,21 @@ bool lagfx_a64_res_snap_texture_rows(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, u
     return true;
 }
 
+bool lagfx_a64_res_snap_texture_rect(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, lagfx_a64_snap_t *s) {
+    if (o && o->samples_req > 1u && x) { x->p->diag2.exec.msaa.capture_ms_skipped++; return false; }
+    if (!x || !o || !s || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || !o->img || is_tex3d(o) || !w || !h || x0 >= o->width || w > o->width - x0 || y0 >= o->height || h > o->height - y0 || o_compressed(o)) return false;
+    const uint64_t sz = (uint64_t)w * h * o->bpp;
+    VkBuffer b; uint8_t *mp;
+    if (!snap_alloc(x, sz, &b, &mp)) return false;
+    barrier(x->cb);
+    VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageOffset = { (int32_t)x0, (int32_t)y0, 0 }, .imageExtent = { w, h, 1 } };
+    lagfx_translate_blit_cmd_buffer_image(x->cb, b, o->img, &r, false);
+    host_barrier(x->m, x->cb);
+    barrier(x->cb);
+    s->data = mp, s->bytes = sz, s->full = (uint64_t)o->width * o->height * o->bpp, s->off = 0;
+    return true;
+}
+
 bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj_t *o, lagfx_a64_mapped_info_t *out) {
     memset(out, 0, sizeof *out);
     if (!x || !x->p || !x->t) return false;

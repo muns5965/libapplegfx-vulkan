@@ -259,6 +259,8 @@ void *lagfx_a64_res_ccap_get(lagfx_a64_rexec_t *x);   /* per-exec compute captur
 void lagfx_a64_res_ccap_set(lagfx_a64_rexec_t *x, void *c);
 /* rows [y0, y0 + rows) of level 0 of a 2D colour texture, tight rows (w * bpp); s->off = byte offset of y0 in the tight image, s->full = the whole tight image */
 bool lagfx_a64_res_snap_texture_rows(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t rows, lagfx_a64_snap_t *s);
+/* the rectangle [x0, x0 + w) x [y0, y0 + h) of level 0 / layer 0, tight (w * bpp per row); compute capture margin bands only */
+bool lagfx_a64_res_snap_texture_rect(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, lagfx_a64_snap_t *s);
 /* Guest side description of a type-11 (mapped) texture for the compute capture (observation only, nothing is created or counted). x / ref name the texture entry of the exec's task; o may be NULL
  * (texture could not be made: the entry and the shell's surface descriptor are still read). ok = the entry was read; desc_n = bytes of the shell's descriptor (0 = none); desc[] = its first 128 bytes. */
 typedef struct {
