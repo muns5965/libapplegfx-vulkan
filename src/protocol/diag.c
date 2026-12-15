@@ -20,6 +20,7 @@
 #include "../vulkan/sampler_cache.h"
 #include "display_diag.h"
 #include "gap_diag.h"
+#include "gapwatch.h"
 #include "../dispatchers/ring_common.h"
 #include "gamma_diag.h"
 #include "arm64_exec_decode.h"
@@ -98,6 +99,7 @@ void lagfx_diag_cmd(lagfx_protocol_t *p, int src, uint32_t chan, uint32_t rp, co
     lagfx_gd_set_reader(lagfx_gd_task_read);
     lagfx_dd_set_owner_lookup(dd_owner);
     lagfx_dd_note_cmd(p, src, chan, raw, length);   /* display diagnostics: counts / read-only captures, no effect on dispatch */
+    lagfx_gapwatch_note_cmd(t, src, chan, op, stamp);   /* LAGFX_GAPWATCH=1 (default off): last command per channel for the gap sampler, nothing else */
     lagfx_gap_note_cmd(t, p->diag2.t0_ns, src, chan, seq, n, raw, length);   /* idle-gap diagnostics (default on; LAGFX_GAPDIAG=0 off): lines only, no effect on dispatch */
     /* Bounded: the first 64 of each (source, opcode) and every 64th after that; root commands only the first 16. Counters above never stop. */
     uint64_t cap = src == LAGFX_DIAG_ROOT ? 16u : 64u;
@@ -138,6 +140,50 @@ static void lagfx_diag_ring_state(lagfx_protocol_t *p, uint64_t age_cmd_ms, bool
     LAGFX_LOG("%s", ln);
 }
 
+
+/* Gap watch collector (gapwatch.c): READ-ONLY accessors of the state the existing g7-ring-state / g7-gpu-idle lines already read, plus a 4-byte read of each channel's stamp cell. */
+static void gapwatch_fill(void *ctx, lagfx_gapwatch_snap_t *s) {
+    lagfx_protocol_t *p = (lagfx_protocol_t *)ctx;
+    lagfx_device_t *dev = (lagfx_device_t *)p->dev;
+    s->mmio_reads = p->diag2.mmio_reads, s->mmio_writes = p->diag2.mmio_writes, s->cmd_seq = p->diag2.seq, s->irq_raised = p->diag2.irq_raised;
+    s->total_completed = p->total_cmds_completed, s->last_completed_stamp = p->last_completed_stamp;
+    s->pending_stamps = (uint32_t)atomic_load_explicit(&p->pending_stamps_bitmask, memory_order_relaxed);
+    s->pending_displays = (uint32_t)atomic_load_explicit(&p->pending_displays_bitmask, memory_order_relaxed);
+    s->held_chan_mask = (uint32_t)p->a64_held_chan_mask, s->pipe_wait_mask = (uint32_t)p->a64_pipe_wait_mask;
+    s->pipe_inflight = lagfx_a64_exec_pipe_inflight(p), s->deferred = lagfx_a64_exec_deferred_count(p);
+    s->res_pending = lagfx_a64_res_is_pending(p), s->gpu_faulted = lagfx_arm64_gpu_faulted(p);
+    uint64_t lp = __atomic_load_n(&p->diag2.last_poll_ns, __ATOMIC_RELAXED), t = now_ns();
+    s->last_poll_age_ms = lp && t > lp ? (t - lp) / 1000000ull : 0;
+    lagfx_arm64_cq_stats_t q; lagfx_arm64_cq_stats(p, &q);
+    s->cq_ok = q.ok, s->cq_failed_pre = q.failed_pre, s->cq_hard_timeouts = q.hard_timeouts;
+    for (uint32_t ch = 1; ch <= 4u; ch++) {
+        uint64_t dg = 0, pg = 0; uint32_t wp = 0, rp = 0;
+        if (lagfx_ring_fifo_descriptor_read(p, ch, &dg, &wp, &rp, &pg)) s->ch[ch].ring_ok = true, s->ch[ch].rp = rp, s->ch[ch].wp = wp;
+        uint32_t cell = 0;
+        if (p->ring_base_pfn && dev && dev->desc.shell.read_memory && dev->desc.shell.read_memory(dev->desc.shell.opaque, lagfx_pfn_to_gpa(p, p->ring_base_pfn) + ch * 4u, 4, &cell))
+            s->ch[ch].cell_ok = true, s->ch[ch].cell = cell;
+    }
+}
+static void gapwatch_tick(lagfx_protocol_t *p, uint64_t t) {
+    if (lagfx_gapwatch_enabled()) lagfx_gapwatch_tick(t, p->diag2.last_cmd_ns, gapwatch_fill, p);
+}
+
+void lagfx_diag_mmio_at(lagfx_protocol_t *p, uint32_t offset, bool is_write) {
+    if (p && lagfx_gapwatch_enabled()) lagfx_gapwatch_note_mmio(now_ns(), offset, is_write);
+    lagfx_diag_mmio(p, is_write);
+}
+
+void lagfx_diag_gapwatch_redef(lagfx_protocol_t *p, int phase, const void *task_entry, uint64_t new_root_pfn) {
+    const lagfx_task_entry_t *t = (const lagfx_task_entry_t *)task_entry;
+    if (!p || !t || !lagfx_gapwatch_enabled()) return;
+    lagfx_gapwatch_redef_t r; memset(&r, 0, sizeof r);
+    uint32_t live = 0; lagfx_a64_exec_object_counts(p, &live, NULL, NULL);
+    r.task = t->id, r.lists_set = t->lists_set, r.lists_fallback = t->lists_fallback, r.active_objects = (uint32_t)t->active_objects.count, r.objects_len = t->objects_len, r.placement_len = t->placement_len;
+    r.root_pfn = t->root_page_pfn, r.new_root_pfn = new_root_pfn, r.objects_addr = t->objects_addr, r.placement_addr = t->placement_addr, r.a64_live_objects = live;
+    r.pending_stamps = (uint32_t)atomic_load_explicit(&p->pending_stamps_bitmask, memory_order_relaxed), r.held_chan_mask = (uint32_t)p->a64_held_chan_mask;
+    lagfx_gapwatch_redef(now_ns(), phase, &r);
+}
+
 void lagfx_diag_mmio(lagfx_protocol_t *p, bool is_write) {
     if (!p) return;
     /* two vCPU threads can arrive here: relaxed atomics keep the counts honest */
@@ -147,12 +193,15 @@ void lagfx_diag_mmio(lagfx_protocol_t *p, bool is_write) {
     uint64_t t = now_ns();
     p->diag2.last_mmio_ns = t;
     if (diag_init_clock(p, t)) return;
+    gapwatch_tick(p, t);
     lagfx_diag_stats(p, t, false);
 }
 
 void lagfx_diag_tick(lagfx_protocol_t *p) {
     if (!p || !p->diag2.t0_ns) return;   /* nothing seen yet */
-    lagfx_diag_stats(p, now_ns(), false);
+    uint64_t t = now_ns();
+    gapwatch_tick(p, t);
+    lagfx_diag_stats(p, t, false);
 }
 
 void lagfx_diag_final(lagfx_protocol_t *p) {

@@ -100,7 +100,7 @@ static VkShaderModule load_spv_module(VkDevice device, const char *path) {
 uint32_t lagfx_mmio_read(lagfx_device_t *device, uint64_t offset) {
     if (!lagfx_device_is_valid(device)) return 0;
     if (offset < LAGFX_MSIX_RANGE_END) return 0;  /* MSI-X — shell owns */
-    lagfx_diag_mmio((lagfx_protocol_t *)device->protocol_state, false);
+    lagfx_diag_mmio_at((lagfx_protocol_t *)device->protocol_state, (uint32_t)offset, false);
     const uint64_t api_t0 = lagfx_api_enter();   /* hold ledger: whole call as the shell sees it (its device lock is held around it) */
     uint32_t api_v = doorbell_handle_read(device->protocol_state, offset);
     lagfx_api_leave(LAGFX_API_MMIO_R, api_t0);
@@ -116,7 +116,7 @@ void lagfx_diag_root_ptrs(lagfx_device_t *device, uint32_t *write_ptr, uint32_t 
 void lagfx_mmio_write(lagfx_device_t *device, uint64_t offset, uint32_t value) {
     if (!lagfx_device_is_valid(device)) return;
     if (offset < LAGFX_MSIX_RANGE_END) return;  /* MSI-X — shell owns */
-    lagfx_diag_mmio((lagfx_protocol_t *)device->protocol_state, true);
+    lagfx_diag_mmio_at((lagfx_protocol_t *)device->protocol_state, (uint32_t)offset, true);
     const uint64_t api_t0 = lagfx_api_enter();
     doorbell_handle_write(device->protocol_state, offset, value);
     lagfx_api_leave(LAGFX_API_MMIO_W, api_t0);
