@@ -1,0 +1,27 @@
+mapped task=1 ref=1 mapping=8 tag=0x39 desc_size=56 surface=16x16 fourcc=34323266 row=64 first=0 first128=08000000000000003900000038000000|01000000021d02010000001000000010|00000000000000000000000000000000|00000000000000000000000000000000|000000000000000000000000
+mapped task=1 ref=2 mapping=7 tag=0x39 desc_size=56 surface=64x16 fourcc=42475241 row=320 first=40 first128=07000000000000003900000038000000|02000000027b00020000001000000010|00000000000000000000000000000000|00000000000000000000000000000000|000000000000000000000000
+res task=1 ref=3 type=1 size=16 tag=0x200 lin_buf=0 lin_off=0 lin_row=0
+res task=1 ref=4 type=1 size=16 tag=0x40 lin_buf=0 lin_off=0 lin_row=0
+res task=1 ref=5 type=1 size=16 tag=0x10 lin_buf=0 lin_off=0 lin_row=0
+res task=1 ref=7 type=1 size=16 tag=0x80 lin_buf=0 lin_off=0 lin_row=0
+fn task=1 ref=8 library_va=0x18000 file=lib_001f7eb4d1e963ee.bin full_size=14180 saved_size=14180 truncated=0 hash=001f7eb4d1e963ee functions=[VTMTSComputeFunction(stage=3,bc=9184)]
+cap_header version=1 byte_order=le
+cap_run id=6b210836-1506
+cap_window_cfg max_obj=33554432 max_total=134217728 max_exec=67108864 max_draws=256 draw_range=none draw_lo=0 draw_hi=0 key_reserve=0
+cap_window_sel swaps=none swap_lo=0 swap_hi=0 passes=none pass_lo=0 pass_hi=0 refs=none (selection = AND with draw_range; swap_hi/pass_hi 0 = open end)
+cap_ccfg dump=vtmts max=134217728 rows=64 rows_max=67108864 buf_max=65536 buf_total=33554432 skip_kernel=- (cap_c* records: docs/vtmts-capture-extension.md; own budgets, separate from the render capture)
+cap_cdisp id=1 exec=1 task=1 seq=1 status=skipped reason=skip_tex:prepare_sampled kernel=main fn=VTMTSComputeFunction spv_hash=e0ed19dda1d8706f blob_hash=6bb20a6b2c1ac393 lib_hash=001f7eb4d1e963ee pipe_ref=9 grid=1,1,1 tg=32,32,1 threads=0 dispatch_type=0 nbuf=4 ntex=2 nsamp=2
+cap_cbuf disp=1 binding=3 idx=0 ref=3 gen=0 off=0 length=0 writable=0 when=pre len=0 hash=0000000000000000 file=- note=not_reached
+cap_cbuf disp=1 binding=4 idx=1 ref=4 gen=0 off=0 length=0 writable=0 when=pre len=0 hash=0000000000000000 file=- note=not_reached
+cap_cbuf disp=1 binding=5 idx=2 ref=5 gen=0 off=0 length=0 writable=0 when=pre len=0 hash=0000000000000000 file=- note=not_reached
+cap_cbuf disp=1 binding=6 idx=3 ref=7 gen=0 off=0 length=0 writable=0 when=pre len=0 hash=0000000000000000 file=- note=not_reached
+cap_ctex disp=1 binding=0 idx=0 ref=1 gen=0 mapping=8 mtlfmt=541 vkfmt=0 w=0 h=0 bpp=0 desc_w=0 desc_h=0 role=unresolved plane=0 surf_fourcc=34323266 surf_w=0 surf_h=0 surf_row=0 surf_first=0 surf_alloc=0 c_first=0 c_row=0 note=prepare_sampled
+cap_csnap disp=1 binding=0 when=pre scope=none status=skipped reason=unsupported_fmt_541 y0=0 rows=0 w=0 h=0 bpp=0 bytes=0 full=0 hash=0000000000000000 file=-
+cap_csnap disp=1 binding=0 when=pre scope=desc status=ok reason=- y0=0 rows=0 w=0 h=0 bpp=0 bytes=112 full=112 hash=7137476fd60eec3a file=ccap_7137476fd60eec3a.bin
+cap_ctex disp=1 binding=1 idx=1 ref=2 gen=0 mapping=7 mtlfmt=123 vkfmt=0 w=0 h=0 bpp=0 desc_w=0 desc_h=0 role=unresolved plane=0 surf_fourcc=42475241 surf_w=64 surf_h=16 surf_row=320 surf_first=40 surf_alloc=5120 c_first=0 c_row=0 note=not_reached
+cap_csnap disp=1 binding=1 when=pre scope=none status=skipped reason=no_object y0=0 rows=0 w=0 h=0 bpp=0 bytes=0 full=0 hash=0000000000000000 file=-
+cap_csnap disp=1 binding=1 when=pre scope=desc status=ok reason=- y0=0 rows=0 w=0 h=0 bpp=0 bytes=112 full=112 hash=d20a063c6203c236 file=ccap_d20a063c6203c236.bin
+cap_csamp disp=1 binding=2 idx=0 source=table table_ref=10 raw_len=36 raw_hex=03000000240000000a000000050000840000000000000000ffff7f7f00000000 decoded=1 min=1 mag=1 mip=0 addr_u=2 addr_v=2 addr_w=2 border=0 unnorm=0 aniso=0 lod_min=0 lod_max=0.25
+cap_csamp disp=1 binding=7 idx=0 source=default_unset table_ref=0 raw_len=0 raw_hex=- decoded=0 min=0 mag=0 mip=0 addr_u=0 addr_v=0 addr_w=0 border=0 unnorm=0 aniso=0 lod_min=0 lod_max=0
+cap_ccap_sum seen=1 recorded=1 ran=0 skipped=1 snap_full=0 snap_rows=0 snap_skipped=2 bytes=0 bytes_img=0 bytes_rows=0 bytes_buf=0 max=134217728 rows_max=67108864 buf_total=33554432 lost_execs=0
+cap_end reason=test complete=1 flush=ok execs_begun=0 execs_done=0 execs_failed=0 execs_dropped=0 jobs_discarded=0 stop_reason=still_running

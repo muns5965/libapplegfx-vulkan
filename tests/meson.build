@@ -1105,6 +1105,13 @@ if py3_exe.found() and fs.is_file(meson.project_source_root() / 'tools' / 'test_
     workdir : meson.project_source_root())
 endif
 
+# Offline VTMTS compute-capture analyzer (tools/vtmts-ccap-analyze.py): committed fixtures written by the real C writer + synthetic scenarios, no GPU.
+if py3_exe.found() and fs.is_file(meson.project_source_root() / 'tools' / 'vtmts-ccap-analyze.py')
+  test('vtmts ccap analyzer self-test (python)', py3_exe,
+    args : ['-I', meson.project_source_root() / 'tools' / 'vtmts-ccap-analyze.py', '--self-test'],
+    workdir : meson.project_source_root())
+endif
+
 # air.sample_texture_2d -> real OpImageSampleImplicitLod lowering.
 if fs.is_file(meson.current_source_dir() / 'air2spv-texture-sample-translate-unit.c')
   air2spv_txs_deps = [libapplegfx_vulkan_dep]
@@ -4216,6 +4223,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-margin-unit.c') 
     build_by_default : true,
   )
   test('arm64 real VTMTS kernel through the mapped BGRA8 view: margin untouched (lavapipe, CPU model)', compute_vtmts_margin_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
+
+# Independent expected values for the REAL VTMTSComputeFunction's out-of-range samples per sampler address mode (default / clamp_to_edge / repeat / clamp_to_zero / border colours) and the cbuf-0 affine layout (CPU model, lavapipe; no behaviour change).
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-sampler-edge-unit.c') and vulkan_dep.found()
+  compute_vtmts_sampler_edge_test = executable('arm64-compute-vtmts-sampler-edge-unit',
+    'arm64-compute-vtmts-sampler-edge-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 real VTMTS kernel out-of-range samples per sampler address mode + cbuf-0 affine layout (lavapipe, CPU model)', compute_vtmts_sampler_edge_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
 
 # Compute dispatch capture + kernel skip diagnostic on the REAL VTMTSComputeFunction (off-invariance, record round trip, budgets, skip counters, COMPUTE=0, 541 marker).
