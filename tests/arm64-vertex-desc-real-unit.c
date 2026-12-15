@@ -89,6 +89,19 @@ int main(void) {
         CHECK(vb.stride == 32, "pso 78 stride 32");
     }
 
+    /* PSO 105 of the Adreno 840 run 13:19 (the 4cd952bb stroke pipeline, LINE_LIST): Float2 @0 + Half4 @8 on buffer 1, stride 16; the vertex function reflects two float4 inputs (loc0
+     * without a traced source, loc1 = buffer 1 @8). The Vulkan binding stride must be the PSO's 16, not the reflected 2 x 16 = 32. */
+    static const uint32_t p105[2][2] = { {29, 0}, {27, 8} };
+    expect(105, 1, 16, 2, p105);
+    if (load(105, &d)) {
+        lagfx_pipeline_desc_t p = to_desc(&d, 2, (const uint8_t[]){4,4});
+        p.vtx_in_src_known[1] = 1, p.vtx_in_buf_known[1] = 1, p.vtx_in_buf[1] = 1, p.vtx_in_src_off[1] = 8; p.pso_attr_buf_known = 1, p.pso_attr_buf[0] = p.pso_attr_buf[1] = 1;
+        int why = 0;
+        CHECK(lagfx_pipeline_vertex_input_ex(&p, &vb, va, &n, &badi, &why) && n == 2, "pso 105: vertex input ok");
+        CHECK(va[0].format == VK_FORMAT_R32G32_SFLOAT && va[0].offset == 0 && va[1].format == VK_FORMAT_R16G16B16A16_SFLOAT && va[1].offset == 8, "pso 105 Float2@0 + Half4@8");
+        CHECK(vb.stride == 16, "pso 105 stride 16 (reflected-component sum 32 must not override the decoded stride)");
+    }
+
     /* Synthetic: fewer decoded PSO attributes than reflected inputs (real PSO 78 decodes Float4@0 + Float2@16; 3 inputs are reflected). No dump of the current decoder
      * has this shape; this is what the builder does if it ever occurs. Serialized descriptor: the two decoded attributes are used for the Locations they cover, the
      * uncovered Location 2 is an error (VK_FORMAT_UNDEFINED, reported index 2), nothing is float-packed. */

@@ -337,6 +337,7 @@ static bool vin_build(const lagfx_pipeline_desc_t *desc, VkVertexInputBindingDes
     uint32_t off = 0u;
     const uint32_t nb = desc->vtx_nbind >= 2u ? (desc->vtx_nbind > LAGFX_VTX_MAX_BINDINGS ? LAGFX_VTX_MAX_BINDINGS : desc->vtx_nbind) : 1u;   /* vertex streams: 1 = the single-stream fields of desc */
     uint32_t boff[LAGFX_VTX_MAX_BINDINGS] = { 0u, 0u, 0u, 0u };   /* tight size of the attributes of each stream (the sanity floor of its stride) */
+    uint32_t bext[LAGFX_VTX_MAX_BINDINGS] = { 0u, 0u, 0u, 0u };   /* byte extent the attributes of each stream really occupy: max(offset + size of the format fetched). boff counts the REFLECTED components (a Float2 attribute read by a float4 input counts 16, a Half4 read as float4 counts 16 not 8), so it can exceed the real extent */
     bool ok = true;
     bool serialized = desc->pso_attrs_serialized != 0u;
     uint32_t npa = desc->n_pso_attrs > 8u ? 8u : desc->n_pso_attrs;
@@ -431,6 +432,11 @@ paired:
         };
         off += c * 4u;
         boff[bnd] += c * 4u;
+        {   /* the bytes this attribute really occupies in its stream: the decoded Metal format's size when it came from the PSO, else the reflected float layout (then equal to boff) */
+            lagfx_mtl_vfmt_t vi; uint32_t sz = c * 4u;
+            if (kk < npa && lagfx_mtl_vfmt_info(desc->pso_attr_fmt[kk], &vi) && vi.bytes) sz = vi.bytes;
+            if (aoff + sz > bext[bnd]) bext[bnd] = aoff + sz;
+        }
     }
     /* Vertex stride, in priority order (per stream; a descriptor with several streams has no env override):
      *  1. desc->vtx_stride — the REAL stride decoded from the PSO's serialized
@@ -457,7 +463,11 @@ paired:
         const uint32_t tight = nb >= 2u ? boff[j] : off;
         uint32_t stride = (tight + 7u) & ~7u;
         const uint32_t dstride = nb >= 2u ? desc->vtx_b_stride[j] : desc->vtx_stride;
-        if (dstride >= tight && dstride <= 256u) stride = dstride;
+        /* The sanity floor of the decoded stride is the bytes the attributes really occupy, never more than the reflected-component sum: the stroke pipelines 4cd952bb (macOS setup
+         * "Hello", Adreno 840 run 13:19, PSO 105/103/81/214) reflect two float4 inputs fed by {Float2 @0, Half4 @8} with stride 16; the sum (32) is above the real stride, the decoded 16
+         * was rejected, the binding got 32 and every vertex i was fetched from guest vertex 2 * i. A real extent above the sum (a wider attribute read by fewer components) keeps the old floor. */
+        const uint32_t real = bext[nb >= 2u ? j : 0u], floor_b = (real && real < tight) ? real : tight;
+        if (dstride >= floor_b && dstride <= 256u) stride = dstride;
         if (nb < 2u) {
             const char *vs = getenv("LAGFX_VTX_STRIDE");
             if (vs) { unsigned long sv = strtoul(vs, NULL, 0); if (sv >= off && sv <= 256u) stride = (uint32_t)sv; }
