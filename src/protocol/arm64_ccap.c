@@ -271,7 +271,11 @@ static void tex_snap(lagfx_a64_ccap_t *c, ct_t *t, lagfx_a64_obj_t *o, const cha
     const uint64_t full = (uint64_t)o->width * o->height * o->bpp;
     s->full = full;
     if (o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u || !o->img || o->img_type == VK_IMAGE_TYPE_3D || !o->width || !o->height || !o->bpp) { sn_skip(s, "unsupported_format"); return; }
-    pthread_mutex_lock(&G.mu); const bool fit = G.img_used + full <= cfg_max_img(); pthread_mutex_unlock(&G.mu);
+    /* margin mode (LAGFX_ARM64_DUMP_COMPUTE_MARGIN, default off): a destination that the margin rule covers is never stored whole, so its ~1 MB of bands
+     * (and not 33 MB per skipped dispatch) leaves the image budget to the sources (the mapped 512x512 texture the ran dispatches sample); off = unchanged */
+    const uint32_t M = cfg_margin();
+    const bool mg = dst && M && 2ull * M < o->height && 2ull * M < o->width;
+    pthread_mutex_lock(&G.mu); const bool fit = !mg && G.img_used + full <= cfg_max_img(); pthread_mutex_unlock(&G.mu);
     lagfx_a64_snap_t sp;
     if (fit) {
         if (!lagfx_a64_res_snap_texture(c->x, o, true, full, &sp) || sp.bytes != full) { sn_skip(s, "readback_failed"); return; }
@@ -279,8 +283,7 @@ static void tex_snap(lagfx_a64_ccap_t *c, ct_t *t, lagfx_a64_obj_t *o, const cha
         pthread_mutex_lock(&G.mu); G.img_used += full; G.st.bytes_img += full; G.st.snap_full++; pthread_mutex_unlock(&G.mu);
         return;
     }
-    const uint32_t M = cfg_margin();
-    if (dst && M && 2ull * M < o->height && 2ull * M < o->width) {   /* margin mode: the bottom M rows + the right M columns of the destination */
+    if (mg) {   /* margin mode: the bottom M rows + the right M columns of the destination */
         const uint32_t x0s[2] = { 0, o->width - M }, y0s[2] = { o->height - M, 0 }, ws[2] = { o->width, M }, hs[2] = { M, o->height };
         for (int b = 0; b < 2; b++) {
             csn_t *q = b ? sn_add(t, when, "cols") : s;

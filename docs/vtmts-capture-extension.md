@@ -13,7 +13,7 @@ Purpose: find out what VTMTSComputeFunction really receives when it writes the g
 | `LAGFX_ARM64_DUMP_COMPUTE_MAX` | 128 MiB | compute image budget (full snapshots, raw descriptors, raw 541 planes) |
 | `LAGFX_ARM64_DUMP_COMPUTE_ROWS` | 64 | K rows for head/tail bands when a snapshot does not fit the image budget |
 | `LAGFX_ARM64_DUMP_COMPUTE_ROWS_MAX` | 64 MiB | budget of those bands |
-| `LAGFX_ARM64_DUMP_COMPUTE_MARGIN` | off | `<K>` (`1` = 32): an over-budget DESTINATION snapshot (pre or post) is stored as its bottom K rows + right K columns instead of head / tail rows; a band equal to one already stored is not charged again (docs/vtmts-capture-budget-check.md) |
+| `LAGFX_ARM64_DUMP_COMPUTE_MARGIN` | off | `<K>` (`1` = 32): a DESTINATION snapshot (pre or post) that the margin rule covers is stored as its bottom K rows + right K columns instead of whole or head / tail rows (never whole in margin mode, so the image budget stays for the sampled sources); a band equal to one already stored is not charged again (docs/vtmts-capture-budget-check.md) |
 | `LAGFX_ARM64_DUMP_COMPUTE_BUF_MAX` | 64 KiB | bytes kept per buffer binding (hash and size are of the stored bytes; `note=trunc`) |
 | `LAGFX_ARM64_DUMP_COMPUTE_BUF_TOTAL` | 32 MiB | total of stored buffer bytes |
 | `LAGFX_ARM64_DUMP_EXEC_SPV=1` | off | also store the EXECUTED fragment SPIR-V per draw (blob id in `fs_run_spv`); implied by `LAGFX_ARM64_DUMP_COMPUTE` |
