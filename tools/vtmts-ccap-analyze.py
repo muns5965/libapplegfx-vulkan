@@ -12,6 +12,10 @@ sampler state, the constant buffers (extents), the output margins and a verdict 
 Verdict words: consistent (the data fit the hypothesis' prediction; NOT a proof) / inconsistent (the data contradict the prediction) / cannot tell (the capture lacks what
 would decide). 'n/a' = the dispatch wrote no (0,135,0,255) pixel (or did not run), so there is nothing for the hypothesis to explain. The tool never prints a root cause.
 
+Margin records (LAGFX_ARM64_DUMP_COMPUTE_MARGIN, default off): a destination over budget is stored as its bottom rows (scope=rows, y0 + rows) and its
+right columns (scope=cols, y0 = 0, rows = image height, x0 = first column, cols = width). Only what the bands hold is judged: a band never proves that
+the rest of the image is green-free, so a dispatch with partial destination coverage is 'cannot tell' unless a band shows new green (positive evidence).
+
 Standard library only; run as:  python3 -I tools/vtmts-ccap-analyze.py <dump dir> [options]      self-test: python3 -I tools/vtmts-ccap-analyze.py --self-test
 """
 import array
@@ -119,8 +123,9 @@ class Snap:
         self.scope = rec.get('scope', '')
         self.w, self.h, self.bpp = u(rec, 'w'), u(rec, 'h'), u(rec, 'bpp')
         self.y0, self.rows = u(rec, 'y0'), u(rec, 'rows')
+        self.x0, self.cols = u(rec, 'x0'), u(rec, 'cols')      # scope=cols only (margin mode): the column band's first column and width
         self.data = data
-        self.rowb = self.w * self.bpp
+        self.rowb = (self.cols if self.scope == 'cols' else self.w) * self.bpp
 
     @property
     def full(self):
@@ -139,6 +144,13 @@ class Snap:
         o = base * self.rowb
         return self.data[o:o + self.rowb] if o + self.rowb <= len(self.data) else None
 
+    def cols_row(self, y):
+        """scope=cols: the cols * bpp bytes of row y that the band holds (None outside the band or for any other scope)."""
+        if self.scope != 'cols' or self.data is None or self.rowb == 0 or not (self.y0 <= y < self.y0 + self.rows):
+            return None
+        o = (y - self.y0) * self.rowb
+        return self.data[o:o + self.rowb] if o + self.rowb <= len(self.data) else None
+
     def y_range(self):
         if self.scope in ('full', 'raw_y', 'raw_c'):
             return [(0, self.h)]
@@ -150,6 +162,12 @@ def find_snap(cap, disp, binding, when, scopes):
         if u(r, 'binding') == binding and r.get('when') == when and r.get('scope') in scopes and r.get('status') == 'ok':
             return Snap(r, cap.blob(r.get('file')))
     return None
+
+
+def find_cols(cap, disp, binding, when):
+    """All ok scope=cols bands (margin mode right columns) of one destination and one side (pre / post)."""
+    return [Snap(r, cap.blob(r.get('file'))) for r in cap.of(cap.csnaps, disp)
+            if u(r, 'binding') == binding and r.get('when') == when and r.get('scope') == 'cols' and r.get('status') == 'ok']
 
 
 def snap_skip_reason(cap, disp, binding, when):
@@ -315,7 +333,27 @@ def analyse_output(cap, d, dst, ext, max_rows):
         if n % stride == 0:
             for x in range(0, pw, 1 if pw <= 256 else 7):
                 (in_hist if (x0 is not None and x0 <= x < x1) or (ext is None) else out_hist)[ap[x]] += 1
-    o.update(g_post=g_post, g_pre=g_pre if o['have_pre'] else None, g_new=g_new if o['have_pre'] else None, g_in=g_in, g_out=g_out, bbox=bb,
+    # margin mode right-column bands: pixels outside the analysed rows only (the corner is already counted by the rows). Positive evidence only; never a full picture.
+    cols_bands = 0
+    analysed = set(ys)
+    cpre = find_cols(cap, u(d, 'id'), b, 'pre') if o['have_pre'] else []
+    for cw in find_cols(cap, u(d, 'id'), b, 'post'):
+        cols_bands += 1
+        cr = next((p for p in cpre if (p.x0, p.y0, p.rows, p.cols) == (cw.x0, cw.y0, cw.rows, cw.cols) and p.data is not None), None)
+        for y in range(cw.y0, cw.y0 + cw.rows):
+            if y in analysed:
+                continue
+            rp = cw.cols_row(y)
+            if rp is None:
+                continue
+            wp = u32_words(rp)
+            g_post += wp.count(GREEN_U32)
+            if cr is not None:
+                rq = cr.cols_row(y)
+                if rq is not None:
+                    wq = u32_words(rq)
+                    g_new += sum(1 for k in range(min(len(wp), len(wq))) if wp[k] == GREEN_U32 and wq[k] != GREEN_U32)
+    o.update(cols_bands=cols_bands, g_post=g_post, g_pre=g_pre if o['have_pre'] else None, g_new=g_new if o['have_pre'] else None, g_in=g_in, g_out=g_out, bbox=bb,
              changed_out=changed_out if o['have_pre'] else None, changed_in=changed_in if o['have_pre'] else None, in_hist=in_hist, out_hist=out_hist)
     return o
 
@@ -427,8 +465,12 @@ def green_producer(r):
     if not o.get('have_post'):
         return None
     if o.get('g_new') is not None:
-        return o['g_new'] > 0
-    return None if o.get('g_post', 0) > 0 else False        # no pre snapshot: green after, origin unknown -> None; no green after -> False
+        if o['g_new'] > 0:
+            return True                                       # positive evidence holds even for band-only coverage
+        return False if o.get('complete') else None           # bands only: no green in them proves nothing about the rest of the image
+    if o.get('g_post', 0) > 0:
+        return None                                           # no pre snapshot: green after, origin unknown
+    return False if o.get('complete') else None
 
 
 def verdicts(cap, r):
@@ -443,6 +485,10 @@ def verdicts(cap, r):
     if gp is None:
         if not r.out.get('have_post'):
             why = 'no post snapshot of the destination (%s): cannot tell whether this dispatch wrote the green' % (','.join((r.out.get('post_skip') or []) + (r.out.get('pre_skip') or [])) or 'not captured')
+        elif not r.out.get('complete') and not (r.out.get('g_post') or 0):
+            why = 'destination snapshots are bands only (rows / right columns): no green in the stored bands, the rest of the image is not captured; cannot tell'
+        elif not r.out.get('complete'):
+            why = 'destination snapshots are bands only and green is present after the dispatch without a complete pre snapshot: origin unknown; cannot tell'
         else:
             why = 'green present after the dispatch but no pre snapshot: its origin is unknown'
         for h in ('H1', 'H2', 'H3', 'H4'):
@@ -567,6 +613,8 @@ def report_dispatch(cap, r, out):
         P('             no post snapshot (%s)' % (','.join(o.get('post_skip') or []) or 'not captured'))
     else:
         P('             rows analysed %d%s; BGRA green (0,135,0,255): pre=%s post=%d newly written=%s; inside extents=%d outside extents=%d bbox(px)=%s' % (o['rows_seen'], '' if o['complete'] else ' (PARTIAL: band snapshots)', o['g_pre'], o['g_post'], o['g_new'], o['g_in'], o['g_out'], o['bbox']))
+        if o.get('cols_bands'):
+            P('             right-column bands: %d (margin mode; only pixels outside the analysed rows are counted above)' % o['cols_bands'])
         if o.get('changed_out') is not None:
             P('             px changed pre->post: inside extents %d, outside extents (the margin) %d%s' % (o['changed_in'], o['changed_out'], '   <-- the kernel stores only inside the extents; something else wrote the margin' if o['changed_out'] and r.ext else ''))
         top = lambda h: ', '.join('(B%d G%d R%d A%d)x%d' % (bgra_of(k) + (n,)) for k, n in h.most_common(3))
@@ -668,6 +716,9 @@ def summary(cap, res):
         gaps.append('%d ran dispatch(es) without a post snapshot of the destination' % miss)
     if any(r.src_is_541 and not r.raw for r in res):
         gaps.append('fmt 541 source bytes (raw Y / CbCr planes) absent: only the descriptor marker exists unless LAGFX_422F_RGB541=1 was set')
+    part = [r.id for r in res if r.ran and r.out.get('have_post') and not r.out.get('complete')]
+    if part:
+        gaps.append('dispatch(es) %s: destination captured as bands only (margin / budget): a dispatch with no green in its bands is NOT shown green-free' % ', '.join(str(i) for i in part))
     if cap.ended is None:
         gaps.append('cap_end missing (incomplete run)')
     out.extend('  - ' + g for g in gaps) if gaps else P('  none detected by the tool')
@@ -696,6 +747,12 @@ class Synth:
             self.lines.append('cap_csnap disp=%d binding=%d when=%s scope=%s status=ok reason=- y0=%d rows=%d w=%d h=%d bpp=%d bytes=%d full=%d hash=%s file=%s' % (disp, binding, when, scope, y0, rows if rows is not None else h, w, h, bpp, len(data), w * h * bpp, hh, fn))
         else:
             self.lines.append('cap_csnap disp=%d binding=%d when=%s scope=%s status=skipped reason=%s y0=0 rows=0 w=%d h=%d bpp=%d bytes=0 full=0 hash=0000000000000000 file=-' % (disp, binding, when, scope, reason, w, h, bpp))
+
+    def band(self, disp, binding, when, scope, data, w, h, bpp, y0, rows, x0=None, cols=None):
+        """A margin-mode band exactly as arm64_ccap.c writes it (scope=rows: no x0 / cols keys; scope=cols: x0 and cols appended at the end of the line)."""
+        hh, fn = self.put(data)
+        xs = ' x0=%d cols=%d' % (x0, cols) if cols else ''
+        self.lines.append('cap_csnap disp=%d binding=%d when=%s scope=%s status=ok reason=- y0=%d rows=%d w=%d h=%d bpp=%d bytes=%d full=%d hash=%s file=%s%s' % (disp, binding, when, scope, y0, rows, w, h, bpp, len(data), w * h * bpp, hh, fn, xs))
 
     def dispatch(self, status='ran', reason='ok', grid=(1, 1, 1), tg=(32, 32, 1), params=None, ext=None, src=None, dst=None, samp0=None, samp1='unset', extra_snaps=()):
         """src = dict(mtlfmt, w, h, bpp, data, role, mapping, fourcc); dst = dict(w px, h, data_pre, data_post, desc_w, desc_h, mapping); samp0 = dict(addr, border, source, decoded)."""
@@ -729,8 +786,10 @@ class Synth:
                 self.snap(i, 1, 'pre', 'full', d['pre'], d['w'], d['h'], 4)
             if d.get('post') is not None:
                 self.snap(i, 1, 'post', 'full', d['post'], d['w'], d['h'], 4)
-            else:
+            elif d.get('bands') is None:
                 self.snap(i, 1, 'post', 'none', b'', d['w'], d['h'], 4, status='skipped', reason='budget')
+            for (when, scope, data, y0, rows, x0, cols) in d.get('bands') or ():   # margin mode: (when, scope, bytes, y0, rows, x0, cols)
+                self.band(i, 1, when, scope, data, d['w'], d['h'], 4, y0, rows, x0, cols)
         for scope in extra_snaps:
             pass
         sm = samp0
@@ -881,6 +940,45 @@ def self_test(binary=None):
         check(close(kernel_rgb(1, 1, 1), (255, 120, 255, 255), 1), 'kernel model: white sample -> (255,120,255)')
         yuv_black = kernel_rgb(*(c / 255.0 for c in (128, 0, 128)))  # (r,g,b)=(Cr,Y,Cb) of video-free black Y=0 Cb=Cr=128
         check(close(yuv_black, (1, 0, 1, 255), 1), 'kernel model: raw YCbCr (0,128,128) -> (1,0,1), NOT green: %r' % (yuv_black,))
+        # ---- 4. margin bands (scope=rows + scope=cols): 16x8 BGRA destination, bottom 2 rows (rows) + right 2 columns (cols); partial coverage is judged conservatively
+        def bands_of(img, y0, rows, x0=None, cols=None):
+            if cols is None:
+                return img[y0 * 64:(y0 + rows) * 64]
+            return b''.join(img[y * 64 + x0 * 4:y * 64 + (x0 + cols) * 4] for y in range(y0, y0 + rows))
+
+        def band_case(name, pre_img, post_img, cols_pre=True, cols_post=True):
+            bands = [('pre', 'rows', bands_of(pre_img, 6, 2), 6, 2, None, None), ('post', 'rows', bands_of(post_img, 6, 2), 6, 2, None, None)]
+            if cols_pre:
+                bands.append(('pre', 'cols', bands_of(pre_img, 0, 8, 14, 2), 0, 8, 14, 2))
+            if cols_post:
+                bands.append(('post', 'cols', bands_of(post_img, 0, 8, 14, 2), 0, 8, 14, 2))
+            sy = Synth(os.path.join(tmp, name))
+            sy.dispatch(status='ran', grid=(1, 1, 1), tg=(4, 4, 1), params=aff(), ext=(0, 0, 3, 7), src=nz, dst=dict(mapping=2, w=16, h=8, pre=None, post=None, bands=bands), samp0=dict(addr=3, border=0))
+            sy.close()
+            c = Capture(sy.p)
+            r = analyse_dispatch(c, c.disps[0], 64)
+            return r, report(c)[0]
+
+        zero_img = bytes(16 * 8 * 4)
+        green_right = bytearray(zero_img)
+        for y in range(8):                                          # the right two columns (x 14, 15) green in every row
+            green_right[y * 64 + 56:y * 64 + 64] = px_bytes(GREEN_BGRA, 2)
+        # B1 green only in the right columns (the bottom rows also carry it at x 14..15): the column bands are positive evidence even though the image is partial
+        rb1, tb1 = band_case('b1', zero_img, bytes(green_right))
+        check(rb1.out.get('cols_bands') == 1 and rb1.out.get('g_new') == 16 and not rb1.out.get('complete'), 'B1: cols band counted once per pixel outside the rows (g_new %r, bands %r)' % (rb1.out.get('g_new'), rb1.out.get('cols_bands')))
+        check(green_producer(rb1) is True and 'right-column bands: 1' in tb1 and 'PARTIAL' in tb1, 'B1: positive green in the bands -> dispatch is the writer; report shows the bands and PARTIAL')
+        # B2 bands show no green, but the image is only partly stored: cannot tell (never n/a, never a proof of absence)
+        green_mid = bytearray(zero_img); green_mid[2 * 64 + 8:2 * 64 + 12] = px_bytes(GREEN_BGRA, 1)   # (x 2, y 2): outside every band
+        rb2, tb2 = band_case('b2', zero_img, bytes(green_mid))
+        check(green_producer(rb2) is None and all(v[0] == CANNOT for v in rb2.verdict.values()), 'B2: partial bands without green -> cannot tell, not n/a: %r' % ({h: rb2.verdict[h][0] for h in rb2.verdict},))
+        check('bands only' in tb2 and 'PARTIAL' in tb2, 'B2: report says the destination is bands only')
+        # B3 no pre column band, the green only in the upper rows (the bottom rows band is clean): the column green has no origin -> cannot tell
+        green_upper = bytearray(zero_img)
+        for y in range(6):
+            green_upper[y * 64 + 56:y * 64 + 64] = px_bytes(GREEN_BGRA, 2)
+        rb3, _ = band_case('b3', zero_img, bytes(green_upper), cols_pre=False)
+        check(green_producer(rb3) is None and rb3.out.get('cols_bands') == 1 and rb3.out.get('g_post') == 12, 'B3: post column green without a pre column band -> origin unknown (cannot tell): %r g_post %r' % (green_producer(rb3), rb3.out.get('g_post')))
+
         # a 4K destination stays tractable
         import time
         big = Synth(os.path.join(tmp, 'big'))

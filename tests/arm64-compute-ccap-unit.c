@@ -8,6 +8,7 @@
  *   5 LAGFX_ARM64_COMPUTE=0: no compute segment runs, counted seg_unsupported / by_type[1].
  *   7 (budget check) a 6-dispatch sequence in one run through the real writer at 1:16200 scale: skipped '422f' dispatches cost 0 bytes, 1st executed = full pre+post, later ones degrade (docs/vtmts-capture-budget-check.md).
  *   8 LAGFX_ARM64_DUMP_COMPUTE_MARGIN=4: over-budget destinations = bottom rows + right columns, exact bytes, repeated bands not charged.
+ *   9 LAGFX_ARM64_DUMP_COMPUTE_MARGIN=4 with the DEFAULT image budget: the destination is never stored whole (bands only), so the image budget stays for the source, which is stored whole (exact bytes).
  *   6 a '422f' / Metal format 541 source (undecodable without LAGFX_422F_RGB541): the dispatch is skipped (prepare_sampled) and the record carries the explicit marker unsupported_fmt_541 + the raw surface descriptor.
  * SPDX-License-Identifier: MIT */
 #undef NDEBUG
@@ -32,7 +33,7 @@ static void fresh_dir(void) {
     lagfx_a64_dump_reset(); lagfx_a64_capture_reset();
 }
 static void env_clear(void) {
-    const char *v[] = { "LAGFX_ARM64_DUMP_COMPUTE", "LAGFX_ARM64_DUMP_COMPUTE_MAX", "LAGFX_ARM64_DUMP_COMPUTE_ROWS", "LAGFX_ARM64_DUMP_COMPUTE_ROWS_MAX", "LAGFX_ARM64_DUMP_COMPUTE_BUF_MAX", "LAGFX_ARM64_DUMP_COMPUTE_BUF_TOTAL",
+    const char *v[] = { "LAGFX_ARM64_DUMP_COMPUTE", "LAGFX_ARM64_DUMP_COMPUTE_MAX", "LAGFX_ARM64_DUMP_COMPUTE_ROWS", "LAGFX_ARM64_DUMP_COMPUTE_ROWS_MAX", "LAGFX_ARM64_DUMP_COMPUTE_BUF_MAX", "LAGFX_ARM64_DUMP_COMPUTE_BUF_TOTAL", "LAGFX_ARM64_DUMP_COMPUTE_MARGIN",
                         "LAGFX_ARM64_COMPUTE_SKIP_KERNEL", "LAGFX_ARM64_DUMP_DATA", "LAGFX_ARM64_DUMP_DATA_MAX_TOTAL", "LAGFX_ARM64_DUMP", "LAGFX_ARM64_DUMP_DIR", "LAGFX_ARM64_DUMP_EXEC_SPV", NULL };
     for (int i = 0; v[i]; i++) unsetenv(v[i]);
     setenv("LAGFX_ARM64_COMPUTE", "1", 1);
@@ -346,6 +347,36 @@ static void test_margin_bands(const uint8_t *lib, size_t ln) {
     puts("PASS: ccap margin mode (LAGFX_ARM64_DUMP_COMPUTE_MARGIN): bottom rows + right columns of an over-budget destination, exact bytes; repeated bands cost nothing (dedup); no head band, no full destination");
 }
 
+/* LAGFX_ARM64_DUMP_COMPUTE_MARGIN=4 with the default image budget (diagnostic, default off): before the fix the 4 KB destination was stored whole (pre + post = 2 full snapshots per dispatch);
+ * now only its bands are stored and the source (the sampled 16x16 RGBA16F texture, 2048 B) is stored whole for both dispatches. */
+static void test_margin_keeps_sources(const uint8_t *lib, size_t ln) {
+    static res_t r;
+    r.table_204 = true; r.keep_run = true;
+    env_clear(); fresh_dir(); env_dump("vtmts");
+    setenv("LAGFX_ARM64_DUMP_COMPUTE_MARGIN", "4", 1);   /* no LAGFX_ARM64_DUMP_COMPUTE_MAX: the default 128 MiB image budget */
+    lagfx_a64_ccap_stats_t st;
+    for (int i = 0; i < 2; i++) { run_dispatch(lib, ln, &r); sq_stats(i, &st); }
+    T_CHECK(st.snap_full == 2 && st.bytes_img == 2 * 2048, "margin + default budget: only the two sources are whole (full %llu img %llu; want 2 / 4096)", (unsigned long long)st.snap_full, (unsigned long long)st.bytes_img);
+    T_CHECK(st.snap_dup == 6 && st.bytes_rows == 1280, "margin + default budget: destination bands as in test_margin_bands (rows_b %llu dup %llu; want 1280 / 6)", (unsigned long long)st.bytes_rows, (unsigned long long)st.snap_dup);
+    lagfx_a64_capture_end_run(NULL, "test");
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    T_CHECK(c && c->ncdisps == 2, "margin + default budget capture loads (2 dispatches)");
+    if (c) {
+        const lagfx_cap_ctex_t *td = NULL, *ts = NULL;
+        for (size_t i = 0; i < c->nctexs; i++) { if (c->ctexs[i].ref == REF_DSTV) td = &c->ctexs[i]; if (c->ctexs[i].ref == REF_SRC) ts = &c->ctexs[i]; }
+        if (td && ts) {
+            T_CHECK(!find_snap(c, td->binding, "pre", "full", 0) && !find_snap(c, td->binding, "post", "full", 0), "destination is never whole in margin mode (pre / post)");
+            T_CHECK(find_snap(c, td->binding, "pre", "rows", 12) && find_snap(c, td->binding, "pre", "cols", 0), "destination bottom rows + right columns stored");
+            const lagfx_cap_csnap_t *sp = find_snap(c, ts->binding, "pre", "full", 0);
+            uint16_t px[4] = { f2h(0.75f), f2h(0.625f), f2h(0.375f), f2h(1.0f) }; uint8_t want[16 * 16 * 8];
+            for (int i = 0; i < 16 * 16; i++) memcpy(want + 8 * i, px, 8);
+            T_CHECK(sp && sp->bytes == 2048 && file_is(c, sp, want, sizeof want), "source pre snapshot is whole and exact (2048 B)");
+        } else T_CHECK(0, "margin + default budget: destination / source records missing");
+        lagfx_cap_free(c);
+    }
+    puts("PASS: ccap margin mode with the default image budget: the destination stays bands-only, the sampled source is stored whole and exact");
+}
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     setenv("LAGFX_ARM64_EXEC", "1", 1); setenv("LAGFX_ARM64_COMPUTE", "1", 1); setenv("LAGFX_ARM64_COMPUTE_TEX", "1", 1);
@@ -362,6 +393,7 @@ int main(void) {
     test_src541(lib, ln);
     test_sequence_budget(lib, ln);
     test_margin_bands(lib, ln);
+    test_margin_keeps_sources(lib, ln);
     return rc_all;
 }
 #else
