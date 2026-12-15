@@ -340,7 +340,7 @@ bool lagfx_air_arg_is_texture1d_array(const lagfx_air_module_t *m, uint32_t arg_
  * themselves; a user varying is keyed by its "generated(...)" string, the
  * string right after "air.vertex_output" / "air.fragment_input". */
 static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t *node,
-                         char *out, size_t cap) {
+                         char *out, size_t cap, bool outputs) {
     out[0] = 0;
     bool after_io = false;
     for (uint32_t j = 0; j < node->num_operands; j++) {
@@ -351,7 +351,8 @@ static void md_iface_key(const lagfx_air_module_t *m, const lagfx_air_metadata_t
             strcmp(s, "air.point_coord") == 0 || strcmp(s, "air.front_facing") == 0 || strcmp(s, "air.sample_id") == 0 ||
             strcmp(s, "air.vertex_id") == 0 || strcmp(s, "air.instance_id") == 0 ||
             strcmp(s, "air.base_vertex") == 0 || strcmp(s, "air.base_instance") == 0 ||
-            strcmp(s, "air.primitive_id") == 0) { snprintf(out, cap, "%s", s); return; }
+            strcmp(s, "air.primitive_id") == 0 ||
+            (!outputs && strcmp(s, "air.sample_mask") == 0)) { snprintf(out, cap, "%s", s); return; }   /* sample_mask: only the fragment INPUT is keyed (the output spelling stays unkeyed, as before) */
         if (strcmp(s, "air.render_target") == 0) {   /* "air.render_target:<index>": the colour attachment a fragment input (dest_N, framebuffer fetch) or output refers to */
             int64_t idx = (j + 1u < node->num_operands && node->operands[j + 1u]) ? md_value_int(m, md_record(m, node->operands[j + 1u] - 1u)) : -1;
             if (idx >= 0 && idx < 8) snprintf(out, cap, "%s:%d", s, (int)idx); else snprintf(out, cap, "%s", s);
@@ -501,7 +502,7 @@ lagfx_air_stage_keys(const lagfx_air_module_t *m, bool outputs, lagfx_stage_keys
         if (e && e->kind == LAGFX_AIR_MD_NODE) {
             if (kernel) { md_kernel_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN); out->loc[out->n] = md_kernel_loc(m, e); }
             else {
-                md_iface_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN);
+                md_iface_key(m, e, out->key[out->n], LAGFX_STAGE_KEY_LEN, outputs);
                 for (uint32_t j = 0; j < e->num_operands; j++) {   /* "air.flat": the interpolation qualifier of a stage-in (Metal [[flat]]) */
                     const char *fs = e->operands[j] ? md_string(m, e->operands[j] - 1u) : NULL;
                     if (fs && strcmp(fs, "air.flat") == 0) { out->flat[out->n] = 1u; break; }

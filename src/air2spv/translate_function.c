@@ -1654,19 +1654,21 @@ static bool frag_arg_is_primitive_id(const xlate_ctx_t *c, uint32_t i) {
     return false;
 }
 
-/* A fragment `[[front_facing]]` (key "air.front_facing", a bool = AIR i1) or `[[sample_id]]` (key "air.sample_id", a 32-bit uint) argument: BuiltIn FrontFacing (17) / SampleId (18).
- * Both spellings come from air2ir3 (MIT, translator_args.cpp:263-267) and the Metal Shading Language attribute names; no guest module of the repos uses them (UNVERIFIED by a real sighting).
- * Needs the paired keys like every keyed argument. A wrong type is refused (never read as undefined). Returns the BuiltIn number, 0 when the argument is neither. */
+/* A fragment `[[front_facing]]` (key "air.front_facing", a bool = AIR i1), `[[sample_id]]` (key "air.sample_id", a 32-bit uint) or `[[sample_mask]]` INPUT (key "air.sample_mask",
+ * a 32-bit uint) argument: BuiltIn FrontFacing (17) / SampleId (18) / SampleMask (20).
+ * The first two spellings come from air2ir3 (MIT, translator_args.cpp:263-267) and the Metal Shading Language attribute names; air2ir3 uses "air.sample_mask" only for the OUTPUT, so the
+ * INPUT spelling is INFERRED from the output spelling and the MSL attribute name; no guest module of the repos uses any of them (UNVERIFIED by a real sighting).
+ * Needs the paired keys like every keyed argument. A wrong type is refused (never read as undefined). Returns the BuiltIn number, 0 when the argument is none of them. */
 static uint32_t frag_arg_face_sample_builtin(const xlate_ctx_t *c, uint32_t i) {
     const lagfx_stage_keys_t *own = c->iface_own_in;
     if (c->stage != LAGFX_XLATE_STAGE_FRAGMENT || !own || i >= own->n || i >= c->num_args) return 0u;
-    const bool ff = strcmp(own->key[i], "air.front_facing") == 0, sid = strcmp(own->key[i], "air.sample_id") == 0;
-    if (!ff && !sid) return 0u;
+    const bool ff = strcmp(own->key[i], "air.front_facing") == 0, sid = strcmp(own->key[i], "air.sample_id") == 0, smk = strcmp(own->key[i], "air.sample_mask") == 0;
+    if (!ff && !sid && !smk) return 0u;
     uint32_t n = 0; const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n);
     uint32_t ty = c->arg_air_type_ids[i];
     const uint32_t want_w = ff ? 1u : 32u;
-    if (ty < n && ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == want_w) return ff ? 17u : 18u;
-    iface_refuse(ff ? "fragment [[front_facing]] argument is not a bool" : "fragment [[sample_id]] argument is not a 32-bit integer");
+    if (ty < n && ts[ty].kind == LAGFX_AIR_TYPE_INTEGER && ts[ty].num_op >= 1u && ts[ty].op[0] == want_w) return ff ? 17u : sid ? 18u : 20u;
+    iface_refuse(ff ? "fragment [[front_facing]] argument is not a bool" : sid ? "fragment [[sample_id]] argument is not a 32-bit integer" : "fragment [[sample_mask]] argument is not a 32-bit integer");
     return 0u;
 }
 
@@ -3227,12 +3229,13 @@ static void emit_prologue(xlate_ctx_t *c) {
                 loc--;
                 continue;
             }
-            /* [[front_facing]] / [[sample_id]]: BuiltIn FrontFacing (bool, no Flat) / SampleId (uint, Flat; Capability SampleRateShading, emitted with the variable). */
+            /* [[front_facing]] / [[sample_id]] / [[sample_mask]]: BuiltIn FrontFacing (bool, no Flat) / SampleId (uint, Flat; Capability SampleRateShading, emitted with the variable) / SampleMask (an Input
+             * ARRAY uint[1], Flat, no capability and no device feature beyond Shader). */
             { uint32_t fsb = frag_arg_face_sample_builtin(c, i);
               if (fsb) {
                 uint32_t bops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_BUILTIN, fsb };
                 lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, bops, 3);
-                if (fsb == 18u) { uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2); }
+                if (fsb == 18u || fsb == 20u) { uint32_t fops[] = { c->arg_input_var_ids[i], LAGFX_SPV_DECORATION_FLAT }; lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_DECORATE, fops, 2); }
                 loc--;
                 continue;
               } }
@@ -3493,6 +3496,12 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
             if (input_var_is_dup(c, i)) continue;
             uint32_t elem_spv = iface_var_type(c, c->arg_air_type_ids[i],
                                     emit_air_type(c, c->arg_air_type_ids[i]));
+            if (frag_arg_face_sample_builtin(c, i) == 20u) {   /* BuiltIn SampleMask is an array of one 32-bit word (up to 32 samples); element 0 is the AIR value */
+                uint32_t arr = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t aops[] = { arr, emit_type_int_w(c, 32u, 0u), emit_const_uint32(c, 1u) };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_ARRAY, aops, 3);
+                elem_spv = arr;
+            }
             if (c->arg_link[i] == 1u) {   /* linker: the Input has the vertex output's type */
                 elem_spv = iface_f32_type(c, c->arg_link_lanes[i]);
                 uint32_t fl = 0; uint8_t fk;
@@ -3746,7 +3755,17 @@ static void emit_module_vars_and_function(xlate_ctx_t *c) {
                                         emit_air_type(c, c->arg_air_type_ids[i]));
             if (c->arg_link[i] == 1u) elem_spv = iface_f32_type(c, c->arg_link_lanes[i]);
             uint32_t id_load = lagfx_spv_builder_alloc_id(c->b);
-            uint32_t ops[] = { elem_spv, id_load, c->arg_input_var_ids[i] };
+            uint32_t src = c->arg_input_var_ids[i];
+            if (k != LAGFX_VARG_VID && frag_arg_face_sample_builtin(c, i) == 20u) {   /* SampleMask[0] */
+                uint32_t pty = lagfx_spv_builder_alloc_id(c->b), u32 = emit_type_int_w(c, 32u, 0u);
+                uint32_t pt[] = { pty, LAGFX_SPV_STORAGE_INPUT, u32 };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_POINTER, pt, 3);
+                src = lagfx_spv_builder_alloc_id(c->b);
+                uint32_t ac[] = { pty, src, c->arg_input_var_ids[i], emit_const_uint32(c, 0u) };
+                lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_ACCESS_CHAIN, ac, 4);
+                elem_spv = u32;
+            }
+            uint32_t ops[] = { elem_spv, id_load, src };
             lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, ops, 3);
             if (c->arg_link[i] == 1u) {
                 uint8_t fk, fl8; frag_in_shape(c, c->arg_air_type_ids[i], &fk, &fl8);

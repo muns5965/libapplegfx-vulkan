@@ -3,7 +3,8 @@
  *   air.front_facing / air.sample_id : implemented (BuiltIn FrontFacing 17 / SampleId 18 + Capability SampleRateShading, gated by LAGFX_VK_CAP_SAMPLE_RATE). The spellings are documented only by
  *     air2ir3 (MIT, translator_args.cpp:263-267), no guest module in the repos uses them (0 of 68 modules of the Y700 / S26 exports); the fixtures are hand-written AIR (llvm-as), NOT Apple output.
  *     CHECKed here: the SPIR-V shape. The rendered behaviour is tests/air2spv-face-sample-lavapipe.c.
- *   air.sample_mask (input) : NOT implemented: no Input variable is created, the argument value is an OpUndef (silent), pinned as a KNOWN-GAP line; CHECKed: never a Location varying, spirv-val clean.
+ *   air.sample_mask (input) : implemented: BuiltIn SampleMask (20), an Input array uint[1], Flat, element 0 loaded as the argument; NO capability beyond Shader and no device feature (in particular
+ *     no SampleRateShading, no LAGFX_VK_CAP_SAMPLE_RATE: CHECKed). The INPUT spelling "air.sample_mask" is INFERRED (air2ir3 only uses it for the output). Rendered behaviour: tests/air2spv-face-sample-lavapipe.c.
  * The vertex module only supplies the paired output keys (the fragment built-in handling is keyed). SPDX-License-Identifier: MIT */
 #include <stdbool.h>
 #include <stdio.h>
@@ -47,6 +48,17 @@ static unsigned count_decoration(const uint32_t *w, size_t nw, uint32_t d) {
 }
 static unsigned count_capability(const uint32_t *w, size_t nw, uint32_t cap) {
     unsigned n = 0; for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 17u && wc >= 2u && w[i + 1] == cap) n++; i += wc; } return n;
+}
+/* value of the OpConstant <id> (32-bit scalar), or ~0u when it is not one */
+static uint32_t const_value(const uint32_t *w, size_t nw, uint32_t id) {
+    for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break; if (op == 43u && wc == 4u && w[i + 2] == id) return w[i + 3]; i += wc; } return ~0u;
+}
+/* the constant index of every OpAccessChain (one-index chains): a SampleMask[1] read of a one-element array is undefined, spirv-val and lavapipe accept it silently */
+static int access_chain_index(const uint32_t *w, size_t nw, unsigned *count) {
+    int bad = 0; *count = 0;
+    for (size_t i = 5; i < nw;) { uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break;
+        if (op == 65u && wc == 5u) { (*count)++; if (const_value(w, nw, w[i + 4]) != 0u) bad++; } i += wc; }
+    return bad;
 }
 /* Input variables decorated Location (user varyings) */
 static unsigned count_input_locations(const uint32_t *w, size_t nw) {
@@ -99,15 +111,20 @@ int main(void) {
         uint32_t req = 0; CHECK(lagfx_spv_required_caps_ex(sid.spv, sid.bytes, &req) && (req & LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SAMPLE_RATE)), "the capability gate sees SampleRateShading (mask 0x%x)", req);
         int v = run_val(sid.spv, sid.bytes); if (v < 0) g_skip = 1; else CHECK(v == 0, "sample_id module passes spirv-val vulkan1.2");
     }
-    /* air.sample_mask (input): still not translated; today unwired (OpUndef), never a varying */
+    /* air.sample_mask (input): BuiltIn SampleMask (20), Input array uint[1], Flat; no SampleRateShading capability; never a varying */
     {
         xl_t s = xlate("msaa_sample_mask_in_fragment.air.bc", &vk);
         CHECK(s.ok, "msaa_sample_mask_in_fragment.air.bc translates");
         if (s.ok) {
             const uint32_t *w = (const uint32_t *)(const void *)s.spv; size_t nw = s.bytes / 4u;
+            CHECK(count_builtin(w, nw, 20u) == 1u, "sample_mask -> exactly one BuiltIn SampleMask variable (%u)", count_builtin(w, nw, 20u));
             CHECK(count_input_locations(w, nw) == 0u, "sample_mask never becomes a Location varying (%u)", count_input_locations(w, nw));
-            printf("%s: air.sample_mask (input) -> BuiltIn 20 x%u%s\n", count_builtin(w, nw, 20u) ? "OK" : "KNOWN-GAP", count_builtin(w, nw, 20u), count_builtin(w, nw, 20u) ? "" : " (argument unwired: OpUndef)");
-            int v = run_val(s.spv, s.bytes); if (v < 0) g_skip = 1; else CHECK(v == 0, "sample_mask module passes spirv-val");
+            CHECK(count_decoration(w, nw, 14u /* Flat */) == 1u, "sample_mask (integer Input) is decorated Flat (%u)", count_decoration(w, nw, 14u));
+            CHECK(count_capability(w, nw, 35u) == 0u, "sample_mask needs no SampleRateShading capability (%u)", count_capability(w, nw, 35u));
+            unsigned nac = 0; int badidx = access_chain_index(w, nw, &nac);
+            CHECK(nac == 1u && badidx == 0, "sample_mask is read through exactly one OpAccessChain with constant index 0 (%u chain(s), %d with another index)", nac, badidx);
+            uint32_t req = 0; CHECK(lagfx_spv_required_caps_ex(s.spv, s.bytes, &req) && !(req & LAGFX_VK_CAP_BIT(LAGFX_VK_CAP_SAMPLE_RATE)), "the capability gate does not require sample_rate for sample_mask (mask 0x%x)", req);
+            int v = run_val(s.spv, s.bytes); if (v < 0) g_skip = 1; else CHECK(v == 0, "sample_mask module passes spirv-val vulkan1.2");
         }
     }
     printf("%s (%d failure(s))\n", g_fail ? "FAILED" : "PASSED", g_fail);
