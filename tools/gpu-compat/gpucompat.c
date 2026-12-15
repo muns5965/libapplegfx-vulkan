@@ -22,6 +22,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "spv.h"
+#include "p1half_spv.h"
 
 /* VK_KHR_dynamic_rendering_local_read / Vulkan 1.4 declared locally with their registry values, so this builds against older vulkan headers (NDK, distro) */
 #define GC_ST_LR_FEATURES   ((VkStructureType)1000232000)
@@ -531,6 +532,100 @@ static void cross(int a, int b) {
     printf("gpucompat-cross: %s==%s: %s maxdiff=%d differing=%u/%d\n", keep_name[a], keep_name[b], maxd <= 1 ? "yes" : "no", maxd, diffpx, W * H);
 }
 /* one machine-readable line; returns the number of timed-out cases */
+
+/* --- P1 same-input measurement (no pass/fail): a 4x4 R32_UINT image, texel k = (0x3800+k)<<16 | (0x3c00+k), is sampled (nearest, clamp to edge) by the SPIR-V that the real lagfx translator makes
+ * from hand-written AIR declaring texture2d<half>, into an 8x8 RGBA32F target (each texel covers 2x2 pixels). The raw output bits are printed and compared with the Apple A17 Pro observation
+ * (r = low 16 bits as half 0x3c00+k, g = b = 0, a = half 0x0001). R32_UINT sampled through a float-typed shader is not defined by Vulkan: what is printed is what THIS driver does. */
+static void case_p1half(void) {
+    const char *out = ""; char d[200] = "";
+    VkImage timg = 0, rimg = 0; VkDeviceMemory tmem = 0, rmem = 0; VkImageView tview = 0, rview = 0; VkSampler samp = 0; Buf stg = {0}, rb = {0};
+    VkRenderPass rp = 0; VkFramebuffer fb = 0; VkDescriptorSetLayout dl = 0; VkPipelineLayout pl = 0; VkDescriptorPool dp = 0; VkPipeline pipe = 0; VkShaderModule vs = 0, fs = 0;
+    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_R32_UINT, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { report("p1_r32uint_half", "UNSUPPORTED", "R32_UINT is not sampleable"); return; }
+    VkImageCreateInfo ti = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, 0, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { 4, 4, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED };
+    VkImageCreateInfo ri = ti; ri.format = VK_FORMAT_R32G32B32A32_SFLOAT; ri.extent.width = 8; ri.extent.height = 8; ri.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkMemoryRequirements mr;
+    if (vkCreateImage(dev, &ti, 0, &timg) || vkCreateImage(dev, &ri, 0, &rimg)) { report("p1_r32uint_half", "ERROR", "image create"); return; }
+    vkGetImageMemoryRequirements(dev, timg, &mr); VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, mr.size, memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(dev, &ai, 0, &tmem) || vkBindImageMemory(dev, timg, tmem, 0)) { report("p1_r32uint_half", "ERROR", "texture memory"); return; }
+    vkGetImageMemoryRequirements(dev, rimg, &mr); ai.allocationSize = mr.size; ai.memoryTypeIndex = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(dev, &ai, 0, &rmem) || vkBindImageMemory(dev, rimg, rmem, 0)) { report("p1_r32uint_half", "ERROR", "target memory"); return; }
+    VkImageViewCreateInfo vc = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 0, 0, timg, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, {0}, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    VkImageViewCreateInfo vr = vc; vr.image = rimg; vr.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    VkSamplerCreateInfo sc = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO }; sc.magFilter = sc.minFilter = VK_FILTER_NEAREST; sc.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sc.addressModeU = sc.addressModeV = sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (vkCreateImageView(dev, &vc, 0, &tview) || vkCreateImageView(dev, &vr, 0, &rview) || vkCreateSampler(dev, &sc, 0, &samp)) { report("p1_r32uint_half", "ERROR", "view or sampler"); return; }
+    if (mk_buf(&stg, 64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || mk_buf(&rb, 8 * 8 * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) { report("p1_r32uint_half", "ERROR", "buffers"); return; }
+    for (uint32_t k = 0; k < 16; k++) ((uint32_t *)stg.map)[k] = ((0x3800u + k) << 16) | (0x3c00u + k);
+    memset(rb.map, 0xEE, 8 * 8 * 16);
+    VkAttachmentDescription ad = { 0, VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL };
+    VkAttachmentReference ar = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sp = { 0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, 0, 1, &ar };
+    VkRenderPassCreateInfo rc = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, 0, 0, 1, &ad, 1, &sp };
+    VkFramebufferCreateInfo fc = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, 0, 0, 0, 1, &rview, 8, 8, 1 };
+    VkDescriptorSetLayoutBinding lb[3] = { { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0 }, { 1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0 }, { 2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0 } };
+    VkDescriptorSetLayoutCreateInfo dc = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0, 3, lb };
+    if (vkCreateRenderPass(dev, &rc, 0, &rp) || (fc.renderPass = rp, vkCreateFramebuffer(dev, &fc, 0, &fb)) || vkCreateDescriptorSetLayout(dev, &dc, 0, &dl)) { report("p1_r32uint_half", "ERROR", "pass or layout"); return; }
+    VkPipelineLayoutCreateInfo pc = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &dl };
+    VkDescriptorPoolSize dps[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 2 } };
+    VkDescriptorPoolCreateInfo dpc = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 0, 0, 1, 2, dps };
+    VkDescriptorSet ds;
+    if (vkCreatePipelineLayout(dev, &pc, 0, &pl) || vkCreateDescriptorPool(dev, &dpc, 0, &dp)) { report("p1_r32uint_half", "ERROR", "pipeline layout or pool"); return; }
+    VkDescriptorSetAllocateInfo da = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, dp, 1, &dl };
+    if (vkAllocateDescriptorSets(dev, &da, &ds)) { report("p1_r32uint_half", "ERROR", "descriptor set"); return; }
+    VkDescriptorImageInfo di[3] = { { 0, tview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, { samp, 0, 0 }, { samp, 0, 0 } };
+    VkWriteDescriptorSet wr[3] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di[0] }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &di[1] },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &di[2] } };
+    vkUpdateDescriptorSets(dev, 3, wr, 0, 0);
+    vs = MOD(p1_vert); fs = MOD(p1_frag);
+    if (!vs || !fs) { report("p1_r32uint_half", "ERROR", "shader module"); return; }
+    VkPipelineShaderStageCreateInfo st[2] = { { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main" }, { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main" } };
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, 0, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+    VkViewport vp = { 0, 0, 8, 8, 0, 1 }; VkRect2D sr = { { 0, 0 }, { 8, 8 } };
+    VkPipelineViewportStateCreateInfo vsi = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, 0, 0, 1, &vp, 1, &sr };
+    VkPipelineRasterizationStateCreateInfo rz = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, 0, 0, 0, 0, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, 0, 0, 0, 0, 1.0f };
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, 0, 0, VK_SAMPLE_COUNT_1_BIT };
+    VkPipelineColorBlendAttachmentState ba = { .colorWriteMask = 0xF };
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, 0, 0, 0, 0, 1, &ba };
+    VkGraphicsPipelineCreateInfo gi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, 0, 0, 2, st, &vi, &ia, 0, &vsi, &rz, &ms, 0, &cb, 0, pl, rp, 0 };
+    if (vkCreateGraphicsPipelines(dev, 0, 1, &gi, 0, &pipe) != VK_SUCCESS) { report("p1_r32uint_half", "ERROR", "pipeline create (the driver refused the shader/image pairing)"); return; }
+    VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 }; VkCommandBuffer cb1; vkAllocateCommandBuffers(dev, &ca, &cb1);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; vkBeginCommandBuffer(cb1, &bi);
+    VkImageMemoryBarrier b1 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, 0, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, timg, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    vkCmdPipelineBarrier(cb1, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, 1, &b1);
+    VkBufferImageCopy bc = { 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { 4, 4, 1 } };
+    vkCmdCopyBufferToImage(cb1, stg.buf, timg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+    VkImageMemoryBarrier b2 = b1; b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT; b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(cb1, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, 0, 0, 0, 1, &b2);
+    VkClearValue cv = { .color = { .float32 = { 0.5f, 0.5f, 0.5f, 0.5f } } };
+    VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, 0, rp, fb, { { 0, 0 }, { 8, 8 } }, 1, &cv };
+    vkCmdBeginRenderPass(cb1, &rbi, VK_SUBPASS_CONTENTS_INLINE); vkCmdBindPipeline(cb1, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(cb1, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, 0); vkCmdDraw(cb1, 3, 1, 0, 0); vkCmdEndRenderPass(cb1);
+    VkBufferImageCopy rcp = { 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { 8, 8, 1 } };
+    VkImageMemoryBarrier b3 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, rimg, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    vkCmdPipelineBarrier(cb1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, 1, &b3);
+    vkCmdCopyImageToBuffer(cb1, rimg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &rcp);
+    VkBufferMemoryBarrier hb = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, rb.buf, 0, VK_WHOLE_SIZE };
+    vkCmdPipelineBarrier(cb1, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, 0, 1, &hb, 0, 0);
+    vkEndCommandBuffer(cb1);
+    out = run(cb1);
+    if (out[0]) { report("p1_r32uint_half", out, "draw did not complete"); return; }
+    const uint32_t *px = (const uint32_t *)rb.map; static const int pts[5] = { 0, 1, 6, 15, 10 }; int same = 0;
+    for (int t = 0; t < 16; t++) { const uint32_t *b = px + ((t / 4) * 2 * 8 + (t % 4) * 2) * 4; printf("p1 texel %2d: raw bits r=%08x g=%08x b=%08x a=%08x\n", t, b[0], b[1], b[2], b[3]); }
+    for (int i = 0; i < 5; i++) {
+        int k = pts[i]; const uint32_t *b = px + ((k / 4) * 2 * 8 + (k % 4) * 2) * 4;
+        float rf = ldexpf(1.0f + (float)(k & 1023) / 1024.0f, 0);   /* half 0x3c00+k = 1 + k/1024 for k < 16 */
+        uint32_t want_r; memcpy(&want_r, &rf, 4);
+        int ok = b[0] == want_r && b[1] == 0 && b[2] == 0 && b[3] == 0x33800000u;   /* half 0x0001 = 2^-24 as float */
+        same += ok; printf("p1 apple-point texel %2d: %s\n", k, ok ? "SAME as the Apple A17 Pro observation" : "DIFF from the Apple A17 Pro observation");
+    }
+    snprintf(d, sizeof d, "measurement: %d of 5 Apple points identical (raw bits above); no pass/fail", same);
+    report("p1_r32uint_half", "", d);
+}
+
 static int summary(void) {
     int np = 0, nf = 0, nt = 0, nl = 0, nu = 0, ne = 0;
     for (int i = 0; i < nresults; i++) { const char *o = results[i].out;
@@ -606,6 +701,7 @@ int main(int argc, char **argv) {
     case_msaa("msaa4_resolve_rp", 0, 4);
     case_msaa("msaa4_resolve_dr", 1, 4);
     case_msaa("msaa4_cmdresolve", 2, 4);
+    case_p1half();
     cross(0, 2); cross(1, 2); cross(0, 1);
     int ntmo = summary();
     printf("RESULT %s (%d failing)\n", nfail ? "FAIL" : "OK", nfail);
