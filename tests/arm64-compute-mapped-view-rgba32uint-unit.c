@@ -392,6 +392,12 @@ static int run_refusal(const char *name, refuse_t how, const uint8_t *bc[3], con
     show(name, p);
     CHECK(!bad, "%s: the guest surface changed (%u bytes) although the dispatch must be refused", name, bad);
     CHECK(cnt(p)->dispatches == 0 && cnt(p)->mv_binds == 0 && cnt(p)->skip_mapped_view == 1u && cnt(p)->skip_tex == 1u, "%s: refusal counters", name);
+    {   /* per-reason skip_tex accounting (observation only): exactly the one reason that fired, and the reasons sum to skip_tex */
+        uint64_t sum = 0; for (int w = 0; w < LAGFX_A64_SKT_COUNT; w++) sum += cnt(p)->skip_tex_why[w];
+        const int want = how == R_ALIAS ? LAGFX_A64_SKT_MV_ALIAS_BIND : LAGFX_A64_SKT_MV_REFUSED;
+        CHECK(sum == cnt(p)->skip_tex && cnt(p)->skip_tex_why[want] == 1u, "%s: skip_tex_why[%s]=%llu sum=%llu skip_tex=%llu", name, lagfx_a64_cmp_skip_tex_name(want), (unsigned long long)cnt(p)->skip_tex_why[want], (unsigned long long)sum, (unsigned long long)cnt(p)->skip_tex);
+        CHECK(cnt(p)->skip_tex_logged == 1u, "%s: first-skip log count %llu", name, (unsigned long long)cnt(p)->skip_tex_logged);
+    }
     CHECK(how != R_ALIAS || cnt(p)->mv_refuse_alias == 1u, "%s: alias reason", name);
     CHECK(how != R_GEOM || cnt(p)->mv_refuse_geometry == 1u, "%s: geometry reason", name);
     CHECK(how != R_FLOAT || cnt(p)->mv_refuse_class == 1u, "%s: class reason", name);

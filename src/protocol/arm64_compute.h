@@ -114,6 +114,11 @@ typedef bool (*lagfx_a64_cmp_dispatch_fn)(void *ctx, const lagfx_a64_cmp_state_t
 uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t len, lagfx_a64_cmp_state_t *st, lagfx_a64_cmp_dispatch_fn fn, void *ctx);
 
 /* LAGFX_ARM64_COMPUTE=1 (read at every call). */
+/* skip_tex by reason (observation only; every skip_tex is exactly one of these): see SKT() in arm64_compute.c. LAGFX_A64_SKT_LOG = how many skips of a run log the binding that fired. */
+enum { LAGFX_A64_SKT_TEX_DISABLED = 0, LAGFX_A64_SKT_SAMPLER_TABLE, LAGFX_A64_SKT_SAMPLER_DEFAULT, LAGFX_A64_SKT_PREPARE, LAGFX_A64_SKT_OBJ, LAGFX_A64_SKT_MV_REFUSED, LAGFX_A64_SKT_MV_ALIAS_BIND, LAGFX_A64_SKT_MV_DEVICE,
+       LAGFX_A64_SKT_LINEAR_SURR, LAGFX_A64_SKT_VIEW_NULL, LAGFX_A64_SKT_RW_SAME, LAGFX_A64_SKT_MV_ALIAS_SAMPLED, LAGFX_A64_SKT_MV_ALIAS_STORED, LAGFX_A64_SKT_COUNT };
+#define LAGFX_A64_SKT_LOG 24u
+const char *lagfx_a64_cmp_skip_tex_name(int why);
 bool lagfx_a64_cmp_enabled(void);
 /* LAGFX_ARM64_COMPUTE_TEX=1 (read at every call; default OFF, only meaningful with LAGFX_ARM64_COMPUTE=1): kernels with sampled textures, samplers and written textures (storage images)
  * are accepted next to buffers. Assumptions (nothing device-verified): textures come from tag 206 (indexed by the Metal texture index), a runtime sampler argument gets the sampler of its tag-204 table entry (default sampler when absent), a written texture reaches the guest only through the exec's resource list flag 0x04 (as a render target does). */

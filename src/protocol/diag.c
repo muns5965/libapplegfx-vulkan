@@ -629,6 +629,13 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
             fprintf(stderr, "%s\n", ml);
             LAGFX_LOG("%s", ml);
         }
+        if (C->skip_tex) {   /* skip_tex by reason: which of the ~12 refusal sites fired (observation only) */
+            char kl[400]; size_t ko = (size_t)snprintf(kl, sizeof kl, "g7-gpu-compute-skip: skip_tex=%llu by_reason[", U(skip_tex));
+            for (int w = 0; w < LAGFX_A64_SKT_COUNT && ko + 40u < sizeof kl; w++) ko += (size_t)snprintf(kl + ko, sizeof kl - ko, "%s%s=%llu", w ? " " : "", lagfx_a64_cmp_skip_tex_name(w), U(skip_tex_why[w]));
+            snprintf(kl + ko, sizeof kl - ko, "] (first %u skips: g7-gpu-compute-skip-first)", LAGFX_A64_SKT_LOG);
+            fprintf(stderr, "%s\n", kl);
+            LAGFX_LOG("%s", kl);
+        }
         {   /* runtime sampler table (tag 204): did the new path apply on this device? (layouts ASSUMED) */
             const lagfx_a64_cmp_sampler_stats_t *ss = lagfx_a64_cmp_sampler_stats();
             char sl[260];

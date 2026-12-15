@@ -299,6 +299,8 @@ static int run_case(const run_t *rc, const uint8_t *bc, size_t bn) {
     if (bad) rcode = 1;
     if (rc->expect_run && (C->dispatches != 1 || C->simg_binds != 1 || C->skip_tex)) rcode = 1;
     if (!rc->expect_run && (C->dispatches != 0 || C->skip_mapped_view != 1 || C->skip_tex != 1)) rcode = 1;
+    if (!rc->expect_run && (C->skip_tex_why[LAGFX_A64_SKT_MV_REFUSED] != 1 || C->skip_tex_logged != 1)) { printf("  skip_tex_why[mv_refused]=%llu logged=%llu (want 1 / 1)\n", (unsigned long long)C->skip_tex_why[LAGFX_A64_SKT_MV_REFUSED], (unsigned long long)C->skip_tex_logged); rcode = 1; }
+    if (rc->expect_run) for (int w = 0; w < LAGFX_A64_SKT_COUNT; w++) if (C->skip_tex_why[w]) rcode = 1;
     if (rcode) printf("FAIL %s\n", rc->name);
     free(lib); pfree(p);
     return rcode;
