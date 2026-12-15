@@ -1,0 +1,34 @@
+; framebuffer fetch: out = (g/g, g/g, g/g, 1) with g = the attachment's green channel. g == 0 gives 0/0 = NaN, g == 0.5 gives exactly 1.
+               OpCapability Shader
+               OpCapability InputAttachment
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %out Location 0
+               OpDecorate %ia DescriptorSet 0
+               OpDecorate %ia Binding 24
+               OpDecorate %ia InputAttachmentIndex 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %v4f = OpTypeVector %float 4
+        %int = OpTypeInt 32 1
+       %v2i = OpTypeVector %int 2
+      %ptr_o = OpTypePointer Output %v4f
+        %out = OpVariable %ptr_o Output
+        %img = OpTypeImage %float SubpassData 0 0 0 2 Unknown
+    %ptr_img = OpTypePointer UniformConstant %img
+         %ia = OpVariable %ptr_img UniformConstant
+        %one = OpConstant %float 1
+       %zero = OpConstant %int 0
+      %zero2 = OpConstantComposite %v2i %zero %zero
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %im = OpLoad %img %ia
+          %c = OpImageRead %v4f %im %zero2
+          %g = OpCompositeExtract %float %c 1
+          %n = OpFDiv %float %g %g
+        %res = OpCompositeConstruct %v4f %n %n %n %one
+               OpStore %out %res
+               OpReturn
+               OpFunctionEnd

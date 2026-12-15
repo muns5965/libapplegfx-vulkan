@@ -4679,6 +4679,18 @@ if fs.is_file(meson.current_source_dir() / 'nan-attr-unit.c') and vulkan_dep.fou
   test('arm64 NaN / Inf first-occurrence attribution, legacy render pass forced (unit, lavapipe + validation)', nan_attr_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 120)
 endif
 
+# LAGFX_ARM64_NAN_ATTR_DRAWS (default off): per-draw state census inside one pass (before draw 1 / after draw 1 / after draw 2): created vs carried vs from a sampled input. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'nan-attr-draws-unit.c') and vulkan_dep.found()
+  nan_draws_test = executable('nan-attr-draws-unit',
+    'nan-attr-draws-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 NaN per-draw state census (unit, lavapipe + validation)', nan_draws_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 180)
+  test('arm64 NaN per-draw state census, legacy render pass forced (unit, lavapipe + validation)', nan_draws_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_VK_FORCE_LEGACY_RENDERPASS=1'], timeout : 180)
+endif
+
 # LAGFX_ARM64_DUMP_FINAL + LAGFX_ARM64_NAN_ATTR (+ DUMP_DATA, CAPTURE_ASYNC) together, through real swaps (lavapipe + validation, default and legacy render pass). Harness: final-dump-unit.c.
 if fs.is_file(meson.current_source_dir() / 'final-nan-combined-unit.c') and vulkan_dep.found()
   fnc_test = executable('final-nan-combined-unit',
