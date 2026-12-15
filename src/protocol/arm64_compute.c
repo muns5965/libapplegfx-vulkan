@@ -417,6 +417,11 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
                 sampled[nsm++] = o; nb_tex++;
             } else {
                 if (o->linear || o->st_surr) { CNTC(p, skip_tex); return false; }   /* buffer-backed textures and BGRA8 surrogates (shader swizzle needed) cannot be written */
+                /* A mapped (type 11) surface whose DESCRIPTION is smaller than the surface (Y700 log: RGBA32Uint 960x2160 over a 3840x2160 BGRA surface, i.e. 4 pixels per uint4 texel): the image here is the
+                 * SURFACE's size and format, so a store at texel (x, y) would land on pixel (x, y) as a converted value instead of on pixels 4x..4x+3 of row y as the guest's 16-byte texel, and the
+                 * whole (wrong) image would then be written back to the guest surface. No such view is made (INFER: Metal's texture view over the IOSurface covers that rectangle with that format):
+                 * refused, counted in skip_tex. A description equal to the surface, or not read, is unchanged. */
+                if (o->ms && o->mdesc_w && o->mdesc_h && (o->mdesc_w != o->width || o->mdesc_h != o->height)) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); return false; }
                 v = lagfx_a64_res_storage_view(k->x, o);
                 stored[nst++] = o; nb_simg++;
             }

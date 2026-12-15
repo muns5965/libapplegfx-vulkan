@@ -119,6 +119,7 @@ struct lagfx_a64_obj {
     VkFormat format; VkImageType img_type; VkImageUsageFlags usage; VkImageView view;   /* view: lazily made, 2D layer 0 level 0 (render target) */
     uint32_t bpp, width, height, depth, mips, layers;
     uint32_t mtl_format;                                    /* Metal pixel format number of the guest descriptor (0 unknown); diagnostics / capture only */
+    uint32_t mdesc_w, mdesc_h;                              /* type 11 only: the DESCRIPTION's own width / height (0 = not read); the image is the SURFACE's size, so a smaller description is a view this library does not make (compute storage binding refuses it) */
     uint64_t tex_base, tex_stride; uint32_t tex_block_h, tex_mip_count;
     struct { uint64_t off, row; uint32_t w, h, d; } mip[LAGFX_A64_MAX_MIPS];
     struct { uint64_t wr_n, rd_n, wr_exec, rd_exec, up_n, up_hash, dn_n, dn_hash; uint32_t recreated; bool sampled_before_written; } life;   /* LAGFX_RES_LIFE diagnostics (g7-res-life): writer / reader / upload / download history of this object */

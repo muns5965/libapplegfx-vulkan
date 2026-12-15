@@ -3557,6 +3557,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-tex-unit.c') and vulka
   test('arm64 compute segments with textures / samplers / storage images (lavapipe, CPU reference)', compute_tex_a64_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# Compute storage write into a mapped (type 11) surface whose description is smaller than the surface (Y700 RGBA32Uint 960x2160 over BGRA 3840x2160): refused; control unchanged (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-mapped-view-unit.c') and vulkan_dep.found()
+  compute_mapped_view_test = executable('arm64-compute-mapped-view-unit',
+    'arm64-compute-mapped-view-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 compute storage write into a mapped surface with a smaller description (lavapipe)', compute_mapped_view_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif
+
 # GPU sync guards: bounded fence waits, device-lost handling, blit barrier recipes + layout tracking (lavapipe; SKIPs without an ICD)
 if fs.is_file(meson.current_source_dir() / 'sync-guard-unit.c') and vulkan_dep.found()
   sync_guard_test = executable('sync-guard-unit',
