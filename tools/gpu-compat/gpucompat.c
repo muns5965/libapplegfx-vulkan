@@ -617,7 +617,7 @@ static void case_p1half(void) {
     for (int t = 0; t < 16; t++) { const uint32_t *b = px + ((t / 4) * 2 * 8 + (t % 4) * 2) * 4; printf("p1 texel %2d: raw bits r=%08x g=%08x b=%08x a=%08x\n", t, b[0], b[1], b[2], b[3]); }
     for (int i = 0; i < 5; i++) {
         int k = pts[i]; const uint32_t *b = px + ((k / 4) * 2 * 8 + (k % 4) * 2) * 4;
-        float rf = ldexpf(1.0f + (float)(k & 1023) / 1024.0f, 0);   /* half 0x3c00+k = 1 + k/1024 for k < 16 */
+        float rf = 1.0f + (float)k / 1024.0f;   /* half 0x3c00+k = 1 + k/1024 for k < 16 */
         uint32_t want_r; memcpy(&want_r, &rf, 4);
         int ok = b[0] == want_r && b[1] == 0 && b[2] == 0 && b[3] == 0x33800000u;   /* half 0x0001 = 2^-24 as float */
         same += ok; printf("p1 apple-point texel %2d: %s\n", k, ok ? "SAME as the Apple A17 Pro observation" : "DIFF from the Apple A17 Pro observation");
