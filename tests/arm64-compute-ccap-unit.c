@@ -6,6 +6,8 @@
  *      exhausted compute budgets give explicit status=skipped reason=budget markers.
  *   4 LAGFX_ARM64_COMPUTE_SKIP_KERNEL=VTMTS: the dispatch is skipped and counted (skip_tex reason skip_kernel_diag, sum == skip_tex), the surface is untouched, the record says skipped; a non-matching filter still runs it.
  *   5 LAGFX_ARM64_COMPUTE=0: no compute segment runs, counted seg_unsupported / by_type[1].
+ *   7 (budget check) a 6-dispatch sequence in one run through the real writer at 1:16200 scale: skipped '422f' dispatches cost 0 bytes, 1st executed = full pre+post, later ones degrade (docs/vtmts-capture-budget-check.md).
+ *   8 LAGFX_ARM64_DUMP_COMPUTE_MARGIN=4: over-budget destinations = bottom rows + right columns, exact bytes, repeated bands not charged.
  *   6 a '422f' / Metal format 541 source (undecodable without LAGFX_422F_RGB541): the dispatch is skipped (prepare_sampled) and the record carries the explicit marker unsupported_fmt_541 + the raw surface descriptor.
  * SPDX-License-Identifier: MIT */
 #undef NDEBUG
@@ -38,7 +40,7 @@ static void env_clear(void) {
 static void env_dump(const char *mode) { setenv("LAGFX_ARM64_DUMP", "1", 1); if (mode) setenv("LAGFX_ARM64_DUMP_COMPUTE", mode, 1); }
 
 typedef struct {
-    bool table_204, src541;
+    bool table_204, src541, keep_run;   /* keep_run: do not close the capture run after the dispatch (several dispatches share one run and its budgets) */
     uint8_t surf_before[1 << 14], surf_after[1 << 14];
     uint8_t b0[512], b1[64];
     __typeof__(((lagfx_protocol_t *)0)->diag2.exec.cmp) cmp;
@@ -87,7 +89,7 @@ static void run_dispatch(const uint8_t *lib, size_t ln, res_t *r) {
     r->seg_unsupported = p->diag2.exec.run.seg_unsupported, r->seg_unsup_type1 = p->diag2.exec.run.seg_unsup_type[1];
     memcpy(r->surf_after, g_mem + ((uint64_t)s.pg_pfn0 << 14), sizeof r->surf_after);
     pfree(p);
-    lagfx_a64_capture_end_run(NULL, "test");   /* closes the run (cap_end) like lagfx_device_free does */
+    if (!r->keep_run) lagfx_a64_capture_end_run(NULL, "test");   /* closes the run (cap_end) like lagfx_device_free does */
 }
 /* tight rows y0.. of the 64x16 BGRA surface of a page image (guest layout: first 40, row 320) */
 static void tight_rows(const uint8_t *pages, uint32_t y0, uint32_t n, uint8_t *out) { for (uint32_t y = 0; y < n; y++) memcpy(out + (size_t)y * 256u, pages + 40u + (size_t)(y0 + y) * 320u, 256u); }
@@ -290,6 +292,60 @@ static void test_src541(const uint8_t *lib, size_t ln) {
     puts("PASS: ccap on a skipped dispatch: the 541 / '422f' source is recorded as unresolved with an explicit skipped(unsupported_fmt_541) marker and its raw surface descriptor");
 }
 
+
+/* The S26 budget pattern at 1:16200 scale, through the REAL writer in ONE capture run (docs/vtmts-capture-budget-check.md): source 16x16 RGBA16F = 2048 B, destination 64x16 BGRA = 4096 B, so one executed
+ * dispatch costs src + dst pre + dst post = 10240 B. MAX = 20479 = "two pre+post pairs do not fit by a hair" (S26: 134 807 552 B needed against 134 217 728 B = 128 MiB).
+ * 3 dispatches whose '422f' source cannot be prepared (S26: exec #15..#29) come first: they must cost no image bytes (the destination is never reached). */
+static void sq_stats(int i, lagfx_a64_ccap_stats_t *st) { lagfx_a64_ccap_stats(st); printf("  dispatch %d: seen=%llu ran=%llu skipped=%llu full=%llu rows=%llu snap_skipped=%llu dup=%llu img=%llu rows_b=%llu\n", i, (unsigned long long)st->seen, (unsigned long long)st->ran, (unsigned long long)st->skipped, (unsigned long long)st->snap_full, (unsigned long long)st->snap_rows, (unsigned long long)st->snap_skipped, (unsigned long long)st->snap_dup, (unsigned long long)st->bytes_img, (unsigned long long)st->bytes_rows); }
+static void test_sequence_budget(const uint8_t *lib, size_t ln) {
+    static res_t r;
+    r.table_204 = true; r.keep_run = true;
+    env_clear(); fresh_dir(); env_dump("vtmts");
+    setenv("LAGFX_ARM64_DUMP_COMPUTE_MAX", "20479", 1);
+    lagfx_a64_ccap_stats_t st[6];
+    for (int i = 0; i < 6; i++) { r.src541 = i < 3; run_dispatch(lib, ln, &r); sq_stats(i, &st[i]); }
+    T_CHECK(st[2].seen == 3 && st[2].skipped == 3 && st[2].bytes_img == 0 && st[2].bytes_rows == 0 && st[2].snap_full == 0, "skipped-541 dispatches cost no image bytes (img %llu)", (unsigned long long)st[2].bytes_img);
+    T_CHECK(st[3].ran == 1 && st[3].snap_full == 3 && st[3].bytes_img == 10240 && st[3].snap_rows == 0, "1st executed dispatch: src + dst pre + dst post all FULL (img %llu full %llu)", (unsigned long long)st[3].bytes_img, (unsigned long long)st[3].snap_full);
+    T_CHECK(st[4].ran == 2 && st[4].snap_full == 5 && st[4].bytes_img == 16384 && st[4].snap_rows == 1 && st[4].bytes_rows == 4096, "2nd executed: src + dst pre full, dst post only rows (img %llu rows %llu)", (unsigned long long)st[4].bytes_img, (unsigned long long)st[4].bytes_rows);
+    T_CHECK(st[5].ran == 3 && st[5].snap_full == 6 && st[5].bytes_img == 18432 && st[5].snap_rows == 3 && st[5].bytes_rows == 12288, "3rd executed: the destination is rows only, pre and post (img %llu rows %llu)", (unsigned long long)st[5].bytes_img, (unsigned long long)st[5].bytes_rows);
+    lagfx_a64_capture_end_run(NULL, "test");
+    puts("PASS: ccap budget sequence (real writer, scaled): skipped '422f' dispatches cost 0 bytes; 1st executed dispatch = full src + pre + post; the 2nd keeps pre but only rows for post; from the 3rd the destination is rows only");
+}
+
+/* LAGFX_ARM64_DUMP_COMPUTE_MARGIN=4 (diagnostic, default off): over-budget destinations = bottom 4 rows + right 4 columns, exact bytes; a repeated band is not charged again; unset = the head / tail rows of test_budgets. */
+static void test_margin_bands(const uint8_t *lib, size_t ln) {
+    static res_t r;
+    r.table_204 = true; r.keep_run = true;
+    env_clear(); fresh_dir(); env_dump("vtmts");
+    setenv("LAGFX_ARM64_DUMP_COMPUTE_MAX", "4100", 1); setenv("LAGFX_ARM64_DUMP_COMPUTE_MARGIN", "4", 1);   /* two 2048 B sources fit, a 4096 B destination never does */
+    lagfx_a64_ccap_stats_t st;
+    for (int i = 0; i < 2; i++) { run_dispatch(lib, ln, &r); sq_stats(i, &st); }
+    /* dispatch 1 stores pre rows 1024 + pre cols 256; its post bands (rows 12..15 / cols 60..63 lie outside the kernel's extents) and everything of dispatch 2 are repeats: 2 + 4 dups */
+    T_CHECK(st.snap_full == 2 && st.bytes_img == 2 * 2048 && st.bytes_rows == 1280 && st.snap_dup == 6, "margin sums: full %llu img %llu rows_b %llu dup %llu (want 2 / 4096 / 1280 / 6)", (unsigned long long)st.snap_full, (unsigned long long)st.bytes_img, (unsigned long long)st.bytes_rows, (unsigned long long)st.snap_dup);
+    lagfx_a64_capture_end_run(NULL, "test");
+    lagfx_cap_t *c = lagfx_cap_load(g_dir, NULL);
+    T_CHECK(c && c->ncdisps == 2, "margin capture loads (2 dispatches)");
+    if (c) {
+        const lagfx_cap_ctex_t *td = NULL; for (size_t i = 0; i < c->nctexs; i++) if (c->ctexs[i].ref == REF_DSTV) td = &c->ctexs[i];
+        if (td) {
+            T_CHECK(!find_snap(c, td->binding, "pre", "full", 0) && !find_snap(c, td->binding, "post", "full", 0) && !find_snap(c, td->binding, "pre", "rows", 0) && !find_snap(c, td->binding, "post", "rows", 0), "margin mode: no full snapshot and no head band of the destination");
+            const lagfx_cap_csnap_t *rp = find_snap(c, td->binding, "pre", "rows", 12), *rq = find_snap(c, td->binding, "post", "rows", 12), *cp = find_snap(c, td->binding, "pre", "cols", 0), *cq = find_snap(c, td->binding, "post", "cols", 0);
+            T_CHECK(rp && rq && cp && cq, "bottom-rows and right-columns bands, pre and post");
+            uint8_t w[1024], cw[256];
+            if (rp) { tight_rows(r.surf_before, 12, 4, w); T_CHECK(rp->rows == 4 && rp->bytes == 1024 && file_is(c, rp, w, 1024), "pre bottom rows"); }
+            if (rq) { tight_rows(r.surf_after, 12, 4, w); T_CHECK(file_is(c, rq, w, 1024), "post bottom rows"); }
+            for (int k = 0; k < 2; k++) {
+                const lagfx_cap_csnap_t *q = k ? cq : cp; const uint8_t *pg = k ? r.surf_after : r.surf_before;
+                if (!q) continue;
+                for (uint32_t y = 0; y < 16; y++) memcpy(cw + 16u * y, pg + 40u + (size_t)y * 320u + 240u, 16);
+                T_CHECK(q->x0 == 60 && q->cols == 4 && q->rows == 16 && q->bytes == 256 && file_is(c, q, cw, 256), "%s right columns x0=%u cols=%u", k ? "post" : "pre", q->x0, q->cols);
+            }
+        }
+        lagfx_cap_free(c);
+    }
+    puts("PASS: ccap margin mode (LAGFX_ARM64_DUMP_COMPUTE_MARGIN): bottom rows + right columns of an over-budget destination, exact bytes; repeated bands cost nothing (dedup); no head band, no full destination");
+}
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     setenv("LAGFX_ARM64_EXEC", "1", 1); setenv("LAGFX_ARM64_COMPUTE", "1", 1); setenv("LAGFX_ARM64_COMPUTE_TEX", "1", 1);
@@ -304,6 +360,8 @@ int main(void) {
     test_skip_kernel(lib, ln);
     test_compute_off(lib, ln);
     test_src541(lib, ln);
+    test_sequence_budget(lib, ln);
+    test_margin_bands(lib, ln);
     return rc_all;
 }
 #else

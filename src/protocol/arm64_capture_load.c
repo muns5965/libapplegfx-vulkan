@@ -224,7 +224,7 @@ lagfx_cap_t *lagfx_cap_load(const char *dir, const char **err) {
             str(kv, n, "role", q->role, sizeof q->role), str(kv, n, "note", q->note, sizeof q->note);
         } else if (!strcmp(kind, "cap_csnap")) {
             lagfx_cap_csnap_t *q = PUSH(c->csnaps, c->ncsnaps, ks, lagfx_cap_csnap_t);
-            q->disp = (uint32_t)u(kv, n, "disp"), q->binding = (uint32_t)u(kv, n, "binding"), q->y0 = (uint32_t)u(kv, n, "y0"), q->rows = (uint32_t)u(kv, n, "rows"), q->w = (uint32_t)u(kv, n, "w"), q->h = (uint32_t)u(kv, n, "h"), q->bpp = (uint32_t)u(kv, n, "bpp");
+            q->disp = (uint32_t)u(kv, n, "disp"), q->binding = (uint32_t)u(kv, n, "binding"), q->y0 = (uint32_t)u(kv, n, "y0"), q->rows = (uint32_t)u(kv, n, "rows"), q->w = (uint32_t)u(kv, n, "w"), q->h = (uint32_t)u(kv, n, "h"), q->bpp = (uint32_t)u(kv, n, "bpp"), q->x0 = (uint32_t)u(kv, n, "x0"), q->cols = (uint32_t)u(kv, n, "cols");
             q->bytes = u(kv, n, "bytes"), q->full = u(kv, n, "full"), q->hash = hx(kv, n, "hash");
             str(kv, n, "when", q->when, sizeof q->when), str(kv, n, "scope", q->scope, sizeof q->scope), str(kv, n, "status", q->status, sizeof q->status), str(kv, n, "reason", q->reason, sizeof q->reason), str(kv, n, "file", q->file, sizeof q->file);
         } else if (!strcmp(kind, "cap_csamp")) {

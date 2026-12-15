@@ -8,6 +8,7 @@
  *   LAGFX_ARM64_DUMP_COMPUTE_ROWS=<n>           rows of each band (default 64) of such a head / tail capture
  *   LAGFX_ARM64_DUMP_COMPUTE_ROWS_MAX=<bytes>   budget of the row bands (default 64 MiB)
  *   LAGFX_ARM64_DUMP_COMPUTE_BUF_MAX=<bytes>    bytes stored per buffer binding (default 64 KiB; the hash is of the stored bytes)
+ *   LAGFX_ARM64_DUMP_COMPUTE_MARGIN=<K>         (default unset = off) over-budget DESTINATION snapshots = bottom K rows + right K columns instead of head / tail rows; 1 = K 32; repeated bands are not charged again
  *   LAGFX_ARM64_DUMP_COMPUTE_BUF_TOTAL=<bytes>  budget of all buffer bindings (default 32 MiB)
  * These budgets are SEPARATE from the render capture's (LAGFX_ARM64_DUMP_DATA_MAX_*): exhausting one never drops the other. Nothing here changes what executes: the capture only adds read-only GPU
  * copies into the exec's command buffer and writes files / index lines when the exec finished.
@@ -62,7 +63,7 @@ void lagfx_a64_ccap_post(lagfx_a64_ccap_t *c, int d);
 void lagfx_a64_ccap_end(lagfx_a64_ccap_t *c, int d, bool ran, const char *reason);
 
 /* tests: cumulative counters of this run */
-typedef struct { uint64_t seen, recorded, ran, skipped, snap_full, snap_rows, snap_skipped, bytes_img, bytes_rows, bytes_buf, files_written, lost_execs; } lagfx_a64_ccap_stats_t;
+typedef struct { uint64_t seen, recorded, ran, skipped, snap_full, snap_rows, snap_skipped, bytes_img, bytes_rows, bytes_buf, files_written, lost_execs, snap_dup; } lagfx_a64_ccap_stats_t;
 void lagfx_a64_ccap_stats(lagfx_a64_ccap_stats_t *o);
 #endif
 #endif
