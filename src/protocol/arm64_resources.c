@@ -962,7 +962,7 @@ static bool ms_desc_for_fmt(lagfx_protocol_t *p, uint32_t mapping, uint32_t mtl,
 /* ---- Metal pixel format 541 on a '422f' surface (opt-in: LAGFX_422F_RGB541=1) -------------------------------------------------------------------------------------------
  * HOW 541 FLOWS WITHOUT THE ENV (unchanged): obj_make type 11 -> mapped_make reads {u64 mapping, u32 tag, u32 size, u32 ref, description}, takes the pixel format from the description
  * (v2, tag 0x39: u16 at +1; v1: u16 at +2) -> ms_desc_for_fmt: the surface's FourCC is '422f' and ms_plane_for(541) == 0 (541 names neither the Y nor the CbCr plane) -> one
- * g7-mapdesc-undecoded line per kind, mapped_unsupported site 0, TEXWHY_C_MAPPED_BAD: no object, a draw sampling it is skipped. The device log had 160 of these, all 3840x2160.
+ * g7-mapdesc-undecoded line per kind, mapped_unsupported site 0, TEXWHY_C_MAPPED_BAD: no object, a draw sampling it is skipped. The S26 13:19 log had 160 of these, all on 512x512 '422f' surfaces (the 3840x2160 surface of the same dispatches is their BGRA destination).
  * WHAT THE DESCRIPTION SAYS AT THAT POINT (field positions as in the reference host's description decode; logged by ms_541_note once per distinct combination, env on or off):
  * texture type (+0 low nibble), usage (v2: u32 at +3, v1: u8 at +1; Metal bits 1 ShaderRead, 2 ShaderWrite, 4 RenderTarget, 16 PixelFormatView), width / height / depth, mips, samples,
  * array length, resource options (v2: u16 at +25, v1: u16 at +22: storage / cache mode), and BEHIND the description a u16 plane index (v2: +0x28, v1: +0x20). None of this was captured
