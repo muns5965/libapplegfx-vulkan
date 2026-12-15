@@ -1612,6 +1612,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
     }
     ms->refs++;
     o->mtl_format = fmt;
+    o->mdesc_w = n >= 20u + (tag == 0x39u ? 11u : 8u) ? lagfx_le32(d + (tag == 0x39u ? 7 : 4)) : 0u, o->mdesc_h = n >= 20u + (tag == 0x39u ? 15u : 12u) ? lagfx_le32(d + (tag == 0x39u ? 11 : 8)) : 0u;   /* v2: width +7 / height +11, v1: +4 / +8 (as ms_541_note) */
     o->ms = ms, o->mapping = (uint32_t)mapping;
     o->kind = LAGFX_A64_TEXTURE, o->has_pages = false, o->length = 0, o->tex_mip_count = 1;
     o->mip[0].w = o->width, o->mip[0].h = o->height, o->mip[0].d = 1, o->mip[0].row = (uint64_t)o->width * o->bpp;
