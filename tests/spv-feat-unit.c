@@ -52,6 +52,8 @@ int main(int argc, char **argv) {
             CHECK(f.in_loc_vars == 4 && f.in_loc_unread == 2 && f.in_builtin_vars == 0 && f.out_vars == 3, "vs bff4: inputs %u unread %u builtin %u out %u", f.in_loc_vars, f.in_loc_unread, f.in_builtin_vars, f.out_vars);
             CHECK(f.fconvert == 2 && f.ncap == 2 && has_cap(&f, 9) && has_cap(&f, 1), "vs bff4: fconvert %u ncap %u", f.fconvert, f.ncap);
             CHECK(f.entry_points == 1 && f.entry_iface == 8, "vs bff4: entry interface %u", f.entry_iface);
+            CHECK(f.n_in_loc == 4 && f.n_unread_loc == 2 && strstr(line, "unread_locs=[") != NULL, "vs bff4: Location numbers listed (%u in, %u unread) '%s'", f.n_in_loc, f.n_unread_loc, line);   /* the two unread inputs are Locations 1 and 2 (see above) */
+            CHECK(((f.unread_loc_no[0] == 1u && f.unread_loc_no[1] == 2u) || (f.unread_loc_no[0] == 2u && f.unread_loc_no[1] == 1u)), "vs bff4: unread Location numbers %u,%u (expected 1 and 2)", f.unread_loc_no[0], f.unread_loc_no[1]);
         }
         if (i == 1) {   /* the other vertex module: VertexIndex only, one loop, one switch */
             CHECK(f.blocks == 18 && f.loops == 1 && f.switches == 1 && f.in_loc_vars == 0 && f.in_builtin_vars == 1 && f.out_vars == 8, "vs e8bd: blocks %u loops %u switch %u in %u/%u out %u", f.blocks, f.loops, f.switches, f.in_loc_vars, f.in_builtin_vars, f.out_vars);

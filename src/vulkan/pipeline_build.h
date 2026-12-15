@@ -169,6 +169,13 @@ typedef struct {
     /* diag_no_fragment != 0 (pipeline-reduce rows only): no fragment stage (fragment_shader may be VK_NULL_HANDLE) and rasterizerDiscardEnable = VK_TRUE (a vertex-only pipeline). */
     uint8_t          diag_no_fragment;
     uint32_t         diag_create_flags;   /* DIAGNOSTIC (pipeline-reduce): VkPipelineCreateFlags of the VkGraphicsPipelineCreateInfo; 0 in production */
+    /* LOG ONLY (g7-pipe-spvfeat; no decision reads it, not part of any identity hash): the module in vertex_shader / fragment_shader is a VARIANT (pre-built table, runtime-specialized,
+     * unnormalized-sampler rewrite) and NOT the one made from vertex_spv / fragment_spv. fragment_built_spv/_bytes = the variant's own SPIR-V when the caller still has it (pre-built table
+     * entry), else NULL/0 (runtime-specialized: only its id, the hash of its SPIR-V, is kept). 0 everywhere = the modules are the ones made from the *_spv fields. */
+    uint8_t          vertex_built_differs, fragment_built_differs;
+    const void      *fragment_built_spv;
+    size_t           fragment_built_bytes;
+    uint64_t         fragment_built_id;
     /* IDENTITY ONLY (lagfx_pipeline_desc_hash, the learned quarantine key): the caller's hash of what selects this VkPipeline beyond the fields above and is only reachable
      * through handles here (descriptor binding-table key of `layout`, which rewritten shader variant the two modules are). Never read by the builder; 0 = nothing more. */
     uint64_t         ident_extra;

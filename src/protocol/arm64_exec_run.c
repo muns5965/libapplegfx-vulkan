@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — ARM64 GPU exec (0x43 / 0x45): execution of Render segments on Vulkan. See arm64_exec_run.h.
  */
 #include "../vulkan/draw_acct.h"
+#include "../vulkan/spv_feat.h"
 #include "protocol/color_load_op.h"
 #include "spec_fs.h"
 #include "spec_rt.h"
@@ -939,8 +940,12 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     if (A64_KEY_VARIANT(key)) {
         const uint32_t vi = A64_KEY_VARIANT(key) - 1u;
         if (vi < pp->nfv) {
-            if (pp->fv[vi].vm) d.vertex_shader = pp->fv[vi].vm;
-            if (pp->fv[vi].fm) d.fragment_shader = pp->fv[vi].fm;
+            if (pp->fv[vi].vm) d.vertex_shader = pp->fv[vi].vm, d.vertex_built_differs = 1u;
+            if (pp->fv[vi].fm) {
+                d.fragment_shader = pp->fv[vi].fm, d.fragment_built_differs = 1u;   /* log attribution only: g7-pipe-spvfeat must not describe the ORIGINAL SPIR-V as the built module */
+                if (pp->fv[vi].spec == A64_SPEC_RT) d.fragment_built_id = pp->fv[vi].rid;
+                else if (pp->fv[vi].spec) { const lagfx_specfs_t *bse = lagfx_specfs_entry(pp->fv[vi].spec); if (bse) d.fragment_built_spv = bse->spv, d.fragment_built_bytes = bse->spv_bytes, d.fragment_built_id = lagfx_pipeline_spv_hash(bse->spv, bse->spv_bytes); }
+            }
             if (pp->fv[vi].ms) d.sample_shading = 1u, d.min_sample_shading_permille = 1000u;   /* the fetch reads SampleId: one invocation per sample */
         }
     }
@@ -1630,6 +1635,7 @@ static uint32_t spec_rt_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *p
     if (!lagfx_a64_conform_spec_bindings(spv, sz, pp->src.bind, pp->src.n_bind)) { CNT(p).spec_rt_failed++; LAGFX_WARN("g7-spec-rt: pipeline_ref=%u: the specialized module's resources differ from the original's: not used", pp->ref); free(spv); return 0; }
     uint32_t caps = 0; const bool okc = lagfx_spv_required_caps_ex(spv, sz, &caps);
     if (!okc || (caps & ~r->vk->caps_enabled)) { CNT(p).spec_cap_rejected++; LAGFX_WARN("g7-spec-rt: pipeline_ref=%u: the specialized module needs a device capability that is not enabled (caps 0x%x): not used", pp->ref, caps); free(spv); return 0; }
+    char rt_feat[768]; { struct lagfx_spv_feat sf; lagfx_spv_feat_scan(spv, sz, &sf); lagfx_spv_feat_format(&sf, rt_feat, sizeof rt_feat); }   /* before free: logged once the module is built */
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = (const uint32_t *)(const void *)spv };
     VkShaderModule mod = VK_NULL_HANDLE;
     const VkResult vr = vkCreateShaderModule(r->vk->device, &ci, NULL, &mod);
@@ -1637,6 +1643,7 @@ static uint32_t spec_rt_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *p
     if (vr != VK_SUCCESS) { CNT(p).spec_rt_failed++; CNT(p).spec_module_failed++; return 0; }
     pp->fv[slot].fm = mod, pp->fv[slot].rc = 1;
     CNT(p).spec_rt_built++;
+    LAGFX_WARN("g7-spec-rt-feat: pipeline_ref=%u id=%016llx %zu B %s", pp->ref, (unsigned long long)rid, sz, rt_feat);   /* the structure of the module that was really built (logging only) */
     LAGFX_WARN("g7-spec-rt: pipeline_ref=%u uses a runtime-specialized fragment module (%zu bytes, id %016llx) for a config the pre-built table does not cover, because the original pipeline could not be built", pp->ref, sz, (unsigned long long)rid);
     return slot + 1u;
 }

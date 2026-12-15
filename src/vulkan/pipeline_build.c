@@ -231,8 +231,15 @@ static void describe_state(char *buf, size_t cap, const VkGraphicsPipelineCreate
  * Bounded: 256 distinct lines, then one note; the dedup table is shared with the other once-only logs (g_dedup_mu). */
 static void spv_feat_log(const lagfx_pipeline_desc_t *desc, VkResult vr, const VkGraphicsPipelineCreateInfo *g, const VkPipelineRenderingCreateInfo *ri) {
     if (!desc || !desc->vertex_spv || !desc->fragment_spv) return;
+    /* WHICH module did Vulkan get? vertex_spv / fragment_spv are the modules as RESOLVED; when a variant module (pre-built table, runtime-specialized, unnormalized-sampler rewrite) was
+     * handed over instead (desc->*_built_differs), describing the resolved SPIR-V as the built module would be wrong. A pre-built variant carries its own SPIR-V (fragment_built_spv) and
+     * is described itself; a runtime-specialized one only has an id here (its structure is printed once at creation: g7-spec-rt-feat) and is marked, with the resolved module's
+     * hash and structure shown under "orig". */
+    const int vdiff = desc->vertex_built_differs != 0, fdiff = desc->fragment_built_differs != 0;
+    const void *fspv = desc->fragment_spv; size_t fbytes = desc->fragment_spv_bytes; int f_orig_only = 0;
+    if (fdiff) { if (desc->fragment_built_spv && desc->fragment_built_bytes) fspv = desc->fragment_built_spv, fbytes = desc->fragment_built_bytes; else f_orig_only = 1; }
     static struct { uint64_t v, f, s; int32_t r; } seen[256]; static unsigned nseen; static int said_full;
-    const uint64_t hv = fnv64(desc->vertex_spv, desc->vertex_spv_bytes), hf = fnv64(desc->fragment_spv, desc->fragment_spv_bytes);
+    const uint64_t hv = fnv64(desc->vertex_spv, desc->vertex_spv_bytes), hf = fdiff && desc->fragment_built_id ? desc->fragment_built_id : fnv64(fspv, fbytes);
     char st[6144]; describe_state(st, sizeof st, g, ri);
     const uint64_t sh = fnv64(st, strlen(st));
     pthread_mutex_lock(&g_dedup_mu);
@@ -240,11 +247,12 @@ static void spv_feat_log(const lagfx_pipeline_desc_t *desc, VkResult vr, const V
     if (nseen >= 256u) { const int say = !said_full; said_full = 1; pthread_mutex_unlock(&g_dedup_mu); if (say) LAGFX_WARN("g7-pipe-spvfeat: 256 distinct (vs, fs, state, result) lines already printed; no more are printed"); return; }
     seen[nseen].v = hv, seen[nseen].f = hf, seen[nseen].s = sh, seen[nseen].r = (int32_t)vr; nseen++;
     pthread_mutex_unlock(&g_dedup_mu);
-    struct lagfx_spv_feat fv, ff; char sv[640], sf[640];
+    struct lagfx_spv_feat fv, ff; char sv[768], sf[768];
     lagfx_spv_feat_scan(desc->vertex_spv, desc->vertex_spv_bytes, &fv); lagfx_spv_feat_format(&fv, sv, sizeof sv);
-    lagfx_spv_feat_scan(desc->fragment_spv, desc->fragment_spv_bytes, &ff); lagfx_spv_feat_format(&ff, sf, sizeof sf);
-    LAGFX_WARN("g7-pipe-spvfeat: pipe_ref=%u gen=%llu vk=%d%s state_hash=%016llx vs{hash=%016llx %zu B %s} fs{hash=%016llx %zu B %s}", desc->log_ref, (unsigned long long)desc->log_gen, (int)vr,
-               vr == VK_SUCCESS ? "" : "(FAILED)", (unsigned long long)sh, (unsigned long long)hv, desc->vertex_spv_bytes, sv, (unsigned long long)hf, desc->fragment_spv_bytes, sf);
+    lagfx_spv_feat_scan(fspv, fbytes, &ff); lagfx_spv_feat_format(&ff, sf, sizeof sf);
+    LAGFX_WARN("g7-pipe-spvfeat: pipe_ref=%u gen=%llu vk=%d%s state_hash=%016llx vs{hash=%016llx %zu B %s%s} fs{hash=%016llx %zu B %s%s}", desc->log_ref, (unsigned long long)desc->log_gen, (int)vr,
+               vr == VK_SUCCESS ? "" : "(FAILED)", (unsigned long long)sh, (unsigned long long)hv, desc->vertex_spv_bytes, vdiff ? "BUILT-MODULE-DIFFERS(vertex variant; structure below is the resolved module's) " : "", sv,
+               (unsigned long long)hf, fbytes, fdiff ? (f_orig_only ? "BUILT-MODULE-DIFFERS(runtime-specialized; id above is the built module's, structure below is the RESOLVED module's, see g7-spec-rt-feat) " : "BUILT-MODULE=pre-built-variant ") : "", sf);
 }
 
 static _Thread_local int32_t g_last_vr;   /* VkResult of this thread's last vkCreateGraphicsPipelines in lagfx_pipeline_build() (the repro reads it) */

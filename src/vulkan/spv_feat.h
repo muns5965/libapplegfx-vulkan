@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #define LAGFX_SPV_FEAT_MAXCAP 16
+#define LAGFX_SPV_FEAT_MAXLOC 12
 
 struct lagfx_spv_feat {
     int      valid;                 /* header magic and a walkable word stream */
@@ -31,6 +32,8 @@ struct lagfx_spv_feat {
     uint32_t image_sample, image_fetch_gather, image_read_write, image_query;
     uint32_t entry_points, entry_iface;          /* interface ids listed by the (first) entry point */
     uint32_t in_loc_vars, in_loc_unread;         /* Location inputs ; of those never read (see above) */
+    uint32_t n_in_loc, in_loc_no[LAGFX_SPV_FEAT_MAXLOC];             /* Location numbers of the Location inputs (first MAXLOC, ascending by SPIR-V id) */
+    uint32_t n_unread_loc, unread_loc_no[LAGFX_SPV_FEAT_MAXLOC];     /* Location numbers of the never-read ones */
     uint32_t in_builtin_vars, out_vars;
     uint32_t ncap, cap_total, caps[LAGFX_SPV_FEAT_MAXCAP];   /* OpCapability values in declaration order */
     uint32_t extensions;

@@ -329,6 +329,22 @@ int main(void) {
     printf("PASS: failing SPIR-V captured as spv_<hash>_vs.spv / _fs.spv (byte-exact, once)\n");
     log = slurp(logf); assert(count(log, "pipeline-build-fail:") >= 9); free(log);   /* (the exec's failure key was new or already counted: never crashes) */
 
+    {   /* g7-pipe-spvfeat attribution: a pipeline whose fragment module is a VARIANT (runtime-specialized: only its id is known) must be labelled as such, never described as the resolved module alone */
+        lagfx_pipeline_desc_t dv; memset(&dv, 0, sizeof dv);
+        dv.vertex_shader = vs, dv.fragment_shader = fs, dv.layout = vk->empty_layout, dv.color_format = VK_FORMAT_B8G8R8A8_UNORM;
+        dv.vertex_spv = k_vs_spv, dv.vertex_spv_bytes = sizeof k_vs_spv, dv.fragment_spv = k_fs_spv, dv.fragment_spv_bytes = sizeof k_fs_spv, dv.caps_enabled = vk->caps_enabled;
+        dv.n_vtx_inputs = 1, dv.vtx_in_loc[0] = 0, dv.vtx_in_comp[0] = 2, dv.vtx_stride = 8;
+        dv.vertex_entry_point = dv.fragment_entry_point = "main";
+        dv.fragment_built_differs = 1u, dv.fragment_built_id = 0x1122334455667788ull;   /* no fragment_built_spv: the runtime-specialized case */
+        VkPipeline pv = VK_NULL_HANDLE;
+        assert(lagfx_pipeline_build(vk->device, &dv, &pv) == LAGFX_OK && pv);
+        vkDestroyPipeline(vk->device, pv, NULL);
+        char *lg = slurp(logf);
+        const char *l = lg ? strstr(lg, "fs{hash=1122334455667788 ") : NULL;
+        assert(l && strstr(l, "BUILT-MODULE-DIFFERS(runtime-specialized") && strstr(l, "unread_locs=["));
+        free(lg);
+        printf("PASS: g7-pipe-spvfeat labels a runtime-specialized fragment module (id shown, resolved structure marked)\n");
+    }
     lagfx_arm64_cq_shutdown(p, 0);
     lagfx_a64_exec_free(p);
     free(p);
