@@ -151,6 +151,10 @@ int main(void) {
         p.pso_attr_fmt[1] = 27; p.pso_attr_off[1] = 8; p.pso_attr_buf[1] = 1; p.vtx_stride = 16;
         CHECK(lagfx_pipeline_vertex_input_ex(&p, &vb2, va2, &n2, &bi2, &why2) && n2 == 2, "elimination: one unknown input, one attribute left -> built");
         CHECK(va2[0].format == VK_FORMAT_R32G32_SFLOAT && va2[0].offset == 0 && va2[1].format == VK_FORMAT_R16G16B16A16_SFLOAT && va2[1].offset == 8, "elimination: the left-over attribute feeds the unknown input, the known one keeps its own");
+        CHECK(vb2.stride == 16, "elimination: the binding keeps the PSO's stride 16 (the reflected-component sum 2 x float4 = 32 is not a floor: Float2 + Half4 occupy 16 bytes)");
+        {   lagfx_pipeline_desc_t w = p; w.vtx_stride = 8;   /* a decoded stride below the real extent (Float2 @0 + Half4 @8 = 16) is still refused: the floor falls back to the reflected size, 32 */
+            CHECK(lagfx_pipeline_vertex_input_ex(&w, &vb2, va2, &n2, &bi2, &why2) && vb2.stride == 32, "elimination: a decoded stride 8 below the real extent 16 is not trusted (legacy fallback round8(32) = 32)");
+            w.vtx_stride = 24; CHECK(lagfx_pipeline_vertex_input_ex(&w, &vb2, va2, &n2, &bi2, &why2) && vb2.stride == 24, "elimination: a decoded stride 24 >= the real extent is used (padding after the Half4)"); }
         lagfx_pipeline_desc_t q = p; q.n_pso_attrs = 3; q.pso_attr_fmt[2] = 31; q.pso_attr_off[2] = 16; q.pso_attr_buf[2] = 1;
         CHECK(!lagfx_pipeline_vertex_input_ex(&q, &vb2, va2, &n2, &bi2, &why2) && why2 == LAGFX_VIN_UNKNOWN_SRC && bi2 == 0, "elimination: two attributes left -> still refused");
         q = p; q.n_vtx_inputs = 3; q.vtx_in_loc[2] = 2; q.vtx_in_comp[2] = 4;   /* inputs 0 and 2 have no traced source, input 1 is known: two unknowns */

@@ -4268,6 +4268,18 @@ if fs.is_file(meson.current_source_dir() / 'vtx-uscaled-fallback-lavapipe.c') an
   test('vertex UChar4 -> float without USCALED: shader-side conversion vs native vs CPU (lavapipe)', vtx_uscaled_fb_test, timeout : 120)
 endif
 
+# The 4cd952bb stroke pipelines (Adreno 840 run): real shaders, LINE_LIST, Float2 + Half4 at stride 16, guest blend into RGBA16F, vs an independent CPU model (lavapipe).
+if fs.is_file(meson.current_source_dir() / 'stroke-line-stride-lavapipe.c') and vulkan_dep.found()
+  stroke_line_stride_test = executable('stroke-line-stride-lavapipe',
+    'stroke-line-stride-lavapipe.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('stroke pipelines 4cd952bb: line list, Float2+Half4 stride 16, RGBA16F, real shaders vs CPU model (lavapipe)', stroke_line_stride_test, timeout : 120)
+endif
+
 # Full Metal MTLVertexFormat -> Vulkan table, integer-by-float class adaptation, explicit refusals (pure, no device).
 if fs.is_file(meson.current_source_dir() / 'vertex-format-table-unit.c') and vulkan_dep.found()
   vtx_table_test = executable('vertex-format-table-unit',
