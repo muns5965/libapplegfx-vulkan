@@ -3569,6 +3569,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-mapped-view-unit.c') a
   test('arm64 compute storage write into a mapped surface with a smaller description (lavapipe)', compute_mapped_view_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+# RGBA32Uint (mtl_format 123) ShaderWrite view of a BGRA8 mapped surface: 16-byte texels, row stride / padding / first offset / page boundary, partial writes, two views, later ShaderRead, redefinition, refusals (lavapipe, independent CPU models)
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-mapped-view-rgba32uint-unit.c') and vulkan_dep.found()
+  compute_mapped_view_u4_test = executable('arm64-compute-mapped-view-rgba32uint-unit',
+    'arm64-compute-mapped-view-rgba32uint-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 compute RGBA32Uint view of a BGRA8 mapped surface (lavapipe, CPU models)', compute_mapped_view_u4_test, env : ['LAGFX_VK_VALIDATION=1'])
+endif
+
 # GPU sync guards: bounded fence waits, device-lost handling, blit barrier recipes + layout tracking (lavapipe; SKIPs without an ICD)
 if fs.is_file(meson.current_source_dir() / 'sync-guard-unit.c') and vulkan_dep.found()
   sync_guard_test = executable('sync-guard-unit',
