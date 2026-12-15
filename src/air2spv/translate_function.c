@@ -5021,16 +5021,40 @@ static void atan2_zero_fixup(xlate_ctx_t *c, uint32_t lanes, bool half, uint32_t
     (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, cond, zres, raw);
 }
 
-/* acosh(x) for x < 1 must be NaN (C99, domain error). The driver's formula log(x + sqrt(x * x - 1)) answers NaN only while sqrt(x * x - 1) differs from |x| after rounding; for
- * x < -1 with |x| large (f32: |x| >~ 2^12, f16: |x| >~ 2^5) x + sqrt(..) cancels to 0 and the answer is -Inf (measured: tests/air2spv-mathx-lavapipe.c). The domain rule is applied per
- * lane with an ORDERED compare, so a NaN operand is not selected here (it keeps the driver's NaN); the NaN written is the canonical quiet NaN, nothing is clamped. */
-static void acosh_domain_fixup(xlate_ctx_t *c, uint32_t lanes, bool half, uint32_t rty, uint32_t x, uint32_t raw, uint32_t out) {
+/* asinh / acosh / atanh: repairs of the driver's GLSL.std.450 Asinh / Acosh / Atanh (Mesa: log(x + sqrt(x * x + 1)) and friends; measured on lavapipe: tests/air2spv-mathx-lavapipe.c).
+ * Deviations of the driver formulas from C99 (which Metal's asinh / acosh / atanh are assumed to follow [INFER: no Metal run; the specification only names the functions]):
+ *   (a) x * x overflows: asinh(+-x) and acosh(x) answer +-Inf for finite |x| > sqrt(FLT_MAX) (f32 1.8e19, f16 255). Fixed for |x| >= T by the stable asymptote
+ *       asinh(|x|) = acosh(|x|) = log(|x|) + ln 2 (+ 1 / (4 x^2), below half an ULP for |x| >= T: f32 T = 2^16, relative 2^-34 ... f16 T = 64, 1.5e-5 against an ULP of 4e-3 at 5.5);
+ *       log(+Inf) + ln 2 = +Inf, so the infinities stay right. NaN: ordered compares are false, the driver's NaN passes through unchanged (nothing is clamped or replaced).
+ *   (b) asinh(-0) / atanh(-0) lose the sign of the zero (log(1) = +0): the zero is returned as the operand itself (C99: asinh(+-0) = +-0, atanh(+-0) = +-0).
+ *   (c) odd symmetry: asinh and atanh are evaluated on |x| and negated for x < 0 (ordered compare; -0 and NaN are not negated here), so f(-x) == -f(x) bit for bit for every x.
+ *   (d) acosh(x < 1) must be NaN: the driver answers NaN only while sqrt(x * x - 1) differs from |x| after rounding; for x < -1 with large |x| it gives -Inf. TEMPORARY SAFETY MEASURE
+ *       for a driver deviation: the domain rule is applied per lane with an ORDERED compare and the canonical quiet NaN is written for x < 1 (a NaN operand keeps the driver's NaN).
+ * kind: 0 asinh, 1 acosh, 2 atanh. `x` is the operand; for asinh and atanh the driver was called on `ax` = FAbs(x) (raw is its result), for acosh on x. */
+static void hyp_fixup(xlate_ctx_t *c, int kind, uint32_t lanes, bool half, uint32_t rty, uint32_t x, uint32_t ax, uint32_t raw, uint32_t out) {
     ix_t X = { c, lanes, 32u, 0u };
     uint32_t bty = ix_bty(&X);
-    uint32_t one = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x3C00u) : emit_const_float32(c, 1.0f), lanes);
-    uint32_t nan = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x7E00u) : emit_const_bits_cached(c, emit_type_float32(c), 0x7FC00000u), lanes);
-    uint32_t lt = ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, bty, 0u, x, one);
-    (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, lt, nan, raw);
+    uint32_t zero = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0u) : emit_const_float32(c, 0.0f), lanes);
+    uint32_t r = raw;
+    if (kind == 0 || kind == 1) {
+        uint32_t T = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x5400u /* 64 */) : emit_const_float32(c, 65536.0f), lanes);
+        uint32_t ln2 = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x398Cu /* ln 2 rounded to half */) : emit_const_float32(c, 0.693147180559945309f), lanes);
+        uint32_t m = kind ? x : ax;
+        uint32_t big = ix_2(c, 190u /* OpFOrdGreaterThanEqual */, bty, 0u, m, T);
+        uint32_t lg = ix_2(c, LAGFX_SPV_OP_FADD, rty, 0u, ix_glsl1(c, rty, 0u, LAGFX_SPV_GLSL_LOG, m), ln2);
+        r = ix_3(c, LAGFX_SPV_OP_SELECT, rty, 0u, big, lg, r);
+    }
+    if (kind == 1) {
+        uint32_t one = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x3C00u) : emit_const_float32(c, 1.0f), lanes);
+        uint32_t nan = fx_splat_f(c, rty, half ? emit_const_bits_cached(c, emit_type_half(c), 0x7E00u) : emit_const_bits_cached(c, emit_type_float32(c), 0x7FC00000u), lanes);
+        uint32_t lt = ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, bty, 0u, x, one);
+        (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, lt, nan, r);
+        return;
+    }
+    uint32_t neg = ix_2(c, LAGFX_SPV_OP_FORD_LESS_THAN, bty, 0u, x, zero);
+    r = ix_3(c, LAGFX_SPV_OP_SELECT, rty, 0u, neg, ix_1(c, LAGFX_SPV_OP_FNEGATE, rty, 0u, r), r);
+    uint32_t isz = ix_2(c, LAGFX_SPV_OP_FORD_EQUAL, bty, 0u, x, zero);
+    (void)ix_3(c, LAGFX_SPV_OP_SELECT, rty, out, isz, x, r);
 }
 
 /* clz of a 32-bit value (type u32 / vNu32): FindUMsb gives the bit index of the highest set bit, -1 for 0, so 31 - msb = clz with clz(0) = 32. */
@@ -8414,13 +8438,17 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
     if (glsl_inst == LAGFX_SPV_GLSL_ATAN2 && n_ops == 6u && result_ty_air != LAGFX_AIR_TYPE_NONE && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
         a2_y = ops[4]; a2_x = ops[5]; a2_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = a2_raw;   /* the driver's result goes to a fresh id; the zero cases are fixed up into result_spv */
     }
-    uint32_t ac_x = 0, ac_raw = 0;
-    if (glsl_inst == LAGFX_SPV_GLSL_ACOSH && n_ops == 5u && result_ty_air != LAGFX_AIR_TYPE_NONE && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
-        ac_x = ops[4]; ac_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = ac_raw;
+    int hy_kind = -1; uint32_t hy_x = 0, hy_ax = 0, hy_raw = 0;
+    if ((glsl_inst == LAGFX_SPV_GLSL_ASINH || glsl_inst == LAGFX_SPV_GLSL_ACOSH || glsl_inst == LAGFX_SPV_GLSL_ATANH) && n_ops == 5u && result_ty_air != LAGFX_AIR_TYPE_NONE
+        && atan2_shape(c, result_ty_air, &a2_lanes, &a2_half)) {
+        hy_kind = glsl_inst == LAGFX_SPV_GLSL_ASINH ? 0 : glsl_inst == LAGFX_SPV_GLSL_ACOSH ? 1 : 2;
+        hy_x = ops[4]; hy_ax = hy_x;
+        if (hy_kind != 1) { hy_ax = ix_glsl1(c, result_spv_type, 0u, LAGFX_SPV_GLSL_FABS, hy_x); ops[4] = hy_ax; }   /* the driver sees |x|: odd symmetry by construction */
+        hy_raw = lagfx_spv_builder_alloc_id(c->b); ops[1] = hy_raw;
     }
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_EXT_INST, ops, n_ops);
     if (a2_raw) atan2_zero_fixup(c, a2_lanes, a2_half, result_spv_type, a2_y, a2_x, a2_raw, result_spv);
-    if (ac_raw) acosh_domain_fixup(c, a2_lanes, a2_half, result_spv_type, ac_x, ac_raw, result_spv);
+    if (hy_raw) hyp_fixup(c, hy_kind, a2_lanes, a2_half, result_spv_type, hy_x, hy_ax, hy_raw, result_spv);
 
     /* Bind result and record AIR type for downstream ops (value-number keyed). */
     bind_value_spv(c, result_value_id, result_spv);
