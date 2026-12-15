@@ -2807,6 +2807,16 @@ pipeline_repro_test = executable('pipeline-repro-unit',
 test('pipeline repro (unit, lavapipe)', pipeline_repro_test, workdir : meson.current_source_dir() / '..')
 
 
+# The VX rows (pipeline-repro --vsx): controlled-variable rewrites of a class S shaped vertex module (Adreno 730 -13) on lavapipe.
+pipeline_vsx_test = executable('pipeline-vsx-unit',
+  'pipeline-vsx-unit.c',
+  include_directories : [include_dir, internal_include_dir, include_directories('../src')],
+  dependencies : pipeline_bundle_deps,
+  c_args : ['-D_GNU_SOURCE'],
+  build_by_default : true,
+)
+test('pipeline vsx rows (unit, lavapipe)', pipeline_vsx_test, timeout : 120)
+
 # The -13 pipeline matrix (opt-in diagnostics) on lavapipe: rows, bounded output, M10 combinations, the LAGFX_PIPELINE_MATRIX production hook.
 pipeline_matrix_test = executable('pipeline-matrix-unit',
   'pipeline-matrix-unit.c',

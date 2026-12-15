@@ -1,0 +1,39 @@
+; A vertex stage with the INPUT INTERFACE of the failing Adreno 730 class S shaders (Y700, vs ac57a54d18374262, written from its interface, not copied):
+; Location 0 vec4 (read: gl_Position), 1 vec2 (declared, unread), 2 vec2 (declared, unread), 3 vec4 (read: the varying).
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %in0 %in1 %in2 %in3 %pos %o0
+               OpDecorate %in0 Location 0
+               OpDecorate %in1 Location 1
+               OpDecorate %in2 Location 2
+               OpDecorate %in3 Location 3
+               OpDecorate %o0 Location 0
+               OpMemberDecorate %pv 0 BuiltIn Position
+               OpDecorate %pv Block
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+        %v4f = OpTypeVector %float 4
+        %v2f = OpTypeVector %float 2
+         %pv = OpTypeStruct %v4f
+     %ptr_pv = OpTypePointer Output %pv
+        %pos = OpVariable %ptr_pv Output
+     %ptr_i4 = OpTypePointer Input %v4f
+     %ptr_i2 = OpTypePointer Input %v2f
+     %ptr_o4 = OpTypePointer Output %v4f
+        %in0 = OpVariable %ptr_i4 Input
+        %in1 = OpVariable %ptr_i2 Input
+        %in2 = OpVariable %ptr_i2 Input
+        %in3 = OpVariable %ptr_i4 Input
+         %o0 = OpVariable %ptr_o4 Output
+        %int = OpTypeInt 32 1
+          %c0 = OpConstant %int 0
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %a = OpLoad %v4f %in0
+         %b = OpLoad %v4f %in3
+         %pp = OpAccessChain %ptr_o4 %pos %c0
+              OpStore %pp %a
+              OpStore %o0 %b
+              OpReturn
+              OpFunctionEnd
