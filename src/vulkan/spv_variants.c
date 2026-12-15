@@ -944,3 +944,121 @@ done:
 int lagfx_spv_variant_float_inputs_as_uint(const uint32_t *in, size_t words, uint32_t loc_mask, uint32_t **out, size_t *out_words, char *info, size_t cap) {
     return lagfx_spv_variant_float_inputs_as_int(in, words, loc_mask, 0u, out, out_words, info, cap);
 }
+
+/* PRODUCTION (framebuffer-fetch split draws, docs/field-audit-fetch-split.md section 7): the vertex module reads InstanceIndex / BaseInstance / BaseVertex from a PushConstant block instead of (only) from Vulkan's
+ * draw parameters, so a sub-draw that Vulkan sees as "firstInstance 0, instanceCount 1" still shows the shader the logical values of the ORIGINAL draw.
+ *   struct { uint inst_add; uint base_instance; uint base_vertex; }   (12 bytes, offsets 0 / 4 / 8, Block, one range VERTEX stage offset 0 size LAGFX_IBR_PC_BYTES)
+ *   OpLoad InstanceIndex  -> (that load) + inst_add         BaseInstance -> base_instance         BaseVertex -> base_vertex
+ * The Input variables stay declared (now unused, harmless). A 32-bit unsigned or signed result type is handled (signed: OpBitcast of the 32-bit unsigned member). For SPIR-V 1.4+ the new variable is added to every
+ * OpEntryPoint interface. Returns the number of OpLoads rewritten; 0 when the module reads none of the three built-ins (no output); -1 (no output, reason in info) when it does not apply: malformed module, a PushConstant
+ * variable already present, a built-in variable of another type, or used other than by OpLoad. The caller must then keep refusing the draw. */
+int lagfx_spv_variant_instbase(const uint32_t *in, size_t words, uint32_t **out, size_t *out_words, char *info, size_t cap) {
+    if (out) *out = NULL;
+    if (out_words) *out_words = 0;
+    if (info && cap) info[0] = 0;
+    if (!walk_ok(in, words)) { if (info && cap) snprintf(info, cap, "malformed module"); return -1; }
+    const uint32_t bound = in[3];
+    if (bound < 2u || bound > 0x1fffff00u) { if (info && cap) snprintf(info, cap, "bad id bound"); return -1; }
+    const size_t ff = first_function(in, words);
+    uint8_t *kind = calloc(bound, 1), *tgt = calloc(bound, 1), *bik = calloc(bound, 1);
+    uint32_t *pin = calloc(bound, 4);
+    wbuf_t b = { 0 };
+    int rc = -1;
+    const char *why = "out of memory";
+    if (!kind || !tgt || !bik || !pin) goto done;
+    uint32_t u32 = 0;
+    size_t an = ff;   /* first type / constant / variable declaration = end of the annotation section */
+    for (size_t w = 5; w < ff; w += in[w] >> 16) {
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        if (wc < 2u) continue;
+        const uint32_t id = in[w + 1];
+        if (an == ff && ((op >= 19u && op <= 39u) || (op >= 41u && op <= 52u) || op == 59u)) an = w;
+        if (op == OP_TYPE_INT && wc == 4u && id < bound && in[w + 2] == 32u) { kind[id] = in[w + 3] ? 3u : 2u; if (in[w + 3] == 0u && !u32) u32 = id; }
+        else if (op == OP_TYPE_POINTER && wc == 4u && id < bound) pin[id] = in[w + 2] == 1u ? in[w + 3] : 0u;   /* Input pointers only */
+        else if (op == 71u && wc >= 4u && id < bound && in[w + 2] == 11u) { const uint32_t v = in[w + 3]; bik[id] = v == 43u ? 1u : v == 4425u ? 2u : v == 4424u ? 3u : 0u; }
+        else if (op == OP_VARIABLE && wc >= 4u && in[w + 3] == 9u) { why = "the module already has a PushConstant variable"; goto done; }
+    }
+    uint32_t found = 0;
+    for (size_t w = 5; w < ff; w += in[w] >> 16) {
+        const uint32_t wc = in[w] >> 16;
+        if ((in[w] & 0xffffu) != OP_VARIABLE || wc < 4u || in[w + 3] != 1u) continue;
+        const uint32_t id = in[w + 2], pt = in[w + 1];
+        if (id >= bound || pt >= bound || !bik[id]) continue;
+        const uint32_t ty = pin[pt];
+        if (!ty || ty >= bound || (kind[ty] != 2u && kind[ty] != 3u)) { why = "a built-in variable is not a 32-bit integer"; goto done; }
+        tgt[id] = bik[id], found |= 1u << bik[id];
+    }
+    unsigned nload = 0;
+    for (size_t w = 5; w < words; w += in[w] >> 16) {
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        if (w < ff) {
+            if (op == 52u) for (uint32_t k = 3u; k < wc; k++) if (in[w + k] < bound && tgt[in[w + k]]) { why = "used by OpSpecConstantOp"; goto done; }
+            continue;
+        }
+        if (op == 61u && wc >= 4u && in[w + 3] < bound && tgt[in[w + 3]]) {
+            if (in[w + 1] >= bound || (kind[in[w + 1]] != 2u && kind[in[w + 1]] != 3u)) { why = "OpLoad result type is not a 32-bit integer"; goto done; }
+            if (wc > 16u) { why = "OpLoad with too many memory operands"; goto done; }
+            nload++;
+            continue;
+        }
+        if (op == 5u || op == 6u || op == 71u || op == 72u) continue;
+        for (uint32_t k = 1u; k < wc; k++) if (operand_is_id(op, k) && in[w + k] < bound && tgt[in[w + k]]) { why = "built-in used by something other than OpLoad"; goto done; }
+    }
+    if (!nload) { rc = 0; why = NULL; if (info && cap) snprintf(info, cap, "no OpLoad of InstanceIndex / BaseInstance / BaseVertex"); goto done; }
+    uint32_t next = bound;
+    const int add_u32 = !u32;
+    if (add_u32) u32 = next++;
+    const uint32_t pU = next++, S = next++, pS = next++, V = next++, C[3] = { next, next + 1u, next + 2u };
+    next += 3u;
+    const int v14 = in[1] >= 0x00010400u;
+    if (wput(&b, in, 5) < 0) goto done;
+    for (size_t w = 5; w < an; w += in[w] >> 16) {
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        if (op == 15u && v14) {   /* OpEntryPoint: SPIR-V 1.4 lists every global variable of the entry point's call tree in the interface */
+            uint32_t h = (wc + 1u) << 16 | 15u;
+            if (wput(&b, &h, 1) < 0 || wput(&b, in + w + 1, wc - 1u) < 0 || wput(&b, &V, 1) < 0) goto done;
+        } else if (wput(&b, in + w, wc) < 0) goto done;
+    }
+    {   /* annotations of the block */
+        const uint32_t dec[] = { 3u << 16 | 71u, S, 2u /* Block */, 5u << 16 | 72u, S, 0u, 35u /* Offset */, 0u, 5u << 16 | 72u, S, 1u, 35u, 4u, 5u << 16 | 72u, S, 2u, 35u, 8u };
+        if (wput(&b, dec, sizeof dec / 4u) < 0) goto done;
+    }
+    for (size_t w = an; w < ff; w += in[w] >> 16) {
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        (void)op;
+        if (wput(&b, in + w, wc) < 0) goto done;
+    }
+    {   /* new declarations */
+        if (add_u32) { const uint32_t t[] = { 4u << 16 | OP_TYPE_INT, u32, 32u, 0u }; if (wput(&b, t, 4) < 0) goto done; }
+        const uint32_t t1[] = { 4u << 16 | OP_TYPE_POINTER, pU, 9u /* PushConstant */, u32 };
+        const uint32_t t2[] = { 5u << 16 | OP_TYPE_STRUCT, S, u32, u32, u32 };
+        const uint32_t t3[] = { 4u << 16 | OP_TYPE_POINTER, pS, 9u, S };
+        const uint32_t t4[] = { 4u << 16 | OP_VARIABLE, pS, V, 9u };
+        if (wput(&b, t1, 4) < 0 || wput(&b, t2, 5) < 0 || wput(&b, t3, 4) < 0 || wput(&b, t4, 4) < 0) goto done;
+        for (uint32_t k = 0; k < 3u; k++) { const uint32_t c[] = { 4u << 16 | 43u /* OpConstant */, u32, C[k], k }; if (wput(&b, c, 4) < 0) goto done; }
+    }
+    for (size_t w = ff; w < words; w += in[w] >> 16) {
+        const uint32_t op = in[w] & 0xffffu, wc = in[w] >> 16;
+        if (op == 61u && wc >= 4u && in[w + 3] < bound && tgt[in[w + 3]]) {
+            const uint32_t k = (uint32_t)tgt[in[w + 3]] - 1u, resty = in[w + 1], rid = in[w + 2];
+            const int sg = kind[resty] == 3u, ii = k == 0u;
+            const uint32_t ac = next++, pcv = (!sg && !ii) ? rid : next++, pcs = sg ? ((!ii) ? rid : next++) : pcv, tmp = ii ? next++ : 0u;
+            const uint32_t a[] = { 5u << 16 | 65u /* OpAccessChain */, pU, ac, V, C[k] }, l[] = { 4u << 16 | 61u, u32, pcv, ac }, bc[] = { 4u << 16 | 124u /* OpBitcast */, resty, pcs, pcv };
+            if (wput(&b, a, 5) < 0 || wput(&b, l, 4) < 0) goto done;
+            if (sg && wput(&b, bc, 4) < 0) goto done;
+            if (ii) {
+                uint32_t ld[16]; memcpy(ld, in + w, wc * 4u); ld[2] = tmp;
+                const uint32_t add[] = { 5u << 16 | 128u /* OpIAdd */, resty, rid, tmp, pcs };
+                if (wput(&b, ld, wc) < 0 || wput(&b, add, 5) < 0) goto done;
+            }
+        } else if (wput(&b, in + w, wc) < 0) goto done;
+    }
+    b.w[3] = next;
+    *out = b.w, *out_words = b.n; b.w = NULL;
+    if (info && cap) snprintf(info, cap, "%u OpLoad of InstanceIndex / BaseInstance / BaseVertex read from a push constant block (built-ins present: 0x%x, %u new ids)", nload, found, (unsigned)(next - bound));
+    rc = (int)nload; why = NULL;
+done:
+    if (rc < 0 && info && cap && why) snprintf(info, cap, "instance / base push-constant rewrite does not apply: %s", why);
+    free(kind); free(tgt); free(bik); free(pin); free(b.w);
+    return rc;
+}

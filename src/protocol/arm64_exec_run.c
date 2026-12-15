@@ -69,6 +69,7 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #include "../vulkan/pipeline_async.h"
 #include "../vulkan/quarantine.h"
 #include "../vulkan/command.h"
+#include "../vulkan/spv_variants.h"
 #include "../vulkan/draw_record.h"
 #include "../vulkan/format_caps.h"
 #include "../vulkan/filter_cubic.h"
@@ -105,6 +106,8 @@ bool lagfx_a64_exec_readback_ds(lagfx_protocol_t *p, const lagfx_task_entry_t *t
 #define A64_QUAR_EXEC 32u   /* distinct pipelines (SPIR-V hash pair + descriptor hash) remembered per exec for the learned quarantine; more are counted (qx_dropped) and not recorded */
 
 enum { K_PIPE = 3, K_SAMP = 4, K_DSS = 5 };
+#define A64_KEY_IBR (1u << 10)   /* pipeline cache key bit (above the topology 0..15 and the 6-bit variant index in bits 4..9): the vertex module reads InstanceIndex / BaseInstance / BaseVertex from push constants */
+#define A64_KEY_VARIANT(key) (((key) >> 4) & 63u)
 
 /* gen: unique per creation (a replaced (task, ref) is a new object with a new gen); every cache key below includes it. Mirror buffers/textures carry their own gen. */
 typedef struct { uint32_t kind; uint64_t gen; } objhdr_t;
@@ -134,6 +137,10 @@ typedef struct {
      * v = lagfx_quar_verdict_t), asked once per variant; counted / logged once when it is stored. */
     uint8_t q_key; uint64_t q_vs, q_fs, q_cur;
     struct { uint64_t kh; uint8_t v; } qv[A64_QV]; uint8_t nqv;
+    /* Vertex-shader variant of a framebuffer-fetch SPLIT draw that needs the draw's logical InstanceIndex / BaseInstance / BaseVertex (docs/field-audit-fetch-split.md section 7): the vertex module with those built-ins read from
+     * a PushConstant block (lagfx_spv_variant_instbase) and the pipeline layout that carries it (the SAME descriptor set layout, one VERTEX push range). Made on the first such draw; rc 0 = not tried, 1 = ready, -1 = cannot be made
+     * (the draw stays refused). Cache key bit A64_KEY_IBR; the unaffected variants are never touched. Owned by this object. */
+    struct { int rc; uint32_t *spv; size_t words; VkShaderModule vm; VkPipelineLayout pl; uint64_t hash; } ibr;
     lagfx_pipeline_desc_t *built_desc;   /* the descriptor the MOST RECENTLY built VkPipeline of this object was made from (colour formats, n_color, raster-order flag, blend, samples as applied at build time); src.desc is only the base. Heap copy, owned; used by the exec-failure bundle so a replay builds the pipeline the exec really ran */
 } a64_pipe_t;
 
@@ -217,6 +224,8 @@ typedef struct {
     lagfx_psus_set_t sx, susp; bool psus_on; uint64_t last_pso_ref;
     uint64_t lost_refused, lost_first_exec, lost_first_pso; bool lost_seen;
     uint8_t pf_refuse;   /* why the last pipeline_for returned no pipeline: 0 = the Vulkan build itself failed (or a cached build failure), else PF_* (a policy / device state that a replacement shader must not override) */
+    bool ibr_on;   /* the draw being recorded is a fetch split draw that needs the instance / base scheme (firstInstance 0, instance-rate streams rebound base + n / rate elements further; draw_cmd_core sets it before the pipeline is chosen, clears it after the draw) */
+    bool ibr_pc;   /* with ibr_on: the vertex shader also reads InstanceIndex / BaseInstance / BaseVertex, so the push-constant variant of the pipeline (and its layout) is used and the logical values are pushed */
     uint32_t leaked_pipes;   /* pipeline objects deliberately not freed at teardown (leak_pipes), for the one log line */
 } a64_run_t;
 
@@ -441,6 +450,9 @@ static void destroy_obj_now(a64_run_t *r, void *obj) {
         }
         for (uint32_t i = 0; i < pp->ncache; i++) destroy_pipeline_vk(r->vk, pp->cache[i].pl);
         for (uint32_t i = 0; r->vk && i < pp->nfv; i++) { if (pp->fv[i].vm) vkDestroyShaderModule(r->vk->device, pp->fv[i].vm, NULL); if (pp->fv[i].fm) vkDestroyShaderModule(r->vk->device, pp->fv[i].fm, NULL); }
+        if (r->vk && pp->ibr.vm) vkDestroyShaderModule(r->vk->device, pp->ibr.vm, NULL);
+        if (r->vk && pp->ibr.pl) vkDestroyPipelineLayout(r->vk->device, pp->ibr.pl, NULL);
+        free(pp->ibr.spv);
         if (pp->src.release) pp->src.release(pp->src.user);
         free(pp->built_desc);
         free(pp);
@@ -910,7 +922,7 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         if (!pp->uber_skipped) { pp->uber_skipped = 1; CNT(p).uber_skip_pipes++; LAGFX_WARN("g7-uber-skip: LAGFX_SKIP_UBER=1 (TEMPORARY compatibility option, not a fix): pipe_ref=%u (Uber pair VfxXgh/A2Xghfc) is not built; its draws are skipped", pp->ref); }
         return VK_NULL_HANDLE;
     }
-    if (lagfx_specfs_test_fail_original && !(topo >> 4)) return VK_NULL_HANDLE;   /* unit-test hook: the original build is unavailable */
+    if (lagfx_specfs_test_fail_original && !A64_KEY_VARIANT(topo)) return VK_NULL_HANDLE;   /* unit-test hook: the original build is unavailable */
     const uint32_t key = topo; topo &= 15u;   /* bits 4..6 of the key: 1 + index of the unnormalized-sampler shader variant of the pipeline (0 = the shaders as resolved) */
     for (uint32_t i = 0; i < pp->ncache; i++)
         if (!memcmp(pp->cache[i].fmt, fmts, 4 * sizeof(VkFormat)) && !memcmp(pp->cache[i].dfmt, dfm, sizeof dfm) && pp->cache[i].topo == key && pp->cache[i].samples == (r->ms.samples > 1u ? r->ms.samples : 1u) && pp->cache[i].fmask == run_fetch_mask(r) && pp->cache[i].lkey == pp->src.layout_key) { pp->q_cur = pp->cache[i].qd; r->pf_refuse = pp->cache[i].why; return pp->cache[i].pl; }
@@ -924,13 +936,16 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
     if (qmode) { CNT(p).quar_mode = (uint64_t)qmode; if (quar_skip_known(p, pp, qmode, qkh)) { r->pf_refuse = PF_QUARANTINE; return VK_NULL_HANDLE; } }   /* the same no_pipeline path as the Uber skip above */
     lagfx_pipeline_desc_t d = pp->src.desc;
     d.log_ref = pp->ref, d.log_gen = pp->h.gen;   /* log identity only */
-    if (key >> 4) {
-        const uint32_t vi = (key >> 4) - 1u;
+    if (A64_KEY_VARIANT(key)) {
+        const uint32_t vi = A64_KEY_VARIANT(key) - 1u;
         if (vi < pp->nfv) {
             if (pp->fv[vi].vm) d.vertex_shader = pp->fv[vi].vm;
             if (pp->fv[vi].fm) d.fragment_shader = pp->fv[vi].fm;
             if (pp->fv[vi].ms) d.sample_shading = 1u, d.min_sample_shading_permille = 1000u;   /* the fetch reads SampleId: one invocation per sample */
         }
+    }
+    if (key & A64_KEY_IBR) {   /* the vertex module that reads the push constants, its SPIR-V (the build fallbacks rewrite from it) and the layout with the push range; the caller checked that the variant exists */
+        d.vertex_shader = pp->ibr.vm, d.vertex_spv = pp->ibr.spv, d.vertex_spv_bytes = pp->ibr.words * 4u, d.layout = pp->ibr.pl;
     }
     d.color_format = fmts[0] != VK_FORMAT_UNDEFINED ? fmts[0] : VK_FORMAT_B8G8R8A8_UNORM;
     if (nslots == 1u && fmts[0] == VK_FORMAT_UNDEFINED) d.no_color = 1;   /* a depth/stencil-only pass: the one colour slot is unused */
@@ -1000,13 +1015,17 @@ static VkPipeline pipeline_for(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp
         struct { uint64_t lkey; uint32_t has_var, vmask, fmask, swmask, ms; } ix;
         memset(&ix, 0, sizeof ix);
         ix.lkey = pp->src.layout_key;
-        if ((key >> 4) && (key >> 4) - 1u < pp->nfv) { const uint32_t vi = (key >> 4) - 1u; ix.has_var = 1u, ix.vmask = pp->fv[vi].vmask, ix.fmask = pp->fv[vi].fmask, ix.swmask = pp->fv[vi].swmask, ix.ms = pp->fv[vi].ms; }
+        if (A64_KEY_VARIANT(key) && A64_KEY_VARIANT(key) - 1u < pp->nfv) { const uint32_t vi = A64_KEY_VARIANT(key) - 1u; ix.has_var = 1u, ix.vmask = pp->fv[vi].vmask, ix.fmask = pp->fv[vi].fmask, ix.swmask = pp->fv[vi].swmask, ix.ms = pp->fv[vi].ms; }
         d.ident_extra = lagfx_pipeline_spv_hash(&ix, sizeof ix);
-        if ((key >> 4) && (key >> 4) - 1u < pp->nfv && pp->fv[(key >> 4) - 1u].spec) {   /* a pre-built specialized module: its identity is its table entry and its SPIR-V content, not the (all-zero) unnormalized-sampler masks; ident_extra of every other variant is unchanged */
-            const bool rt = pp->fv[(key >> 4) - 1u].spec == A64_SPEC_RT;   /* runtime-specialized: its identity is the hash of its SPIR-V (rid) */
-            const lagfx_specfs_t *se = rt ? NULL : lagfx_specfs_entry(pp->fv[(key >> 4) - 1u].spec);
-            struct { uint64_t base, spv; uint32_t spec, bytes; } sx2 = { d.ident_extra, rt ? pp->fv[(key >> 4) - 1u].rid : se ? lagfx_pipeline_spv_hash(se->spv, se->spv_bytes) : 0, pp->fv[(key >> 4) - 1u].spec, se ? (uint32_t)se->spv_bytes : 0 };
+        if (A64_KEY_VARIANT(key) && A64_KEY_VARIANT(key) - 1u < pp->nfv && pp->fv[A64_KEY_VARIANT(key) - 1u].spec) {   /* a pre-built specialized module: its identity is its table entry and its SPIR-V content, not the (all-zero) unnormalized-sampler masks; ident_extra of every other variant is unchanged */
+            const bool rt = pp->fv[A64_KEY_VARIANT(key) - 1u].spec == A64_SPEC_RT;   /* runtime-specialized: its identity is the hash of its SPIR-V (rid) */
+            const lagfx_specfs_t *se = rt ? NULL : lagfx_specfs_entry(pp->fv[A64_KEY_VARIANT(key) - 1u].spec);
+            struct { uint64_t base, spv; uint32_t spec, bytes; } sx2 = { d.ident_extra, rt ? pp->fv[A64_KEY_VARIANT(key) - 1u].rid : se ? lagfx_pipeline_spv_hash(se->spv, se->spv_bytes) : 0, pp->fv[A64_KEY_VARIANT(key) - 1u].spec, se ? (uint32_t)se->spv_bytes : 0 };
             d.ident_extra = lagfx_pipeline_spv_hash(&sx2, sizeof sx2);
+        }
+        if (key & A64_KEY_IBR) {   /* identity of the rewritten vertex module + the push-constant layout: another pipeline than the same pair without it (the line above is untouched for every other key) */
+            struct { uint64_t base, spv; uint32_t tag, bytes; } ibx = { d.ident_extra, pp->ibr.hash, 0x49425231u /* IBR1 */, (uint32_t)(pp->ibr.words * 4u) };
+            d.ident_extra = lagfx_pipeline_spv_hash(&ibx, sizeof ibx);
         }
         if (quar_skip(r, p, pp, &d, qmode, qkh, &qd)) { r->pf_refuse = PF_QUARANTINE; return VK_NULL_HANDLE; }
     }
@@ -1469,7 +1488,7 @@ static bool bind_descriptors(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) 
         r->last_ds = ds, r->last_ds_key = key;
         p->diag2.exec.pipe.desc_sets++;
     }
-    vkCmdBindDescriptorSets(lagfx_a64_res_cmdbuf(r->x), VK_PIPELINE_BIND_POINT_GRAPHICS, s->desc.layout, 0, 1, &ds, 0, NULL);
+    vkCmdBindDescriptorSets(lagfx_a64_res_cmdbuf(r->x), VK_PIPELINE_BIND_POINT_GRAPHICS, r->ibr_pc ? pp->ibr.pl : s->desc.layout, 0, 1, &ds, 0, NULL);   /* the layout of the pipeline that runs (the push-constant variant has its own, compatible only with itself) */
     for (uint32_t k = 0; k < nwl; k++) lagfx_a64_res_buf_written(r->x, wl[k]);   /* every descriptor is valid and bound: the draw follows */
     return true;
 }
@@ -1660,6 +1679,33 @@ static uint32_t spec_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) 
     return slot + 1u;
 }
 
+/* The instance / base push-constant variant of a pipeline object (see a64_pipe_t::ibr): true = ready. Everything that can go wrong (no vertex SPIR-V, the rewrite does not apply, a capability the device lacks, no descriptor set layout
+ * to rebuild the pipeline layout from, vkCreate* failing) is cached as "cannot" and the draw stays refused (counted fbf_ibr_refused). */
+static bool ibr_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) {
+    if (pp->ibr.rc) return pp->ibr.rc > 0;
+    pp->ibr.rc = -1;
+    const lagfx_pipeline_desc_t *sd = &pp->src.desc;
+    if (!sd->vertex_spv || sd->vertex_spv_bytes < 20u || (sd->vertex_spv_bytes & 3u)) { LAGFX_WARN("g7-fbf-ibr: pipe_ref=%u has no vertex SPIR-V: the push-constant variant cannot be made", pp->ref); return false; }
+    if (r->vk->phys_props.limits.maxPushConstantsSize < LAGFX_IBR_PC_BYTES) return false;
+    if (sd->layout != r->vk->empty_layout && !pp->src.dsl) { LAGFX_WARN("g7-fbf-ibr: pipe_ref=%u has a pipeline layout but no descriptor set layout to rebuild it from", pp->ref); return false; }
+    uint32_t *o = NULL; size_t on = 0; char info[200];
+    const int rr = lagfx_spv_variant_instbase(sd->vertex_spv, sd->vertex_spv_bytes / 4u, &o, &on, info, sizeof info);
+    if (rr <= 0 || !o) { LAGFX_WARN("g7-fbf-ibr: pipe_ref=%u: %s", pp->ref, info); free(o); return false; }
+    uint32_t caps = 0;
+    if (!lagfx_spv_required_caps_ex(o, on * 4u, &caps) || (caps & ~r->vk->caps_enabled)) { LAGFX_WARN("g7-fbf-ibr: pipe_ref=%u: the rewritten module needs a device capability that is not enabled (0x%x)", pp->ref, caps); free(o); return false; }
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4u, .pCode = o };
+    VkShaderModule vm = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(r->vk->device, &ci, NULL, &vm) != VK_SUCCESS) { free(o); return false; }
+    const VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .offset = 0, .size = LAGFX_IBR_PC_BYTES };
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = pp->src.dsl ? 1u : 0u, .pSetLayouts = pp->src.dsl ? &pp->src.dsl : NULL, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(r->vk->device, &pli, NULL, &pl) != VK_SUCCESS) { vkDestroyShaderModule(r->vk->device, vm, NULL); free(o); return false; }
+    pp->ibr.spv = o, pp->ibr.words = on, pp->ibr.vm = vm, pp->ibr.pl = pl, pp->ibr.hash = lagfx_pipeline_spv_hash(o, on * 4u), pp->ibr.rc = 1;
+    p->diag2.exec.fmt.fbf_ibr_variants++;
+    LAGFX_LOG("g7-fbf-ibr: pipe_ref=%u vertex module rewritten for split draws (%s)", pp->ref, info);
+    return true;
+}
+
 /* Everything a draw needs besides the vertex buffer: the VkPipeline of this primitive type (Metal 0 point, 1 line, 2 line strip, 3 triangle, 4 triangle strip =
  * the VkPrimitiveTopology values) bound in the open pass, and the descriptor set. False = draw skipped (counted). */
 static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
@@ -1694,6 +1740,11 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
             else alt = (uint32_t)v << 4, (vmask | fmask) ? (void)CNT(p).ext_unnorm_lod0++ : (void)0;
         }
     }
+    if (r->ibr_on && r->ibr_pc) {   /* the split of this draw needs the logical InstanceIndex / BaseInstance / BaseVertex: the vertex module that reads them from push constants (a vertex module already replaced by an unnormalized-sampler rewrite is not rebuilt: refused) */
+        if (alt && r->pipe->fv[(alt >> 4) - 1u].vm) { p->diag2.exec.fmt.fbf_ibr_refused++, p->diag2.exec.fmt.fbf_split_unsupported++, CNT(p).draws_skipped++; return false; }
+        if (!ibr_variant(r, p, r->pipe)) { p->diag2.exec.fmt.fbf_ibr_refused++, p->diag2.exec.fmt.fbf_split_unsupported++, CNT(p).draws_skipped++; return false; }
+        alt |= A64_KEY_IBR;
+    }
     bool pend = false;
     VkPipeline vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | alt, &pend);
     if (!vp && pend) { CNT(p).draws_skipped++; CNT(p).draws_deferred_pend++; return false; }   /* draws_deferred_pend: the part of draws_skipped that is NOT a loss (the exec is re-run) */   /* still compiling: this exec is thrown away at its end and re-run (counted there) */
@@ -1708,7 +1759,7 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     }
     if (!vp) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[2]++; CNT(p).draws_skipped++; if (!lagfx_pdesc_step_supported(&r->pipe->src.desc)) CNT(p).vtx_step_unsupported_draws++; if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) p->diag2.exec.pipe.legacy_draws_dropped_pipe++; return false; }   /* 2: vkCreateGraphicsPipelines failed (now or earlier: failures are cached) */
     if (r->bound_vk != vp) {
-        if (lagfx_translate_render_bind_vk_pipeline(&r->rs, vp, r->pipe->src.desc.layout) != LAGFX_OK) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[3]++; CNT(p).draws_skipped++; return false; }   /* 3: recording the bind failed */
+        if (lagfx_translate_render_bind_vk_pipeline(&r->rs, vp, r->ibr_pc ? r->pipe->ibr.pl : r->pipe->src.desc.layout) != LAGFX_OK) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[3]++; CNT(p).draws_skipped++; return false; }   /* 3: recording the bind failed */
         r->bound_vk = vp;
     }
     if (!bind_descriptors(r, p, r->pipe)) { CNT(p).draws_skipped++; return false; }
@@ -2161,7 +2212,7 @@ static bool bind_for_draw(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
  * v_i+2-(i%2)}; a 3-vertex strip draw from v_i is that triangle with the opposite winding for odd i, so the front face is flipped for those sub-draws (provoking vertex v_i is the
  * same). CONSTRAINT: every sub-draw is its own draw, so gl_PrimitiveID restarts at 0 in each (and gl_VertexIndex / InstanceIndex are re-based by the offsets below). The translator now emits
  * BuiltIn PrimitiveId for [[primitive_id]] (air2spv): such a pipeline (src.fs_primitive_id) is REFUSED here, carrying the original id (e.g. through a push constant) is not implemented. Applies to every device that lacks rasterization order.
- * Instance built-ins: the translator emits InstanceIndex for [[instance_id]] (kept: firstInstance = base_instance + n), BaseInstance for [[base_instance]] and BaseVertex for [[base_vertex]]. A sub-draw cannot keep the draw's logical BaseInstance / BaseVertex / divided element in its own firstInstance / firstVertex: fbf_split_plan keeps them by moving the vertex DATA (fbf_shift_t) where that is expressible and refuses (counted) the rest. */
+ * Instance built-ins: the translator emits InstanceIndex for [[instance_id]] (kept: firstInstance = base_instance + n), BaseInstance for [[base_instance]] and BaseVertex for [[base_vertex]]. A sub-draw cannot keep the draw's logical BaseInstance / BaseVertex / divided element in its own firstInstance / firstVertex: fbf_split_plan keeps them by moving the vertex DATA (fbf_shift_t) where that is expressible; the combinations that is not enough for (InstanceIndex with BaseInstance or with a step rate >= 2, a step rate >= 2 with a base instance on a device without supportsNonZeroFirstInstance, BaseVertex with VertexIndex of a non-indexed draw) use the push-constant variant of the vertex shader (fbf_ibr_wanted, docs/field-audit-fetch-split.md section 7); what even that cannot do is refused (counted). */
 #define A64_FBF_SPLIT_MAX 16384ull
 #define A64_PRE13_APPLIES_RASTER_STATE 0   /* set to 1 when apply_encoder_state starts applying cull / front face / stencil without core 1.3 */
 /* True when the module decorates a variable BuiltIn <builtin> (OpDecorate <id> BuiltIn n). NULL / short module: false. */
@@ -2181,20 +2232,17 @@ static bool spv_decorates_builtin(const uint32_t *w, size_t bytes, uint32_t buil
  * is the DRAW's (BaseInstance = base, non-indexed BaseVertex = first) the sub-draw keeps it in firstInstance / firstVertex and moves the DATA instead, by rebinding the vertex buffer of each affected binding at a
  * larger offset (always non-negative: element base + n / rate = firstInstance base, offset + (n / rate) * stride). No shader change, no push constant. What this cannot express is refused (see fbf_split_plan). */
 typedef struct {
+    bool pc;              /* ibr and the shader reads the built-ins: push constants are written per instance */
+    bool ibr;             /* instance / base push-constant mode (section 7 of docs/field-audit-fetch-split.md): firstInstance = 0 for every sub-draw, the shader gets InstanceIndex = base + n, BaseInstance = base, BaseVertex = (indexed ? base vertex : first vertex) from push constants, and the instance-rate bindings are rebound (base + n / rate) elements further */
+    uint64_t inst_base;   /* elements added to every instance-rate binding's shift (ibr: the draw's base instance, else 0) */
     bool inst_shift;      /* firstInstance = base_instance for every sub-draw; instance-rate bindings are shifted by (n / rate) elements (rate 1: n) */
     bool vtx_shift;       /* non-indexed: firstVertex = first_vertex for every sub-draw; vertex-rate bindings are shifted by k * step elements */
     uint32_t nb;          /* bindings, valid when inst_shift || vtx_shift */
     uint32_t slot[LAGFX_VTX_MAX_BINDINGS], rate[LAGFX_VTX_MAX_BINDINGS];   /* Metal buffer slot; step rate of a perInstance binding, 0 = perVertex */
     uint64_t stride[LAGFX_VTX_MAX_BINDINGS];
 } fbf_shift_t;
-/* 0 = no split needed, 1 = split, -1 = needs a split that is over the cap: refuse the draw. */
-static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, uint64_t *nprim, uint32_t *nv, uint32_t *step, fbf_shift_t *sh) {
-    memset(sh, 0, sizeof *sh);
-    if (lagfx_vk_raster_order(r->vk)) return 0;   /* the legacy backend never has it: overlapping primitives of a fetch draw are split */
-    bool fetch = false;
-    for (uint32_t i = 0; i < r->pipe->src.n_bind; i++) fetch |= r->pipe->src.bind[i].kind == LAGFX_A64_BIND_INPUT;
-    if (!fetch) return 0;
-    uint64_t n = d->count;
+static void fbf_geom(const lagfx_a64_draw_t *d, uint64_t *nprim, uint32_t *nv, uint32_t *step) {
+    const uint64_t n = d->count;
     switch (d->prim) {
     case 0: *nprim = n, *nv = 1, *step = 1; break;
     case 1: *nprim = n / 2u, *nv = 2, *step = 2; break;
@@ -2202,6 +2250,42 @@ static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_dra
     case 3: *nprim = n / 3u, *nv = 3, *step = 3; break;
     default: *nprim = n >= 3u ? n - 2u : 0u, *nv = 3, *step = 1; break;
     }
+}
+/* Does this draw have to be split AND show the shader values a sub-draw cannot get from firstInstance / firstVertex / data movement (section 7)? Exactly the combinations the data-movement scheme above refuses:
+ *  - InstanceIndex AND BaseInstance read, more than one instance;  - InstanceIndex read with a per-instance step rate >= 2, more than one instance;  - a step rate >= 2 with a base instance on a device without supportsNonZeroFirstInstance;
+ *  - BaseVertex AND VertexIndex read by a non-indexed draw with more than one primitive.
+ * Evaluated BEFORE the pipeline is chosen (the variant is a different VkPipeline). False for every draw that does not need it: those keep the exact pipeline, layout and sub-draws they had. LAGFX_FBF_NO_INSTBASE=1 switches it off
+ * (the draws are then refused as before this change; for A/B comparison). Draws it says yes to are never refused by the checks below for the reasons it covers; the cap / PrimitiveId / strip checks still apply and are mirrored here. */
+static bool fbf_ibr_wanted(a64_run_t *r, const lagfx_a64_draw_t *d, bool *pc) {
+    *pc = false;
+    if (!r->pipe || lagfx_vk_raster_order(r->vk)) return false;
+    bool fetch = false;
+    for (uint32_t i = 0; i < r->pipe->src.n_bind; i++) fetch |= r->pipe->src.bind[i].kind == LAGFX_A64_BIND_INPUT;
+    if (!fetch) return false;
+    uint64_t nprim; uint32_t nv, step;
+    fbf_geom(d, &nprim, &nv, &step);
+    if (nprim * d->instances <= 1u || nprim * d->instances > A64_FBF_SPLIT_MAX) return false;
+    if (r->pipe->src.fs_primitive_id) return false;
+    if (d->prim == 4u && nprim > 1u && !vk_core13(r->vk) && (r->dsobj || A64_PRE13_APPLIES_RASTER_STATE)) return false;
+    const char *off = getenv("LAGFX_FBF_NO_INSTBASE");
+    if (off && off[0] == '1' && !off[1]) return false;
+    const lagfx_pipeline_desc_t *sd = &r->pipe->src.desc;
+    if (!sd->vertex_spv || sd->vertex_spv_bytes < 20u) return false;
+    const bool uses_ii = spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 43u), uses_bi = spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4425u);
+    const bool uses_bv = spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4424u), uses_vi = spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 42u);
+    const uint32_t rate = sd->n_vtx_inputs ? lagfx_pdesc_max_instance_rate(sd) : 1u;
+    const bool want = (d->instances > 1u && uses_ii && uses_bi) || (d->instances > 1u && rate > 1u && uses_ii) || (rate > 1u && d->base_instance && !r->vk->vtx_divisor_nzfi) || (!d->indexed && nprim > 1u && uses_bv && uses_vi);
+    *pc = want && (uses_ii || uses_bi || uses_bv);   /* a shader that reads none of them needs no variant: only firstInstance 0 and the moved data */
+    return want;
+}
+/* 0 = no split needed, 1 = split, -1 = needs a split that is over the cap: refuse the draw. */
+static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_draw_t *d, uint64_t *nprim, uint32_t *nv, uint32_t *step, fbf_shift_t *sh) {
+    memset(sh, 0, sizeof *sh);
+    if (lagfx_vk_raster_order(r->vk)) return 0;   /* the legacy backend never has it: overlapping primitives of a fetch draw are split */
+    bool fetch = false;
+    for (uint32_t i = 0; i < r->pipe->src.n_bind; i++) fetch |= r->pipe->src.bind[i].kind == LAGFX_A64_BIND_INPUT;
+    if (!fetch) return 0;
+    fbf_geom(d, nprim, nv, step);
     if (*nprim * d->instances <= 1u) return 0;   /* one primitive: nothing can overlap inside the draw */
     /* Every sub-draw restarts PrimitiveId at 0 (and carrying the original id would need a push constant the pipeline layouts do not have): a fragment shader that reads PrimitiveId would
      * silently compute with the wrong id. Refused and counted, never run with a wrong id (fbf_split_unsupported). */
@@ -2214,26 +2298,28 @@ static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_dra
      *  - a per-instance divisor >= 2 reads element firstInstance, Metal reads base + n / rate;  - BuiltIn BaseInstance of a sub-draw is its firstInstance, Metal's is the draw's base instance;
      *  - BaseVertex of a NON-indexed sub-draw is its firstVertex (first + k * step), Metal's (INFER) is the draw's. The vertex SPIR-V the pipeline carries says which built-ins the shader reads.
      * Expressed by moving the DATA instead of the id (fbf_shift_t): firstInstance = base and the instance-rate bindings are rebound n / rate elements further; firstVertex = first and the vertex-rate bindings are
-     * rebound k * step elements further. Still refused (counted): InstanceIndex AND BaseInstance both read (they differ by n in Metal, equal in Vulkan: needs a shader-side substitution), InstanceIndex read together with
-     * a rate >= 2 stream (firstInstance = base + n would need a NEGATIVE binding offset and supportsNonZeroFirstInstance), BaseVertex read together with VertexIndex of a non-indexed draw, a pipeline without SPIR-V
+     * rebound k * step elements further. Refused (counted) here only when the push-constant path (fbf_ibr_wanted, section 7) is off (LAGFX_FBF_NO_INSTBASE=1) or could not be set up: InstanceIndex AND BaseInstance both read (they differ by n in Metal, equal in Vulkan), InstanceIndex read together with
+     * a rate >= 2 stream (firstInstance = base + n would need a NEGATIVE binding offset and supportsNonZeroFirstInstance), BaseVertex read together with VertexIndex of a non-indexed draw; always: a pipeline without SPIR-V
      * where that is needed, and a shifted offset that would leave its buffer. With one instance / one sub-draw the values are the draw's, so those draws are not touched. */
     {
         const lagfx_pipeline_desc_t *sd = &r->pipe->src.desc;
         const bool spv = sd->vertex_spv && sd->vertex_spv_bytes >= 20u;
         const bool uses_ii = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 43u /* InstanceIndex */), uses_bi = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4425u /* BaseInstance */);
         const bool uses_bv = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 4424u /* BaseVertex */), uses_vi = spv && spv_decorates_builtin(sd->vertex_spv, sd->vertex_spv_bytes, 42u /* VertexIndex */);
-        if (sd->n_vtx_inputs && d->instances > 1u && lagfx_pdesc_max_instance_rate(sd) > 1u) {
+        if (r->ibr_on) {   /* the draw was chosen for the push-constant variant: the values the shader reads come from the push constants, every instance-rate stream is rebound (base + n / rate) elements further */
+            sh->ibr = true, sh->pc = r->ibr_pc, sh->inst_shift = true, sh->inst_base = d->base_instance;
+        } else if (sd->n_vtx_inputs && d->instances > 1u && lagfx_pdesc_max_instance_rate(sd) > 1u) {
             if (!spv || uses_ii) {   /* the shader's InstanceIndex (base + n) and the element (base + n / rate) cannot both come from one firstInstance without a negative offset */
                 static unsigned n_ss; if (n_ss++ < 4u) LAGFX_WARN("g7-vtx-step: framebuffer-fetch split draw refused: per-instance step rate %u with %llu instances and %s", (unsigned)lagfx_pdesc_max_instance_rate(sd), (unsigned long long)d->instances, spv ? "a vertex shader that reads InstanceIndex" : "no vertex SPIR-V to check InstanceIndex against");
                 p->diag2.exec.run.vtx_step_split_skipped++; return -1;
             }
             sh->inst_shift = true;
         }
-        if (d->instances > 1u && uses_bi) {
+        if (!sh->ibr && d->instances > 1u && uses_bi) {
             if (uses_ii) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
             sh->inst_shift = true;
         }
-        if (!d->indexed && *nprim > 1u && uses_bv) {
+        if (!sh->ibr && !d->indexed && *nprim > 1u && uses_bv) {
             if (uses_vi) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
             sh->vtx_shift = true;
         }
@@ -2248,7 +2334,7 @@ static int fbf_split_plan(a64_run_t *r, lagfx_protocol_t *p, const lagfx_a64_dra
                 sh->slot[j] = sd->vtx_nbind >= 2u ? sd->vtx_b_slot[j] : r->pipe->src.vertex_buffer_index;
                 sh->rate[j] = sf == 3u ? (sr ? sr - 1u : 1u) : 0u;
                 sh->stride[j] = vb[j].stride;
-                const uint64_t last = sh->rate[j] ? (sh->inst_shift ? (d->instances - 1u) / sh->rate[j] : 0u) : (sh->vtx_shift ? (*nprim - 1u) * *step : 0u);   /* furthest shift in elements */
+                const uint64_t last = sh->rate[j] ? (sh->inst_shift ? sh->inst_base + (d->instances - 1u) / sh->rate[j] : 0u) : (sh->vtx_shift ? (*nprim - 1u) * *step : 0u);   /* furthest shift in elements */
                 if (!last) continue;
                 if (!sh->stride[j] || sh->slot[j] >= A64_MAX_VB || !r->vb[sh->slot[j]].b || last > (UINT64_MAX / 2u) / sh->stride[j] || r->vb[sh->slot[j]].off + last * sh->stride[j] >= r->vb[sh->slot[j]].b->length) { p->diag2.exec.fmt.fbf_split_unsupported++; return -1; }
             }
@@ -2269,9 +2355,11 @@ static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const la
     VkCommandBuffer cb = lagfx_a64_res_cmdbuf(r->x);
     const VkFrontFace base = r->es.winding == 1u ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     bool flipped = false, first = true;
+    uint64_t pushed_inst = UINT64_MAX;   /* the instance whose push constants are current (ibr) */
     uint64_t bound_shift[LAGFX_VTX_MAX_BINDINGS] = { 0 };   /* shift (elements) each binding is currently bound with; bind_for_draw bound them all at 0 */
     lagfx_status_t st = LAGFX_OK;
     p->diag2.exec.fmt.fbf_split_draws++;
+    if (sh->ibr) p->diag2.exec.fmt.fbf_ibr_draws++;
     const bool restarts = d->indexed && d->prim == 4u && ib && ib->map;   /* an indexed strip may be cut by restart indices: the odd / even facing counts from the last cut */
     for (uint64_t inst = 0; inst < d->instances && st == LAGFX_OK; inst++) {
         uint64_t strip_start = 0, scanned = 0;   /* element where the current strip began / elements 0..scanned-1 already looked at */
@@ -2284,13 +2372,18 @@ static lagfx_status_t fbf_draw_split(a64_run_t *r, lagfx_protocol_t *p, const la
             first = false;
             const bool odd = d->prim == 4u && ((k - strip_start) & 1u);
             if (odd != flipped && vk_core13(r->vk)) r->vk->eds.front_face(cb, odd ? (base == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE) : base), flipped = odd;
-            const uint32_t off = (uint32_t)(k * step), fi = (uint32_t)d->base_instance + (sh->inst_shift ? 0u : (uint32_t)inst), fv = (uint32_t)d->first_vertex + (sh->vtx_shift ? 0u : off);
+            const uint32_t off = (uint32_t)(k * step), fi = sh->ibr ? 0u : (uint32_t)d->base_instance + (sh->inst_shift ? 0u : (uint32_t)inst), fv = (uint32_t)d->first_vertex + (sh->vtx_shift ? 0u : off);
             for (uint32_t j = 0; (sh->inst_shift || sh->vtx_shift) && j < sh->nb; j++) {   /* the data moves, the ids stay the draw's */
-                const uint64_t want = sh->rate[j] ? (sh->inst_shift ? inst / sh->rate[j] : 0u) : (sh->vtx_shift ? k * step : 0u);
+                const uint64_t want = sh->rate[j] ? (sh->inst_shift ? sh->inst_base + inst / sh->rate[j] : 0u) : (sh->vtx_shift ? k * step : 0u);
                 if (want == bound_shift[j]) continue;
                 const VkDeviceSize o = r->vb[sh->slot[j]].off + want * sh->stride[j];   /* range checked in fbf_split_plan */
                 vkCmdBindVertexBuffers(cb, j, 1, &r->vb[sh->slot[j]].b->buf, &o);
                 bound_shift[j] = want;
+            }
+            if (sh->pc && pushed_inst != inst) {   /* the logical values of this instance: InstanceIndex = base + n, BaseInstance = base, BaseVertex = base vertex (indexed) / first vertex (non-indexed) */
+                const uint32_t pc[3] = { (uint32_t)(d->base_instance + inst), (uint32_t)d->base_instance, d->indexed ? (uint32_t)(int32_t)d->base_vertex : (uint32_t)d->first_vertex };
+                vkCmdPushConstants(cb, r->pipe->ibr.pl, VK_SHADER_STAGE_VERTEX_BIT, 0, LAGFX_IBR_PC_BYTES, pc);
+                pushed_inst = inst;
             }
             if (p->diag2.exec.fmt.fbf_split_subdraws++ == 0u || k + inst == 0u) {   /* the first sub-draw of the draw goes through the encoder (dummy vertex buffer / log); the rest record directly: no per-sub-draw log line */
                 st = d->indexed ? lagfx_translate_render_draw_indexed(&r->rs, nv, 1u, index_start + off, (int32_t)d->base_vertex, fi)
@@ -2313,6 +2406,7 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
 static void draw_cmd_inner(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const uint8_t *rec, uint32_t n, cap_dinfo_t *di) {
     const uint64_t ex0 = CNT(p).draws, sk0 = CNT(p).draws_skipped, df0 = CNT(p).draws_deferred_pend, nw0[4] = { CNT(p).no_pipeline_why[0], CNT(p).no_pipeline_why[1], CNT(p).no_pipeline_why[2], CNT(p).no_pipeline_why[3] };
     draw_cmd_core(r, p, tag, rec, n, di);
+    r->ibr_on = r->ibr_pc = false;
     if (!r->da) return;
     uint32_t key[2] = { r->pipe ? r->pipe->ref : r->pipe_req_ref, 0 };
     uint64_t dex = CNT(p).draws - ex0, dsk = CNT(p).draws_skipped - sk0, ddf = CNT(p).draws_deferred_pend - df0;
@@ -2361,11 +2455,12 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
         }
     }
     if (di) di->have = true, di->d = d, di->index_start = index_start, di->ib = ib;
+    r->ibr_on = fbf_ibr_wanted(r, &d, &r->ibr_pc);   /* decided before the pipeline is chosen (the variant is another VkPipeline); cleared by draw_cmd_inner */
     if (!bind_for_draw(r, p, d.prim)) { tag_partial(p, tag); return; }
     vb_range_diag(r, &d, index_start, ib, isz);
     {   /* a step rate above 1 is a vertex-attribute divisor: with firstInstance != 0 Vulkan allows it only when the device reports supportsNonZeroFirstInstance (VUID of vkCmdDraw*) */
         const lagfx_pipeline_desc_t *sd = &r->pipe->src.desc;
-        if (d.base_instance && sd->n_vtx_inputs && lagfx_pdesc_max_instance_rate(sd) > 1u && !r->vk->vtx_divisor_nzfi) {
+        if (!r->ibr_on && d.base_instance && sd->n_vtx_inputs && lagfx_pdesc_max_instance_rate(sd) > 1u && !r->vk->vtx_divisor_nzfi) {
             static unsigned n_bi; if (n_bi++ < 4u) LAGFX_WARN("g7-vtx-step: draw refused: per-instance step rate %u with base instance %llu, the device does not report supportsNonZeroFirstInstance", (unsigned)lagfx_pdesc_max_instance_rate(sd), (unsigned long long)d.base_instance);
             CNT(p).vtx_step_base_instance_skipped++, CNT(p).draws_skipped++; tag_partial(p, tag); return;
         }
@@ -2374,7 +2469,7 @@ static void draw_cmd_core(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, const
     uint64_t sp_n = 0; uint32_t sp_nv = 0, sp_step = 0;
     fbf_shift_t sp_sh;
     const int plan = fbf_split_plan(r, p, &d, &sp_n, &sp_nv, &sp_step, &sp_sh);
-    if (plan < 0) { CNT(p).draws_skipped++; tag_partial(p, tag); return; }   /* over the split cap: refused and counted, never run unordered */
+    if (plan < 0 || (r->ibr_on && plan != 1)) { if (plan >= 0) p->diag2.exec.fmt.fbf_split_unsupported++; CNT(p).draws_skipped++; tag_partial(p, tag); return; }   /* (an ibr pipeline is only run with its push constants, which only the split writes) */   /* over the split cap: refused and counted, never run unordered */
     const bool split = plan > 0;
     if (d.indexed) lagfx_translate_render_bind_index_buffer(&r->rs, ib->buf, d.index_offset, d.index_type == 1u ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     if (split) st = fbf_draw_split(r, p, &d, ib, index_start, sp_n, sp_nv, sp_step, &sp_sh);
