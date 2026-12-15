@@ -4237,6 +4237,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-sampler-edge-uni
   test('arm64 real VTMTS kernel out-of-range samples per sampler address mode + cbuf-0 affine layout (lavapipe, CPU model)', compute_vtmts_sampler_edge_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
 
+# The REAL VTMTSComputeFunction's YCbCr -> RGB colour math over a (Y, Cb, Cr) grid against an independent BT.601 full-range model, tolerance +-1 (lavapipe, CPU model, not Apple GPU evidence).
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-ycbcr-grid-unit.c') and vulkan_dep.found()
+  compute_vtmts_ycbcr_grid_test = executable('arm64-compute-vtmts-ycbcr-grid-unit',
+    'arm64-compute-vtmts-ycbcr-grid-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 real VTMTS kernel YCbCr to RGB grid vs independent BT.601 model, +-1 (lavapipe, CPU model)', compute_vtmts_ycbcr_grid_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 # Compute dispatch capture + kernel skip diagnostic on the REAL VTMTSComputeFunction (off-invariance, record round trip, budgets, skip counters, COMPUTE=0, 541 marker).
 if fs.is_file(meson.current_source_dir() / 'arm64-compute-ccap-unit.c') and vulkan_dep.found()
   compute_ccap_test = executable('arm64-compute-ccap-unit',
