@@ -10,6 +10,26 @@
 #define CNTC(p, f) do { if (p) CMP(p).f++; } while (0)
 #define CLS(p, c, tag) do { if (p) { if ((tag) >= 200u && (tag) < 264u) CMP(p).rec_cls_tag[c][(tag) - 200u]++; else CMP(p).rec_cls_over[c]++; } } while (0)
 
+
+/* Per-reason accounting of skip_tex (observation only: the skip itself is unchanged). SKT(why, bind index, texture ref, object) bumps skip_tex AND skip_tex_why[why]; the first
+ * LAGFX_A64_SKT_LOG skips of a run also log the binding that fired (g7-gpu-compute-skip-first). `nts` = runtime-table samplers resolved so far in this dispatch. */
+static void skt_note(lagfx_protocol_t *p, int why, const lagfx_task_entry_t *task, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_kernel_t *kn, int bi, uint32_t tref, const lagfx_a64_obj_t *o, uint32_t nts) {
+    if (!p) return;
+    CMP(p).skip_tex++; CMP(p).skip_tex_why[why]++;
+    if (CMP(p).skip_tex_logged >= LAGFX_A64_SKT_LOG) return;
+    CMP(p).skip_tex_logged++;
+    LAGFX_LOG("g7-gpu-compute-skip-first: #%llu why=%s task=%u pipe_ref=%u bind=%d kind=%d metal_index=%d tex_ref=%u obj[kind=%d mtl_format=%u %ux%u ms=%d linear=%d st_surr=%d ds=%d samples_req=%u desc=%ux%u] table_samplers=%u n_bind=%u kernel=%s",
+              (unsigned long long)CMP(p).skip_tex_logged, lagfx_a64_cmp_skip_tex_name(why), task ? task->id : 0u, st ? st->pipe_ref : 0u, bi, bi >= 0 && kn ? (int)kn->bind[bi].kind : -1, bi >= 0 && kn ? kn->bind[bi].metal_index : -1, tref,
+              o ? (int)o->kind : -1, o ? (unsigned)o->mtl_format : 0u, o ? (unsigned)o->width : 0u, o ? (unsigned)o->height : 0u, o ? (o->ms != NULL) : 0, o ? (int)o->linear : 0, o ? (int)o->st_surr : 0, o ? (int)(o->ds_aspects != 0) : 0, o ? (unsigned)o->samples_req : 0u,
+              o ? (unsigned)o->mdesc_w : 0u, o ? (unsigned)o->mdesc_h : 0u, nts, kn ? kn->n_bind : 0u, kn && kn->entry ? kn->entry : "?");
+}
+_Static_assert(LAGFX_A64_SKT_COUNT <= 16, "skip_tex_why[16] in state.h");
+const char *lagfx_a64_cmp_skip_tex_name(int why) {
+    static const char *const n[LAGFX_A64_SKT_COUNT] = { "tex_disabled", "sampler_table", "sampler_default", "prepare_sampled", "obj_not_2d_colour", "mv_refused", "mv_alias_bind", "mv_device", "linear_or_surr", "view_null", "rw_same_tex", "mv_alias_sampled", "mv_alias_stored" };
+    return why >= 0 && why < LAGFX_A64_SKT_COUNT ? n[why] : "?";
+}
+#define SKT(why, bi, tref, o) skt_note(p, (why), k->task, st, kn, (bi), (tref), (o), nts)
+
 bool lagfx_a64_cmp_enabled(void) {
     const char *e = getenv("LAGFX_ARM64_COMPUTE");
     return e && e[0] == '1' && !e[1];
@@ -339,7 +359,8 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
     const VkPhysicalDeviceLimits *lim = &vk->phys_props.limits;
     lagfx_a64_cmp_kernel_t *kn = kernel_get(c, p, k->task, st->pipe_ref, st->imageblock_w, st->imageblock_h);
     if (!kn) { CNTC(p, skip_no_pipe); return false; }
-    if (!lagfx_a64_cmp_tex_enabled()) for (uint32_t i = 0; i < kn->n_bind; i++) if (kn->bind[i].kind != LAGFX_A64_BIND_BUFFER) { CNTC(p, skip_tex); return false; }   /* cached while the variable was set */
+    uint32_t nts = 0;   /* runtime-table samplers resolved so far (skip observation only) */
+    if (!lagfx_a64_cmp_tex_enabled()) for (uint32_t i = 0; i < kn->n_bind; i++) if (kn->bind[i].kind != LAGFX_A64_BIND_BUFFER) { SKT(LAGFX_A64_SKT_TEX_DISABLED, (int)i, 0u, NULL); return false; }   /* cached while the variable was set */
     uint32_t tg[3], gr[3];
     for (int i = 0; i < 3; i++) { if (!d->tg[i] || !d->n[i] || d->tg[i] > 0xffffffffull || d->n[i] > 0xffffffffull) { CNTC(p, skip_local); return false; } tg[i] = (uint32_t)d->tg[i]; }
     if (tg[0] > lim->maxComputeWorkGroupSize[0] || tg[1] > lim->maxComputeWorkGroupSize[1] || tg[2] > lim->maxComputeWorkGroupSize[2] || (uint64_t)tg[0] * tg[1] * tg[2] > lim->maxComputeWorkGroupInvocations) { CNTC(p, skip_local); return false; }
@@ -380,8 +401,9 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
         tsamp[i] = VK_NULL_HANDLE;
         if (kn->bind[i].kind == LAGFX_A64_BIND_SAMPLER && !kn->bind[i].cxs) {
             bool un = false;
-            if (!table_sampler(c, p, k->task, st, kn->bind[i].metal_index, &tsamp[i], &un)) { CNTC(p, skip_tex); return false; }
+            if (!table_sampler(c, p, k->task, st, kn->bind[i].metal_index, &tsamp[i], &un)) { SKT(LAGFX_A64_SKT_SAMPLER_TABLE, (int)i, 0u, NULL); return false; }
             any_unnorm = any_unnorm || un;
+            if (tsamp[i] != VK_NULL_HANDLE) nts++;
         }
     }
     lagfx_a64_obj_t *sampled[LAGFX_A64_MAX_BINDINGS], *stored[LAGFX_A64_MAX_BINDINGS], *mview[LAGFX_A64_MAX_BINDINGS]; uint32_t nsm = 0, nst = 0, nmv = 0;
@@ -396,7 +418,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
             if (tsamp[i] != VK_NULL_HANDLE) { res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .sampler = tsamp[i] }; nb_samp++; continue; }
             if (vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init_caps(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy, vk->phys_props.limits.maxSamplerAnisotropy, vk->have_sampler_mirror_clamp);
             VkSampler sv = lagfx_sampler_cache_get(&vk->sampler_cache, &ss);
-            if (!sv) { CNTC(p, skip_tex); return false; }
+            if (!sv) { SKT(LAGFX_A64_SKT_SAMPLER_DEFAULT, (int)i, 0u, NULL); return false; }
             res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .sampler = sv };
             nb_samp++;
             continue;
@@ -407,9 +429,9 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
              * which the capture lists as a SAMPLER). Tag 204 is therefore the SAMPLER table (applied by table_sampler). Before this the roles were swapped. */
             if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->aux[1][mi].set) { CNTC(p, skip_unbound); return false; }
             const uint32_t tref = st->aux[1][mi].ref;
-            if (!lagfx_a64_res_prepare_sampled(k->x, tref)) { CNTC(p, skip_tex); return false; }   /* resolves / creates the texture, takes the guest's bytes on first use */
+            if (!lagfx_a64_res_prepare_sampled(k->x, tref)) { SKT(LAGFX_A64_SKT_PREPARE, (int)i, tref, NULL); return false; }   /* resolves / creates the texture, takes the guest's bytes on first use */
             lagfx_a64_obj_t *o = lagfx_a64_res_object(k->x, tref);
-            if (!o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u) { CNTC(p, skip_tex); return false; }
+            if (!o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u) { SKT(LAGFX_A64_SKT_OBJ, (int)i, tref, o); return false; }
             VkImageView v;
             if (kd == LAGFX_A64_BIND_IMAGE) {
                 uint32_t svf = 0;
@@ -423,18 +445,18 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
                  * Checked BEFORE the st_surr refusal: the view does not use the BGRA8 image as a storage image, so it also works on a device (Adreno 730) that cannot. */
                 const int mvk = lagfx_a64_res_mapped_view_kind(o, kn->bind[i].img_class);
                 if (mvk != 0) {
-                    if (mvk != 1) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); if (mvk == 2) CNTC(p, mv_refuse_class); else if (mvk == 3) CNTC(p, mv_refuse_format); else CNTC(p, mv_refuse_geometry); return false; }
-                    for (uint32_t q = 0; q < nmv; q++) if (mview[q]->ms == o->ms) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }   /* two views of one surface in ONE dispatch: the second copy-out would overwrite the first */
+                    if (mvk != 1) { SKT(LAGFX_A64_SKT_MV_REFUSED, (int)i, tref, o); CNTC(p, skip_mapped_view); if (mvk == 2) CNTC(p, mv_refuse_class); else if (mvk == 3) CNTC(p, mv_refuse_format); else CNTC(p, mv_refuse_geometry); return false; }
+                    for (uint32_t q = 0; q < nmv; q++) if (mview[q]->ms == o->ms) { SKT(LAGFX_A64_SKT_MV_ALIAS_BIND, (int)i, tref, o); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }   /* two views of one surface in ONE dispatch: the second copy-out would overwrite the first */
                     v = lagfx_a64_res_mapped_view(k->x, o);
-                    if (!v) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_device); return false; }
+                    if (!v) { SKT(LAGFX_A64_SKT_MV_DEVICE, (int)i, tref, o); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_device); return false; }
                     mview[nmv++] = o;
                 } else {
-                    if (o->linear || o->st_surr) { CNTC(p, skip_tex); return false; }   /* buffer-backed textures and BGRA8 surrogates (shader swizzle needed) cannot be written */
+                    if (o->linear || o->st_surr) { SKT(LAGFX_A64_SKT_LINEAR_SURR, (int)i, tref, o); return false; }   /* buffer-backed textures and BGRA8 surrogates (shader swizzle needed) cannot be written */
                     v = lagfx_a64_res_storage_view(k->x, o);
                 }
                 stored[nst++] = o; nb_simg++;
             }
-            if (!v) { CNTC(p, skip_tex); return false; }
+            if (!v) { SKT(LAGFX_A64_SKT_VIEW_NULL, (int)i, tref, o); return false; }
             res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .view = v, .layout = VK_IMAGE_LAYOUT_GENERAL };
             continue;
         }
@@ -448,10 +470,10 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
         res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .buffer = o->buf, .offset = off, .range = range };
         if (kn->bind[i].writable) wobj[nw++] = o;
     }
-    for (uint32_t a = 0; a < nst; a++) for (uint32_t b = 0; b < nsm; b++) if (stored[a] == sampled[b]) { CNTC(p, skip_tex); return false; }   /* the same texture read and written by one dispatch */
+    for (uint32_t a = 0; a < nst; a++) for (uint32_t b = 0; b < nsm; b++) if (stored[a] == sampled[b]) { SKT(LAGFX_A64_SKT_RW_SAME, -1, 0u, stored[a]); return false; }   /* the same texture read and written by one dispatch */
     for (uint32_t a = 0; a < nmv; a++) {   /* the same surface also read (another description) or written (a plain storage binding) by this dispatch: no defined order against the copy-in / copy-out, refused */
-        for (uint32_t b = 0; b < nsm; b++) if (sampled[b]->ms == mview[a]->ms) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
-        for (uint32_t b = 0; b < nst; b++) if (stored[b] != mview[a] && stored[b]->ms == mview[a]->ms) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
+        for (uint32_t b = 0; b < nsm; b++) if (sampled[b]->ms == mview[a]->ms) { SKT(LAGFX_A64_SKT_MV_ALIAS_SAMPLED, -1, 0u, mview[a]); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
+        for (uint32_t b = 0; b < nst; b++) if (stored[b] != mview[a] && stored[b]->ms == mview[a]->ms) { SKT(LAGFX_A64_SKT_MV_ALIAS_STORED, -1, 0u, mview[a]); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
     }
     for (uint32_t i = 0; i < nmv; i++) lagfx_a64_res_mapped_view_pre(k->x, mview[i]);
     if (!lagfx_cx_record(pc->pipe, lagfx_a64_res_cmdbuf(k->x), res, kn->n_bind, NULL, 0, gr[0], gr[1], gr[2])) { CNTC(p, skip_desc); return false; }

@@ -4196,6 +4196,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-real-kernel-unit.c') a
   test('arm64 real S23 compute kernel executed through the segment executor (lavapipe, CPU reference)', compute_real_a64_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
 
+# The REAL VTMTSComputeFunction through the RGBA32Uint 4:1 view of a BGRA8 mapped surface (margin outside the extents untouched, with / without a sampler table), CPU model, lavapipe.
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-margin-unit.c') and vulkan_dep.found()
+  compute_vtmts_margin_test = executable('arm64-compute-vtmts-margin-unit',
+    'arm64-compute-vtmts-margin-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 real VTMTS kernel through the mapped BGRA8 view: margin untouched (lavapipe, CPU model)', compute_vtmts_margin_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
+
 # Struct buffer args with non-zero / dynamic first GEP index + <N x i32> shufflevector (buffer stores, integer texture writes): translated, executed on lavapipe, every element vs a CPU reference. Skips (77) without a device.
 if fs.is_file(meson.current_source_dir() / 'air-gep-int-lavapipe-unit.c') and vulkan_dep.found()
   air_gep_int_test = executable('air-gep-int-lavapipe-unit',
