@@ -4218,6 +4218,18 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-margin-unit.c') 
   test('arm64 real VTMTS kernel through the mapped BGRA8 view: margin untouched (lavapipe, CPU model)', compute_vtmts_margin_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
 endif
 
+# Compute dispatch capture + kernel skip diagnostic on the REAL VTMTSComputeFunction (off-invariance, record round trip, budgets, skip counters, COMPUTE=0, 541 marker).
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-ccap-unit.c') and vulkan_dep.found()
+  compute_ccap_test = executable('arm64-compute-ccap-unit',
+    'arm64-compute-ccap-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('arm64 compute dispatch capture (LAGFX_ARM64_DUMP_COMPUTE) + LAGFX_ARM64_COMPUTE_SKIP_KERNEL on the real VTMTS kernel (lavapipe)', compute_ccap_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 120)
+endif
+
 # Struct buffer args with non-zero / dynamic first GEP index + <N x i32> shufflevector (buffer stores, integer texture writes): translated, executed on lavapipe, every element vs a CPU reference. Skips (77) without a device.
 if fs.is_file(meson.current_source_dir() / 'air-gep-int-lavapipe-unit.c') and vulkan_dep.found()
   air_gep_int_test = executable('air-gep-int-lavapipe-unit',

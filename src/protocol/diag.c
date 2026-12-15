@@ -611,6 +611,17 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
         fprintf(stderr, "%s\n", pl);
         LAGFX_LOG("%s", pl);
     }
+    {   /* compute on / off and the diagnostic switches, in the counters: with LAGFX_ARM64_COMPUTE unset or 0 every type 1 segment is counted seg_unsupported (by_type[1(compute)]) and none runs */
+        const char *ce = getenv("LAGFX_ARM64_COMPUTE"), *ks = getenv("LAGFX_ARM64_COMPUTE_SKIP_KERNEL"), *dc = getenv("LAGFX_ARM64_DUMP_COMPUTE");
+        if (X->cmp.segments || X->cmp.records || X->run.seg_unsup_type[1] || (ks && ks[0]) || (dc && dc[0])) {
+            char ml[420];
+            snprintf(ml, sizeof ml, "g7-gpu-compute-mode: LAGFX_ARM64_COMPUTE=%s enabled=%d segments_run=%llu segments_not_run=%llu dispatches=%llu skip_kernel=%s skip_kernel_diag=%llu dump_compute=%s",
+                     ce ? ce : "(unset)", lagfx_a64_cmp_enabled() ? 1 : 0, (unsigned long long)X->cmp.segments, (unsigned long long)X->run.seg_unsup_type[1], (unsigned long long)X->cmp.dispatches, ks && ks[0] ? ks : "-",
+                     (unsigned long long)X->cmp.skip_tex_why[LAGFX_A64_SKT_KERNEL_DIAG], dc && dc[0] ? dc : "-");
+            fprintf(stderr, "%s\n", ml);
+            LAGFX_LOG("%s", ml);
+        }
+    }
     if (X->cmp.segments || X->cmp.records) {   /* ARM64 compute segments (arm64_compute.c; only with LAGFX_ARM64_COMPUTE=1) */
         const __typeof__(X->cmp) *C = &X->cmp;
 #define U(f) (unsigned long long)C->f

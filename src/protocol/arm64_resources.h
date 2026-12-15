@@ -254,6 +254,19 @@ bool lagfx_a64_res_snap_texture(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool t
 /* fn(ctx, true) runs once when the exec's fence signalled (before its resources are released, snapshots readable); fn(ctx, false) when the exec is dropped without that. */
 void lagfx_a64_res_set_finish_hook(lagfx_a64_rexec_t *x, void (*fn)(void *ctx, bool done), void *ctx);
 void lagfx_a64_res_set_finish_hook2(lagfx_a64_rexec_t *x, void (*fn)(void *ctx, bool done), void *ctx);   /* a second hook with the same contract (the first stays the capture's) */
+void lagfx_a64_res_set_finish_hook3(lagfx_a64_rexec_t *x, void (*fn)(void *ctx, bool done), void *ctx);   /* a third one (compute dispatch capture, arm64_ccap.c); clears the exec's ccap slot before calling fn */
+void *lagfx_a64_res_ccap_get(lagfx_a64_rexec_t *x);   /* per-exec compute capture context (NULL = none yet) */
+void lagfx_a64_res_ccap_set(lagfx_a64_rexec_t *x, void *c);
+/* rows [y0, y0 + rows) of level 0 of a 2D colour texture, tight rows (w * bpp); s->off = byte offset of y0 in the tight image, s->full = the whole tight image */
+bool lagfx_a64_res_snap_texture_rows(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t rows, lagfx_a64_snap_t *s);
+/* Guest side description of a type-11 (mapped) texture for the compute capture (observation only, nothing is created or counted). x / ref name the texture entry of the exec's task; o may be NULL
+ * (texture could not be made: the entry and the shell's surface descriptor are still read). ok = the entry was read; desc_n = bytes of the shell's descriptor (0 = none); desc[] = its first 128 bytes. */
+typedef struct {
+    bool ok; uint32_t mapping, tag, mtl_fmt, desc_w, desc_h, fourcc, desc_n; bool dec; uint32_t surf_w, surf_h, bpp, first_offset, plane; uint64_t row_bytes, alloc; uint8_t desc[128]; uint32_t desc_len;
+    uint32_t c_first_offset, c_width, c_height; uint64_t c_row_bytes; bool c_dec;   /* '422f' only: the CbCr plane (plane 2); surf_* / first_offset / row_bytes then describe the Y plane (plane 1) */
+    bool have_p541; uint64_t p541_y_bytes, p541_c_bytes; const uint8_t *p541_y, *p541_c;
+} lagfx_a64_mapped_info_t;
+bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj_t *o, lagfx_a64_mapped_info_t *out);
 /* The task entry's mirror object (NULL if never created); no side effects. For tests / diagnostics. */
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref);
 /* Test / debug: level 0, layer 0 of a mirrored texture as linear rows (width*bpp) via a one-shot copy; false while an exec records / is pending. */

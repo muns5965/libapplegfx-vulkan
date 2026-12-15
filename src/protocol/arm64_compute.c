@@ -25,10 +25,10 @@ static void skt_note(lagfx_protocol_t *p, int why, const lagfx_task_entry_t *tas
 }
 _Static_assert(LAGFX_A64_SKT_COUNT <= 16, "skip_tex_why[16] in state.h");
 const char *lagfx_a64_cmp_skip_tex_name(int why) {
-    static const char *const n[LAGFX_A64_SKT_COUNT] = { "tex_disabled", "sampler_table", "sampler_default", "prepare_sampled", "obj_not_2d_colour", "mv_refused", "mv_alias_bind", "mv_device", "linear_or_surr", "view_null", "rw_same_tex", "mv_alias_sampled", "mv_alias_stored" };
+    static const char *const n[LAGFX_A64_SKT_COUNT] = { "tex_disabled", "sampler_table", "sampler_default", "prepare_sampled", "obj_not_2d_colour", "mv_refused", "mv_alias_bind", "mv_device", "linear_or_surr", "view_null", "rw_same_tex", "mv_alias_sampled", "mv_alias_stored", "skip_kernel_diag" };
     return why >= 0 && why < LAGFX_A64_SKT_COUNT ? n[why] : "?";
 }
-#define SKT(why, bi, tref, o) skt_note(p, (why), k->task, st, kn, (bi), (tref), (o), nts)
+#define SKT(why, bi, tref, o) do { skt_note(p, (why), k->task, st, kn, (bi), (tref), (o), nts); cc_skipbind(k, kn, (why), (bi), (tref), (o)); } while (0)
 
 bool lagfx_a64_cmp_enabled(void) {
     const char *e = getenv("LAGFX_ARM64_COMPUTE");
@@ -158,6 +158,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 #include "../air2spv/constexpr_sampler.h"
 #include "../vulkan/sampler_cache.h"
 #include "arm64_sampler.h"
+#include "arm64_ccap.h"
 
 #define KCACHE 8u
 #define PCACHE 16u
@@ -233,6 +234,7 @@ bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_t
     if (!blob) return false;
     lagfx_a64_pdesc_t d; lagfx_a64_fnctx_t fc = { p, task };
     uint8_t *spv = NULL; size_t spv_n = 0; lagfx_air_arg_binding_t ab[16]; size_t nab = 0; bool found = false;
+    char fname[64] = ""; uint64_t lib_h = 0;
     if (lagfx_a64_pdesc_decode(blob, len, lagfx_a64_is_function_ref, &fc, &d)) {
         const uint32_t *refs = d.nrefs ? d.refs : d.scan; uint32_t nr = d.nrefs ? d.nrefs : d.nscan;
         for (uint32_t i = 0; i < nr && !found; i++) {
@@ -246,6 +248,7 @@ bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_t
                     if (lagfx_air_module_open(fn[k].bitcode, fn[k].bitcode_len, &m) != LAGFX_OK || !m) continue;
                     if (lagfx_air2spv_translate_module(m, &spv, &spv_n) == LAGFX_OK && spv && spv_n) {
                         nab = lagfx_air_arg_bindings(m, ab, 16); if (nab > 16u) nab = 16u; found = true;
+                        snprintf(fname, sizeof fname, "%.63s", fn[k].name); lib_h = lagfx_a64_hash64(lib, ll);
                         lagfx_stage_keys_t sk;
                         if (lagfx_air_stage_keys(m, false, &sk) && lagfx_a64_cmp_kernel_keys_imageblock(&sk)) lagfx_a64_cmp_resolver_note_imageblock();
                     }
@@ -260,6 +263,7 @@ bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_t
     if (!found) return false;
     if (!lagfx_a64_cmp_kernel_finish(vk, spv, spv_n, ab, nab, out)) { free(spv); return false; }
     out->blob_hash = h;
+    snprintf(out->fn_name, sizeof out->fn_name, "%s", fname), out->lib_hash = lib_h;
     return true;
 }
 
@@ -272,6 +276,7 @@ bool lagfx_a64_cmp_kernel_finish(struct lagfx_vk_state *vk, uint8_t *spv, size_t
     if (lagfx_a64_map_stage_bindings(spv, spv_n, 2, ab, nab, false, simg, out->bind, &out->n_bind, &why) != LAGFX_A64_MAP_OK) return false;
     if (!spv_entry(spv, spv_n, out->entry, sizeof out->entry)) strcpy(out->entry, "main");
     out->spv = spv, out->spv_len = spv_n;
+    out->spv_hash = lagfx_a64_hash64(spv, spv_n);
     return true;
 }
 
@@ -310,7 +315,11 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
     return &s->k;
 }
 
-typedef struct { lagfx_a64_cmp_t *c; lagfx_protocol_t *p; lagfx_a64_rexec_t *x; const lagfx_task_entry_t *task; } dctx_t;
+typedef struct {
+    lagfx_a64_cmp_t *c; lagfx_protocol_t *p; lagfx_a64_rexec_t *x; const lagfx_task_entry_t *task;
+    /* compute dispatch capture (LAGFX_ARM64_DUMP_COMPUTE, arm64_ccap.c; observation only): the per-dispatch state, reset by do_dispatch */
+    lagfx_a64_ccap_t *cc; int cd; bool cc_pre, cc_obs[LAGFX_A64_MAX_BINDINGS]; uint64_t cc_skip0[10], cc_why0[LAGFX_A64_SKT_COUNT]; 
+} dctx_t;
 
 static VkDescriptorType bind_type(uint8_t kind) {
     return kind == LAGFX_A64_BIND_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : kind == LAGFX_A64_BIND_SAMPLER ? VK_DESCRIPTOR_TYPE_SAMPLER :
@@ -327,6 +336,99 @@ static VkDescriptorType bind_type(uint8_t kind) {
 static lagfx_a64_cmp_sampler_stats_t g_sstat;
 const lagfx_a64_cmp_sampler_stats_t *lagfx_a64_cmp_sampler_stats(void) { return &g_sstat; }
 void lagfx_a64_cmp_sampler_stats_reset(void) { memset(&g_sstat, 0, sizeof g_sstat); }
+
+
+static void samp_observe_table(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, const lagfx_a64_cmp_state_t *st, int mi, lagfx_a64_ccap_samp_t *o);
+static void samp_obs_from_state(lagfx_a64_ccap_samp_t *o, const lagfx_sampler_state_t *ss);
+/* ---- compute dispatch capture glue (observation only; every function is a no-op unless LAGFX_ARM64_DUMP_COMPUTE selected this dispatch) ---- */
+static void cc_begin(dctx_t *k, const lagfx_a64_cmp_kernel_t *kn, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_rec_t *d) {
+    k->cc = NULL, k->cd = -1, k->cc_pre = false; memset(k->cc_obs, 0, sizeof k->cc_obs);
+    if (!lagfx_a64_ccap_mode(NULL, 0)) return;
+    k->cc = lagfx_a64_ccap_exec(k->p, k->x, k->task->id, kn->entry, kn->fn_name);
+    if (!k->cc) return;
+    lagfx_a64_ccap_kernel_t ck; memset(&ck, 0, sizeof ck);
+    ck.entry = kn->entry, ck.fn = kn->fn_name, ck.spv_hash = kn->spv_hash, ck.blob_hash = kn->blob_hash, ck.lib_hash = kn->lib_hash, ck.pipe_ref = st->pipe_ref, ck.task = k->task->id, ck.dispatch_type = st->dispatch_type, ck.threads = d->threads;
+    for (int i = 0; i < 3; i++) ck.n[i] = d->n[i], ck.tg[i] = d->tg[i];
+    k->cd = lagfx_a64_ccap_begin(k->cc, &ck);
+    const __typeof__(CMP(k->p)) *C = &CMP(k->p);
+    const uint64_t s0[10] = { C->skip_no_pipe, C->skip_unbound, C->skip_unaligned, C->skip_local, C->skip_nonuniform, C->skip_tgmem, C->skip_pipe_build, C->skip_desc, C->skip_bad_rec, C->pipe_failed };
+    memcpy(k->cc_skip0, s0, sizeof s0), memcpy(k->cc_why0, C->skip_tex_why, sizeof k->cc_why0 < sizeof C->skip_tex_why ? sizeof k->cc_why0 : sizeof C->skip_tex_why);
+}
+static void cc_obs_tex(dctx_t *k, const lagfx_a64_cmp_kernel_t *kn, int bi, uint32_t tref, lagfx_a64_obj_t *o, int role) {
+    if (!k->cc || k->cd < 0 || bi < 0 || k->cc_obs[bi]) return;
+    lagfx_a64_ccap_obs_tex(k->cc, k->cd, kn->bind[bi].binding, (uint32_t)kn->bind[bi].metal_index, tref, o, role, "");
+    k->cc_obs[bi] = true;
+}
+/* a binding that made the dispatch skip (SKT): observe the texture it failed on, with the reason */
+static void cc_skipbind(dctx_t *k, const lagfx_a64_cmp_kernel_t *kn, int why, int bi, uint32_t tref, lagfx_a64_obj_t *o) {
+    if (!k->cc || k->cd < 0 || bi < 0 || !kn || (uint32_t)bi >= kn->n_bind || k->cc_obs[bi]) return;
+    const uint8_t kd = kn->bind[bi].kind;
+    if (kd != LAGFX_A64_BIND_IMAGE && kd != LAGFX_A64_BIND_STORAGE_IMAGE) return;
+    lagfx_a64_ccap_obs_tex(k->cc, k->cd, kn->bind[bi].binding, (uint32_t)kn->bind[bi].metal_index, tref, o, LAGFX_A64_CCAP_ROLE_UNRESOLVED, lagfx_a64_cmp_skip_tex_name(why));
+    k->cc_obs[bi] = true;
+}
+/* the dispatch is over (ran or skipped): describe every binding the executor did not reach from the encoder state alone (pure reads), take the snapshots of what it did resolve, close the record */
+static void cc_finish(dctx_t *k, const lagfx_a64_cmp_state_t *st, bool ran) {
+    if (!k->cc || k->cd < 0) return;
+    lagfx_a64_cmp_kernel_t *kn = NULL;
+    for (uint32_t i = 0; i < k->c->kn; i++) if (k->c->kc[i].task == k->task->id && k->c->kc[i].ref == st->pipe_ref) kn = &k->c->kc[i].k;
+    char reason[64] = "ok";
+    if (!ran) {
+        const __typeof__(CMP(k->p)) *C = &CMP(k->p);
+        const char *nm[10] = { "skip_no_pipe", "skip_unbound", "skip_unaligned", "skip_local", "skip_nonuniform", "skip_tgmem", "skip_pipe_build", "skip_desc", "skip_bad_rec", "pipe_failed" };
+        const uint64_t s1[10] = { C->skip_no_pipe, C->skip_unbound, C->skip_unaligned, C->skip_local, C->skip_nonuniform, C->skip_tgmem, C->skip_pipe_build, C->skip_desc, C->skip_bad_rec, C->pipe_failed };
+        snprintf(reason, sizeof reason, "skip_unknown");
+        for (int i = 0; i < 10; i++) if (s1[i] != k->cc_skip0[i]) { snprintf(reason, sizeof reason, "%s", nm[i]); break; }
+        for (int w = 0; w < LAGFX_A64_SKT_COUNT; w++) if (C->skip_tex_why[w] != k->cc_why0[w]) { snprintf(reason, sizeof reason, "skip_tex:%s", lagfx_a64_cmp_skip_tex_name(w)); if (w == LAGFX_A64_SKT_KERNEL_DIAG) snprintf(reason, sizeof reason, "skip_kernel_diag"); break; }
+        for (uint32_t i = 0; kn && i < kn->n_bind; i++) {   /* bindings the executor never reached */
+            if (k->cc_obs[i]) continue;
+            const int mi = kn->bind[i].metal_index; const uint8_t kd = kn->bind[i].kind;
+            if (kd == LAGFX_A64_BIND_SAMPLER) { lagfx_a64_ccap_samp_t so; if (kn->bind[i].cxs) { memset(&so, 0, sizeof so); so.source = LAGFX_A64_CCAP_SRC_CONSTEXPR; memcpy(so.raw, &kn->bind[i].cxs_raw, 8), so.nraw = so.raw_len = 8; } else samp_observe_table(k->c, k->p, k->task, st, mi, &so); lagfx_a64_ccap_obs_samp(k->cc, k->cd, kn->bind[i].binding, (uint32_t)(mi < 0 ? 0 : mi), &so); }
+            else if (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_STORAGE_IMAGE) lagfx_a64_ccap_obs_tex(k->cc, k->cd, kn->bind[i].binding, (uint32_t)(mi < 0 ? 0 : mi), mi >= 0 && (uint32_t)mi < LAGFX_A64_CMP_MAX_SLOTS && st->aux[1][mi].set ? st->aux[1][mi].ref : 0u, NULL, LAGFX_A64_CCAP_ROLE_UNRESOLVED, "not_reached");
+            else if (mi >= 0 && (uint32_t)mi < LAGFX_A64_CMP_MAX_SLOTS && st->buf[mi].bound) lagfx_a64_ccap_obs_buf(k->cc, k->cd, kn->bind[i].binding, (uint32_t)mi, st->buf[mi].ref, NULL, st->buf[mi].off, kn->bind[i].writable != 0, "not_reached");
+            else lagfx_a64_ccap_obs_buf(k->cc, k->cd, kn->bind[i].binding, (uint32_t)(mi < 0 ? 0 : mi), 0u, NULL, 0u, kn->bind[i].writable != 0, "unbound");
+        }
+        if (!k->cc_pre) lagfx_a64_ccap_pre(k->cc, k->cd);   /* what was resolved before the skip still gets its bytes */
+    }
+    lagfx_a64_ccap_end(k->cc, k->cd, ran, reason);
+    k->cc = NULL, k->cd = -1;
+}
+/* LAGFX_ARM64_COMPUTE_SKIP_KERNEL: one line the first time a kernel is switched off, then counts at 10 / 100 / 1000 (the counter is skip_tex_why[skip_kernel_diag]) */
+static void skip_kernel_note(lagfx_protocol_t *p, const lagfx_a64_cmp_kernel_t *kn, const char *filter) {
+    const uint64_t n = (p ? CMP(p).skip_tex_why[LAGFX_A64_SKT_KERNEL_DIAG] : 0u) + 1u;
+    if (n == 1u || n == 10u || n == 100u || n == 1000u)
+        LAGFX_LOG("g7-gpu-compute-skip-kernel: LAGFX_ARM64_COMPUTE_SKIP_KERNEL=%s switches off kernel %s (function %s): %llu dispatch(es) skipped on purpose (diagnostic; counted as skip_tex reason skip_kernel_diag; nothing else changes)",
+                  filter, kn->entry, kn->fn_name[0] ? kn->fn_name : "?", (unsigned long long)n);
+}
+
+/* Observation only (the capture): the ci that lagfx_a64_sampler_decode_ex builds from the table payload b[0..n) -> the record fields. Pure. */
+static void samp_obs_from_ci(lagfx_a64_ccap_samp_t *o, const VkSamplerCreateInfo *ci) {
+    o->decoded = true, o->min_f = (uint32_t)ci->minFilter, o->mag_f = (uint32_t)ci->magFilter, o->mip_f = (uint32_t)ci->mipmapMode, o->addr_u = (uint32_t)ci->addressModeU, o->addr_v = (uint32_t)ci->addressModeV, o->addr_w = (uint32_t)ci->addressModeW;
+    o->border = (uint32_t)ci->borderColor, o->unnorm = ci->unnormalizedCoordinates ? 1u : 0u, o->aniso = ci->anisotropyEnable ? (uint32_t)ci->maxAnisotropy : 0u, o->lod_min = ci->minLod, o->lod_max = ci->maxLod;
+}
+static void samp_obs_from_state(lagfx_a64_ccap_samp_t *o, const lagfx_sampler_state_t *ss) {
+    o->decoded = true, o->min_f = (uint32_t)ss->min_filter, o->mag_f = (uint32_t)ss->mag_filter, o->mip_f = (uint32_t)ss->mip_mode, o->addr_u = (uint32_t)ss->addr_u, o->addr_v = (uint32_t)ss->addr_v, o->addr_w = (uint32_t)ss->addr_w;
+    o->border = (uint32_t)ss->border, o->unnorm = ss->unnormalized ? 1u : 0u, o->aniso = ss->max_anisotropy > 1.0f ? (uint32_t)ss->max_anisotropy : 0u, o->lod_min = ss->lod_min, o->lod_max = ss->lod_max;
+}
+/* The table entry of Metal sampler index mi as the executor would read it, WITHOUT creating anything or counting (pure reads): source / ref / raw payload bytes / decoded state. */
+static void samp_observe_table(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, const lagfx_a64_cmp_state_t *st, int mi, lagfx_a64_ccap_samp_t *o) {
+    memset(o, 0, sizeof *o);
+    o->source = LAGFX_A64_CCAP_SRC_DEFAULT_UNSET;
+    if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->aux[0][mi].set) return;
+    o->table_ref = st->aux[0][mi].ref;
+    o->source = LAGFX_A64_CCAP_SRC_DEFAULT_UNREADABLE;
+    uint32_t e[3], len = 0, full = 0;
+    if (!lagfx_a64_objects_read_entry(p, task, o->table_ref, e) || (e[0] & 0xffu) != LAGFX_A64_OBJ_SERIALIZED || (e[0] >> 8) < 20u) return;
+    uint8_t *d = lagfx_a64_read_payload(p, task, e, &len, &full);
+    if (!d) return;
+    o->raw_len = len, o->nraw = len < sizeof o->raw ? len : (uint32_t)sizeof o->raw; memcpy(o->raw, d, o->nraw);
+    free(d);
+    if (len < 20u || lagfx_le32(o->raw) != 3u) return;
+    VkSamplerCreateInfo ci;
+    (void)lagfx_a64_sampler_decode_ex(o->raw, o->nraw, c->vk->have_sampler_anisotropy, c->vk->phys_props.limits.maxSamplerAnisotropy, c->vk->have_sampler_mirror_clamp, &ci);
+    samp_obs_from_ci(o, &ci);
+    o->source = LAGFX_A64_CCAP_SRC_TABLE;
+}
 
 /* *out = the sampler of Metal sampler index mi (VK_NULL_HANDLE = use the default one), *unnorm = it samples unnormalized (texel) coordinates. false = Vulkan refused to create one. */
 static bool table_sampler(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, const lagfx_a64_cmp_state_t *st, int mi, VkSampler *out, bool *unnorm) {
@@ -354,12 +456,21 @@ static bool table_sampler(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_t
     return true;
 }
 
-static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_rec_t *d) {
+static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_rec_t *d) {
     dctx_t *k = vctx; lagfx_a64_cmp_t *c = k->c; lagfx_protocol_t *p = k->p; struct lagfx_vk_state *vk = c->vk;
     const VkPhysicalDeviceLimits *lim = &vk->phys_props.limits;
     lagfx_a64_cmp_kernel_t *kn = kernel_get(c, p, k->task, st->pipe_ref, st->imageblock_w, st->imageblock_h);
     if (!kn) { CNTC(p, skip_no_pipe); return false; }
     uint32_t nts = 0;   /* runtime-table samplers resolved so far (skip observation only) */
+    cc_begin(k, kn, st, d);   /* compute dispatch capture (default off): records what this dispatch was given, whether it runs or not */
+    {   /* LAGFX_ARM64_COMPUTE_SKIP_KERNEL=<substring> (diagnostic, default unset): this kernel's dispatches are skipped on purpose and counted */
+        char skf[64];
+        if (lagfx_a64_cmp_skip_kernel_match(kn->entry, kn->fn_name, skf, sizeof skf)) {
+            skip_kernel_note(p, kn, skf);
+            SKT(LAGFX_A64_SKT_KERNEL_DIAG, -1, 0u, NULL);
+            return false;
+        }
+    }
     if (!lagfx_a64_cmp_tex_enabled()) for (uint32_t i = 0; i < kn->n_bind; i++) if (kn->bind[i].kind != LAGFX_A64_BIND_BUFFER) { SKT(LAGFX_A64_SKT_TEX_DISABLED, (int)i, 0u, NULL); return false; }   /* cached while the variable was set */
     uint32_t tg[3], gr[3];
     for (int i = 0; i < 3; i++) { if (!d->tg[i] || !d->n[i] || d->tg[i] > 0xffffffffull || d->n[i] > 0xffffffffull) { CNTC(p, skip_local); return false; } tg[i] = (uint32_t)d->tg[i]; }
@@ -415,6 +526,16 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
              * (not in the table / object unreadable: counted in lagfx_a64_cmp_sampler_stats) the DEFAULT sampler (LINEAR, clamp-to-edge, as the tile executor). */
             lagfx_sampler_state_t ss = lagfx_sampler_state_default();
             if (kn->bind[i].cxs) { lagfx_constexpr_sampler_t cs; if (lagfx_constexpr_sampler_decode(kn->bind[i].cxs_raw, &cs)) ss = lagfx_sampler_state_from_constexpr_norm(&cs); }
+            if (k->cc && k->cd >= 0) {   /* observation: the sampler state that is really bound */
+                lagfx_a64_ccap_samp_t so;
+                if (kn->bind[i].cxs) { memset(&so, 0, sizeof so); so.source = LAGFX_A64_CCAP_SRC_CONSTEXPR; samp_obs_from_state(&so, &ss); memcpy(so.raw, &kn->bind[i].cxs_raw, 8), so.nraw = so.raw_len = 8; }
+                else {
+                    samp_observe_table(c, p, k->task, st, mi, &so);
+                    if (tsamp[i] == VK_NULL_HANDLE) { if (so.source == LAGFX_A64_CCAP_SRC_TABLE) so.source = LAGFX_A64_CCAP_SRC_DEFAULT_CACHE_FULL; samp_obs_from_state(&so, &ss); }   /* the default sampler is what is bound */
+                }
+                lagfx_a64_ccap_obs_samp(k->cc, k->cd, kn->bind[i].binding, (uint32_t)mi, &so);
+                k->cc_obs[i] = true;
+            }
             if (tsamp[i] != VK_NULL_HANDLE) { res[i] = (lagfx_cx_res_t){ .binding = kn->bind[i].binding, .sampler = tsamp[i] }; nb_samp++; continue; }
             if (vk->sampler_cache.device == VK_NULL_HANDLE) lagfx_sampler_cache_init_caps(&vk->sampler_cache, vk->device, vk->have_sampler_anisotropy, vk->phys_props.limits.maxSamplerAnisotropy, vk->have_sampler_mirror_clamp);
             VkSampler sv = lagfx_sampler_cache_get(&vk->sampler_cache, &ss);
@@ -434,6 +555,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
             if (!o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u) { SKT(LAGFX_A64_SKT_OBJ, (int)i, tref, o); return false; }
             VkImageView v;
             if (kd == LAGFX_A64_BIND_IMAGE) {
+                cc_obs_tex(k, kn, (int)i, tref, o, LAGFX_A64_CCAP_ROLE_SAMPLED);
                 uint32_t svf = 0;
                 v = lagfx_a64_res_sample_view_for(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, any_unnorm && !kn->bind[i].dim3 && !kn->bind[i].arr, &svf);
                 sampled[nsm++] = o; nb_tex++;
@@ -444,6 +566,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
                  * dispatch (lagfx_a64_res_mapped_view). Every other description that differs from the surface is refused and counted (skip_tex + skip_mapped_view + the reason): UNSUPPORTED, not wrongly bound.
                  * Checked BEFORE the st_surr refusal: the view does not use the BGRA8 image as a storage image, so it also works on a device (Adreno 730) that cannot. */
                 const int mvk = lagfx_a64_res_mapped_view_kind(o, kn->bind[i].img_class);
+                cc_obs_tex(k, kn, (int)i, tref, o, mvk == 1 ? LAGFX_A64_CCAP_ROLE_MVIEW4 : LAGFX_A64_CCAP_ROLE_STORED);
                 if (mvk != 0) {
                     if (mvk != 1) { SKT(LAGFX_A64_SKT_MV_REFUSED, (int)i, tref, o); CNTC(p, skip_mapped_view); if (mvk == 2) CNTC(p, mv_refuse_class); else if (mvk == 3) CNTC(p, mv_refuse_format); else CNTC(p, mv_refuse_geometry); return false; }
                     for (uint32_t q = 0; q < nmv; q++) if (mview[q]->ms == o->ms) { SKT(LAGFX_A64_SKT_MV_ALIAS_BIND, (int)i, tref, o); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }   /* two views of one surface in ONE dispatch: the second copy-out would overwrite the first */
@@ -463,6 +586,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
         if (mi < 0 || (uint32_t)mi >= LAGFX_A64_CMP_MAX_SLOTS || !st->buf[mi].bound) { CNTC(p, skip_unbound); return false; }
         lagfx_a64_obj_t *o = lagfx_a64_res_object(k->x, st->buf[mi].ref);
         uint64_t off = st->buf[mi].off;
+        if (k->cc && k->cd >= 0) { lagfx_a64_ccap_obs_buf(k->cc, k->cd, kn->bind[i].binding, (uint32_t)mi, st->buf[mi].ref, o, off, kn->bind[i].writable != 0, o ? "" : "unresolved"); k->cc_obs[i] = true; }
         if (!o || o->kind != LAGFX_A64_BUFFER || !o->buf || off >= o->length) { CNTC(p, skip_unbound); return false; }
         if (off % al) { CNTC(p, skip_unaligned); return false; }
         VkDeviceSize range = o->length - off;
@@ -475,10 +599,12 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
         for (uint32_t b = 0; b < nsm; b++) if (sampled[b]->ms == mview[a]->ms) { SKT(LAGFX_A64_SKT_MV_ALIAS_SAMPLED, -1, 0u, mview[a]); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
         for (uint32_t b = 0; b < nst; b++) if (stored[b] != mview[a] && stored[b]->ms == mview[a]->ms) { SKT(LAGFX_A64_SKT_MV_ALIAS_STORED, -1, 0u, mview[a]); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
     }
+    if (k->cc && k->cd >= 0) lagfx_a64_ccap_pre(k->cc, k->cd), k->cc_pre = true;   /* read-only snapshots of what this dispatch reads / will overwrite, recorded BEFORE it */
     for (uint32_t i = 0; i < nmv; i++) lagfx_a64_res_mapped_view_pre(k->x, mview[i]);
     if (!lagfx_cx_record(pc->pipe, lagfx_a64_res_cmdbuf(k->x), res, kn->n_bind, NULL, 0, gr[0], gr[1], gr[2])) { CNTC(p, skip_desc); return false; }
     for (uint32_t i = 0; i < nw; i++) lagfx_a64_res_buf_written(k->x, wobj[i]);
     for (uint32_t i = 0; i < nmv; i++) lagfx_a64_res_mapped_view_post(k->x, mview[i]);
+    if (k->cc && k->cd >= 0) lagfx_a64_ccap_post(k->cc, k->cd);   /* ... and of what it wrote (after the view's copy-out) */
     CMP(p).mv_binds += nmv;
     for (uint32_t i = 0; i < nst; i++) lagfx_a64_res_tex_written(k->x, stored[i]);   /* storage-image outputs: owed for write-back even if the wire resource list omitted them */
     CNTC(p, dispatches); CMP(p).groups += (uint64_t)gr[0] * gr[1] * gr[2];
@@ -486,10 +612,18 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
     return true;
 }
 
+static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx_a64_cmp_rec_t *d) {
+    dctx_t *k = vctx;
+    k->cc = NULL, k->cd = -1;
+    const bool ok = do_dispatch_core(vctx, st, d);
+    cc_finish(k, st, ok);
+    return ok;
+}
+
 void lagfx_a64_cmp_segment(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, lagfx_a64_rexec_t *x, const lagfx_task_entry_t *task, const uint8_t *body, uint64_t len) {
     if (!c || !p || !x || !task) return;
     lagfx_a64_cmp_state_t st; memset(&st, 0, sizeof st);
-    dctx_t k = { c, p, x, task };
+    dctx_t k = { .c = c, .p = p, .x = x, .task = task, .cd = -1 };
     (void)lagfx_a64_cmp_walk(p, body, len, &st, do_dispatch, &k);
 }
 

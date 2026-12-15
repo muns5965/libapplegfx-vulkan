@@ -24,6 +24,16 @@ typedef struct { uint32_t w, h, rx, ry, rw, rh, a0, r_gt0_a0, r_only_a0, r_sat, 
 bool lagfx_a64_cap_margin_probe(uint32_t w, uint32_t h, const void *rgba16f, uint64_t row_bytes, uint64_t buf_bytes, const uint32_t rect[4], lagfx_a64_margin_probe_t *o);
 int lagfx_a64_cap_margin_line(const lagfx_a64_margin_probe_t *m, uint64_t frame_id, uint64_t swap_id, uint64_t mapping_id, uint64_t page_hash, char *buf, size_t n);
 
+/* Helpers for the compute dispatch capture (src/protocol/arm64_ccap.c; pure C, no Vulkan): they write into the SAME index.txt / directory as the render capture. sink_ready = LAGFX_ARM64_DUMP=1 with an open
+ * LAGFX_ARM64_DUMP_DIR. run_check starts a fresh run after lagfx_a64_capture_end_run. header writes cap_header / cap_run / cap_window_cfg once per run (shared with the render writer). put_named writes
+ * <prefix><fnv1a64>.bin (identical bytes once); the caller owns the budget. */
+bool lagfx_a64_capture_xspv_on(void);   /* LAGFX_ARM64_DUMP_EXEC_SPV=1 or LAGFX_ARM64_DUMP_COMPUTE set (not 0): keep the executed fragment SPIR-V of each draw and store it as a blob (own budget LAGFX_ARM64_DUMP_EXEC_SPV_MAX, default 16 MiB) */
+bool lagfx_a64_capture_sink_ready(void);
+void lagfx_a64_capture_run_check(void);
+void lagfx_a64_capture_header(void);
+void lagfx_a64_capture_line(const char *line);
+int lagfx_a64_capture_put_named(const char *prefix, const void *data, uint64_t bytes, char *name, size_t n, uint64_t *hash, bool *existed);
+
 #ifdef LAGFX_HAVE_VULKAN
 #include <vulkan/vulkan.h>
 #include "arm64_resources.h"
@@ -48,6 +58,8 @@ typedef struct {
     lagfx_a64_obj_t *ib;
     uint32_t pipe_ref; uint64_t pipe_gen, pipe_hash;
     const uint32_t *vs, *fs; size_t vs_bytes, fs_bytes;
+    /* the fragment module that was EXECUTED by this draw (fs_run=): src = "orig" (the original SPIR-V above), "rt" (runtime-specialized, id = its SPIR-V hash), "tbl:<name>" (pre-built table entry), "var" (unnormalized-sampler / msfetch / swizzle variant: id and bytes 0, not retained), "" = none (draw not executed). fs_run_spv (may be NULL) = the executed words, stored as a blob when LAGFX_ARM64_DUMP_EXEC_SPV=1 / LAGFX_ARM64_DUMP_COMPUTE is set. */
+    uint64_t fs_run_id, fs_run_bytes; char fs_run_src[48]; const uint32_t *fs_run_spv;
     uint32_t vtx_slot; lagfx_a64_obj_t *vb; uint64_t vb_off; uint32_t vtx_stride;
     uint32_t vtx_step_func, vtx_step_rate;   /* MTLVertexStepFunction / step rate of stream 0 as the descriptor serialized them (perVertex / 1 when not serialized) */
     uint32_t n_stream; struct { uint32_t slot, stride, step_func, step_rate; } stream[4];   /* n_stream >= 2: every vertex stream (stream 0 = vtx_slot / vb); streams 1.. are also recorded as binds of kind LAGFX_A64_BIND_VERTEX */

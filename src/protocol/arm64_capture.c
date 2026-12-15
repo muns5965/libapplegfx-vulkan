@@ -3,6 +3,7 @@
  */
 #include "arm64_capture.h"
 #include "arm64_capture_rec.h"
+#include "arm64_ccap.h"
 #include "arm64_dump.h"
 #include "arm64_pipeline.h"
 #include "../common/log.h"
@@ -327,6 +328,7 @@ static struct {
     /* composite-pass priority (LAGFX_ARM64_DUMP_COMPOSITE, default 1920x1080): render targets of the dependency sizes seen so far, and what the composite selection decided */
     struct { uint32_t task, ref, prod_pass_n; uint64_t gen; uint32_t w, h; } dep[32]; uint32_t ndep, depw; uint32_t comp_passes, comp_drop_budget, comp_drop_nodep, comp_deps_seen, comp_draws_dephit, comp_draws_nodephit;
     /* LAGFX_ARM64_DUMP_FINAL (final display-mapped pass dump): own byte budget and counters (see fin_* below) */
+    bool blob_xspv; uint64_t xspv_bytes; uint32_t xspv_drop;   /* the blob being written is an executed fragment module: own budget (LAGFX_ARM64_DUMP_EXEC_SPV_MAX) */
     bool blob_final; uint64_t fin_bytes; uint32_t fin_budget_drop, fin_trunc, fin_ring_hits, fin_no_match, fin_written, fin_old_draws; _Atomic uint32_t fin_passes_seen; uint64_t fin_swaps;   /* fin_passes_seen: bumped by the record side (fin_decide, no F_mu) and printed by the writer thread (fin_suffix, F_mu held) */
     uint32_t execs;
     uint64_t total;             /* new blob bytes written */
@@ -406,6 +408,7 @@ void lagfx_a64_capture_reset(void) {
     memset(&G_d, 0, sizeof G_d);
     atomic_store(&G_tot_skipped_cap, 0), atomic_store(&G_tot_failed, 0);
     lagfx_a64_reshist_reset();
+    lagfx_a64_ccap_reset();
 }
 static void cap_stats_get(cap_stats_t *o) {
     o->begun = C.exec_begun, o->done = C.exec_done, o->failed = C.exec_failed, o->last_begin = C.last_begin_exec, o->recorded = C.recorded, o->written = C.written_draws;
@@ -427,6 +430,11 @@ static uint64_t small_max(void) { return env_u64("LAGFX_ARM64_DUMP_SMALL_MAX", 4
 static uint64_t small_reserve(void) { const char *t = getenv("LAGFX_ARM64_DUMP_DATA_MAX_TOTAL"), *r = getenv("LAGFX_ARM64_DUMP_SMALL_RESERVE"); return env_u64("LAGFX_ARM64_DUMP_SMALL_RESERVE", (t && t[0] && !(r && r[0])) ? 0 : (48ull << 20)); }
 static uint64_t max_total(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_TOTAL", 128ull << 20); }
 static uint64_t max_exec(void) { return env_u64("LAGFX_ARM64_DUMP_DATA_MAX_EXEC", 64ull << 20); }
+/* The EXECUTED fragment SPIR-V of every draw (fs_run=) is stored as a blob when LAGFX_ARM64_DUMP_EXEC_SPV=1 or LAGFX_ARM64_DUMP_COMPUTE is set (default off). It has its OWN budget
+ * (LAGFX_ARM64_DUMP_EXEC_SPV_MAX, default 16 MiB of new blob bytes per run) so that the render total cap can never drop it. */
+bool lagfx_a64_capture_xspv_on(void) { const char *e = getenv("LAGFX_ARM64_DUMP_EXEC_SPV"), *c = getenv("LAGFX_ARM64_DUMP_COMPUTE"); return (e && e[0] == '1' && !e[1]) || (c && c[0] && !(c[0] == '0' && !c[1])); }
+static bool xspv_on(void) { return lagfx_a64_capture_xspv_on(); }
+static uint64_t xspv_max(void) { return env_u64("LAGFX_ARM64_DUMP_EXEC_SPV_MAX", 16ull << 20); }
 /* Per-exec key-buffer reserve (default 0 = off, old behaviour): once an exec has spent max_exec on large textures, buffers (vertex/index/uniform data, each <= LAGFX_ARM64_DUMP_SMALL_MAX) are still
  * admitted up to this many extra bytes per exec. Textures never use it. The total cap (with its small reserve) still applies in put_blob. */
 static uint64_t key_reserve(void) { return env_u64("LAGFX_ARM64_DUMP_EXEC_KEY_RESERVE", 0); }
@@ -561,7 +569,7 @@ typedef struct { uint32_t binding, ref, prod_pass_n, w, h; uint64_t gen; bool ge
 typedef struct {
     uint32_t pass, n, seq; char skip[24];
     lagfx_a64_cap_draw_in_t in;
-    int vs_spv, fs_spv, vb_snap, ib_snap, bind_snap[LAGFX_A64_MAX_BINDINGS];
+    int vs_spv, fs_spv, fsrun_spv, vb_snap, ib_snap, bind_snap[LAGFX_A64_MAX_BINDINGS];
     bool comp; uint64_t mono_ms; uint32_t ntex, ndephit; cdep_hit_t dh[4];   /* composite pass: textures this draw samples that are recorded dependency targets */
 } cdraw_t;
 typedef struct { uint64_t hash; uint32_t *w; size_t bytes; } cspv_t;
@@ -681,13 +689,15 @@ static uint32_t put_blob(const void *data, uint64_t bytes, uint64_t full) {
     const bool fok = C.blob_focus && bytes <= focus_blob_max() && C.focus_bytes + bytes <= focus_max_bytes();
     const bool nok = C.blob_named && C.named_bytes + bytes <= named_bytes_max();
     const bool finok = C.blob_final && C.fin_bytes + bytes <= fin_total();
+    const bool xok = C.blob_xspv && C.xspv_bytes + bytes <= xspv_max();
+    if (C.blob_xspv && !xok) { C.xspv_drop++; return 0; }   /* own budget spent: not charged to (and never rescued by) the render total */
     if (C.blob_final && !finok) { C.fin_budget_drop++; return 0; }   /* final dump: its own budget; the record is still written, with blob=0 */
-    if (C.total + bytes > max_total() && !fok && !nok && !finok && !(bytes <= small_max() && C.total + bytes <= max_total() + small_reserve())) { W_SKIP(); C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
+    if (C.total + bytes > max_total() && !fok && !nok && !finok && !xok && !(bytes <= small_max() && C.total + bytes <= max_total() + small_reserve())) { W_SKIP(); C.drop_total++; set_stop(STOP_TOTAL_CAP); return 0; }
     char name[96];
     bool existed;
     int variant = write_unique(name, sizeof name, "cap_", h, ".bin", data, bytes, &existed);
     if (variant < 0) { W_FAIL(); set_stop(STOP_FILE_ERR); t_job_failed = true; return 0; }
-    if (!existed) { C.total += bytes, W_CNT(bytes, bytes); if (C.blob_focus) C.focus_bytes += bytes; if (C.blob_named) C.named_bytes += bytes; if (C.blob_final) C.fin_bytes += bytes; }
+    if (!existed) { if (!C.blob_xspv) C.total += bytes; W_CNT(bytes, bytes); if (C.blob_focus) C.focus_bytes += bytes; if (C.blob_named) C.named_bytes += bytes; if (C.blob_final) C.fin_bytes += bytes; if (C.blob_xspv) C.xspv_bytes += bytes; }
     uint32_t id = ++C.next_blob;
     if (C.nblobs < BLOB_TAB) C.blobs[C.nblobs].hash = h, C.blobs[C.nblobs].bytes = bytes, C.blobs[C.nblobs].full = full, C.blobs[C.nblobs].id = id, C.blobs[C.nblobs].variant = (uint32_t)variant, C.nblobs++;
     iline("cap_blob id=%u file=%s bytes=%llu full=%llu trunc=%d hash=%016llx", id, name, (unsigned long long)bytes, (unsigned long long)full, bytes < full, (unsigned long long)h);
@@ -1105,6 +1115,7 @@ void lagfx_a64_cap_draw(lagfx_a64_cap_t *c, uint32_t n, const char *skip, const 
         if (!q->ndephit) C.comp_draws_nodephit++; else C.comp_draws_dephit++;
     }
     q->vs_spv = spv_get(c, d->vs, d->vs_bytes), q->fs_spv = spv_get(c, d->fs, d->fs_bytes);
+    q->fsrun_spv = xspv_on() && d->fs_run_spv ? spv_get(c, d->fs_run_spv, (size_t)d->fs_run_bytes) : -1;
     q->vb_snap = q->ib_snap = -1;
     for (uint32_t i = 0; i < LAGFX_A64_MAX_BINDINGS; i++) q->bind_snap[i] = -1;
     c->passes[c->npasses - 1u].ndraw++;
@@ -1240,7 +1251,9 @@ static const char *kind_name(uint32_t k) {
                  case LAGFX_A64_BIND_INPUT: return "input"; case LAGFX_A64_BIND_STORAGE_IMAGE: return "storage_image"; default: return "unknown"; }
 }
 
-static void write_all(lagfx_a64_cap_t *c) {
+static pthread_mutex_t G_hdr_mu = PTHREAD_MUTEX_INITIALIZER;   /* the header is written once per run by whoever comes first: the render writer, or the compute dispatch capture (arm64_ccap.c) */
+static void header_once(void) {
+    pthread_mutex_lock(&G_hdr_mu);
     if (!C.header) {
         C.header = true;
         C.next_blob = C.next_img = C.next_buf = C.next_samp = C.next_pass = 0, C.nblobs = 0;
@@ -1259,6 +1272,23 @@ static void write_all(lagfx_a64_cap_t *c) {
                   ps && phi != UINT64_MAX ? (unsigned long long)phi : 0ull, rf && rf[0] ? rf : "none");
         }
     }
+    pthread_mutex_unlock(&G_hdr_mu);
+}
+/* ---- helpers for the compute dispatch capture (arm64_ccap.c): same index.txt, same directory, own blob namespace (ccap_<hash>.bin) and own budget (kept by the caller) ---- */
+bool lagfx_a64_capture_sink_ready(void) { return lagfx_a64_dump_dir_fd() >= 0 && lagfx_a64_dump_index_fd() >= 0; }
+void lagfx_a64_capture_run_check(void) { if (atomic_exchange(&G_ended, false)) lagfx_a64_capture_reset(); (void)run_id(); }
+void lagfx_a64_capture_header(void) { header_once(); }
+void lagfx_a64_capture_line(const char *l) { iline("%s", l); }
+/* Writes data as <prefix><fnv64 of the bytes>.bin in the dump directory (identical bytes: one file; a same-key file with other bytes gets a _N suffix). 0 = ok, existed says whether it was already there. -1 = write error. */
+int lagfx_a64_capture_put_named(const char *prefix, const void *data, uint64_t bytes, char *name, size_t n, uint64_t *hash, bool *existed) {
+    if (!data || !bytes) return -1;
+    uint64_t h = lagfx_a64_hash64_fast(data, (size_t)bytes);
+    if (hash) *hash = h;
+    return write_unique(name, n, prefix, h, ".bin", data, bytes, existed) < 0 ? -1 : 0;
+}
+
+static void write_all(lagfx_a64_cap_t *c) {
+    header_once();
     bool png = getenv("LAGFX_ARM64_DUMP_DATA_PNG") && getenv("LAGFX_ARM64_DUMP_DATA_PNG")[0] == '1';
     for (uint32_t pi = 0; pi < c->npasses; pi++) {
         cpass_t *q = &c->passes[pi];
@@ -1307,6 +1337,10 @@ static void write_all(lagfx_a64_cap_t *c) {
             uint32_t vs = d->vs_spv >= 0 ? put_blob(c->spv[d->vs_spv].w, c->spv[d->vs_spv].bytes, c->spv[d->vs_spv].bytes) : 0;
             uint32_t fs = d->fs_spv >= 0 ? put_blob(c->spv[d->fs_spv].w, c->spv[d->fs_spv].bytes, c->spv[d->fs_spv].bytes) : 0;
             C.blob_named = false;
+            uint32_t fsrun_blob = 0;
+            if (d->fsrun_spv >= 0) { C.blob_xspv = true; fsrun_blob = put_blob(c->spv[d->fsrun_spv].w, c->spv[d->fsrun_spv].bytes, c->spv[d->fsrun_spv].bytes); C.blob_xspv = false; }
+            char fsr[120];
+            if (in->fs_run_src[0]) snprintf(fsr, sizeof fsr, "%016llx:%llu:%s", (unsigned long long)in->fs_run_id, (unsigned long long)in->fs_run_bytes, in->fs_run_src); else snprintf(fsr, sizeof fsr, "-");
             if (q->named) {
                 if (d->vb_snap >= 0) { nm_vb++; if (c->snaps[d->vb_snap].blob_id) nm_vb_ok++; }
                 for (uint32_t b = 0; b < in->nbind; b++) if ((in->binds[b].kind == LAGFX_A64_BIND_BUFFER || in->binds[b].kind == LAGFX_A64_BIND_VERTEX) && d->bind_snap[b] >= 0) { nm_buf++; if (c->snaps[d->bind_snap[b]].blob_id) nm_buf_ok++; }
@@ -1328,12 +1362,12 @@ static void write_all(lagfx_a64_cap_t *c) {
             snprintf(cf, sizeof cf, "%u,%u,%u,%u", in->color_fmts[0], in->color_fmts[1], in->color_fmts[2], in->color_fmts[3]);
             iline("cap_draw n=%u seq=%u skip=%s pass=%u task=%u tag=%u prim=%u indexed=%u count=%llu instances=%llu first_vertex=%llu base_vertex=%lld base_instance=%llu index_start=%u index_type=%u index_off=%llu index_buf=%u "
                   "pipe_ref=%u pipe_gen=%llu pipe_hash=%016llx vs_spv=%u fs_spv=%u vtx_buf_slot=%u vtx_buf=%u vtx_off=%llu vtx_stride=%u vtx_in=%s vtx_cls=%s vtx_fmt=%016llx,%u vtx_attrs=%s vp=%s sc=%u,%u,%u,%u cull=%u winding=%u bias=%s "
-                  "blend_set=%u blend=%u blend_rgb=%u,%u,%u blend_a=%u,%u,%u write_mask=%u ncolor_fmts=%u color_fmts=%s depth_test=%u depth_write=%u depth_cmp=%u stencil_test=%u sref=%u,%u nbind=%u blend_const=%s stencil_f=%u,%u,%u,%u,%u,%u stencil_b=%u,%u,%u,%u,%u,%u vtx_step=%u,%u%s%s%s%s%s",
+                  "blend_set=%u blend=%u blend_rgb=%u,%u,%u blend_a=%u,%u,%u write_mask=%u ncolor_fmts=%u color_fmts=%s depth_test=%u depth_write=%u depth_cmp=%u stencil_test=%u sref=%u,%u nbind=%u blend_const=%s stencil_f=%u,%u,%u,%u,%u,%u stencil_b=%u,%u,%u,%u,%u,%u vtx_step=%u,%u%s%s%s%s%s fs_run=%s fs_run_spv=%u",
                   d->n, d->seq, d->skip, q->id, c->task, in->tag, in->prim, in->indexed, (unsigned long long)in->count, (unsigned long long)in->instances, (unsigned long long)in->first_vertex, (long long)in->base_vertex,
                   (unsigned long long)in->base_instance, in->index_start, in->index_type, (unsigned long long)in->index_off, ib, in->pipe_ref, (unsigned long long)in->pipe_gen, (unsigned long long)in->pipe_hash, vs, fs,
                   in->vtx_slot, vb, (unsigned long long)in->vb_off, in->vtx_stride, vi, vc, (unsigned long long)in->vtx_fmt_mask, in->vtx_fmt_valid, at, vp, in->sc[0], in->sc[1], in->sc[2], in->sc[3], in->cull, in->winding, bias, in->blend_set, in->blend, in->blend_rgb[0], in->blend_rgb[1],
                   in->blend_rgb[2], in->blend_a[0], in->blend_a[1], in->blend_a[2], in->write_mask, in->ncolor_fmts, cf, in->depth_test, in->depth_write, in->depth_cmp, in->stencil_test, in->sref[0], in->sref[1], in->nbind, bcs, in->stencil_f[0], in->stencil_f[1], in->stencil_f[2], in->stencil_f[3], in->stencil_f[4], in->stencil_f[5], in->stencil_b[0], in->stencil_b[1], in->stencil_b[2], in->stencil_b[3], in->stencil_b[4], in->stencil_b[5],
-                  in->vtx_step_func, in->vtx_step_rate, vns_k, vns, vst_k, vst, vas);
+                  in->vtx_step_func, in->vtx_step_rate, vns_k, vns, vst_k, vst, vas, fsr, fsrun_blob);
             if (q->named || q->focus || q->fin)   /* coordinates, one line per draw of a focus / named / composite pass: guest (Metal) values, what Vulkan got, the target; mono_ms = CLOCK_MONOTONIC ms */
                 iline("cap_draw_coord draw=%u pass=%u process_pass=%u exec=%u rt=%ux%u mono_ms=%llu swap_events=%llu guest_vp_set=%u guest_vp=%.9g,%.9g,%.9g,%.9g guest_sc_set=%u guest_sc=%u,%u,%u,%u vk_status=%u vk_vp=%.9g,%.9g,%.9g,%.9g,%.9g,%.9g vk_sc=%d,%d,%d,%d",
                       d->n, q->id, q->pass_n, c->exec, in->rt_w, in->rt_h, (unsigned long long)d->mono_ms, (unsigned long long)in->swap_events, in->mvp_set, (double)in->vp[0], (double)in->vp[1], (double)in->vp[2], (double)in->vp[3],
@@ -1429,6 +1463,7 @@ static void emit_window(lagfx_a64_cap_t *c) {
     iline("cap_composite passes_selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u draws_sampling_dependency=%u draws_not_sampling_dependency=%u (composite = target LAGFX_ARM64_DUMP_COMPOSITE after a dependency-size target; dropped_no_dependency = a composite-size pass came before any dependency target; dropped_budget = pass cap or named draw budget)",
           C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen, C.comp_draws_dephit, C.comp_draws_nodephit);
     CAP_LOG("g7-capture-composite: run_id=%s selected=%u dropped_no_dependency=%u dropped_budget=%u dependency_targets_seen=%u", run_id(), C.comp_passes, C.comp_drop_nodep, C.comp_drop_budget, C.comp_deps_seen);
+    if (xspv_on()) iline("cap_xspv enabled=1 bytes=%llu max=%llu dropped=%u", (unsigned long long)C.xspv_bytes, (unsigned long long)xspv_max(), C.xspv_drop);   /* executed fragment SPIR-V blobs (fs_run_spv=): their own budget, cumulative, last line wins */
     uint64_t rlo, rhi;
     bool rng = draw_range(&rlo, &rhi);
     char finsfx[160]; fin_suffix(finsfx, sizeof finsfx);

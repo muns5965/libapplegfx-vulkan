@@ -1785,6 +1785,8 @@ struct lagfx_a64_rexec {
     struct { VkBuffer b; VkDeviceMemory m; } *snap; uint32_t nsnap, capsnap;   /* capture snapshots (TRANSFER_DST), freed with the exec */
     void (*hook)(void *, bool); void *hook_ctx;
     void (*hook2)(void *, bool); void *hook2_ctx;   /* a second, independent finish hook (LAGFX_ARM64_NAN_ATTR); the capture keeps `hook` */
+    void (*hook3)(void *, bool); void *hook3_ctx;   /* a third one: the compute dispatch capture (LAGFX_ARM64_DUMP_COMPUTE, arm64_ccap.c) */
+    void *ccap;                                     /* the compute capture context of THIS exec (owned by arm64_ccap.c, freed by its finish hook) */
     struct a64_undo *undo;   /* lagfx_a64_res_begin_undoable: what lagfx_a64_res_abort puts back */
 };
 
@@ -2369,6 +2371,9 @@ bool lagfx_a64_res_gather_record(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b, uint6
 
 void lagfx_a64_res_set_finish_hook(lagfx_a64_rexec_t *x, void (*fn)(void *, bool), void *ctx) { if (x) x->hook = fn, x->hook_ctx = ctx; }
 void lagfx_a64_res_set_finish_hook2(lagfx_a64_rexec_t *x, void (*fn)(void *, bool), void *ctx) { if (x) x->hook2 = fn, x->hook2_ctx = ctx; }
+void lagfx_a64_res_set_finish_hook3(lagfx_a64_rexec_t *x, void (*fn)(void *, bool), void *ctx) { if (x) x->hook3 = fn, x->hook3_ctx = ctx; }
+void *lagfx_a64_res_ccap_get(lagfx_a64_rexec_t *x) { return x ? x->ccap : NULL; }
+void lagfx_a64_res_ccap_set(lagfx_a64_rexec_t *x, void *c) { if (x) x->ccap = c; }
 
 static bool snap_alloc(lagfx_a64_rexec_t *x, VkDeviceSize size, VkBuffer *b, uint8_t **map) {
     if (x->nsnap == x->capsnap) {
@@ -2438,6 +2443,57 @@ bool lagfx_a64_res_snap_texture(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool t
     return true;
 }
 
+/* Rows [y0, y0 + rows) of level 0 / layer 0 of a 2D colour texture, tight (w * bpp per row). Compute capture only (a head / tail band of a surface that is too big for the budget). */
+bool lagfx_a64_res_snap_texture_rows(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint32_t y0, uint32_t rows, lagfx_a64_snap_t *s) {
+    if (o && o->samples_req > 1u && x) { x->p->diag2.exec.msaa.capture_ms_skipped++; return false; }
+    if (!x || !o || !s || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || !o->img || is_tex3d(o) || !rows || y0 >= o->height || rows > o->height - y0 || o_compressed(o)) return false;
+    const uint64_t sz = (uint64_t)o->width * rows * o->bpp;
+    VkBuffer b; uint8_t *mp;
+    if (!snap_alloc(x, sz, &b, &mp)) return false;
+    barrier(x->cb);
+    VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageOffset = { 0, (int32_t)y0, 0 }, .imageExtent = { o->width, rows, 1 } };
+    lagfx_translate_blit_cmd_buffer_image(x->cb, b, o->img, &r, false);
+    host_barrier(x->m, x->cb);
+    barrier(x->cb);
+    s->data = mp, s->bytes = sz, s->full = (uint64_t)o->width * o->height * o->bpp, s->off = (uint64_t)y0 * o->width * o->bpp;
+    return true;
+}
+
+bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj_t *o, lagfx_a64_mapped_info_t *out) {
+    memset(out, 0, sizeof *out);
+    if (!x || !x->p || !x->t) return false;
+    lagfx_protocol_t *p = x->p; const lagfx_task_entry_t *t = x->t;
+    uint8_t eb[12];
+    if (!lagfx_arm64_task_read(p, t, t->objects_addr + (uint64_t)ref * 12u, eb, 12)) return false;
+    const uint32_t e0 = lagfx_le32(eb), e1 = lagfx_le32(eb + 4), e2 = lagfx_le32(eb + 8);
+    if ((e0 & 0xffu) != 11u) return false;
+    const uint32_t size = e0 >> 8; const uint64_t at = (uint64_t)e2 << 32 | e1;
+    uint8_t h[20 + 64]; memset(h, 0, sizeof h);
+    const uint32_t n = size < sizeof h ? size : (uint32_t)sizeof h;
+    if (size < 24u || !lagfx_arm64_task_read(p, t, at, h, n)) return false;
+    out->mapping = (uint32_t)lagfx_le64(h), out->tag = lagfx_le32(h + 8);
+    const uint8_t *d = h + 20;
+    out->mtl_fmt = out->tag == 0x39u ? (uint32_t)(d[1] | d[2] << 8) : (uint32_t)(d[2] | d[3] << 8);
+    out->ok = true;
+    uint8_t sd[256]; size_t sn = 0;
+    if (!ms_get_desc(p, out->mapping, sd, &sn)) return true;
+    out->desc_n = (uint32_t)sn; out->desc_len = sn < sizeof out->desc ? (uint32_t)sn : (uint32_t)sizeof out->desc; memcpy(out->desc, sd, out->desc_len);
+    out->fourcc = lagfx_guest_surface_fourcc(sd, sn);
+    lagfx_guest_surface_t gs; memset(&gs, 0, sizeof gs);
+    if (out->fourcc == LAGFX_FOURCC_422F) {
+        lagfx_guest_surface_t gc; memset(&gc, 0, sizeof gc);
+        out->dec = lagfx_guest_surface_decode_422f_plane(sd, sn, 1u, &gs) == LAGFX_OK;
+        out->c_dec = lagfx_guest_surface_decode_422f_plane(sd, sn, 2u, &gc) == LAGFX_OK;
+        if (out->c_dec) out->c_first_offset = gc.first_offset, out->c_width = gc.width, out->c_height = gc.height, out->c_row_bytes = gc.row_bytes;
+    } else out->dec = lagfx_guest_surface_decode_any(sd, sn, &gs) == LAGFX_OK;
+    if (out->dec) out->surf_w = gs.width, out->surf_h = gs.height, out->bpp = gs.bpp, out->first_offset = gs.first_offset, out->row_bytes = gs.row_bytes, out->alloc = gs.alloc, out->plane = gs.plane;
+    if (o && o->ms && o->ms->p541_y && o->ms->p541_c) {
+        out->have_p541 = true, out->p541_y = o->ms->p541_y, out->p541_c = o->ms->p541_c;
+        out->p541_y_bytes = (uint64_t)o->ms->w * o->ms->h, out->p541_c_bytes = (uint64_t)lagfx_p422_chroma_width(o->ms->w) * 2u * o->ms->h;
+    }
+    return true;
+}
+
 /* ---- completion ---- */
 
 static void exec_hook(lagfx_a64_rexec_t *x, bool done) {
@@ -2450,6 +2506,11 @@ static void exec_hook(lagfx_a64_rexec_t *x, bool done) {
         void (*fn2)(void *, bool) = x->hook2;
         x->hook2 = NULL;
         fn2(x->hook2_ctx, done);
+    }
+    if (x->hook3) {
+        void (*fn3)(void *, bool) = x->hook3;
+        x->hook3 = NULL, x->ccap = NULL;
+        fn3(x->hook3_ctx, done);
     }
 }
 

@@ -116,7 +116,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 /* LAGFX_ARM64_COMPUTE=1 (read at every call). */
 /* skip_tex by reason (observation only; every skip_tex is exactly one of these): see SKT() in arm64_compute.c. LAGFX_A64_SKT_LOG = how many skips of a run log the binding that fired. */
 enum { LAGFX_A64_SKT_TEX_DISABLED = 0, LAGFX_A64_SKT_SAMPLER_TABLE, LAGFX_A64_SKT_SAMPLER_DEFAULT, LAGFX_A64_SKT_PREPARE, LAGFX_A64_SKT_OBJ, LAGFX_A64_SKT_MV_REFUSED, LAGFX_A64_SKT_MV_ALIAS_BIND, LAGFX_A64_SKT_MV_DEVICE,
-       LAGFX_A64_SKT_LINEAR_SURR, LAGFX_A64_SKT_VIEW_NULL, LAGFX_A64_SKT_RW_SAME, LAGFX_A64_SKT_MV_ALIAS_SAMPLED, LAGFX_A64_SKT_MV_ALIAS_STORED, LAGFX_A64_SKT_COUNT };
+       LAGFX_A64_SKT_LINEAR_SURR, LAGFX_A64_SKT_VIEW_NULL, LAGFX_A64_SKT_RW_SAME, LAGFX_A64_SKT_MV_ALIAS_SAMPLED, LAGFX_A64_SKT_MV_ALIAS_STORED, LAGFX_A64_SKT_KERNEL_DIAG, LAGFX_A64_SKT_COUNT };   /* KERNEL_DIAG: LAGFX_ARM64_COMPUTE_SKIP_KERNEL=<substring> named this kernel (diagnostic switch, default unset): the dispatch is skipped ON PURPOSE */
 #define LAGFX_A64_SKT_LOG 24u
 const char *lagfx_a64_cmp_skip_tex_name(int why);
 bool lagfx_a64_cmp_enabled(void);
@@ -135,6 +135,7 @@ typedef struct {
     uint8_t *spv; size_t spv_len; char entry[48];
     uint32_t n_bind; lagfx_a64_bind_t bind[LAGFX_A64_MAX_BINDINGS];
     uint64_t blob_hash;   /* identity of what it was resolved from (0 = never replaced) */
+    char fn_name[64]; uint64_t spv_hash, lib_hash;   /* metallib function name / hash of the translated SPIR-V / hash of the metallib it came from (observation: capture + LAGFX_ARM64_COMPUTE_SKIP_KERNEL; fn_name / lib_hash stay empty for a custom resolver) */
 } lagfx_a64_cmp_kernel_t;
 typedef bool (*lagfx_a64_cmp_resolver_t)(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out);
 

@@ -62,14 +62,14 @@ static lagfx_device_t *g_dev;
 
 /* the fake shell's surfaces (mapping 7 and 8); the descriptor layout is surface_writeback.c's (+0 page list, +4 fourcc, +0x18 alloc, +0x20 w, +0x28 h, +0x30 row, +0x60 first) */
 #define SURF_BGRA 0x42475241u
-typedef struct { uint32_t id, w, h, row, first, list_pfn, pg_pfn0, npages; } surf_t;
+typedef struct { uint32_t id, w, h, row, first, list_pfn, pg_pfn0, npages, fourcc; } surf_t;   /* fourcc 0 = BGRA (tests/arm64-compute-ccap-unit.c uses '422f') */
 static surf_t g_surf[2];
 static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len) {
     (void)o;
     const surf_t *s = id == g_surf[0].id ? &g_surf[0] : id == g_surf[1].id ? &g_surf[1] : NULL;
     if (!s || !s->w || cap < 0x70) return false;
     uint8_t d[0x70]; memset(d, 0, sizeof d);
-    uint32_t l = ((s->list_pfn << 14) >> 12) | 1u, fcc = SURF_BGRA; uint64_t alloc = (uint64_t)s->row * s->h, w = s->w, h = s->h, row = s->row;
+    uint32_t l = ((s->list_pfn << 14) >> 12) | 1u, fcc = s->fourcc ? s->fourcc : SURF_BGRA; uint64_t alloc = (uint64_t)s->row * s->h, w = s->w, h = s->h, row = s->row;
     memcpy(d, &l, 4); memcpy(d + 4, &fcc, 4); memcpy(d + 0x18, &alloc, 8); memcpy(d + 0x20, &w, 8); memcpy(d + 0x28, &h, 8); memcpy(d + 0x30, &row, 8); memcpy(d + 0x60, &s->first, 4);
     memcpy(out, d, sizeof d); *len = sizeof d;
     return true;
@@ -263,7 +263,7 @@ typedef struct { const char *name; bool table_204; uint8_t prefill; int L, T, R,
 
 static int run_case(const kase_t *kc, const uint8_t *lib, size_t ln) {
     int rcode = 0;
-    surf_t s = { 7, 64, 16, 320, 40, 60, 61, 1 };   /* BGRA 64 x 16 = RGBA32Uint 16 x 16, row 320 (64 padding bytes), first row at byte 40 */
+    surf_t s = { 7, 64, 16, 320, 40, 60, 61, 1, 0 };   /* BGRA 64 x 16 = RGBA32Uint 16 x 16, row 320 (64 padding bytes), first row at byte 40 */
     g_surf[0] = s; g_surf[1].w = 0;
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
     def_task(p, 1);

@@ -129,7 +129,7 @@ typedef struct {
     uint32_t ncache;
     /* Shader variants for draws that bind an unnormalized-coordinates sampler (spv_unnorm.c): keyed by the set of unnormalized sampler slots of the vertex / fragment table. rc 0 = the shader never
      * samples through them (original shader), 1 = rewritten module(s), -1 = an unsupported use (draw skipped). Built lazily at the first such draw, owned by this object. */
-    struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; uint8_t spec; uint64_t rid; } fv[A64_FS_VARIANTS];   /* spec: A64_SPEC_RT = a RUNTIME-specialized module (identity rid = its SPIR-V hash, spec_rt.h); otherwise 1 + index into lagfx_specfs_table (a pre-built specialized fragment module, spec_fs.h), 0 = an unnormalized-sampler / msfetch variant */   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
+    struct { uint32_t vmask, fmask, swmask; uint8_t ms; int rc; VkShaderModule vm, fm; uint8_t spec; uint64_t rid; uint32_t fbytes; uint32_t *fspv; } fv[A64_FS_VARIANTS];   /* spec: A64_SPEC_RT = a RUNTIME-specialized module (identity rid = its SPIR-V hash, spec_rt.h); otherwise 1 + index into lagfx_specfs_table (a pre-built specialized fragment module, spec_fs.h), 0 = an unnormalized-sampler / msfetch variant */   /* ms: the fragment module is the multisampled-fetch rewrite (spv_msfetch.c) */ uint32_t nfv;
     uint32_t ref;
     uint8_t tfail;   /* transient build failures (host / device memory) seen for this object: retried up to A64_TRANSIENT_RETRIES times, then cached like any other failure */
     uint8_t uber_skipped;   /* LAGFX_SKIP_UBER: this object was counted once in uber_skip_pipes */
@@ -196,6 +196,7 @@ typedef struct {
     struct { lagfx_a64_dss_t dss; uint32_t sref[2]; uint32_t cull, winding, fill, clip; float bias[3]; float blend_color[4]; bool dirty; } es;
     bool wrote_storage;              /* a draw of the open pass may write storage images: pass_end adds a shader-write barrier */
     deferred_t *def; uint32_t ndef, capdef;
+    struct { uint64_t id, bytes; char src[48]; const uint32_t *spv; } fsrun;   /* the fragment module the LAST prepared draw executes (capture: cap_draw fs_run=); src "" = none */
     lagfx_a64_cmp_t *cmp;            /* compute segments (arm64_compute.c), created by the first type 1 segment with LAGFX_ARM64_COMPUTE=1 */
     lagfx_a64_tile_t *tile;          /* tile shader stage (arm64_tile.c), created by the first tile record */
     lagfx_a64_msaa_pass_t ms;        /* multisample state of the open pass (arm64_msaa.c): sample count, deferred store tags, resolve targets */
@@ -451,6 +452,7 @@ static void destroy_obj_now(a64_run_t *r, void *obj) {
         }
         for (uint32_t i = 0; i < pp->ncache; i++) destroy_pipeline_vk(r->vk, pp->cache[i].pl);
         for (uint32_t i = 0; r->vk && i < pp->nfv; i++) { if (pp->fv[i].vm) vkDestroyShaderModule(r->vk->device, pp->fv[i].vm, NULL); if (pp->fv[i].fm) vkDestroyShaderModule(r->vk->device, pp->fv[i].fm, NULL); }
+        for (uint32_t i = 0; i < pp->nfv; i++) { free(pp->fv[i].fspv); pp->fv[i].fspv = NULL; }
         if (r->vk && pp->ibr.vm) vkDestroyShaderModule(r->vk->device, pp->ibr.vm, NULL);
         if (r->vk && pp->ibr.pl) vkDestroyPipelineLayout(r->vk->device, pp->ibr.pl, NULL);
         free(pp->ibr.spv);
@@ -1640,6 +1642,8 @@ static uint32_t spec_rt_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *p
     VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = (const uint32_t *)(const void *)spv };
     VkShaderModule mod = VK_NULL_HANDLE;
     const VkResult vr = vkCreateShaderModule(r->vk->device, &ci, NULL, &mod);
+    pp->fv[slot].fbytes = (uint32_t)sz;
+    if (lagfx_a64_capture_xspv_on() && (pp->fv[slot].fspv = malloc(sz))) memcpy(pp->fv[slot].fspv, spv, sz);   /* the executed module, for the capture only (default: not kept) */
     free(spv);
     if (vr != VK_SUCCESS) { CNT(p).spec_rt_failed++; CNT(p).spec_module_failed++; return 0; }
     pp->fv[slot].fm = mod, pp->fv[slot].rc = 1;
@@ -1718,6 +1722,7 @@ static bool ibr_variant(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) {
  * the VkPrimitiveTopology values) bound in the open pass, and the descriptor set. False = draw skipped (counted). */
 static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     LAGFX_SUB_GUARD(LAGFX_SUB_DESC);
+    memset(&r->fsrun, 0, sizeof r->fsrun);
     if (prim > 4u) { CNT(p).prim_unsupported++; CNT(p).draws_skipped++; return false; }
     if (prim == 0u && r->pipe->src.no_point_size) { p->diag2.exec.pipe.point_no_size++; CNT(p).draws_skipped++; return false; }   /* Metal needs [[point_size]] too */
     bool msfetch = false;   /* framebuffer fetch of multisampled attachments: the shader needs a multisampled SubpassData type and a per-sample read (spv_msfetch.c) */
@@ -1756,16 +1761,29 @@ static bool prepare_pipeline(a64_run_t *r, lagfx_protocol_t *p, uint32_t prim) {
     bool pend = false;
     VkPipeline vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | alt, &pend);
     if (!vp && pend) { CNT(p).draws_skipped++; CNT(p).draws_deferred_pend++; return false; }   /* draws_deferred_pend: the part of draws_skipped that is NOT a loss (the exec is re-run) */   /* still compiling: this exec is thrown away at its end and re-run (counted there) */
+    uint32_t run_sv = 0;   /* the pre-built / runtime specialized variant that supplied vp (0 = not that path) */
     if (!vp && !pend && alt == 0u && r->pf_refuse == PF_NONE) {   /* the original pipeline's Vulkan build failed (or a cached build failure; NOT uber-skip / quarantine / device lost / shape refusal / deadline): try the pre-built specialized fragment module for this draw's exact config */
         const uint32_t sv = spec_variant(r, p, r->pipe);
         if (sv) {
             bool spend = false;
             vp = pipeline_for(r, p, r->pipe, fmts, r->nslots, prim | (sv << 4), &spend);
             if (!vp && spend) { CNT(p).draws_skipped++; CNT(p).draws_deferred_pend++; return false; }
-            if (vp) CNT(p).spec_draws++; else if (r->pipe->fv[sv - 1u].rc > 0) CNT(p).spec_build_failed++;
+            if (vp) CNT(p).spec_draws++, run_sv = sv; else if (r->pipe->fv[sv - 1u].rc > 0) CNT(p).spec_build_failed++;
         }
     }
     if (!vp) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[2]++; CNT(p).draws_skipped++; if (!lagfx_pdesc_step_supported(&r->pipe->src.desc)) CNT(p).vtx_step_unsupported_draws++; if (lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY) p->diag2.exec.pipe.legacy_draws_dropped_pipe++; return false; }   /* 2: vkCreateGraphicsPipelines failed (now or earlier: failures are cached) */
+    {   /* observation only: which fragment module this draw executes (capture fs_run=) */
+        const a64_pipe_t *pp0 = r->pipe; const lagfx_pipeline_desc_t *pd0 = &pp0->src.desc;
+        const uint32_t vi1 = run_sv ? run_sv : (alt ? alt >> 4 & 63u : 0u);   /* 1-based variant slot, 0 = the original module */
+        if (vi1 && vi1 - 1u < pp0->nfv) {
+            const uint8_t sp = pp0->fv[vi1 - 1u].spec;
+            if (sp == A64_SPEC_RT) { r->fsrun.id = pp0->fv[vi1 - 1u].rid, r->fsrun.bytes = pp0->fv[vi1 - 1u].fbytes, r->fsrun.spv = pp0->fv[vi1 - 1u].fspv; snprintf(r->fsrun.src, sizeof r->fsrun.src, "rt"); }
+            else if (sp) { const lagfx_specfs_t *se = lagfx_specfs_entry(sp); if (se) r->fsrun.id = lagfx_pipeline_spv_hash(se->spv, se->spv_bytes), r->fsrun.bytes = se->spv_bytes, r->fsrun.spv = se->spv; snprintf(r->fsrun.src, sizeof r->fsrun.src, "tbl:%s", se ? se->name : "?"); }
+            else snprintf(r->fsrun.src, sizeof r->fsrun.src, "var");   /* unnormalized-sampler / msfetch / swizzle variant: the module is not retained */
+        } else if (pd0->fragment_spv && pd0->fragment_spv_bytes) {
+            r->fsrun.id = lagfx_pipeline_spv_hash(pd0->fragment_spv, pd0->fragment_spv_bytes), r->fsrun.bytes = pd0->fragment_spv_bytes, r->fsrun.spv = pd0->fragment_spv; snprintf(r->fsrun.src, sizeof r->fsrun.src, "orig");
+        }
+    }
     if (r->bound_vk != vp) {
         if (lagfx_translate_render_bind_vk_pipeline(&r->rs, vp, r->ibr_pc ? r->pipe->ibr.pl : r->pipe->src.desc.layout) != LAGFX_OK) { CNT(p).no_pipeline++, CNT(p).no_pipeline_why[3]++; CNT(p).draws_skipped++; return false; }   /* 3: recording the bind failed */
         r->bound_vk = vp;
@@ -2546,6 +2564,7 @@ static void cap_fill(a64_run_t *r, const cap_dinfo_t *di, lagfx_a64_cap_draw_in_
     const lagfx_pipeline_desc_t *pd = &pp->src.desc;
     o->pipe_ref = pp->ref, o->pipe_gen = pp->h.gen, o->pipe_hash = pp->src.blob_hash;
     o->vs = pd->vertex_spv, o->vs_bytes = pd->vertex_spv_bytes, o->fs = pd->fragment_spv, o->fs_bytes = pd->fragment_spv_bytes;
+    o->fs_run_id = r->fsrun.id, o->fs_run_bytes = r->fsrun.bytes, o->fs_run_spv = r->fsrun.spv, snprintf(o->fs_run_src, sizeof o->fs_run_src, "%s", r->fsrun.src);
     o->vtx_slot = pp->src.vertex_buffer_index, o->vtx_stride = pd->vtx_stride;
     if (pd->vtx_nbind >= 2u) o->vtx_slot = pd->vtx_b_slot[0];
     if (pd->n_vtx_inputs && o->vtx_slot < A64_MAX_VB) o->vb = r->vb[o->vtx_slot].b, o->vb_off = r->vb[o->vtx_slot].off;
@@ -2715,6 +2734,7 @@ static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, cons
     cap_counters(p, c0);
     cap_dinfo_t di;
     memset(&di, 0, sizeof di);
+    memset(&r->fsrun, 0, sizeof r->fsrun);
     draw_cmd_inner(r, p, tag, rec, n, &di);
     if (!di.have) return;   /* not decodable / zero-sized: no record */
     cap_lite(r);
@@ -2723,7 +2743,7 @@ static void draw_cmd_plain(a64_run_t *r, lagfx_protocol_t *p, uint32_t tag, cons
     cap_fill(r, &di, in);
     in->tag = tag;
     if (CNT(p).draws != d0) lagfx_a64_cap_draw(r->cap, dn, NULL, in);
-    else if (CNT(p).draws_skipped != s0) lagfx_a64_cap_draw(r->cap, dn, cap_skip_reason(r, p, c0), in);
+    else if (CNT(p).draws_skipped != s0) { in->fs_run_src[0] = 0, in->fs_run_spv = NULL; lagfx_a64_cap_draw(r->cap, dn, cap_skip_reason(r, p, c0), in); }
     if (r->nan_pass && CNT(p).draws != d0) lagfx_a64_nan_draw(r->nan, (uint64_t)CNT(p).draws, in, r->pipe ? r->pipe->src.fs_name : NULL);
     free(in);
 }
