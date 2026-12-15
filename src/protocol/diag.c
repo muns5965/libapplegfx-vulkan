@@ -441,6 +441,7 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
             lagfx_msaa_stats_line(&ms, ml, sizeof ml);
             fprintf(stderr, "%s\n", ml);
             LAGFX_LOG("%s", ml);
+#undef U
         }
         {   /* blit census (src/protocol/arm64_resources.c): commands not executed (no payload layout / lowering) and commands refused by validation, per wire tag 300..331. One line, only when something was seen. */
             const lagfx_a64_stats_t *B = lagfx_a64_res_stats(p);
@@ -571,6 +572,14 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
 #undef U
         fprintf(stderr, "%s\n", cl);
         LAGFX_LOG("%s", cl);
+        if (C->mv_binds || C->mv_created || C->skip_mapped_view) {   /* RGBA32Uint view of a BGRA8 mapped surface: used or refused */
+            char ml[400];
+#define U(f) (unsigned long long)C->f
+            snprintf(ml, sizeof ml, "g7-gpu-compute-mapview: binds=%llu created=%llu copy_in=%llu copy_out=%llu refused[class=%llu format=%llu geometry=%llu alias=%llu device=%llu] (mtl_format 123 over BGRA8: ASSUMED byte mapping, not verified against Metal)",
+                     U(mv_binds), U(mv_created), U(mv_copy_in), U(mv_copy_out), U(mv_refuse_class), U(mv_refuse_format), U(mv_refuse_geometry), U(mv_refuse_alias), U(mv_refuse_device));
+            fprintf(stderr, "%s\n", ml);
+            LAGFX_LOG("%s", ml);
+        }
         {   /* runtime sampler table (tag 204): did the new path apply on this device? (layouts ASSUMED) */
             const lagfx_a64_cmp_sampler_stats_t *ss = lagfx_a64_cmp_sampler_stats();
             char sl[260];

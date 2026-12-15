@@ -207,6 +207,13 @@ typedef struct { uint32_t base_mip, levels, base_layer, layers; } lagfx_a64_view
 VkImageView lagfx_a64_res_make_sub_view(struct lagfx_vk_state *vk, const lagfx_a64_obj_t *o, VkImageViewType type, const lagfx_a64_view_range_t *r, const char **why);
 void lagfx_a64_res_free_sub_view(struct lagfx_vk_state *vk, VkImageView v);
 VkImageView lagfx_a64_res_storage_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
+/* RGBA32Uint (mtl_format 123) ShaderWrite view of a BGRA8 mapped surface (see arm64_resources.c). kind: 0 = the object is not such a view (the description is the surface or unread: the ordinary storage path), 1 = supported,
+ * 2 = refused: the kernel's storage image is not uint, 3 = refused: surface not a plain BGRA8_UNORM (plane / sRGB / half float), 4 = refused: any other description that differs from the surface. view: NULL = the device cannot
+ * (R32G32B32A32_UINT storage / transfer, size) or the allocation failed (sticky per surface). pre / post record the copies around ONE dispatch (call pre before lagfx_cx_record, post after it succeeded). */
+int lagfx_a64_res_mapped_view_kind(const lagfx_a64_obj_t *o, uint8_t img_class);
+VkImageView lagfx_a64_res_mapped_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
+void lagfx_a64_res_mapped_view_pre(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
+void lagfx_a64_res_mapped_view_post(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 void lagfx_a64_res_target_end(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 /* Dirty-row write-back tracking (LAGFX_WB_DIRTY, docs/writeback-dirty-region.md). A mapped surface keeps the hull of the rows recorded GPU work may have written; anything that cannot be bounded marks every row.
  *   target_mode(x, 1)  the next target_begin is a colour attachment with load action Load: its writes are bounded by the draws (rows_note), nothing is marked yet

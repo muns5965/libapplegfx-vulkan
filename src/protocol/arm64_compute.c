@@ -384,7 +384,7 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
             any_unnorm = any_unnorm || un;
         }
     }
-    lagfx_a64_obj_t *sampled[LAGFX_A64_MAX_BINDINGS], *stored[LAGFX_A64_MAX_BINDINGS]; uint32_t nsm = 0, nst = 0;
+    lagfx_a64_obj_t *sampled[LAGFX_A64_MAX_BINDINGS], *stored[LAGFX_A64_MAX_BINDINGS], *mview[LAGFX_A64_MAX_BINDINGS]; uint32_t nsm = 0, nst = 0, nmv = 0;
     for (uint32_t i = 0; i < kn->n_bind; i++) {
         int mi = kn->bind[i].metal_index;
         const uint8_t kd = kn->bind[i].kind;
@@ -416,13 +416,22 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
                 v = lagfx_a64_res_sample_view_for(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, any_unnorm && !kn->bind[i].dim3 && !kn->bind[i].arr, &svf);
                 sampled[nsm++] = o; nb_tex++;
             } else {
-                if (o->linear || o->st_surr) { CNTC(p, skip_tex); return false; }   /* buffer-backed textures and BGRA8 surrogates (shader swizzle needed) cannot be written */
-                /* A mapped (type 11) surface whose DESCRIPTION is smaller than the surface (Y700 log: RGBA32Uint 960x2160 over a 3840x2160 BGRA surface, i.e. 4 pixels per uint4 texel): the image here is the
-                 * SURFACE's size and format, so a store at texel (x, y) would land on pixel (x, y) as a converted value instead of on pixels 4x..4x+3 of row y as the guest's 16-byte texel, and the
-                 * whole (wrong) image would then be written back to the guest surface. No such view is made (INFER: Metal's texture view over the IOSurface covers that rectangle with that format):
-                 * refused, counted in skip_tex. A description equal to the surface, or not read, is unchanged. */
-                if (o->ms && o->mdesc_w && o->mdesc_h && (o->mdesc_w != o->width || o->mdesc_h != o->height)) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); return false; }
-                v = lagfx_a64_res_storage_view(k->x, o);
+                /* A mapped (type 11) surface whose DESCRIPTION is not the surface (Y700 log: RGBA32Uint 960x2160 over a 3840x2160 BGRA surface, i.e. 4 pixels per uint4 texel). The image here is the SURFACE's size and
+                 * format, so binding it directly would store texel (x, y) on pixel (x, y) as a converted value instead of on pixels 4x..4x+3 and write the whole wrong image back to the guest.
+                 * MV_OK (mtl_format 123, 4:1 width, same height, BGRA8 UNORM surface, a texture2d<uint> kernel): a real R32G32B32A32_UINT image of the description's extent, copied in before and out after the
+                 * dispatch (lagfx_a64_res_mapped_view). Every other description that differs from the surface is refused and counted (skip_tex + skip_mapped_view + the reason): UNSUPPORTED, not wrongly bound.
+                 * Checked BEFORE the st_surr refusal: the view does not use the BGRA8 image as a storage image, so it also works on a device (Adreno 730) that cannot. */
+                const int mvk = lagfx_a64_res_mapped_view_kind(o, kn->bind[i].img_class);
+                if (mvk != 0) {
+                    if (mvk != 1) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); if (mvk == 2) CNTC(p, mv_refuse_class); else if (mvk == 3) CNTC(p, mv_refuse_format); else CNTC(p, mv_refuse_geometry); return false; }
+                    for (uint32_t q = 0; q < nmv; q++) if (mview[q]->ms == o->ms) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }   /* two views of one surface in ONE dispatch: the second copy-out would overwrite the first */
+                    v = lagfx_a64_res_mapped_view(k->x, o);
+                    if (!v) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_device); return false; }
+                    mview[nmv++] = o;
+                } else {
+                    if (o->linear || o->st_surr) { CNTC(p, skip_tex); return false; }   /* buffer-backed textures and BGRA8 surrogates (shader swizzle needed) cannot be written */
+                    v = lagfx_a64_res_storage_view(k->x, o);
+                }
                 stored[nst++] = o; nb_simg++;
             }
             if (!v) { CNTC(p, skip_tex); return false; }
@@ -440,8 +449,15 @@ static bool do_dispatch(void *vctx, const lagfx_a64_cmp_state_t *st, const lagfx
         if (kn->bind[i].writable) wobj[nw++] = o;
     }
     for (uint32_t a = 0; a < nst; a++) for (uint32_t b = 0; b < nsm; b++) if (stored[a] == sampled[b]) { CNTC(p, skip_tex); return false; }   /* the same texture read and written by one dispatch */
+    for (uint32_t a = 0; a < nmv; a++) {   /* the same surface also read (another description) or written (a plain storage binding) by this dispatch: no defined order against the copy-in / copy-out, refused */
+        for (uint32_t b = 0; b < nsm; b++) if (sampled[b]->ms == mview[a]->ms) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
+        for (uint32_t b = 0; b < nst; b++) if (stored[b] != mview[a] && stored[b]->ms == mview[a]->ms) { CNTC(p, skip_tex); CNTC(p, skip_mapped_view); CNTC(p, mv_refuse_alias); return false; }
+    }
+    for (uint32_t i = 0; i < nmv; i++) lagfx_a64_res_mapped_view_pre(k->x, mview[i]);
     if (!lagfx_cx_record(pc->pipe, lagfx_a64_res_cmdbuf(k->x), res, kn->n_bind, NULL, 0, gr[0], gr[1], gr[2])) { CNTC(p, skip_desc); return false; }
     for (uint32_t i = 0; i < nw; i++) lagfx_a64_res_buf_written(k->x, wobj[i]);
+    for (uint32_t i = 0; i < nmv; i++) lagfx_a64_res_mapped_view_post(k->x, mview[i]);
+    CMP(p).mv_binds += nmv;
     for (uint32_t i = 0; i < nst; i++) lagfx_a64_res_tex_written(k->x, stored[i]);   /* storage-image outputs: owed for write-back even if the wire resource list omitted them */
     CNTC(p, dispatches); CMP(p).groups += (uint64_t)gr[0] * gr[1] * gr[2];
     if (p) CMP(p).tex_binds += nb_tex, CMP(p).samp_binds += nb_samp, CMP(p).simg_binds += nb_simg;

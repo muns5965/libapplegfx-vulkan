@@ -151,6 +151,8 @@ typedef struct lagfx_a64_msurf {
     VkFormat format; VkImageUsageFlags usage;
     VkImage img; VkDeviceMemory img_mem;
     VkBuffer stage; VkDeviceMemory stage_mem; uint8_t *stage_map;
+    /* RGBA32Uint (mtl_format 123) ShaderWrite view of a BGRA8 surface (lagfx_a64_res_mapped_view): a w/4 x h R32G32B32A32_UINT image and a tight w*h*4 byte scratch buffer, created on first use, freed with the surface */
+    VkImage vimg; VkDeviceMemory vimg_mem; VkImageView vview; VkBuffer vbuf; VkDeviceMemory vbuf_mem; uint8_t *vbuf_map; bool vbad;
     bool host_valid, guest_stale, down_pending, owed, id_set;
     uint64_t id_pend;   /* identity of a re-mapped descriptor whose write-back was dropped once (0 none): seen again by the next finish = adopted (ms_finish_down) */
     uint64_t pend_hash; /* content hash (ms_pages_hash) of the pending new pages at the FIRST sighting: the confirming sighting writes the GPU image there only if they still hold exactly that (nothing the guest wrote since) */
@@ -472,6 +474,10 @@ static void msurf_unref(struct lagfx_vk_state *vk, msurf_t *ms) {
     if (ms->img) vkDestroyImage(vk->device, ms->img, NULL);
     if (ms->img_mem) vkFreeMemory(vk->device, ms->img_mem, NULL);
     free_buf(vk, ms->stage, ms->stage_mem);
+    if (ms->vview) vkDestroyImageView(vk->device, ms->vview, NULL);
+    if (ms->vimg) vkDestroyImage(vk->device, ms->vimg, NULL);
+    if (ms->vimg_mem) vkFreeMemory(vk->device, ms->vimg_mem, NULL);
+    free_buf(vk, ms->vbuf, ms->vbuf_mem);
     lagfx_rb_slot_free(vk, &ms->rb);
     free(ms->p541_y); free(ms->p541_c); free(ms->shadow); free(ms->wsh);
     free(ms);
@@ -3002,6 +3008,103 @@ VkImageView lagfx_a64_res_storage_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o)
         if (vkCreateImageView(x->vk->device, &vi, NULL, &o->stview) != VK_SUCCESS) { o->stview = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
     }
     return o->stview;
+}
+
+/* ---- RGBA32Uint (Metal 123, INFER) ShaderWrite view of a BGRA8 mapped surface ----
+ * Y700 log: a type-11 description 960x2160 mtl_format 123 over a 3840x2160 BGRA surface (row 16384 = 15360 valid + 1024 padding): one 16-byte texel = four BGRA pixels = 16 consecutive bytes of one tight
+ * row (INFER: Metal's texture view of the IOSurface reinterprets the bytes row by row; the guest's row padding is not part of a texel). Vulkan cannot alias that: a B8G8R8A8 image is not view-compatible
+ * with R32G32B32A32_UINT (32 vs 128 bit texel class, no MUTABLE_FORMAT pair), vkCmdCopyImage between them is invalid, and the translated kernels use a 2D storage IMAGE (not a texel buffer / SSBO), so a
+ * texel-buffer or byte-addressed alias would need a different shader. The surface image therefore stays the one truth (render passes, sampling, guest write-back keep working on it, row stride / padding are
+ * the write-back's business as before) and the kernel gets a real R32G32B32A32_UINT image of the DESCRIPTION's extent which is filled from the surface image before the dispatch and copied back after it
+ * through a tight scratch buffer (vkCmdCopyImageToBuffer is bytes-in-memory-order: B G R A of pixel 4x .. 4x+3 = the little-endian uint4 of texel x). Cost per dispatch: 2 x (image -> buffer -> image) of the
+ * whole surface. Not verified against Metal (no oracle): the byte order and the 4:1 mapping are INFER. */
+enum { MV_NONE = 0, MV_OK, MV_BAD_CLASS, MV_BAD_FORMAT, MV_BAD_GEOMETRY, MV_BAD_DEVICE };
+int lagfx_a64_res_mapped_view_kind(const lagfx_a64_obj_t *o, uint8_t img_class) {
+    if (!o || !o->ms || !o->mdesc_w || !o->mdesc_h || (o->mdesc_w == o->width && o->mdesc_h == o->height)) return MV_NONE;
+    const msurf_t *ms = o->ms;
+    if (o->mtl_format != 123u) return MV_BAD_GEOMETRY;
+    if (ms->plane || ms->fourcc != LAGFX_FOURCC_BGRA || ms->format != VK_FORMAT_B8G8R8A8_UNORM || ms->bpp != 4u) return MV_BAD_FORMAT;
+    if ((uint64_t)o->mdesc_w * 4u != ms->w || o->mdesc_h != ms->h) return MV_BAD_GEOMETRY;
+    if (img_class != 1u) return MV_BAD_CLASS;   /* a texture2d<uint> kernel only: a float / int kernel on RGBA32Uint is not a Metal pairing */
+    return MV_OK;
+}
+static bool mv_device_ok(struct lagfx_vk_state *vk, uint32_t w, uint32_t h) {
+    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(vk->phys_device, VK_FORMAT_R32G32B32A32_UINT, &fp);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if ((fp.optimalTilingFeatures & need) != need) return false;
+    VkImageFormatProperties ip;
+    if (vkGetPhysicalDeviceImageFormatProperties(vk->phys_device, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &ip) != VK_SUCCESS) return false;
+    return w <= ip.maxExtent.width && h <= ip.maxExtent.height && (uint64_t)w * h * 16u <= ip.maxResourceSize;
+}
+/* The storage view for a binding of kind MV_OK; marks the surface written (as lagfx_a64_res_storage_view). NULL = refused (counted by the caller). */
+VkImageView lagfx_a64_res_mapped_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    if (!x || !o || !o->ms) return VK_NULL_HANDLE;
+    msurf_t *ms = o->ms; struct lagfx_vk_state *vk = x->vk;
+    if (ms->vbad) return VK_NULL_HANDLE;
+    if (!ms->vview) {
+        const uint32_t w = ms->w / 4u, h = ms->h;
+        if (!mv_device_ok(vk, w, h)) { ms->vbad = true; return VK_NULL_HANDLE; }
+        VkImageCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R32G32B32A32_UINT, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+        VkImage im = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView vw = VK_NULL_HANDLE; VkBuffer sb = VK_NULL_HANDLE; VkDeviceMemory sm = VK_NULL_HANDLE; uint8_t *smap = NULL;
+        if (vkCreateImage(vk->device, &ci, NULL, &im) != VK_SUCCESS) goto fail;
+        VkMemoryRequirements rq; vkGetImageMemoryRequirements(vk->device, im, &rq);
+        uint32_t mt = mem_type(vk, rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) mt = mem_type(vk, rq.memoryTypeBits, 0);
+        VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = rq.size, .memoryTypeIndex = mt };
+        if (mt == UINT32_MAX || vkAllocateMemory(vk->device, &ai, NULL, &mem) != VK_SUCCESS) { mem = VK_NULL_HANDLE; goto fail; }
+        if (vkBindImageMemory(vk->device, im, mem, 0) != VK_SUCCESS) goto fail;
+        VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R32G32B32A32_UINT, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        if (vkCreateImageView(vk->device, &vi, NULL, &vw) != VK_SUCCESS) { vw = VK_NULL_HANDLE; goto fail; }
+        if (!make_buf(vk, (VkDeviceSize)ms->w * ms->h * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &sb, &sm, &smap)) goto fail;
+        ms->vimg = im, ms->vimg_mem = mem, ms->vview = vw, ms->vbuf = sb, ms->vbuf_mem = sm, ms->vbuf_map = smap;
+        x->p->diag2.exec.cmp.mv_created++;
+        LAGFX_WARN("g7-mapped-view: mapping %u surface %ux%u BGRA8 gets a %ux%u R32G32B32A32_UINT view image (16-byte texel = 4 pixels; image <-> surface through a %llu byte scratch buffer, copied in before and out after every dispatch); ASSUMED byte mapping, not verified against Metal",
+                   ms->mapping, ms->w, ms->h, w, h, (unsigned long long)ms->w * ms->h * 4u);
+        goto ok;
+fail:
+        if (vw) vkDestroyImageView(vk->device, vw, NULL);
+        if (im) vkDestroyImage(vk->device, im, NULL);
+        if (mem) vkFreeMemory(vk->device, mem, NULL);
+        free_buf(vk, sb, sm);
+        ms->vbad = true;
+        return VK_NULL_HANDLE;
+    }
+ok:
+    ms_mark_all(ms, WBD_W_STORAGE);
+    return ms->vview;
+}
+static void mv_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkImage vimg, bool discard_vimg) {
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+    VkImageMemoryBarrier ib = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = vimg, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    vkCmdPipelineBarrier(cb, src, dst, 0, 1, &mb, 0, NULL, discard_vimg ? 1u : 0u, discard_vimg ? &ib : NULL);
+}
+/* before the dispatch: surface image -> scratch -> view image (the view image's old contents are discarded: every texel is overwritten) */
+void lagfx_a64_res_mapped_view_pre(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    msurf_t *ms = o->ms; VkCommandBuffer cb = lagfx_a64_res_cmdbuf(x);
+    VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { ms->w, ms->h, 1 } };
+    mv_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ms->vimg, true);
+    vkCmdCopyImageToBuffer(cb, ms->img, VK_IMAGE_LAYOUT_GENERAL, ms->vbuf, 1, &r);
+    mv_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ms->vimg, false);
+    r.imageExtent = (VkExtent3D){ ms->w / 4u, ms->h, 1 };
+    vkCmdCopyBufferToImage(cb, ms->vbuf, ms->vimg, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    mv_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ms->vimg, false);
+    x->p->diag2.exec.cmp.mv_copy_in++;
+}
+/* after the dispatch: view image -> scratch -> surface image */
+void lagfx_a64_res_mapped_view_post(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    msurf_t *ms = o->ms; VkCommandBuffer cb = lagfx_a64_res_cmdbuf(x);
+    VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { ms->w / 4u, ms->h, 1 } };
+    mv_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ms->vimg, false);
+    vkCmdCopyImageToBuffer(cb, ms->vimg, VK_IMAGE_LAYOUT_GENERAL, ms->vbuf, 1, &r);
+    mv_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, ms->vimg, false);
+    r.imageExtent = (VkExtent3D){ ms->w, ms->h, 1 };
+    vkCmdCopyBufferToImage(cb, ms->vbuf, ms->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    mv_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ms->vimg, false);
+    x->p->diag2.exec.cmp.mv_copy_out++;
 }
 
 /* TEST HOOK: optional usage bits removed from textures created while it is non-zero (simulates a device / format that refuses them). Always 0 in production. */

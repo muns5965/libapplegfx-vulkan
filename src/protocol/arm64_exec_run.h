@@ -45,6 +45,7 @@ typedef struct {
     uint8_t arr;        /* BIND_IMAGE: the shader declares a Dim2D ARRAYED sampled image (texture2d_array): fed by a 2D_ARRAY view of all layers; 0 = a plain 2D image (layer 0 of a layered texture) */
     uint8_t cxs;        /* BIND_SAMPLER: a constexpr sampler of the shader (no Metal slot): the host builds the VkSampler from cxs_raw */
     uint64_t cxs_raw;   /* the raw i64 sampler word of the AIR (air2spv/constexpr_sampler.h) */
+    uint8_t img_class;  /* BIND_IMAGE / BIND_STORAGE_IMAGE: numeric class of the shader's OpTypeImage Sampled Type (0 float, 1 unsigned int, 2 signed int); 0 for every other kind */
     uint8_t ia_class;   /* BIND_INPUT: numeric class the shader reads the attachment as (lagfx_spv_binding_t::sampled_class: 0 float, 1 uint, 2 sint) */
 } lagfx_a64_bind_t;   /* one set-0 binding of a resolved pipeline */
 typedef struct lagfx_a64_pipeline_src {
