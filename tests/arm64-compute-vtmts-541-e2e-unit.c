@@ -104,6 +104,21 @@ static int run_point(const uint8_t *lib, size_t ln, unsigned y, unsigned cb, uns
     stage_exec(p, REF_SRC, REF_DSTV, 1);
     CHECK(C->dispatches == 1 && C->skip_tex == 0, "(Y %u Cb %u Cr %u): stage 1 did not run (dispatches %llu skip_tex %llu)", y, cb, cr, (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex);
     *s1 = read_view(&g_surf[0]);
+    {   /* T1/T2: the raw bits of the 16-byte-texel UINT image (copied image -> scratch buffer by the post step) against the BGRA bytes the guest surface received (T3), all 16 rows; and the texel's 4 words = 4 pixels */
+        lagfx_a64_obj_t *o = lagfx_a64_res_lookup(p, 1, REF_DSTV); size_t sn = 0; const uint8_t *sc = o ? lagfx_a64_res_mapped_scratch_for_test(o, &sn) : NULL;
+        CHECK(sc && sn >= 64u * 16u * 4u, "(Y %u Cb %u Cr %u): no scratch buffer of the mapped view (%p, %zu)", y, cb, cr, (const void *)sc, sn);
+        if (sc) {
+            const uint8_t *got = g_mem + ((uint64_t)g_surf[0].pg_pfn0 << 14); unsigned bad = 0;
+            for (uint32_t yy = 0; yy < 16; yy++) for (uint32_t b = 0; b < 64u * 4u / 4u * 4u; b++) if (sc[(size_t)yy * 256u + b] != got[g_surf[0].first + (size_t)yy * g_surf[0].row + b]) bad++;
+            uint32_t w0[4]; memcpy(w0, sc, 16);
+            CHECK(bad == 0, "(Y %u Cb %u Cr %u): T2 scratch (raw image bits) differs from the surface bytes in %u of %u bytes", y, cb, cr, bad, 16u * 256u);
+            CHECK(w0[0] == w0[1] && w0[1] == w0[2] && w0[2] == w0[3], "(Y %u Cb %u Cr %u): the 4 words of the first texel differ (%08x %08x %08x %08x) for a uniform input", y, cb, cr, w0[0], w0[1], w0[2], w0[3]);
+            /* word = A<<24 | R<<16 | G<<8 | B = PackUnorm4x8 of (B,G,R,A) with byte 0 first: the byte order of the surface */
+            const uint32_t expect = 0xFF000000u | ((uint32_t)s1->rgb[0] << 16) | ((uint32_t)s1->rgb[1] << 8) | (uint32_t)s1->rgb[2];
+            CHECK(w0[0] == expect, "(Y %u Cb %u Cr %u): T2 word 0x%08x != A<<24|R<<16|G<<8|B of the surface pixel 0x%08x", y, cb, cr, w0[0], expect);
+            if (two_stage < 0) printf("T2 | raw texel word 0x%08x\n", w0[0]);
+        }
+    }
     if (two_stage) {
         stage_exec(p, REF_SRC2, REF_DSTV2, 1);
         g_s2_dispatches = C->dispatches, g_s2_skip = C->skip_tex;

@@ -91,6 +91,7 @@ void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) { (void)p; (voi
 bool lagfx_a64_res_busy(lagfx_protocol_t *p) { (void)p; return false; }
 void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *l, uint64_t *c, uint64_t *d) { (void)p; if (l) *l = 0; if (c) *c = 0; if (d) *d = 0; }
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { (void)p; (void)task; (void)ref; return NULL; }
+const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n) { (void)o; if (n) *n = 0; return NULL; }
 bool lagfx_a64_res_diagnose(lagfx_protocol_t *p, uint32_t task, uint32_t ref, lagfx_a64_texdiag_t *o) { (void)p; (void)task; (void)ref; if (o) memset(o, 0, sizeof *o); return false; }
 bool lagfx_a64_res_prepare_sampled(lagfx_a64_rexec_t *x, uint32_t ref) { (void)x; (void)ref; return false; }
 void lagfx_a64_res_sync_linear(lagfx_a64_rexec_t *x) { (void)x; }
@@ -3188,6 +3189,13 @@ void lagfx_a64_res_mapped_view_post(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     x->p->diag2.exec.cmp.mv_copy_out++;
 }
 
+/* TEST ACCESSOR (read only): the scratch buffer of a mapped 123 view. After lagfx_a64_res_mapped_view_post it holds the RAW bits of the R32G32B32A32_UINT image (copy image -> buffer = ledger T2; the image itself is T1 by definition of the copy). NULL when the object has no view. */
+const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n) {
+    if (n) *n = 0;
+    if (!o || !o->ms || !o->ms->vbuf_map) return NULL;
+    if (n) *n = (size_t)o->ms->w * o->ms->h * 4u;
+    return o->ms->vbuf_map;
+}
 /* TEST HOOK: optional usage bits removed from textures created while it is non-zero (simulates a device / format that refuses them). Always 0 in production. */
 VkImageUsageFlags lagfx_a64_test_drop_usage = 0;
 int lagfx_a64_test_img_fail_stage = 0;
