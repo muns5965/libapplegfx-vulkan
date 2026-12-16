@@ -141,7 +141,13 @@ int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = th
 /* LAGFX_FMT53_RAWHALF=1 (default OFF): a Metal-53 (R32Uint) description of a BGRA8 mapped surface is sampled as the LOW 16 BITS OF THE TEXEL READ AS A HALF (Apple A17 Pro P1 measurement, 5 texels, not a Metal guarantee):
  * the image is made MUTABLE_FORMAT and the binding gets an R16G16_SFLOAT view (little endian: component 0 = the low 16 bits) with the swizzle (R, 0, 0, 0). Alpha is 0 where Apple measured half 0x0001 = 5.96e-8.
  * Only descriptions with mtl_format 53 on such a surface; every other binding and every other module is untouched. Read at every call. */
-bool lagfx_fmt53_rawhalf(void) { const char *v = getenv("LAGFX_FMT53_RAWHALF"); return v && v[0] == '1' && !v[1]; }
+bool lagfx_fmt53_uintview(void) { const char *v = getenv("LAGFX_FMT53_UINTVIEW"); return v && v[0] == '1' && !v[1]; }
+/* LAGFX_FMT53_UINTVIEW=1 (default OFF): the same mutable-format mechanism, but the Metal-53 (R32Uint) description gets an R32_UINT view of the BGRA8 mirror image: the texel's 32 bits
+ * (little endian word of the 4 surface bytes B,G,R,A = A<<24|R<<16|G<<8|B) read as an UNSIGNED INTEGER, for a guest kernel that reads the texture as texture2d<uint> (the S26 VTMTS integer kernel,
+ * lib c77834ba..., whose translated SPIR-V now has an unsigned-integer sampled image). Wins over LAGFX_FMT53_RAWHALF when both are set. Only mtl_format 53 on a plane-0 BGRA8 mapped surface. */
+bool lagfx_fmt53_rawhalf(void) { const char *v = getenv("LAGFX_FMT53_RAWHALF"); return !lagfx_fmt53_uintview() && v && v[0] == '1' && !v[1]; }
+/* the format of the Metal-53 view the current switches ask for (VK_FORMAT_UNDEFINED: none) */
+static VkFormat fmt53_view_format(void) { return lagfx_fmt53_uintview() ? VK_FORMAT_R32_UINT : lagfx_fmt53_rawhalf() ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_UNDEFINED; }
 static bool hung_busy(mgr2_t *m);
 #define BUSY(m) ((m)->cur || (m)->pending || (m)->sw_fence || hung_busy(m))
 #define MAX_MS 256u
@@ -846,7 +852,7 @@ static bool create_image(struct lagfx_vk_state *vk, mgr2_t *m, lagfx_a64_obj_t *
         }
     }
     o->m16 = false;
-    if (o->want_m16 && !ds && o->format == VK_FORMAT_B8G8R8A8_UNORM && ns == VK_SAMPLE_COUNT_1_BIT && !is_tex3d(o) && !o->linear && (lagfx_fmtcap_features(be, VK_FORMAT_R16G16_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+    if (o->want_m16 && !ds && o->format == VK_FORMAT_B8G8R8A8_UNORM && ns == VK_SAMPLE_COUNT_1_BIT && !is_tex3d(o) && !o->linear && (lagfx_fmtcap_features(be, fmt53_view_format()) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
         VkPhysicalDeviceImageFormatInfo2 fi = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .format = o->format, .type = o->img_type, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = ci.usage, .flags = ci.flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
         VkImageFormatProperties2 fp = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
         if (vkGetPhysicalDeviceImageFormatProperties2(vk->phys_device, &fi, &fp) == VK_SUCCESS) { ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; o->m16 = true; }
@@ -1602,7 +1608,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         /* the image format follows the SURFACE's fourcc (not the description): BGRA -> B8G8R8A8, 'RGhA' -> R16G16B16A16_SFLOAT (raw half floats, no conversion) */
         o->format = p541 ? VK_FORMAT_B8G8R8A8_UNORM : gs.plane ? (gs.plane == 1u ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8_UNORM) : gs.fourcc == LAGFX_FOURCC_RGHA ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt == 81u ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
         o->img_type = VK_IMAGE_TYPE_2D, o->width = gs.width, o->height = gs.height, o->depth = 1, o->mips = 1, o->layers = 1, o->bpp = gs.bpp;
-        o->want_m16 = lagfx_fmt53_rawhalf() && !p541 && !gs.plane && gs.fourcc == LAGFX_FOURCC_BGRA;
+        o->want_m16 = fmt53_view_format() != VK_FORMAT_UNDEFINED && !p541 && !gs.plane && gs.fourcc == LAGFX_FOURCC_BGRA;
         if (!create_image(vk, m, o)) { MAPUNS(p, 8); return false; }
         if (!(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(o->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { MAPUNS(p, 9); return false; }   /* o frees its own image */
         ms = calloc(1, sizeof *ms);
@@ -3027,15 +3033,16 @@ static VkImageView base_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
 
 /* the Metal-53 raw-half sampled view (see lagfx_fmt53_rawhalf); NULL = not applicable (the caller takes the ordinary view) */
 static VkImageView fmt53_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
-    if (!o || !o->ms || !o->ms->m16 || o->mtl_format != 53u || !lagfx_fmt53_rawhalf() || o->ms->plane || o->ms->fourcc != LAGFX_FOURCC_BGRA) return VK_NULL_HANDLE;
+    if (!o || !o->ms || !o->ms->m16 || o->mtl_format != 53u || fmt53_view_format() == VK_FORMAT_UNDEFINED || o->ms->plane || o->ms->fourcc != LAGFX_FOURCC_BGRA) return VK_NULL_HANDLE;
     msurf_t *ms = o->ms;
     if (!ms->v53) {
         VkImageViewUsageCreateInfo vu = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT };
-        VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &vu, .image = ms->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16_SFLOAT,
-            .components = { VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO }, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &vu, .image = ms->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt53_view_format(),
+            .components = { VK_COMPONENT_SWIZZLE_R, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO }, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         if (vkCreateImageView(x->vk->device, &vi, NULL, &ms->v53) != VK_SUCCESS) { ms->v53 = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
         x->p->diag2.exec.cmp.f53_views++;
-        LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R16G16_SFLOAT sampled view (swizzle R,0,0,0) for its Metal-53 description: the low 16 bits of each texel as a half (Apple A17 Pro P1, 5 texels), default OFF, LAGFX_FMT53_RAWHALF=1", (unsigned)ms->mapping, ms->w, ms->h);
+        if (lagfx_fmt53_uintview()) LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R32_UINT sampled view for its Metal-53 description (texel = 32-bit word A<<24|R<<16|G<<8|B as an unsigned integer; for texture2d<uint> kernels); default OFF, LAGFX_FMT53_UINTVIEW=1", (unsigned)ms->mapping, ms->w, ms->h);
+        else LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R16G16_SFLOAT sampled view (swizzle R,0,0,0) for its Metal-53 description: the low 16 bits of each texel as a half (Apple A17 Pro P1, 5 texels), default OFF, LAGFX_FMT53_RAWHALF=1", (unsigned)ms->mapping, ms->w, ms->h);
     }
     return ms->v53;
 }

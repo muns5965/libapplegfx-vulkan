@@ -273,6 +273,7 @@ bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj
 /* The task entry's mirror object (NULL if never created); no side effects. For tests / diagnostics. */
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref);
 bool lagfx_fmt53_rawhalf(void);   /* LAGFX_FMT53_RAWHALF=1, default OFF */
+bool lagfx_fmt53_uintview(void);  /* LAGFX_FMT53_UINTVIEW=1, default OFF: R32_UINT view of the Metal-53 description (wins over rawhalf) */
 const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n);   /* test only: raw bits of a mapped 123 view after a dispatch */
 /* Test / debug: level 0, layer 0 of a mirrored texture as linear rows (width*bpp) via a one-shot copy; false while an exec records / is pending. */
 bool lagfx_a64_res_readback(lagfx_protocol_t *p, uint32_t task, uint32_t ref, void *dst, size_t dst_size, uint32_t *w, uint32_t *h);

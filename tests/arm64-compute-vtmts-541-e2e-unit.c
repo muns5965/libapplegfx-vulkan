@@ -131,6 +131,7 @@ static int run_point(const uint8_t *lib, size_t ln, unsigned y, unsigned cb, uns
     return rcode;
 }
 
+#ifndef E2E_NO_MAIN   /* tests/arm64-compute-intread-uintview-unit.c reuses the helpers above */
 int main(void) {
     g_mem = calloc(1, MEM_SIZE); g_422f_alloc_x2 = 1;
     setenv("LAGFX_ARM64_EXEC", "1", 1); setenv("LAGFX_ARM64_COMPUTE", "1", 1); setenv("LAGFX_ARM64_COMPUTE_TEX", "1", 1); setenv("LAGFX_ARM64_MAPPED_WRITEBACK", "1", 1);
@@ -260,6 +261,9 @@ int main(void) {
     if (!rcode) puts("PASS: 541 raw -> real VTMTS kernel, direct and via an intermediate");
     return rcode;
 }
+#endif
 #else
+#ifndef E2E_NO_MAIN
 int main(void) { puts("SKIP: built without Vulkan"); return 77; }
+#endif
 #endif
