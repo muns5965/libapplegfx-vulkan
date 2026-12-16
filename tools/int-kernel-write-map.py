@@ -38,17 +38,19 @@ def run(disp, W, H, pgm=None):
         with open(pgm, "wb") as f: f.write(b"P5\n%d %d\n255\n" % (W, H)); f.write(img.tobytes())
     return cnt
 
-def tiles(W_px=3840, H_px=2160, T=512, exclusive_bug=False):
+def tiles(W_px=3840, H_px=2160, T=512, exclusive_bug=False, only=None):
     """Hypothetical 512-pixel tile split of a W_px x H_px BGRA8 surface: one dispatch per tile, identity transform, 32x32 groups covering the tile."""
     disp = []
     for y0 in range(0, H_px, T):
         for x0 in range(0, W_px, T):
             tw = min(T, W_px - x0); th = min(T, H_px - y0)
+            kind = "full" if (tw == T and th == T) else "right" if th == T else "bottom" if tw == T else "corner"
+            if only and kind not in only: continue
             tx0, ttw = x0 // 4, tw // 4
             e = [tx0, y0, tx0 + ttw - 1, y0 + th - 1]
             if exclusive_bug: e[2] -= 1; e[3] -= 1   # bounds one texel/row short of the tile (an off-by-one in the guest or in our reading of B1)
             disp.append({"name": "tile(%d,%d) %dx%d" % (x0, y0, tw, th), "off": [x0, y0], "ext": e,
-                         "groups": [-(-ttw // 32), -(-(th // 2) // 32)]})
+                         "groups": [(ttw + 31) // 32, (th + 63) // 64]})   # threads: ttw texels in x, ceil(th/2) row pairs in y (th odd needs the extra thread)
     return disp
 
 if __name__ == "__main__":
@@ -59,6 +61,16 @@ if __name__ == "__main__":
         c = run(tiles(), W, H); assert (c == 1).all(), "ideal tiling must cover every texel exactly once"
         print("variant: every extent one texel/row short (an off-by-one bug would look like this)")
         c = run(tiles(exclusive_bug=True), W, H); assert (c == 0).any()
+        print("integer consumer only (hypothesis H-28-12-11: right 4 + bottom 7 tiles, no corner, no full tiles)")
+        c = run(tiles(only=("right", "bottom")), W, H)
+        z = int((c == 0).sum()); o = int((c == 1).sum()); m = int((c >= 2).sum())
+        assert (o, z, m) == (231424, 1842176, 0), (o, z, m)
+        g = sorted(((t["groups"][0] * t["groups"][1]) for t in tiles(only=("right", "bottom"))))
+        assert g.count(16) == 4 and g.count(8) == 7 and sum(g) == 4 * 16 + 7 * 8, g
+        print("group counts per dispatch: 4 x 16, 7 x 8 (total 120 per bundle, 480 for 4 bundles)")
+        for th in (1, 63, 64, 65, 127, 128, 129):   # grid rounding for odd / boundary heights: groups_y == ceil(ceil(th/2)/32)
+            gy = (th + 63) // 64; need = -(-((th + 1) // 2) // 32); assert gy == need, (th, gy, need)
+        print("grid rounding checked for heights 1 63 64 65 127 128 129")
         print("OK")
         sys.exit(0)
     W, H = 960, 2160; pgm = None; f = None
