@@ -99,7 +99,7 @@ static void model_apply(const pcase_t *c, uint32_t *out, uint8_t *writes) {
         }
     }
 }
-typedef struct { const char *name; unsigned nstep; pcase_t st[2]; int expect_overlap; } scen_t;   /* expect_overlap: texels written by BOTH steps (-1: single step) */
+typedef struct { const char *name; unsigned nstep; pcase_t st[2]; int expect_overlap; long expect_oob; } scen_t;   /* expect_oob: model reads beyond the source that this scenario is DEFINED to make (0 for every counted scenario, >0 only for the declared INFO scenario) */   /* expect_overlap: texels written by BOTH steps (-1: single step) */
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s <lagfx.spv> <m2v.spv>\n", argv[0]); return 1; }
@@ -184,26 +184,26 @@ int main(int argc, char **argv) {
     /* scenarios: 1 or 2 dispatches each; dst texel extents are inclusive. Tile geometry follows the 3840x2160 split: 512x512 full tile = 4x8 groups, right 256x512 = 2x8,
      * bottom 512x112 = 4x2 (112 rows valid, 16 rows of the last groups must stay unwritten), corner 256x112 = 2x2. */
     const scen_t scen[] = {
-        { "small 1x1: identity+offset+extent", 1, { { "", { 1, 0, 0, 1, 3, 1 }, 8, 2, { 2, 2, 13, 13 }, 1, 1 } }, -1 },
-        { "small 1x1: x-step 2", 1, { { "", { 2, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 15 }, 1, 1 } }, -1 },
-        { "small 1x1: swapped axes", 1, { { "", { 0, 1, 1, 0, 0, 0 }, 0, 0, { 0, 0, 3, 15 }, 1, 1 } }, -1 },
-        { "small 1x1: fractional scale 1.5 + translation", 1, { { "", { 1.5f, 0, 0, 1.5f, 2, 1 }, 0, 0, { 0, 0, 9, 9 }, 1, 1 } }, -1 },
-        { "small 1x1: scale 0.5 (tap step 0)", 1, { { "", { 0.5f, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 7 }, 1, 1 } }, -1 },
-        { "small 1x1: negative translation", 1, { { "", { 1, 0, 0, 1, -5, -3 }, 0, 0, { 0, 0, 7, 7 }, 1, 1 } }, -1 },
-        { "small 1x1: x offset 12, y offset 3", 1, { { "", { 1, 0, 0, 1, 0, 0 }, 12, 3, { 3, 3, 12, 12 }, 1, 1 } }, -1 },
-        { "small 1x1: full 32x64 identity", 1, { { "", IDM, 0, 0, { 0, 0, 31, 63 }, 1, 1 } }, -1 },
-        { "full tile 4x8 (512x512 px -> 128x512 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 127, 511 }, 4, 8 } }, -1 },
-        { "right tile 2x8 (256x512 px -> 64x512 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 63, 511 }, 2, 8 } }, -1 },
-        { "bottom tile 4x2, 112 valid rows (16 rows unwritten)", 1, { { "", IDM, 0, 0, { 0, 0, 127, 111 }, 4, 2 } }, -1 },
-        { "corner tile 2x2, 256x112 (64x112 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 63, 111 }, 2, 2 } }, -1 },
-        { "4x8 with offset + translation + partial extents", 1, { { "", { 1, 0, 0, 1, 5, 7 }, 16, 3, { 16, 3, 100, 400 }, 4, 8 } }, -1 },
-        { "4x8 large negative translation (explicit lower clamp, in range)", 1, { { "", { 1, 0, 0, 1, -300, -200 }, 0, 0, { 0, 0, 127, 511 }, 4, 8 } }, -1 },
+        { "small 1x1: identity+offset+extent", 1, { { "", { 1, 0, 0, 1, 3, 1 }, 8, 2, { 2, 2, 13, 13 }, 1, 1 } }, -1 , 0 },
+        { "small 1x1: x-step 2", 1, { { "", { 2, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 15 }, 1, 1 } }, -1 , 0 },
+        { "small 1x1: swapped axes", 1, { { "", { 0, 1, 1, 0, 0, 0 }, 0, 0, { 0, 0, 3, 15 }, 1, 1 } }, -1 , 0 },
+        { "small 1x1: fractional scale 1.5 + translation", 1, { { "", { 1.5f, 0, 0, 1.5f, 2, 1 }, 0, 0, { 0, 0, 9, 9 }, 1, 1 } }, -1 , 0 },
+        { "small 1x1: scale 0.5 (tap step 0)", 1, { { "", { 0.5f, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 7 }, 1, 1 } }, -1 , 0 },
+        { "small 1x1: negative translation", 1, { { "", { 1, 0, 0, 1, -5, -3 }, 0, 0, { 0, 0, 7, 7 }, 1, 1 } }, -1 , 0 },
+        { "small 1x1: x offset 12, y offset 3", 1, { { "", { 1, 0, 0, 1, 0, 0 }, 12, 3, { 3, 3, 12, 12 }, 1, 1 } }, -1 , 0 },
+        { "small 1x1: full 32x64 identity", 1, { { "", IDM, 0, 0, { 0, 0, 31, 63 }, 1, 1 } }, -1 , 0 },
+        { "full tile 4x8 (512x512 px -> 128x512 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 127, 511 }, 4, 8 } }, -1 , 0 },
+        { "right tile 2x8 (256x512 px -> 64x512 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 63, 511 }, 2, 8 } }, -1 , 0 },
+        { "bottom tile 4x2, 112 valid rows (16 rows unwritten)", 1, { { "", IDM, 0, 0, { 0, 0, 127, 111 }, 4, 2 } }, -1 , 0 },
+        { "corner tile 2x2, 256x112 (64x112 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 63, 111 }, 2, 2 } }, -1 , 0 },
+        { "4x8 with offset + translation + partial extents", 1, { { "", { 1, 0, 0, 1, 5, 7 }, 16, 3, { 16, 3, 100, 400 }, 4, 8 } }, -1 , 0 },
+        { "4x8 large negative translation (explicit lower clamp, in range)", 1, { { "", { 1, 0, 0, 1, -300, -200 }, 0, 0, { 0, 0, 127, 511 }, 4, 8 } }, -1 , 0 },
         /* upper out-of-range reads: both SPIR-V modules have only a lower clamp, so the result depends on Vulkan out-of-bounds read behaviour; reported as INFO, not counted */
-        { "4x8 swapped axes + x-step 2 (reads beyond 512: INFO)", 1, { { "", { 0, 2, 1, 0, 1, 0 }, 0, 0, { 0, 0, 127, 300 }, 4, 8 } }, -1 },
+        { "4x8 swapped axes + x-step 2 (reads beyond 512: INFO)", 1, { { "", { 0, 2, 1, 0, 1, 0 }, 0, 0, { 0, 0, 127, 300 }, 4, 8 } }, -1 , 77056 },
         /* consecutive dispatches into the same destination with B0/B1 rewritten between them (left half, then right half shifted by 64 texels / 256 source words) */
-        { "sequence: left 64 cols then right 64 cols (B0/B1 rewritten)", 2, { { "", IDM, 0, 0, { 0, 0, 63, 511 }, 2, 8 }, { "", { 1, 0, 0, 1, 256, 0 }, 256, 0, { 64, 0, 127, 511 }, 2, 8 } }, 0 },
+        { "sequence: left 64 cols then right 64 cols (B0/B1 rewritten)", 2, { { "", IDM, 0, 0, { 0, 0, 63, 511 }, 2, 8 }, { "", { 1, 0, 0, 1, 256, 0 }, 256, 0, { 64, 0, 127, 511 }, 2, 8 } }, 0 , 0 },
         /* a later dispatch with different extents overwrites part of an earlier one: result must follow the program order; overlap = 64 x 112 texels */
-        { "sequence: full 4x8 then 2x2 overwrite with other translation", 2, { { "", IDM, 0, 0, { 0, 0, 127, 511 }, 4, 8 }, { "", { 1, 0, 0, 1, 40, 20 }, 0, 0, { 0, 0, 63, 111 }, 2, 2 } }, 64 * 112 },
+        { "sequence: full 4x8 then 2x2 overwrite with other translation", 2, { { "", IDM, 0, 0, { 0, 0, 127, 511 }, 4, 8 }, { "", { 1, 0, 0, 1, 40, 20 }, 0, 0, { 0, 0, 63, 111 }, 2, 2 } }, 64 * 112 , 0 },
     };
     /* LAGFX_M2V_CONTROL: unset = normal run. Negative controls perturb ONLY the m2v run's constants (valid separate copies of B0 / B1) and the CPU model predicts the difference:
      *   1 or all = extents 2/3 reduced by one on every step; first / last = only that step; shift = source translation x 256 -> 0 on every step that has it. */
@@ -213,13 +213,14 @@ int main(int argc, char **argv) {
     if (ctl) printf("control mode: %s\n", m_shift ? "shift (source x translation 256 -> 0)" : m_first ? "extents, first step only" : m_last ? "extents, last step only" : "extents, all steps");
     const size_t NW = (size_t)DW * DH * 4;
     uint32_t *md = malloc(NW * 4), *mc = malloc(NW * 4), *out[2] = { malloc(NW * 4), malloc(NW * 4) }; uint8_t *wr[2] = { malloc((size_t)DW * DH), malloc((size_t)DW * DH) };
-    int bad_total = 0, ctl_fail = 0, ctl_noinfo = 0, ctl_valid = 0, dup_total = 0, ovl_bad = 0, n_info = 0; unsigned diff_ab_total = 0;
+    int n_counted = 0, oob_bad = 0, bad_total = 0, ctl_fail = 0, ctl_noinfo = 0, ctl_valid = 0, dup_total = 0, ovl_bad = 0, n_info = 0; unsigned diff_ab_total = 0;
     for (unsigned si = 0; si < sizeof scen / sizeof scen[0]; si++) {
         const scen_t *sc = &scen[si];
         for (size_t i = 0; i < NW; i++) md[i] = 0x5A5A5A5Au;
         g_oob_reads = 0; unsigned dup_in = 0, ovl = 0;
         for (unsigned k = 0; k < sc->nstep; k++) { memset(wr[k], 0, (size_t)DW * DH); model_apply(&sc->st[k], md, wr[k]); }
-        const int info = g_oob_reads > 0;
+        const int info = sc->expect_oob > 0;   /* INFO only when the scenario DECLARES it; an unexpected out-of-range read in any other scenario is a FAIL */
+        const int oob_wrong = (long)g_oob_reads != sc->expect_oob;
         for (size_t i = 0; i < (size_t)DW * DH; i++) { for (unsigned k = 0; k < sc->nstep; k++) dup_in += wr[k][i] > 1; if (sc->nstep == 2) ovl += wr[0][i] && wr[1][i]; }
         int pert[2] = { 0, 0 };
         for (unsigned k = 0; k < sc->nstep; k++) pert[k] = m_all || (m_first && k == 0) || (m_last && k == sc->nstep - 1) || (m_shift && sc->st[k].m[4] == 256.0f);
@@ -262,13 +263,14 @@ int main(int argc, char **argv) {
             VkBufferImageCopy bc = { 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { DW, DH, 1 } }; vkCmdCopyImageToBuffer(cb, dst.i, VK_IMAGE_LAYOUT_GENERAL, rb.b, 1, &bc);
             submit(cb); memcpy(out[which], rb.p, NW * 4);
         }
+        if (oob_wrong) { oob_bad++; printf("%-66s OOB MISMATCH: model reads beyond the source = %u, scenario declares %ld\n", sc->name, g_oob_reads, sc->expect_oob); }
         if (ctl) {   /* verdict: m2v == model(perturbed), lagfx == model(original), differing word set == predicted set. A case with predicted 0 must STILL match exactly (no silent pass); INFO cases are listed, not counted */
             unsigned dm = 0, dl = 0, dset = 0, dpos = 0;
             for (size_t i = 0; i < NW; i++) { const uint32_t a = md[i], b = mc[i]; dl += out[0][i] != a; dm += out[1][i] != b; dset += out[0][i] != out[1][i]; dpos += (out[0][i] != out[1][i]) != (a != b); }
             const int fail = (dset != pred_diff || dpos || dl || dm);
             printf("%-66s CONTROL predicted %6u | actual lagfx!=m2v %6u  pos-mismatch %u  lagfx!=model(orig) %u  m2v!=model(pert) %u%s%s%s\n", sc->name, pred_diff, dset, dpos, dl, dm, pred_diff ? "" : "  [no perturbation applies: must equal model]", info ? "  [INFO, not counted]" : "", (fail && !info) ? "  FAIL" : "");
             if (info) { n_info++; continue; }
-            if (fail) ctl_fail++; if (!pred_diff) ctl_noinfo++; else ctl_valid++;
+            n_counted++; if (fail) ctl_fail++; if (!pred_diff) ctl_noinfo++; else ctl_valid++;
             continue;
         }
         unsigned dab = 0, dam = 0, dbm = 0, wa = 0, wb = 0, touched = 0;
@@ -278,13 +280,14 @@ int main(int argc, char **argv) {
         printf("%-66s words written: lagfx %6u m2v %6u | lagfx!=m2v %u  lagfx!=model %u  m2v!=model %u | model: texels %u, dup-in-step %u, overlap-between-steps %u%s%s\n", sc->name, wa, wb, dab, dam, dbm, touched, dup_in, ovl,
                ovl_wrong ? "  OVERLAP MISMATCH (expected " : "", ovl_wrong ? (sc->expect_overlap ? "nonzero)" : "0)") : "");
         if (ovl_wrong) printf("   expected overlap %d texels\n", sc->expect_overlap);
+        if (!info) n_counted++;
         if (info) { n_info++; printf("   INFO: %u model reads beyond the %dx%d source (implementation-defined in Vulkan without robust image access): not counted in the verdict\n", g_oob_reads, SW, SH); continue; }
         if (dab || dam || dbm) { unsigned shown = 0; for (size_t i = 0; i < NW && shown < 4; i++) if (out[0][i] != out[1][i] || out[1][i] != md[i]) { shown++; printf("   first diff word %zu (texel x=%zu y=%zu k=%zu): lagfx %08x m2v %08x model %08x\n", i, (i / 4) % DW, (i / 4) / DW, i % 4, out[0][i], out[1][i], md[i]); } }
         bad_total += dam + dbm; diff_ab_total += dab; dup_total += dup_in; ovl_bad += ovl_wrong;
     }
     printf("validation errors: %u\n", g_valerr);
-    if (ctl) { const int ok = !ctl_fail && !g_valerr && ctl_valid > 0; printf("CONTROL: %s (%d informative cases, %d failed the prediction, %d with no perturbation, %d INFO not counted%s)\n", ok ? "PASS" : "FAIL", ctl_valid, ctl_fail, ctl_noinfo, n_info, ctl_valid ? "" : "; NO valid negative control"); return ok ? 0 : 1; }
-    const int fail = diff_ab_total || bad_total || g_valerr || dup_total || ovl_bad;
-    printf("%s: %u words differ lagfx vs metal2vulkan, %d words differ from the model, %d texels written twice inside one step, %d overlap mismatches, %d INFO cases not counted\n", fail ? "DIFFERENCES" : "MATCH", diff_ab_total, bad_total, dup_total, ovl_bad, n_info);
+    if (ctl) { const int ok = !ctl_fail && !g_valerr && ctl_valid > 0 && !oob_bad && n_counted == 16 && n_info == 1; printf("CONTROL: %s (%d informative cases, %d failed the prediction, %d with no perturbation, %d INFO not counted%s)\n", ok ? "PASS" : "FAIL", ctl_valid, ctl_fail, ctl_noinfo, n_info, ctl_valid ? "" : "; NO valid negative control"); return ok ? 0 : 1; }
+    const int fail = diff_ab_total || bad_total || g_valerr || dup_total || ovl_bad || oob_bad || n_counted != 16 || n_info != 1;   /* 16 counted + exactly 1 declared INFO scenario must have run */
+    printf("%s: %u words differ lagfx vs metal2vulkan, %d words differ from the model, %d texels written twice inside one step, %d overlap mismatches, %d out-of-range mismatches; %d counted + %d declared INFO scenarios\n", fail ? "DIFFERENCES" : "MATCH", diff_ab_total, bad_total, dup_total, ovl_bad, oob_bad, n_counted, n_info);
     return fail ? 1 : 0;
 }
