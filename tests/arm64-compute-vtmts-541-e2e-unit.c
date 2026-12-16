@@ -19,6 +19,8 @@
 #define REF_SRC2 21u
 #define REF_DSTV2 22u
 #define g_s3 g_surf_x
+static unsigned g_s2fmt = 80;   /* Metal format of the stage-2 source description over the stage-1 surface: 80 = BGRA8 (the original control), 53 = R32Uint (what the S26 log shows) */
+static unsigned long long g_s2_dispatches, g_s2_skip, g_s2_mvbinds;
 
 static void model(double y, double cb, double cr, int o[3]) {
     const double v[3] = { y + 1.402 * (cr - 128.0), y - 0.344136 * (cb - 128.0) - 0.714136 * (cr - 128.0), y + 1.772 * (cb - 128.0) };
@@ -77,7 +79,7 @@ static int run_point(const uint8_t *lib, size_t ln, unsigned y, unsigned cb, uns
     put_tile_pipeline(REF_PIPE, 0x400, REF_FN);
     put_mapped(REF_SRC, 0x000, MAP_SRC541, 541, 1, 16, 16);                  /* the 541 source texture over the '422f' surface */
     put_mapped(REF_DSTV, 0x100, MAP_DST1, 123, 2, 16, 16);                  /* stage 1 destination: the 16x16 RGBA32Uint view of a BGRA8 surface */
-    put_mapped(REF_SRC2, 0x600, MAP_DST1, 80, 1, 64, 16);                   /* stage 2 source: that same surface as a BGRA8 texture */
+    put_mapped(REF_SRC2, 0x600, MAP_DST1, g_s2fmt, 1, 64, 16);                   /* stage 2 source: that same surface as a BGRA8 texture */
     put_mapped(REF_DSTV2, 0x680, MAP_DST2, 123, 2, 16, 16);                 /* stage 2 destination */
     put_buffer_object(REF_B0, 0x200, 512, VPN_B0); put_buffer_object(REF_B1, 0x210, 64, VPN_B1);
     put_buffer_object(REF_B2, 0x220, 16, VPN_B2); put_buffer_object(REF_B3, 0x230, 128, VPN_B3);
@@ -96,7 +98,8 @@ static int run_point(const uint8_t *lib, size_t ln, unsigned y, unsigned cb, uns
     *s1 = read_view(&g_surf[0]);
     if (two_stage) {
         stage_exec(p, REF_SRC2, REF_DSTV2, 1);
-        CHECK(C->dispatches == 2 && C->skip_tex == 0, "(Y %u Cb %u Cr %u): stage 2 did not run (dispatches %llu skip_tex %llu)", y, cb, cr, (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex);
+        g_s2_dispatches = C->dispatches, g_s2_skip = C->skip_tex;
+        CHECK(g_s2fmt != 80 || (C->dispatches == 2 && C->skip_tex == 0), "(Y %u Cb %u Cr %u): stage 2 did not run (dispatches %llu skip_tex %llu)", y, cb, cr, (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex);
         *s2 = read_view(&g_s3);
     }
     CHECK(lagfx_vk_validation_msg_count == v0, "(Y %u Cb %u Cr %u): validation messages", y, cb, cr);
@@ -156,6 +159,20 @@ int main(void) {
     }
     printf("INFO: via an intermediate with the SAME kernel at both stages, black (0,128,128) becomes stage 2 = the model applied twice (see rows): if the guest's second stage is this kernel, the intermediate must hold YCbCr, i.e. stage 1 would not be the converting variant (docs/s26-skipped-compute-indirect.md C1, still UNKNOWN)\n");
     printf("SUMMARY: points %zu, direct over tolerance %d, intermediate over %d\n", sizeof P / sizeof P[0], n_over, n_twice_over);
+
+
+    /* CONTROL vs S26: stage 2 reads the SAME surface through a Metal-53 (R32Uint) description (S26 mapping 9: write 123 128x512 / read 53 512x512 over one 512x512 BGRA8 surface). Characterisation, NOT a
+     * correctness claim: what the host does with it (skipped / refused / sampled as BGRA8 UNORM float) is printed; the model for fmt 80 is the comparison. */
+    g_s2fmt = 53;
+    for (unsigned i = 0; i < sizeof P / sizeof P[0]; i++) {
+        px_t s1, s2; memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2); g_s2_dispatches = g_s2_skip = 0;
+        px_t t1, t2; memset(&t1, 0, sizeof t1); memset(&t2, 0, sizeof t2);
+        g_s2fmt = 53; rcode |= run_point(lib, ln, P[i][0], P[i][1], P[i][2], 1, &s1, &s2); const unsigned long long d53 = g_s2_dispatches, k53 = g_s2_skip;
+        g_s2fmt = 80; rcode |= run_point(lib, ln, P[i][0], P[i][1], P[i][2], 1, &t1, &t2);
+        printf("fmt53 stage 2 | Y %3u Cb %3u Cr %3u | dispatches %llu skip_tex %llu | written %4u | out (%3d,%3d,%3d) | fmt80 out (%3d,%3d,%3d) | %s\n", P[i][0], P[i][1], P[i][2], d53, k53, s2.written,
+               s2.rgb[0], s2.rgb[1], s2.rgb[2], t2.rgb[0], t2.rgb[1], t2.rgb[2], (d53 == 2 && !k53 && s2.rgb[0] == t2.rgb[0] && s2.rgb[1] == t2.rgb[1] && s2.rgb[2] == t2.rgb[2]) ? "IDENTICAL to fmt 80 (R32Uint is read as BGRA8 UNORM floats)" : "DIFFERENT from fmt 80");
+    }
+    g_s2fmt = 80;
 
     /* the converted opt-in (=1) through the same kernel: black comes out green (double conversion), the reason it is not the path for these checks */
     setenv("LAGFX_422F_RGB541", "1", 1);
