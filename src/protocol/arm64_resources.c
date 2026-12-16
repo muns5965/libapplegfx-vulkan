@@ -1030,15 +1030,16 @@ static void ms_desc_note(uint32_t task, uint32_t ref, uint32_t mapping, uint32_t
     const uint32_t type = d[0] & 0xfu, fmt = v2 ? (uint32_t)(d[1] | d[2] << 8) : (uint32_t)(d[2] | d[3] << 8), usage = v2 ? lagfx_le32(d + 3) : d[1];
     const uint32_t dw = lagfx_le32(d + (v2 ? 7 : 4)), dh = lagfx_le32(d + (v2 ? 11 : 8)), dd = lagfx_le32(d + (v2 ? 15 : 12));
     const uint32_t mips = lagfx_le16(d + (v2 ? 19 : 16)), samples = lagfx_le16(d + (v2 ? 21 : 18)), array = lagfx_le16(d + (v2 ? 23 : 20)), opts = lagfx_le16(d + (v2 ? 25 : 22));
-    static struct { uint32_t mapping, tag, type, fmt, usage, dw, dh, sw, sh, fourcc, plane; } seen[MDN_MAX]; static unsigned nseen; static uint64_t overflow; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint32_t mapping, tag, type, fmt, usage, dw, dh, sw, sh, fourcc, plane, rplane; } seen[MDN_MAX]; static unsigned nseen; static uint64_t overflow; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    const uint32_t rplane = lagfx_le16(d + (v2 ? 0x28 : 0x20));   /* the plane the GUEST asks for (original Henge 332f548: v1 +0x20, v2 +0x28 from the description start); logging only - the plane lagfx uses is gs->plane */
     int fresh = 0;
     pthread_mutex_lock(&mu);
     { unsigned i = 0;
       for (; i < nseen; i++) if (seen[i].mapping == mapping && seen[i].tag == tag && seen[i].type == type && seen[i].fmt == fmt && seen[i].usage == usage && seen[i].dw == dw && seen[i].dh == dh &&
-                                 seen[i].sw == gs->width && seen[i].sh == gs->height && seen[i].fourcc == gs->fourcc && seen[i].plane == gs->plane) break;
+                                 seen[i].sw == gs->width && seen[i].sh == gs->height && seen[i].fourcc == gs->fourcc && seen[i].plane == gs->plane && seen[i].rplane == rplane) break;
       if (i == nseen) {
           if (nseen < MDN_MAX) { seen[nseen].mapping = mapping, seen[nseen].tag = tag, seen[nseen].type = type, seen[nseen].fmt = fmt, seen[nseen].usage = usage, seen[nseen].dw = dw, seen[nseen].dh = dh,
-                                 seen[nseen].sw = gs->width, seen[nseen].sh = gs->height, seen[nseen].fourcc = gs->fourcc, seen[nseen].plane = gs->plane; nseen++; fresh = 1; }
+                                 seen[nseen].sw = gs->width, seen[nseen].sh = gs->height, seen[nseen].fourcc = gs->fourcc, seen[nseen].plane = gs->plane, seen[nseen].rplane = rplane; nseen++; fresh = 1; }
           else if (overflow++ == 0) fresh = 2;
       } }
     pthread_mutex_unlock(&mu);
@@ -1046,9 +1047,9 @@ static void ms_desc_note(uint32_t task, uint32_t ref, uint32_t mapping, uint32_t
     char line[700];
     if (fresh == 2) snprintf(line, sizeof line, "g7-mapdesc: OVERFLOW more than %u distinct (mapping, description, surface size) combinations; further ones are not logged", MDN_MAX);
     else snprintf(line, sizeof line,
-        "g7-mapdesc: task %u ref %u mapping %u payload_size %u tag 0x%x (%s) type %u mtl_format %u usage 0x%x [%s%s%s%s] description %ux%ux%u mips %u samples %u array %u options 0x%x | surface %ux%u fourcc 0x%08x plane %u row %llu first %u | description %s the surface (the image is the SURFACE's size) (first sighting of this combination)",
+        "g7-mapdesc: task %u ref %u mapping %u payload_size %u tag 0x%x (%s) type %u mtl_format %u usage 0x%x [%s%s%s%s] description %ux%ux%u mips %u samples %u array %u options 0x%x | surface %ux%u fourcc 0x%08x plane %u (record plane index %u) row %llu first %u | description %s the surface (the image is the SURFACE's size) (first sighting of this combination)",
         task, ref, mapping, psize, tag, v2 ? "v2" : "v1", type, fmt, usage, usage & 1u ? "ShaderRead " : "", usage & 2u ? "ShaderWrite " : "", usage & 4u ? "RenderTarget " : "", usage & 16u ? "PixelFormatView" : "",
-        dw, dh, dd, mips, samples, array, opts, gs->width, gs->height, gs->fourcc, gs->plane, (unsigned long long)gs->row_bytes, gs->first_offset,
+        dw, dh, dd, mips, samples, array, opts, gs->width, gs->height, gs->fourcc, gs->plane, rplane, (unsigned long long)gs->row_bytes, gs->first_offset,
         !dw && !dh ? "has no size (0x0) for" : dw == gs->width && dh == gs->height ? "equals" : dw <= gs->width && dh <= gs->height ? "is smaller than" : dw >= gs->width && dh >= gs->height ? "is larger than" : "differs from");
     fprintf(stderr, "%s\n", line);
     LAGFX_LOG("%s", line);
@@ -1347,6 +1348,8 @@ static uint64_t ms_hash_band(uint64_t h, const uint8_t *buf, size_t nb) {   /* o
     for (; i < nb; i++) h = (h ^ buf[i]) * 1099511628211ull;
     return h;
 }
+/* Test hook (tests/guest-hash-coverage-unit.c): the surface hash must see EVERY byte (original Henge d3e3659: a hash that read 8 bytes per 64 missed 582 of 4096 single-byte changes and left stale frames on screen). */
+uint64_t lagfx_a64_hash_band_for_test(uint64_t h, const uint8_t *buf, size_t nb) { return ms_hash_band(h, buf, nb); }
 static uint32_t ms_hash_rows(const msurf_t *ms, size_t rb) { uint32_t rows = (uint32_t)((1u << 20) / rb); if (!rows) rows = 1; return rows > ms->h ? ms->h : rows; }
 /* The same hash over the staging bytes (tight rows, same band split as ms_pages_hash): what a write-back of the WHOLE surface leaves in the guest pages. The staging buffer is host memory the guest cannot write. No guest access, not counted as a remap-guard hash. */
 static uint64_t ms_stage_hash(const msurf_t *ms) {

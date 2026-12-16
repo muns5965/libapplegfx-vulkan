@@ -1001,8 +1001,22 @@ int main(void) {
         { uint64_t s0 = CNT(p).mapped_unsup_site[0];
           const uint32_t res[1][2] = { { REF_422S, 4 } }; run_exec(p, 207, REF_422S, 2, green, true, res, 1, true);
           assert(cell(1) == 207 && CNT(p).mapped_unsup_site[0] > s0 && !lagfx_a64_res_lookup(p, 1, REF_422S)); }
+        { uint8_t *img = malloc((size_t)SW * SH * 2u); uint32_t w = 0, h = 0;
+          /* original Henge 64727ea: a CPU write to ONE plane (a decoder refilling luma) must keep what the GPU drew into the other plane. Here the chroma render above is in the guest bytes (51 / 102) and the host
+           * image; the guest now rewrites ONLY the Y bytes (77) and the exec names Y with flag 1 (guest wrote) and CbCr with flag 0: Y shows 77, CbCr still 51 / 102; then CbCr named with flag 1 over unchanged guest bytes
+           * still reads 51 / 102 (a per-plane refresh reads that plane's own bytes only). */
+          for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) *ABS(yo + (uint64_t)y * S422ROW + x) = 77;
+          { const uint32_t res[2][2] = { { REF_Y, 1 }, { REF_C, 0 } }; run_exec(p, 208, 0, 0, green, false, res, 2, false); assert(cell(1) == 208); }
+          assert(lagfx_a64_res_readback(p, 1, REF_Y, img, (size_t)SW * SH, &w, &h) && w == SW && h == SH);
+          for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) assert(img[(size_t)y * SW + x] == 77);
+          assert(lagfx_a64_res_readback(p, 1, REF_C, img, (size_t)cw * SH * 2u, &w, &h) && w == cw && h == SH);
+          for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < cw; x++) { assert(img[((size_t)y * cw + x) * 2u] == 51); assert(img[((size_t)y * cw + x) * 2u + 1] == 102); }
+          { const uint32_t res[1][2] = { { REF_C, 1 } }; run_exec(p, 209, 0, 0, green, false, res, 1, false); assert(cell(1) == 209); }
+          assert(lagfx_a64_res_readback(p, 1, REF_C, img, (size_t)cw * SH * 2u, &w, &h) && w == cw && h == SH);
+          for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < cw; x++) { assert(img[((size_t)y * cw + x) * 2u] == 51); assert(img[((size_t)y * cw + x) * 2u + 1] == 102); }
+          free(img); }
         #undef ABS
-        printf("PASS: '422f' mapped planes (assumed contiguous layout): Y=R8 / CbCr=R8G8 upload equals the CPU reference, write-back keeps padding + the other plane, clear lands as 51 / 51,102, non-plane format and short alloc refused at site 0\n");
+        printf("PASS: '422f' mapped planes (assumed contiguous layout): Y=R8 / CbCr=R8G8 upload equals the CPU reference, write-back keeps padding + the other plane, clear lands as 51 / 51,102, non-plane format and short alloc refused at site 0; a CPU write to Y keeps the GPU-drawn CbCr (original Henge 64727ea)\n");
     }
 
     { /* a one-shot (sync_to_guest) whose bounded wait TIMED OUT (hook 11: the real fence is tracked like a hung one): the objects it touched are not freed while the fence is not seen signalled

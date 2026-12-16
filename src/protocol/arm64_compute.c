@@ -312,6 +312,13 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
     }
     s->used = true, s->task = task->id, s->ref = ref, c->kn++;
     CNTC(p, pipes);
+    {   /* kernel identity, once per (task, ref): is the same function behind different pipe refs? (logging only; the AIR function blob hash and metallib hash come from the resolver; fn_name is empty when the resolver did not set it) */
+        char kl[420]; int o = snprintf(kl, sizeof kl, "g7-gpu-compute-kernel: task=%u pipe_ref=%u fn=%s entry=%s air_blob_hash=%016llx lib_hash=%016llx spv_hash=%016llx spv_bytes=%zu n_bind=%u binds=[",
+                                       task->id, ref, s->k.fn_name[0] ? s->k.fn_name : "-", s->k.entry, (unsigned long long)s->k.blob_hash, (unsigned long long)s->k.lib_hash, (unsigned long long)s->k.spv_hash, s->k.spv_len, s->k.n_bind);
+        for (uint32_t i = 0; i < s->k.n_bind && (size_t)o < sizeof kl - 24; i++) o += snprintf(kl + o, sizeof kl - (size_t)o, "%s%u:%s", i ? "," : "", (unsigned)s->k.bind[i].binding, s->k.bind[i].kind == LAGFX_A64_BIND_BUFFER ? "buf" : s->k.bind[i].kind == LAGFX_A64_BIND_IMAGE ? "tex" : s->k.bind[i].kind == LAGFX_A64_BIND_SAMPLER ? "smp" : "simg");
+        snprintf(kl + o, sizeof kl - (size_t)o, "]");   /* threadgroup size / specialisation (the local size) are per dispatch and per pipeline cache entry: see g7-gpu-compute-pipe-local */
+        LAGFX_LOG("%s", kl);
+    }
     return &s->k;
 }
 
@@ -500,6 +507,7 @@ static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const 
         for (uint32_t i = 0; i < kn->n_bind; i++) cb[i] = (lagfx_cx_bind_t){ kn->bind[i].binding, bind_type(kn->bind[i].kind) };
         lagfx_cx_pipe_t *np = lagfx_cx_pipe_create_ex(vk->device, (const uint32_t *)(const void *)kn->spv, kn->spv_len, kn->entry, cb, kn->n_bind, 0, (const uint32_t (*)[2])spec, nspec, lim);
         if (!np) { CNTC(p, skip_pipe_build); return false; }
+        { static uint32_t told; if (told++ < 24u) LAGFX_LOG("g7-gpu-compute-pipe-local: pipe_ref=%u spv_hash=%016llx local=%u,%u,%u nspec=%u (specialisation constants: local size + threadgroup-memory element counts)", st->pipe_ref, (unsigned long long)kn->spv_hash, tg[0], tg[1], tg[2], nspec); }
         pc = &c->pc[c->pn++];
         memset(pc, 0, sizeof *pc); pc->k = kn; memcpy(pc->local, tg, sizeof tg); memcpy(pc->tgkey, tgkey, sizeof tgkey); pc->pipe = np;
     }

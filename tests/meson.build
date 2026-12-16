@@ -3972,6 +3972,13 @@ surface_422f_planes_test = executable('surface-422f-planes-unit',
   build_by_default : true,
 )
 test('422f descriptor plane fields: 0x400 slot, layout from the descriptor vs 256-byte copy, inconsistent fields keep the assumed layout, raw rows', surface_422f_planes_test, timeout : 60)
+guest_hash_test = executable('guest-hash-coverage-unit',
+  'guest-hash-coverage-unit.c',
+  include_directories : [include_dir, internal_include_dir],
+  dependencies : [libapplegfx_vulkan_dep],
+  build_by_default : true,
+)
+test('guest surface hash sees every byte (regression for original Henge d3e3659)', guest_hash_test, timeout : 60)
 if fs.is_file(meson.current_source_dir() / 'arm64-mapped-541-unit.c') and vulkan_dep.found()
   mp541_test = executable('arm64-mapped-541-unit',
     'arm64-mapped-541-unit.c',
