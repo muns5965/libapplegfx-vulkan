@@ -507,7 +507,8 @@ static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const 
         for (uint32_t i = 0; i < kn->n_bind; i++) cb[i] = (lagfx_cx_bind_t){ kn->bind[i].binding, bind_type(kn->bind[i].kind) };
         lagfx_cx_pipe_t *np = lagfx_cx_pipe_create_ex(vk->device, (const uint32_t *)(const void *)kn->spv, kn->spv_len, kn->entry, cb, kn->n_bind, 0, (const uint32_t (*)[2])spec, nspec, lim);
         if (!np) { CNTC(p, skip_pipe_build); return false; }
-        { static uint32_t told; if (told++ < 24u) LAGFX_LOG("g7-gpu-compute-pipe-local: pipe_ref=%u spv_hash=%016llx local=%u,%u,%u nspec=%u (specialisation constants: local size + threadgroup-memory element counts)", st->pipe_ref, (unsigned long long)kn->spv_hash, tg[0], tg[1], tg[2], nspec); }
+        { static uint32_t told; if (told++ < 64u) { uint64_t sh = 1469598103934665603ull; char sv[160]; int so = 0; for (uint32_t q = 0; q < nspec; q++) { sh = (sh ^ spec[q][0]) * 1099511628211ull; sh = (sh ^ spec[q][1]) * 1099511628211ull; if (so < (int)sizeof sv - 24) so += snprintf(sv + so, sizeof sv - (size_t)so, "%s%u=%u", q ? "," : "", spec[q][0], spec[q][1]); } sv[so < (int)sizeof sv ? so : (int)sizeof sv - 1] = 0;
+          LAGFX_LOG("g7-gpu-compute-pipe-local: pipe_ref=%u spv_hash=%016llx local=%u,%u,%u nspec=%u spec_values_hash=%016llx spec[id=value]=%s (specialisation constants: local size + threadgroup-memory element counts)", st->pipe_ref, (unsigned long long)kn->spv_hash, tg[0], tg[1], tg[2], nspec, (unsigned long long)sh, sv); } }
         pc = &c->pc[c->pn++];
         memset(pc, 0, sizeof *pc); pc->k = kn; memcpy(pc->local, tg, sizeof tg); memcpy(pc->tgkey, tgkey, sizeof tgkey); pc->pipe = np;
     }

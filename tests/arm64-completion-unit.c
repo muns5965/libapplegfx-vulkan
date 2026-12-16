@@ -386,6 +386,12 @@ static void test_barrier_processing_order(void) {
     doorbell_ch(p, 2);                                      /* attempt 3 held, attempt 4 reaches the bound: let through, counted */
     assert(cell(2) == 9 && rdptr(2) == g_wp2);
     lagfx_arm64_cq_stats(p, &q); assert(q.barrier_holds == 3 && q.barrier_timeouts == 1 && lagfx_arm64_held_channels(p) == 0);
+    /* 4a. (ledger 58, auditor 2026-12-16) the producer finally submits AFTER the barrier was given up: its stamp is processed normally, the consumer is NOT run a second time, no hold appears,
+     *     nothing is left held. This pins the order/stamp side of the give-up only; what a consumer READS after a give-up (pixels) is not tested here (needs a real exec). */
+    { const uint32_t c2 = cell(2), r2 = rdptr(2);
+      ring_cmd_ch(1, 0x24, 0, 0, 0, 50); doorbell_ch(p, 1);
+      assert(cell(1) == 50 && cell(2) == c2 && rdptr(2) == r2 && lagfx_arm64_held_channels(p) == 0);
+      lagfx_arm64_cq_stats(p, &q); assert(q.barrier_holds == 3 && q.barrier_timeouts == 1); }
     rm(p);
     /* 4b. the blocker is waiting for an async pipeline build (a64_pipe_wait_mask): holds do NOT spend the retry budget, so a long build produces no timeout; once the build is done the
      *     normal bound applies again and the stuck dependency is let through */
