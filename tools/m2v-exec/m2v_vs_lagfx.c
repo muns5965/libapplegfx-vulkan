@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
     img_t src = mkimg(VK_FORMAT_R32_UINT, SW, SH, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     img_t dst = mkimg(VK_FORMAT_R32G32B32A32_UINT, DW, DH, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     buf_t stg = mkbuf(SW * SH * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), rb = mkbuf(DW * DH * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    buf_t b0 = mkbuf(512, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b1 = mkbuf(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b2 = mkbuf(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b3 = mkbuf(128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    buf_t b0 = mkbuf(512, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b1 = mkbuf(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b2 = mkbuf(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b1c = mkbuf(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b3 = mkbuf(128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     for (uint32_t y = 0; y < SH; y++) for (uint32_t x = 0; x < SW; x++) ((uint32_t *)stg.p)[y * SW + x] = src_word(x, y);
     { VkCommandBuffer cb = begin();
       barrier(cb, src.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -172,11 +172,20 @@ int main(int argc, char **argv) {
         { "x offset 12, y offset 3", { 1, 0, 0, 1, 0, 0 }, 12, 3, { 3, 3, 12, 12 } },
         { "full 16x16 identity", { 1, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 15, 15 } },
     };
-    int bad_total = 0; unsigned diff_ab_total = 0;
+    int bad_total = 0, ctl_fail = 0, ctl_noinfo = 0; unsigned diff_ab_total = 0;
     for (unsigned ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
         const pcase_t *c = &cases[ci]; uint32_t md[DH][DW][4]; model(c, md);
         memset(b0.p, 0, 512); memset(b1.p, 0, 64);
         memcpy((char *)b0.p + 8, &c->ox, 4); memcpy((char *)b0.p + 12, &c->oy, 4); memcpy((char *)b0.p + 32, c->m, 24); memcpy((char *)b1.p + 16, c->ext, 16);
+        /* negative control (LAGFX_M2V_CONTROL=1): the m2v run reads a SEPARATE valid 64-byte buffer = B1 with extents 2/3 reduced by one (bytes 16..31 inside the buffer), so
+         * the only difference is intended; the CPU model for the changed extents predicts WHICH words differ. */
+        const int ctl = getenv("LAGFX_M2V_CONTROL") && getenv("LAGFX_M2V_CONTROL")[0] == '1';
+        pcase_t cc2 = *c; uint32_t mc[DH][DW][4]; unsigned pred_diff = 0;
+        if (ctl) {
+            cc2.ext[2] = c->ext[2] - 1.0f; cc2.ext[3] = c->ext[3] - 1.0f; model(&cc2, mc);
+            memcpy(b1c.p, b1.p, 64); memcpy((char *)b1c.p + 16, cc2.ext, 16);
+            for (int i = 0; i < DH * DW * 4; i++) pred_diff += ((uint32_t *)md)[i] != ((uint32_t *)mc)[i];
+        }
         uint32_t out[2][DH * DW * 4];
         for (int which = 0; which < 2; which++) {
             VkCommandBuffer cb = begin();
@@ -190,8 +199,7 @@ int main(int argc, char **argv) {
                  *   32 buffer slot 0 base (u64) = device address of B0 - 2^31     40 buffer slot 1 base = address of B1 - 2^31
                  *   48 texture slot 0 resource ID (u64) = element index SRC_IDX | word << 32 (word 0)     56 texture slot 1 ID = DST_IDX     64 integer channel widths word (0 = no saturation: 32-bit channels)     92 tail word 0 */
                 uint8_t pc[96] = { 0 }; uint32_t reg[8] = { 0, 0, 0, (31u) | (31u << 10) | (0u << 20), 32, 32, 1, 0 }; memcpy(pc, reg, 32);
-                const int ctl = getenv("LAGFX_M2V_CONTROL") && getenv("LAGFX_M2V_CONTROL")[0] == '1';   /* negative control: a wrong ext buffer address for the m2v run must show up as differences */
-                uint64_t a0 = b0.a - 0x80000000ull, a1 = (ctl ? b2.a : b1.a) - 0x80000000ull, t0 = SRC_IDX, t1 = DST_IDX; memcpy(pc + 32, &a0, 8); memcpy(pc + 40, &a1, 8); memcpy(pc + 48, &t0, 8); memcpy(pc + 56, &t1, 8);
+                uint64_t a0 = b0.a - 0x80000000ull, a1 = (ctl ? b1c.a : b1.a) - 0x80000000ull, t0 = SRC_IDX, t1 = DST_IDX; memcpy(pc + 32, &a0, 8); memcpy(pc + 40, &a1, 8); memcpy(pc + 48, &t0, 8); memcpy(pc + 56, &t1, 8);
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pb); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, plb, 1, 1, &sb, 0, 0);
                 vkCmdPushConstants(cb, plb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 96, pc);
             }
@@ -200,6 +208,14 @@ int main(int argc, char **argv) {
             VkBufferImageCopy bc = { 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { DW, DH, 1 } }; vkCmdCopyImageToBuffer(cb, dst.i, VK_IMAGE_LAYOUT_GENERAL, rb.b, 1, &bc);
             submit(cb); memcpy(out[which], rb.p, sizeof out[which]);
         }
+        if (ctl) {   /* control verdict: m2v must equal the CPU model for the REDUCED extents, lagfx the model for the original ones; the differing word set must be exactly the predicted one */
+            unsigned dm = 0, dl = 0, dset = 0, dpos = 0;
+            for (int i = 0; i < DH * DW * 4; i++) { const uint32_t a = ((uint32_t *)md)[i], b = ((uint32_t *)mc)[i]; dl += out[0][i] != a; dm += out[1][i] != b; dset += out[0][i] != out[1][i]; dpos += (out[0][i] != out[1][i]) != (a != b); }
+            printf("case %-36s CONTROL predicted differing words %3u | actual lagfx!=m2v %3u  position mismatches %u  lagfx!=model(orig) %u  m2v!=model(reduced) %u%s\n", c->name, pred_diff, dset, dpos, dl, dm, pred_diff ? "" : "  (uninformative case: reduction changes nothing)");
+            if (pred_diff && (dset != pred_diff || dpos || dl || dm)) ctl_fail++;
+            if (!pred_diff) ctl_noinfo++;
+            continue;
+        }
         unsigned dab = 0, dam = 0, dbm = 0, wa = 0, wb = 0;
         for (int i = 0; i < DH * DW * 4; i++) { const uint32_t m = ((uint32_t *)md)[i]; dab += out[0][i] != out[1][i]; dam += out[0][i] != m; dbm += out[1][i] != m; wa += out[0][i] != 0x5A5A5A5Au; wb += out[1][i] != 0x5A5A5A5Au; }
         printf("case %-36s words written: lagfx %3u m2v %3u | lagfx!=m2v %3u  lagfx!=model %3u  m2v!=model %3u\n", c->name, wa, wb, dab, dam, dbm);
@@ -207,6 +223,7 @@ int main(int argc, char **argv) {
         bad_total += dam + dbm; diff_ab_total += dab;
     }
     printf("validation errors: %u\n", g_valerr);
+    if (getenv("LAGFX_M2V_CONTROL") && getenv("LAGFX_M2V_CONTROL")[0] == '1') { printf("CONTROL: %s (%d cases failed the prediction, %d uninformative)\n", (ctl_fail || g_valerr) ? "FAIL" : "PASS", ctl_fail, ctl_noinfo); return (ctl_fail || g_valerr) ? 1 : 0; }
     printf("%s: %u words differ between lagfx and metal2vulkan output, %d words differ from the model\n", (diff_ab_total || bad_total || g_valerr) ? "DIFFERENCES" : "MATCH", diff_ab_total, bad_total);
     return (diff_ab_total || bad_total || g_valerr) ? 1 : 0;
 }
