@@ -499,6 +499,8 @@ typedef struct {
     uint32_t                  id_ptr_uc_sampler;
     uint32_t                  id_simage_t;       /* the storage OpTypeImage itself */
     uint32_t                  id_ptr_uc_simage;  /* ptr-UniformConstant to a Sampled=2 storage image (kind 4) */
+    int                       samp_class;        /* texel class of the SAMPLED 2D images (kind 1): 0 float, 1 uint, 2 sint; non-zero only when every sampled-texture arg of the module has the same integer class (air.arg_type_name "texture2d<uint, ...>") */
+    uint8_t                   samp_class_done;
     int                       simage_class;      /* texel class of the storage image: 0 float, 1 uint, 2 sint (from the written texture args' air.arg_type_name) */
     uint8_t                   cap_siw;           /* OpCapability StorageImageWriteWithoutFormat emitted */
     uint8_t                   cap_atomic64;      /* OpCapability Int64Atomics emitted */
@@ -601,6 +603,8 @@ static void copy_module_state(xlate_ctx_t *dst, const xlate_ctx_t *src) {
     dst->id_fn_void     = src->id_fn_void;
     dst->id_glsl        = src->id_glsl;
     dst->id_image_t     = src->id_image_t;
+    dst->samp_class     = src->samp_class;
+    dst->samp_class_done = src->samp_class_done;
     dst->id_sampler_t   = src->id_sampler_t;
     dst->id_sampimg_t   = src->id_sampimg_t;
     dst->id_image3d_t   = src->id_image3d_t;
@@ -1799,11 +1803,28 @@ static bool needs_default_sampler(const xlate_ctx_t *c) {
  * sampler is NEAREST (an integer format cannot be filtered): never applied by the product without a per-binding decision. Read at every call; "1" enables. */
 static bool lagfx_samp2d_uint_half(void) { const char *v = getenv("LAGFX_SAMPLE_UINT_HALF"); return v && v[0] == '1' && v[1] == '\0'; }
 
-/* Shared OpTypeImage 2D float (Sampled=1, used with a sampler). */
+/* Texel class of the module's sampled 2D images: AIR `texture2d<uint, ...>` read through air.read_texture_2d.u.* is an UNSIGNED integer image, `<int, ...>` a SIGNED one (the fetch result and the
+ * image's sampled type must be that integer type). Every sampled-texture arg must agree; a mixed module keeps the float image (as before). Modules without an integer sampled texture are unchanged. */
+static int samp_class_of(xlate_ctx_t *c) {
+    if (c->samp_class_done) return c->samp_class;
+    c->samp_class_done = 1u;
+    int cls = 0; bool mixed = false, any = false;
+    for (uint32_t a = 0; a < c->num_args && a < LAGFX_MAX_VERTEX_ARGS; a++) {
+        if (frag_resource_kind(c, a) != 1) continue;
+        int k = lagfx_air_arg_texture_texel_class(c->m, a);
+        if (!any) { cls = k; any = true; } else if (k != cls) mixed = true;
+    }
+    if (mixed) { if (cls != 0) LAGFX_WARN("air2spv: sampled texture args of mixed texel classes: integer sampled image NOT used (float image kept)"); cls = 0; }
+    c->samp_class = cls;
+    return cls;
+}
+
+/* Shared OpTypeImage 2D float (Sampled=1, used with a sampler); an integer image when the module's sampled textures are integer (samp_class_of). */
 static uint32_t emit_type_image2d_f(xlate_ctx_t *c) {
     if (c->id_image_t) return c->id_image_t;
     uint32_t id = lagfx_spv_builder_alloc_id(c->b);
-    uint32_t ops[] = { id, lagfx_samp2d_uint_half() ? emit_type_int_w(c, 32u, 0u) : emit_type_float32(c), LAGFX_SPV_DIM_2D,
+    int sc = samp_class_of(c);
+    uint32_t ops[] = { id, lagfx_samp2d_uint_half() ? emit_type_int_w(c, 32u, 0u) : sc == 1 ? emit_type_int_w(c, 32u, 0u) : sc == 2 ? emit_type_int_w(c, 32u, 1u) : emit_type_float32(c), LAGFX_SPV_DIM_2D,
                        0u /*Depth*/, 0u /*Arrayed*/, 0u /*MS*/,
                        1u /*Sampled=1*/, LAGFX_SPV_IMAGE_FORMAT_UNKNOWN };
     lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_TYPE_IMAGE, ops, 8);
@@ -4548,6 +4569,33 @@ static bool emit_helper_fncall(xlate_ctx_t *c, uint32_t fn_idx,
     LAGFX_TRACE("call: helper '%s' fn[%u] → OpFunctionCall (value-id %u)",
                 fn_name, fn_idx, result_value_id);
     return true;
+}
+
+/* Colour member of an INTEGER texture read result { vec4 iN, i8 }: `fetched` is a 4 x 32-bit vector of the image's sampled type (uint for class 1, sint for class 2). AIR integers carry no signedness, so
+ * the struct member is the unsigned type: a sint fetch is bit-cast; a narrower member (ushort/uchar texel) keeps the low bits (OpUConvert). */
+static uint32_t int_fetch_colour_for_struct(xlate_ctx_t *c, uint32_t fetched, int cls, uint32_t struct_air_ty) {
+    uint32_t n_t = 0;
+    const lagfx_air_type_t *ts = lagfx_air_module_types(c->m, &n_t);
+    uint32_t u4 = emit_type_vec(c, emit_type_int_w(c, 32u, 0u), 4u);
+    uint32_t v = fetched;
+    if (cls == 2) {
+        uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+        uint32_t o[] = { u4, id, v };
+        lagfx_spv_builder_emit_op(c->b, 124u /* OpBitcast */, o, 3);
+        v = id;
+    }
+    if (struct_air_ty < n_t && (ts[struct_air_ty].kind == LAGFX_AIR_TYPE_STRUCT_ANON || ts[struct_air_ty].kind == LAGFX_AIR_TYPE_STRUCT_NAMED) && ts[struct_air_ty].num_op >= 2u) {
+        uint32_t f0 = ts[struct_air_ty].op[1];
+        if (f0 < n_t && ts[f0].kind == LAGFX_AIR_TYPE_VECTOR && ts[f0].num_op >= 2u && ts[f0].op[1] < n_t && ts[ts[f0].op[1]].kind == LAGFX_AIR_TYPE_INTEGER &&
+            ts[ts[f0].op[1]].num_op >= 1u && ts[ts[f0].op[1]].op[0] < 32u && ts[f0].op[0] == 4u) {
+            uint32_t want = emit_air_type(c, f0);
+            uint32_t id = lagfx_spv_builder_alloc_id(c->b);
+            uint32_t o[] = { want, id, v };
+            lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_UCONVERT, o, 3);
+            v = id;
+        }
+    }
+    return v;
 }
 
 /* The colour member (field 0) of a texture sample / read result struct { vecN T, i8 }: the sample itself yields float32 (images are float-sampled), so when the
@@ -8235,7 +8283,8 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                     }
                 }
                 uint32_t img_t = emit_type_image2d_f(c);
-                uint32_t v4f   = emit_type_vec4_f(c);
+                const int rd_cls = samp_class_of(c);   /* 0 float image, 1 uint image, 2 sint image: the fetch result type is the image's sampled type x4 */
+                uint32_t v4f   = rd_cls == 0 ? emit_type_vec4_f(c) : emit_type_vec(c, emit_type_int_w(c, 32u, rd_cls == 2 ? 1u : 0u), 4u);
                 uint32_t img_val = lagfx_spv_builder_alloc_id(c->b);
                 { uint32_t o[] = { img_t, img_val, tex_var };
                   lagfx_spv_builder_emit_op(c->b, LAGFX_SPV_OP_LOAD, o, 3); }
@@ -8251,7 +8300,7 @@ static void emit_inst_call(xlate_ctx_t *c, uint32_t inst_idx,
                 if (!res) res = lagfx_spv_builder_alloc_id(c->b);
                 if (struct_spv) {
                     uint32_t status = emit_undef(c, emit_type_int_w(c, 8u, 0u));
-                    uint32_t colour = sample_colour_for_struct(c, rgba, result_ty_air);
+                    uint32_t colour = rd_cls ? int_fetch_colour_for_struct(c, rgba, rd_cls, result_ty_air) : sample_colour_for_struct(c, rgba, result_ty_air);
                     uint32_t o[] = { struct_spv, res, colour, status };
                     lagfx_spv_builder_emit_op(c->b,
                         LAGFX_SPV_OP_COMPOSITE_CONSTRUCT, o, 4);

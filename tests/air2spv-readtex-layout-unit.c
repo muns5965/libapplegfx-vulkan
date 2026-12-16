@@ -62,6 +62,44 @@ static int fetch_coords_ok(const uint8_t *spv, size_t n) {
     free(is_undef); return fetches;
 }
 
+/* Integer reads (air.read_texture_2d.u.* / .s.*): every Sampled=1 2D OpTypeImage of the module has the 32-bit integer sampled type of the wanted signedness (never float) and every OpImageFetch
+ * result is a 4-component vector of exactly that type. Returns the number of fetches checked, -1 on a mismatch. */
+static int int_fetch_types_ok(const uint8_t *spv, size_t n, int want_signed) {
+    const uint32_t *w = (const uint32_t *)(const void *)spv; size_t nw = n / 4u; uint32_t bound = w[3];
+    uint32_t *kind = calloc(bound + 1u, 4u), *comp = calloc(bound + 1u, 4u), *cnt = calloc(bound + 1u, 4u);   /* kind: 1 int32 unsigned, 2 int32 signed, 3 float32, 4 vector */
+    if (!kind || !comp || !cnt) { free(kind); free(comp); free(cnt); return -1; }
+    int fetches = 0, ok = 1, images = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break;
+        if (op == 21u && wc >= 4u && w[i + 1] <= bound && w[i + 2] == 32u) kind[w[i + 1]] = w[i + 3] ? 2u : 1u;
+        if (op == 22u && wc >= 3u && w[i + 1] <= bound && w[i + 2] == 32u) kind[w[i + 1]] = 3u;
+        if (op == 23u && wc >= 4u && w[i + 1] <= bound) { kind[w[i + 1]] = 4u; comp[w[i + 1]] = w[i + 2]; cnt[w[i + 1]] = w[i + 3]; }
+        i += wc;
+    }
+    uint32_t wantk = want_signed ? 2u : 1u;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16; if (!wc) break;
+        if (op == 25u && wc >= 9u && w[i + 3] == 1u /* 2D */ && w[i + 7] == 1u /* Sampled=1 */) { images++; if (w[i + 2] > bound || kind[w[i + 2]] != wantk) ok = 0; }
+        if (op == 95u && wc >= 5u) { fetches++; uint32_t rt = w[i + 1]; if (rt > bound || kind[rt] != 4u || cnt[rt] != 4u || comp[rt] > bound || kind[comp[rt]] != wantk) ok = 0; }
+        i += wc;
+    }
+    free(kind); free(comp); free(cnt);
+    return (ok && images >= 1) ? fetches : -1;
+}
+
+static void check_int_module(const char *tag, lagfx_air_module_t *m, int want_signed) {
+    uint8_t *spv = NULL; size_t sn = 0;
+    lagfx_status_t st = lagfx_air2spv_translate_module(m, &spv, &sn);
+    EXPECT(st == LAGFX_OK && spv, "%s: translate = %d", tag, (int)st);
+    if (st != LAGFX_OK || !spv) return;
+    char msg[600]; int vr = spirv_val(spv, sn, msg, sizeof msg);
+    EXPECT(vr == 0, "%s: spirv-val rejected: %s", tag, msg);
+    int nf = int_fetch_types_ok(spv, sn, want_signed);
+    EXPECT(nf >= 1, "%s: integer read must use a %s sampled image and a 4 x %s OpImageFetch result (checked fetches = %d)", tag, want_signed ? "sint" : "uint", want_signed ? "sint" : "uint", nf);
+    if (vr == 0 && nf >= 1) printf("  %-44s translate OK, spirv-val valid, %d integer OpImageFetch (%s image + result)\n", tag, nf, want_signed ? "sint" : "uint");
+    free(spv);
+}
+
 static void check_module(const char *tag, lagfx_air_module_t *m, int want_fetches) {
     uint8_t *spv = NULL; size_t sn = 0;
     lagfx_status_t st = lagfx_air2spv_translate_module(m, &spv, &sn);
@@ -102,6 +140,25 @@ int main(void) {
                 if (m) { check_module(tag, m, !strcmp(fn[k].name, "BlitInRGB_2P_XR10_A8") ? 2 : 1); lagfx_air_module_free(m); }
             }
             EXPECT(seen == 2, "expected both Blit*_2P_XR10_A8 kernels in default.metallib, found %d", seen);
+            free(d);
+        }
+    }
+    {   /* integer reads: unsigned and signed (hand-written) and the REAL S26 VTMTS integer kernel (lib c77834ba..., function VTMTSComputeFunction: texture2d<uint, read> -> texture2d<uint, write>) */
+        static const struct { const char *f; int sgn; } ix[] = { { "metalref-air-repro/readtex_int_u.air.bc", 0 }, { "metalref-air-repro/readtex_int_s.air.bc", 1 } };
+        for (size_t i = 0; i < sizeof ix / sizeof ix[0]; i++) {
+            size_t n = 0; uint8_t *b = slurp(ix[i].f, &n); EXPECT(b, "fixture %s not found", ix[i].f); if (!b) continue;
+            lagfx_air_module_t *m = NULL; EXPECT(lagfx_air_module_open(b, n, &m) == LAGFX_OK && m, "%s: open", ix[i].f);
+            if (m) { check_int_module(ix[i].f, m, ix[i].sgn); lagfx_air_module_free(m); }
+            free(b);
+        }
+        size_t n = 0; uint8_t *d = slurp("real_vtmts_intread_s26.metallib", &n); EXPECT(d, "real_vtmts_intread_s26.metallib not found");
+        if (d) {
+            lagfx_metallib_function_t fn[8]; size_t nf = 0;
+            EXPECT(lagfx_metallib_extract_functions(d, n, fn, 8, &nf) == LAGFX_OK && nf >= 1, "metallib extract (real integer VTMTS)");
+            for (size_t k = 0; k < nf && k < 8; k++) {
+                lagfx_air_module_t *m = NULL; EXPECT(lagfx_air_module_open(fn[k].bitcode, fn[k].bitcode_len, &m) == LAGFX_OK && m, "%s: open", fn[k].name);
+                if (m) { check_int_module("real_vtmts_intread_s26.metallib:VTMTSComputeFunction", m, 0); lagfx_air_module_free(m); }
+            }
             free(d);
         }
     }
