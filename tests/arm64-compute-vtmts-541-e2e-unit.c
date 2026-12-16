@@ -27,6 +27,7 @@ static const char *half_class(unsigned h, double *v) {
     double m = ex ? 1.0 + mn / 1024.0 : mn / 1024.0; int e = ex ? (int)ex - 15 : -14; double r = m; for (int i = 0; i < (e < 0 ? -e : e); i++) r = e < 0 ? r / 2 : r * 2;
     *v = sg ? -r : r; return ex == 0 ? (mn ? (sg ? "-subnormal" : "+subnormal") : "zero") : (sg ? "negative" : "positive");
 }
+static float g_ext_x1 = 15.0f, g_ext_y1 = 15.0f;   /* inclusive max texel of the dispatch extents (b1+24, b1+28) */
 static unsigned g_s2fmt = 80;   /* Metal format of the stage-2 source description over the stage-1 surface: 80 = BGRA8 (the original control), 53 = R32Uint (what the S26 log shows) */
 static unsigned long long g_s2_dispatches, g_s2_skip, g_s2_mvbinds;
 
@@ -97,7 +98,7 @@ static int run_point(const uint8_t *lib, size_t ln, unsigned y, unsigned cb, uns
     uint8_t b0[512] = {0}, b1[64] = {0}, b3[128] = {0};
     w32(b0 + 0, 16); w32(b0 + 4, 16); w32(b0 + 8, 0); w32(b0 + 12, 0);
     wf(b0 + 32 + 0, 1.0f / 16.0f); wf(b0 + 32 + 4, 0); wf(b0 + 32 + 8, 0); wf(b0 + 32 + 12, 1.0f / 16.0f); wf(b0 + 32 + 16, 0.5f / 16.0f); wf(b0 + 32 + 20, 0.5f / 16.0f);
-    wf(b1 + 16, 0.0f); wf(b1 + 20, 0.0f); wf(b1 + 24, 15.0f); wf(b1 + 28, 15.0f);
+    wf(b1 + 16, 0.0f); wf(b1 + 20, 0.0f); wf(b1 + 24, g_ext_x1); wf(b1 + 28, g_ext_y1);
     va_write((uint64_t)VPN_B0 << 14, b0, sizeof b0); va_write((uint64_t)VPN_B1 << 14, b1, sizeof b1); va_write((uint64_t)VPN_B3 << 14, b3, sizeof b3);
     const uint64_t v0 = lagfx_vk_validation_msg_count;
     __typeof__(p->diag2.exec.cmp) *C = &p->diag2.exec.cmp;
@@ -196,6 +197,26 @@ int main(void) {
                s2.rgb[0], s2.rgb[1], s2.rgb[2], t2.rgb[0], t2.rgb[1], t2.rgb[2], (d53 == 2 && !k53 && s2.rgb[0] == t2.rgb[0] && s2.rgb[1] == t2.rgb[1] && s2.rgb[2] == t2.rgb[2]) ? "IDENTICAL to fmt 80 (R32Uint is read as BGRA8 UNORM floats)" : "DIFFERENT from fmt 80");
     }
     g_s2fmt = 80;
+
+    /* GENERAL BOUNDARY (test-made extents, NOT the guest's 28+12+11 structure): the dispatch covers the whole 16x16-texel view (32x32 threads) but the extents stop short of the last columns / rows
+     * (right partial, bottom partial, corner). Exactly the texels inside the extents must be written (4 pixels each), the rest of the view must stay untouched, and nothing outside the view may be written. */
+    { const float EX[][2] = { {11.f, 15.f}, {15.f, 11.f}, {11.f, 11.f}, {0.f, 15.f}, {15.f, 0.f}, {15.f, 15.f} };
+      for (unsigned i = 0; i < sizeof EX / sizeof EX[0]; i++) {
+        g_ext_x1 = EX[i][0], g_ext_y1 = EX[i][1];
+        px_t s1, s2; memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2); rcode |= run_point(lib, ln, 128, 128, 128, 0, &s1, &s2);
+        const unsigned nx = (unsigned)EX[i][0] + 1u, ny = (unsigned)EX[i][1] + 1u, want = nx * ny * 4u;
+        /* count written pixels per row / column of the 64x16-pixel view, and check the guard bytes after the view (SENT) */
+        const uint8_t *got = g_mem + ((uint64_t)g_surf[0].pg_pfn0 << 14); unsigned wr = 0, row_bad = 0, col_bad = 0, outside = 0;
+        for (unsigned yy = 0; yy < 16; yy++) for (unsigned x = 0; x < 64; x++) {
+            const uint8_t *t = got + g_surf[0].first + (size_t)yy * g_surf[0].row + 4u * x; const int w = !(t[0] == 0x5A && t[1] == 0x5A && t[2] == 0x5A && t[3] == 0x5A);
+            wr += (unsigned)w; const int inside = (x / 4u) < nx && yy < ny; if (w && !inside) row_bad++; if (!w && inside) col_bad++;
+        }
+        for (unsigned yy = 0; yy < 16; yy++) for (unsigned x = 64; x < g_surf[0].row / 4u; x++) { const uint8_t *t = got + g_surf[0].first + (size_t)yy * g_surf[0].row + 4u * x; if (t[0] != 0xEEu || t[1] != 0xEEu || t[2] != 0xEEu || t[3] != 0xEEu) outside++;   /* 0xEE = the guard fill dst_init laid down (margin unit's SENT) */ }
+        printf("boundary | extents x<=%u y<=%u | written px %u (want %u) | written outside extents %u | missing inside extents %u | touched past the view %u\n", (unsigned)EX[i][0], (unsigned)EX[i][1], wr, want, row_bad, col_bad, outside);
+        CHECK(wr == want && row_bad == 0 && col_bad == 0, "boundary extents x<=%u y<=%u: written %u want %u, outside %u, missing %u", (unsigned)EX[i][0], (unsigned)EX[i][1], wr, want, row_bad, col_bad);
+        CHECK(outside == 0, "boundary extents x<=%u y<=%u: %u bytes past the view were touched", (unsigned)EX[i][0], (unsigned)EX[i][1], outside);
+      }
+      g_ext_x1 = g_ext_y1 = 15.0f; }
     /* T6 (INFO only): what the P1 model would hand stage 2 for each stage-1 output pixel (bytes B,G,R,A in memory, little-endian word, low 16 bits = G<<8|B), and over ALL possible G values */
     for (unsigned i = 0; i < sizeof P / sizeof P[0]; i++) {
         px_t s1, s2; memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2); g_s2fmt = 80; rcode |= run_point(lib, ln, P[i][0], P[i][1], P[i][2], 0, &s1, &s2);
