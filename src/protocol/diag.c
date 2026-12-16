@@ -641,6 +641,13 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
             fprintf(stderr, "%s\n", ml);
             LAGFX_LOG("%s", ml);
         }
+        {   /* the fmt 53 (Metal R32Uint) binding mode in force and what happened to it: views made, vkCreateImageView failures, bindings REFUSED (no BGRA8 UNORM fallback) */
+            char lf[300];
+            snprintf(lf, sizeof lf, "g7-gpu-fmt53: uintview=%s rawhalf=%s views_made=%llu view_create_failed=%llu bindings_refused=%llu (a refused binding skips its dispatch, counted in skip_tex; bound view format with uintview=ON is R32_UINT)",
+                     lagfx_fmt53_uintview() ? "ON" : "OFF", lagfx_fmt53_rawhalf() ? "ON" : "OFF", U(f53_views), U(f53_view_fail), U(f53_refused));
+            fprintf(stderr, "%s\n", lf);
+            LAGFX_LOG("%s", lf);
+        }
         {   /* the 541 mode that was ACTUALLY in force (OFF / RGB / RAW; the env is read at each use) and what the compute dispatches did with it */
             const int m541 = lagfx_p422_rgb541_mode();
             const __typeof__(X->run) *R5 = &X->run;

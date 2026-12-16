@@ -3032,6 +3032,7 @@ static VkImageView base_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
 }
 
 /* the Metal-53 raw-half sampled view (see lagfx_fmt53_rawhalf); NULL = not applicable (the caller takes the ordinary view) */
+int lagfx_a64_test_fmt53_view_fail;   /* test only: one-shot, the next fmt 53 vkCreateImageView answers VK_ERROR_OUT_OF_HOST_MEMORY */
 static VkImageView fmt53_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     if (!o || !o->ms || !o->ms->m16 || o->mtl_format != 53u || fmt53_view_format() == VK_FORMAT_UNDEFINED || o->ms->plane || o->ms->fourcc != LAGFX_FOURCC_BGRA) return VK_NULL_HANDLE;
     msurf_t *ms = o->ms;
@@ -3039,7 +3040,10 @@ static VkImageView fmt53_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
         VkImageViewUsageCreateInfo vu = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT };
         VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &vu, .image = ms->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt53_view_format(),
             .components = { VK_COMPONENT_SWIZZLE_R, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO }, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-        if (vkCreateImageView(x->vk->device, &vi, NULL, &ms->v53) != VK_SUCCESS) { ms->v53 = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        VkResult vr = VK_SUCCESS;
+        if (lagfx_a64_test_fmt53_view_fail) { lagfx_a64_test_fmt53_view_fail = 0; vr = VK_ERROR_OUT_OF_HOST_MEMORY; }
+        else vr = vkCreateImageView(x->vk->device, &vi, NULL, &ms->v53);
+        if (vr != VK_SUCCESS) { ms->v53 = VK_NULL_HANDLE; x->p->diag2.exec.cmp.f53_view_fail++; LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u: vkCreateImageView(%s) failed (VkResult %d)", (unsigned)ms->mapping, ms->w, ms->h, lagfx_fmt53_uintview() ? "R32_UINT" : "R16G16_SFLOAT", (int)vr); return VK_NULL_HANDLE; }
         x->p->diag2.exec.cmp.f53_views++;
         if (lagfx_fmt53_uintview()) LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R32_UINT sampled view for its Metal-53 description (texel = 32-bit word A<<24|R<<16|G<<8|B as an unsigned integer; for texture2d<uint> kernels); default OFF, LAGFX_FMT53_UINTVIEW=1", (unsigned)ms->mapping, ms->w, ms->h);
         else LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R16G16_SFLOAT sampled view (swizzle R,0,0,0) for its Metal-53 description: the low 16 bits of each texel as a half (Apple A17 Pro P1, 5 texels), default OFF, LAGFX_FMT53_RAWHALF=1", (unsigned)ms->mapping, ms->w, ms->h);
@@ -3052,6 +3056,7 @@ VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) 
     if (lagfx_fmt53_uintview() && o && o->ms && o->mtl_format == 53u && !o->ms->plane && o->ms->fourcc == LAGFX_FOURCC_BGRA && !o->ms->v53) {
         /* the integer view was asked for (LAGFX_FMT53_UINTVIEW=1) and this Metal-53 surface cannot get one (image not MUTABLE_FORMAT-capable, view refused, or a p541 / multi-sample / depth surface):
          * NOT bound with the ordinary BGRA8 UNORM view -- an integer shader through a float view is VUID-vkCmdDispatch-format-07753. The caller sees NULL and skips the dispatch (counted as skip_tex). */
+        x->p->diag2.exec.cmp.f53_refused++;
         static bool once; if (!once) { once = true; LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8: R32_UINT view NOT available (m16=%d); the Metal-53 binding is refused instead of falling back to the BGRA8 UNORM view", (unsigned)o->ms->mapping, o->ms->w, o->ms->h, (int)o->ms->m16); }
         return VK_NULL_HANDLE;
     }

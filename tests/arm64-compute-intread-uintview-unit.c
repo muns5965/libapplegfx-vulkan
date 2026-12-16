@@ -12,10 +12,12 @@
 
 extern void (*lagfx_vk_validation_hook)(const char *msg);
 static char g_firstmsg[1200];
-static void vhook(const char *m) { if (!g_firstmsg[0]) snprintf(g_firstmsg, sizeof g_firstmsg, "%s", m); }
+static int g_saw_07753;
+static void vhook(const char *m) { if (!g_firstmsg[0]) snprintf(g_firstmsg, sizeof g_firstmsg, "%s", m); if (strstr(m, "VUID-vkCmdDispatch-format-07753")) g_saw_07753++; }
 
 extern int lagfx_a64_test_img_fail_stage;
-static int run_phase(const uint8_t *lib, size_t ln, int uintview, uint64_t *msgs, unsigned long long *views, int refuse) {
+extern int lagfx_a64_test_fmt53_view_fail;
+static int run_phase(const uint8_t *lib, size_t ln, int uintview, uint64_t *msgs, unsigned long long *views, int refuse) {   /* refuse: 0 normal, 1 first vkCreateImage fails, 2 the fmt 53 vkCreateImageView fails */
     int rcode = 0;
     if (uintview) setenv("LAGFX_FMT53_UINTVIEW", "1", 1); else unsetenv("LAGFX_FMT53_UINTVIEW");
     g_surf[0] = (surf_t){ MAP_DST1, 64, 16, 320, 40, 60, 61, 1, 0 };   /* source surface (BGRA8 64x16), read as Metal 53 */
@@ -35,20 +37,26 @@ static int run_phase(const uint8_t *lib, size_t ln, int uintview, uint64_t *msgs
     dst_init(&g_s3);
     uint8_t b0[512] = {0}, b1[64] = {0}, b3[128] = {0};
     va_write((uint64_t)VPN_B0 << 14, b0, sizeof b0); va_write((uint64_t)VPN_B1 << 14, b1, sizeof b1); va_write((uint64_t)VPN_B3 << 14, b3, sizeof b3);
-    g_firstmsg[0] = 0; lagfx_vk_validation_hook = vhook;
+    g_firstmsg[0] = 0; g_saw_07753 = 0; lagfx_vk_validation_hook = vhook;
     const uint64_t v0 = lagfx_vk_validation_msg_count;
     __typeof__(p->diag2.exec.cmp) *C = &p->diag2.exec.cmp;
-    if (refuse) lagfx_a64_test_img_fail_stage = 1;   /* one-shot: the first vkCreateImage (the mutable-format source mirror) fails -> plain image, no R32_UINT view possible */
+    if (refuse == 1) lagfx_a64_test_img_fail_stage = 1;
+    if (refuse == 2) lagfx_a64_test_fmt53_view_fail = 1;   /* one-shot: the first vkCreateImage (the mutable-format source mirror) fails -> plain image, no R32_UINT view possible */
     stage_exec(p, REF_SRC2, REF_DSTV2, 1);
-    lagfx_a64_test_img_fail_stage = 0;
+    lagfx_a64_test_img_fail_stage = 0; lagfx_a64_test_fmt53_view_fail = 0;
     *msgs = lagfx_vk_validation_msg_count - v0;
-    if (!uintview && *msgs) { CHECK(strstr(g_firstmsg, "VUID-vkCmdDispatch-format-07753") != NULL, "phase A: the control's message is not VUID-vkCmdDispatch-format-07753: %.300s", g_firstmsg); printf("  control message: %.260s ...\n", g_firstmsg); } *views = C->f53_views;
+    if (!uintview) {   /* the control MUST report the integer-shader / UNORM-view mismatch whenever the validation layer is on (LAGFX_VK_VALIDATION=1, as meson sets it); any message counts, not only the first */
+        const char *ve = getenv("LAGFX_VK_VALIDATION");
+        if (ve && ve[0] == '1') CHECK(g_saw_07753 >= 1, "phase A: validation is on but VUID-vkCmdDispatch-format-07753 was not reported (messages %llu, first: %.300s) -- layer missing, or the control no longer binds a UNORM view", (unsigned long long)*msgs, g_firstmsg);
+        if (g_saw_07753) printf("  control message (VUID-vkCmdDispatch-format-07753 x%d): %.240s ...\n", g_saw_07753, g_firstmsg);
+    } *views = C->f53_views;
     printf("  phase %s: dispatches %llu skip_tex %llu, R32_UINT/half views made %llu, validation messages %llu\n", uintview ? "B (UINTVIEW=1)" : "A (control, UINTVIEW unset)",
            (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, *views, (unsigned long long)*msgs);
     if (!refuse) CHECK(C->dispatches == 1 && C->skip_tex == 0, "phase %c: the integer consumer did not run (dispatches %llu skip_tex %llu)", uintview ? 'B' : 'A', (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex);
     else {   /* the view could not be made: the binding is REFUSED (no dispatch, skip counted), never bound through the BGRA8 UNORM view (no VUID-vkCmdDispatch-format-07753) */
-        CHECK(C->dispatches == 0 && C->skip_tex >= 1 && *msgs == 0, "phase C: expected a refused dispatch without validation messages (dispatches %llu skip_tex %llu msgs %llu)", (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, (unsigned long long)*msgs);
-        puts("  phase C (UINTVIEW=1, R32_UINT view not creatable): dispatch refused, no BGRA8 fallback");
+        CHECK(C->dispatches == 0 && C->skip_tex == 1 && *msgs == 0 && C->f53_refused >= 1, "phase C/D: expected a refused dispatch without validation messages (dispatches %llu skip_tex %llu msgs %llu)", (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, (unsigned long long)*msgs);
+        if (refuse == 2) CHECK(C->f53_view_fail == 1, "phase D: vkCreateImageView failure not counted (%llu)", (unsigned long long)C->f53_view_fail);
+        printf("  phase %c (UINTVIEW=1, %s): dispatch refused (skip_tex %llu, bindings_refused %llu, view_create_failed %llu), no BGRA8 fallback\n", refuse == 1 ? 'C' : 'D', refuse == 1 ? "vkCreateImage failed: no mutable image" : "vkCreateImageView(R32_UINT) failed", (unsigned long long)C->skip_tex, (unsigned long long)C->f53_refused, (unsigned long long)C->f53_view_fail);
     }
     pfree(p);
     return rcode;
@@ -68,6 +76,7 @@ int main(void) {
     rcode |= run_phase(lib, ln, 1, &mb, &vb, 0);
     uint64_t mc = 0; unsigned long long vc = 0;
     rcode |= run_phase(lib, ln, 1, &mc, &vc, 1);
+    rcode |= run_phase(lib, ln, 1, &mc, &vc, 2);
     CHECK(va == 0, "phase A made %llu fmt-53 views with the switch off", va);
     CHECK(vb == 1, "phase B made %llu R32_UINT views (want exactly 1)", vb);
     CHECK(mb == 0, "phase B: %llu validation messages with the R32_UINT view", (unsigned long long)mb);
