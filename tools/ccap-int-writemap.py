@@ -60,13 +60,16 @@ def main(a):
     disp = recs["cap_cdisp"]
     ran = [d for d in disp if d.get("status") == "ran"]; notran = [d for d in disp if d.get("status") != "ran"]
     print("== completeness")
+    problems = []
     if recs["cap_ccap_sum"]:
         s = recs["cap_ccap_sum"][-1]
         print("  cap_ccap_sum (last): " + " ".join("%s=%s" % (k, s[k]) for k in ("seen", "recorded", "ran", "skipped", "snap_full", "snap_rows", "snap_skipped", "bytes", "lost_execs") if k in s))
-        for k, v in (("recorded", len(disp)), ("ran", len(ran)), ("skipped", len(notran))):
-            if k in s and s[k].isdigit() and int(s[k]) != v: print("  MISMATCH: cap_ccap_sum %s=%s but %d cap_cdisp records parsed (index truncated or capture incomplete)" % (k, s[k], v))
-        if "lost_execs" in s and s["lost_execs"] not in ("0", ""): print("  WARNING: lost_execs=%s (some executions were not captured)" % s["lost_execs"])
-    else: print("  NO cap_ccap_sum line: capture incomplete or not a compute capture")
+        for k, v in (("seen", len(disp)), ("recorded", len(disp)), ("ran", len(ran)), ("skipped", len(notran))):
+            if k in s and s[k].isdigit() and int(s[k]) != v:
+                problems.append("cap_ccap_sum %s=%s but %d records parsed" % (k, s[k], v)); print("  MISMATCH: cap_ccap_sum %s=%s but %d cap_cdisp records parsed (index truncated or capture incomplete)" % (k, s[k], v))
+        if "lost_execs" in s and s["lost_execs"] not in ("0", ""): problems.append("lost_execs=%s" % s["lost_execs"]); print("  WARNING: lost_execs=%s (some executions were not captured)" % s["lost_execs"])
+        if "snap_skipped" in s and s["snap_skipped"] not in ("0", ""): print("  note: snap_skipped=%s (image snapshots skipped; B0/B1 are separate records)" % s["snap_skipped"])
+    else: problems.append("no cap_ccap_sum line"); print("  NO cap_ccap_sum line: capture incomplete or not a compute capture")
     print("  requested dispatches (cap_cdisp): %d, executed (status=ran): %d, not executed: %d" % (len(disp), len(ran), len(notran)))
     for d in notran: print("    not executed: disp %s status=%s reason=%s" % (d["id"], d.get("status"), d.get("reason")))
     bufs = collections.defaultdict(dict)
@@ -129,8 +132,12 @@ def main(a):
         if any("threads_req" in x for x in allv):
             cl = iwm.run(exe, w, h, None, logical=True, quiet=True)
             print("  guest-logical thread range vs executed whole groups: texels written only by the extra (rounded-up) threads: %d" % int(((cx >= 1) & (cl == 0)).sum()))
+    if unknown: problems.append("%d integer dispatch(es) UNKNOWN" % len(unknown))
+    if not any((d.get("lib_hash") or "").startswith(int_lib) for d in disp): problems.append("no dispatch of lib %s in the capture" % int_lib)
     part = " -- PARTIAL: the map covers only the dispatches with usable B0/B1" if unknown else ""
     print("== summary: integer dispatches with usable B0/B1: %d, UNKNOWN: %d (%s)%s" % (sum(len(g["d"]) for g in groups.values()), len(unknown), ",".join(unknown) or "-", part))
+    if problems: print("== RESULT: INCOMPLETE capture/analysis (%s): the numbers above are not a full picture; nothing was filled in" % "; ".join(problems))
+    else: print("== RESULT: complete as far as the index and the files can tell (a capture can still have omitted dispatches the writer never saw)")
     return 0
 
 if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

@@ -59,5 +59,10 @@ with tempfile.TemporaryDirectory() as t0:
     # 5: summary mismatch
     make(t, [{"exec": 1, "off": [0, 0], "ext": [0, 0, 3, 3], "grid": "1,1,1"}], summary="cap_ccap_sum seen=5 recorded=5 ran=5 skipped=0 lost_execs=1")
     o = run(t)
-    must("MISMATCH" in o and "WARNING: lost_execs=1" in o, "cap_ccap_sum disagreement must be reported", o)
+    must("MISMATCH" in o and "WARNING: lost_execs=1" in o and "RESULT: INCOMPLETE" in o and "seen=5" in o, "cap_ccap_sum disagreement (seen/recorded/ran, lost_execs) must make the RESULT incomplete", o)
+    # 6: a clean capture says complete; a capture whose seen > parsed (dispatch lost before the index) says incomplete even with every parsed dispatch usable
+    make(t, [{"exec": 1, "off": [0, 0], "ext": [0, 0, 3, 3], "grid": "1,1,1"}])
+    o = run(t); must("RESULT: complete" in o, "clean capture must report complete", o)
+    make(t, [{"exec": 1, "off": [0, 0], "ext": [0, 0, 3, 3], "grid": "1,1,1"}], summary="cap_ccap_sum seen=2 recorded=1 ran=1 skipped=0 lost_execs=0")
+    o = run(t); must("RESULT: INCOMPLETE" in o and "seen=2" in o, "seen > parsed dispatches must be INCOMPLETE", o)
 print("PASS: ccap-int-writemap regression (requested vs executed, missing file, nonuniform, pgm names, summary check)")
