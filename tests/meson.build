@@ -1112,6 +1112,14 @@ if py3_exe.found() and fs.is_file(meson.project_source_root() / 'tools' / 'vtmts
     workdir : meson.project_source_root())
 endif
 
+# Integer-consumer write-map tools (tools/int-kernel-write-map.py, tools/ccap-int-writemap.py): CPU model self-test + synthetic-capture regression (requested vs executed, missing files, nonuniform grids, pgm names).
+if py3_exe.found() and fs.is_file(meson.project_source_root() / 'tools' / 'ccap-int-writemap-selftest.py')
+  test('int kernel write map self-test (python)', py3_exe,
+    args : ['-I', meson.project_source_root() / 'tools' / 'int-kernel-write-map.py', '--selftest'], workdir : meson.project_source_root())
+  test('ccap int write map regression (python)', py3_exe,
+    args : ['-I', meson.project_source_root() / 'tools' / 'ccap-int-writemap-selftest.py'], workdir : meson.project_source_root())
+endif
+
 # air.sample_texture_2d -> real OpImageSampleImplicitLod lowering.
 if fs.is_file(meson.current_source_dir() / 'air2spv-texture-sample-translate-unit.c')
   air2spv_txs_deps = [libapplegfx_vulkan_dep]

@@ -10,12 +10,14 @@ Usage: int-kernel-write-map.py dispatches.json [--dst WxH] [--pgm out.pgm] | --s
 import json, sys
 import numpy as np
 
-def run(disp, W, H, pgm=None):
+def run(disp, W, H, pgm=None, logical=False, quiet=False):
     cnt = np.zeros((H, W), np.uint16); outside = 0
     for d in disp:
         ox, oy = d["off"]; e0, e1, e2, e3 = [int(v) for v in d["ext"]]
         gx, gy = d["groups"]; tx, ty = d.get("tg", [32, 32])
         nx, ny = gx * tx, gy * ty
+        if logical and d.get("threads_req"):   # the GUEST's logical thread range (threads=1 dispatches): only the requested threads, not the rounded-up groups lagfx runs
+            nx = min(nx, int(d["threads_req"][0])); ny = min(ny, int(d["threads_req"][1]))
         xs = ox // 4 + np.arange(nx)
         okx = (xs >= e0) & (xs <= e2)
         n_w = 0; rect = None
@@ -30,9 +32,9 @@ def run(disp, W, H, pgm=None):
             if Xi.size and Yi.size:
                 cnt[np.ix_(Yi, Xi)] += 1; n_w += Xi.size * Yi.size
                 rect = (int(Xi.min()), int(Yi.min()) if rect is None else min(rect[1], int(Yi.min())), int(Xi.max()), int(Yi.max()) if rect is None else max(rect[3], int(Yi.max())))
-        print("  %-28s texels written %8d  rect(x0,y0,x1,y1)=%s" % (d.get("name", "?"), n_w, rect))
+        if not quiet: print("  %-28s texels written %8d  rect(x0,y0,x1,y1)=%s" % (d.get("name", "?"), n_w, rect))
     z = int((cnt == 0).sum()); o = int((cnt == 1).sum()); m = int((cnt >= 2).sum())
-    print("union over %dx%d texels: never written %d, written once %d, written >= 2 times %d, writes outside the destination %d" % (W, H, z, o, m, outside))
+    if not quiet: print("union over %dx%d texels: never written %d, written once %d, written >= 2 times %d, writes outside the destination %d" % (W, H, z, o, m, outside))
     if pgm:
         img = np.where(cnt == 0, 0, np.where(cnt == 1, 128, 255)).astype(np.uint8)
         with open(pgm, "wb") as f: f.write(b"P5\n%d %d\n255\n" % (W, H)); f.write(img.tobytes())
