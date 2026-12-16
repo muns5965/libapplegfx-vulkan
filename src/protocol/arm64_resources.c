@@ -3049,6 +3049,12 @@ static VkImageView fmt53_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
 
 VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     { VkImageView f = fmt53_view(x, o); if (f) { o->life.rd_n++, o->life.rd_exec = x->gen; return f; } }
+    if (lagfx_fmt53_uintview() && o && o->ms && o->mtl_format == 53u && !o->ms->plane && o->ms->fourcc == LAGFX_FOURCC_BGRA && !o->ms->v53) {
+        /* the integer view was asked for (LAGFX_FMT53_UINTVIEW=1) and this Metal-53 surface cannot get one (image not MUTABLE_FORMAT-capable, view refused, or a p541 / multi-sample / depth surface):
+         * NOT bound with the ordinary BGRA8 UNORM view -- an integer shader through a float view is VUID-vkCmdDispatch-format-07753. The caller sees NULL and skips the dispatch (counted as skip_tex). */
+        static bool once; if (!once) { once = true; LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8: R32_UINT view NOT available (m16=%d); the Metal-53 binding is refused instead of falling back to the BGRA8 UNORM view", (unsigned)o->ms->mapping, o->ms->w, o->ms->h, (int)o->ms->m16); }
+        return VK_NULL_HANDLE;
+    }
     RH_EV("sample", o, "rd_n=%llu", (unsigned long long)(o->life.rd_n + 1u));
     o->life.rd_n++, o->life.rd_exec = x->gen; if (!o->life.wr_n && !o->life.up_n && !(o->ms && o->host_valid)) o->life.sampled_before_written = true;
     VkImageView v = base_sample_view(x, o);
