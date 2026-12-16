@@ -222,6 +222,10 @@ static int p422_layout_from_fields(const uint8_t *desc, size_t len, uint32_t fir
     const uint64_t cw = lagfx_p422_chroma_width((uint32_t)sw);
     if (a.bpe != 1u || a.w != sw || a.h != sh || a.row < sw) { *why = "plane 0 is not Y (bpe 1, luma size, row >= width): assumed layout kept"; return 0; }
     if (b.bpe != 2u || b.w != cw || b.h != sh || b.row < 2u * cw) { *why = "plane 1 is not CbCr (bpe 2, ceil(width/2) x height, row >= 2*chroma width): assumed layout kept"; return 0; }
+    /* size field: each plane's declared size must hold its rows (row * (h - 1) + payload), and offset + size must stay inside the allocation; every operation is overflow-checked */
+    if (a.row > 0x10000u || b.row > 0x10000u || a.off > alloc || b.off > alloc || a.size > alloc || b.size > alloc) { *why = "plane offset / size / row out of range: assumed layout kept"; return 0; }
+    if (a.size < a.row * (sh - 1u) + sw || b.size < b.row * (sh - 1u) + 2u * cw) { *why = "plane size field smaller than its rows: assumed layout kept"; return 0; }
+    if (a.off + a.size > alloc || b.off + b.size > alloc) { *why = "plane offset + size beyond the allocation: assumed layout kept"; return 0; }
     l->width = (uint32_t)sw, l->height = (uint32_t)sh;
     l->y_off = (uint64_t)first + a.off, l->y_pitch = a.row;
     l->c_off = (uint64_t)first + b.off, l->c_pitch = b.row;

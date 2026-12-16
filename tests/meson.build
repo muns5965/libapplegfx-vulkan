@@ -4273,6 +4273,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-ycbcr-grid-unit.
   test('arm64 real VTMTS kernel YCbCr to RGB grid vs independent BT.601 model, +-1 (lavapipe, CPU model)', compute_vtmts_ycbcr_grid_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
 endif
 
+if fs.is_file(meson.current_source_dir() / 'arm64-compute-vtmts-541-e2e-unit.c') and vulkan_dep.found()
+  compute_vtmts_541_e2e_test = executable('arm64-compute-vtmts-541-e2e-unit',
+    'arm64-compute-vtmts-541-e2e-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('541 raw (LAGFX_422F_RGB541=raw) -> real VTMTS kernel: direct and via an intermediate, black/white/colours, CbCr order; mode OFF skips (lavapipe)', compute_vtmts_541_e2e_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 # Compute dispatch capture + kernel skip diagnostic on the REAL VTMTSComputeFunction (off-invariance, record round trip, budgets, skip counters, COMPUTE=0, 541 marker).
 if fs.is_file(meson.current_source_dir() / 'arm64-compute-ccap-unit.c') and vulkan_dep.found()
   compute_ccap_test = executable('arm64-compute-ccap-unit',

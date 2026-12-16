@@ -2,6 +2,7 @@
  * libapplegfx-vulkan — command diagnostics. See diag.h. Logging and counters only.
  */
 #include "../vulkan/filter_cubic.h"
+#include "../vulkan/planar422.h"
 #include "diag.h"
 #include "seg_census.h"
 #include "draw_diag.h"
@@ -639,6 +640,15 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                      U(mv_binds), U(mv_created), U(mv_copy_in), U(mv_copy_out), U(mv_refuse_class), U(mv_refuse_format), U(mv_refuse_geometry), U(mv_refuse_alias), U(mv_refuse_device));
             fprintf(stderr, "%s\n", ml);
             LAGFX_LOG("%s", ml);
+        }
+        {   /* the 541 mode that was ACTUALLY in force (OFF / RGB / RAW; the env is read at each use) and what the compute dispatches did with it */
+            const int m541 = lagfx_p422_rgb541_mode();
+            const __typeof__(X->run) *R5 = &X->run;
+            char l5[420];
+            snprintf(l5, sizeof l5, "g7-gpu-compute-541: mode=%s (LAGFX_422F_RGB541) dispatches=%llu skip_tex=%llu skipped_prepare_sampled=%llu mv_copy_out=%llu p541_created=%llu p541_uploads=%llu p541_rejected_layout=%llu mapped_unsupported=%llu",
+                     m541 == 2 ? "RAW" : m541 == 1 ? "RGB" : "OFF", U(dispatches), U(skip_tex), U(skip_tex_why[LAGFX_A64_SKT_PREPARE]), U(mv_copy_out), (unsigned long long)R5->p541_created, (unsigned long long)R5->p541_uploads, (unsigned long long)R5->p541_rejected_layout, (unsigned long long)R5->mapped_unsupported);
+            fprintf(stderr, "%s\n", l5);
+            LAGFX_LOG("%s", l5);
         }
         if (C->skip_tex) {   /* skip_tex by reason: which of the ~12 refusal sites fired (observation only) */
             char kl[400]; size_t ko = (size_t)snprintf(kl, sizeof kl, "g7-gpu-compute-skip: skip_tex=%llu by_reason[", U(skip_tex));

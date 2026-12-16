@@ -1000,7 +1000,7 @@ static int ms_desc_541(lagfx_protocol_t *p, uint32_t mapping, lagfx_guest_surfac
 }
 /* What the guest's description of a 541 texture on a '422f' surface says (the facts STEP 1 of the 541 work could not get from the old log): one line per distinct (tag, type, usage,
  * options, plane index, size), at most 8 per process; env on or off. d = the description, dn its readable bytes. */
-static void ms_541_note(lagfx_protocol_t *p, uint32_t mapping, uint32_t tag, const uint8_t *d, uint32_t dn, bool on) {
+static void ms_541_note(lagfx_protocol_t *p, uint32_t mapping, uint32_t tag, const uint8_t *d, uint32_t dn, int mode) {
     const bool v2 = tag == 0x39u;
     const uint32_t type = d[0] & 0xfu, usage = v2 ? lagfx_le32(d + 3) : d[1], w = lagfx_le32(d + (v2 ? 7 : 4)), h = lagfx_le32(d + (v2 ? 11 : 8)), depth = lagfx_le32(d + (v2 ? 15 : 12));
     const uint32_t mips = lagfx_le16(d + (v2 ? 19 : 16)), samples = lagfx_le16(d + (v2 ? 21 : 18)), array = lagfx_le16(d + (v2 ? 23 : 20)), opts = lagfx_le16(d + (v2 ? 25 : 22));
@@ -1015,9 +1015,9 @@ static void ms_541_note(lagfx_protocol_t *p, uint32_t mapping, uint32_t tag, con
     if (!fresh) return;
     char hex[64 * 3 + 1]; size_t o = 0; hex[0] = 0;
     for (uint32_t i = 0; i < dn && i < 64u; i++) o += (size_t)snprintf(hex + o, sizeof hex - o, "%02x ", d[i]);
-    LAGFX_LOG("g7-422f-desc541: mapping %u description tag 0x%x (%s) type %u usage 0x%x [%s%s%s%s] %ux%ux%u mips %u samples %u array %u options 0x%x plane_index %u (0xffff = not readable); LAGFX_422F_RGB541=%d; description bytes: %s",
+    LAGFX_LOG("g7-422f-desc541: mapping %u description tag 0x%x (%s) type %u usage 0x%x [%s%s%s%s] %ux%ux%u mips %u samples %u array %u options 0x%x plane_index %u (0xffff = not readable); LAGFX_422F_RGB541 mode=%s; description bytes: %s",
               (unsigned)mapping, tag, v2 ? "v2" : "v1", type, usage, usage & 1u ? "ShaderRead " : "", usage & 2u ? "ShaderWrite " : "", usage & 4u ? "RenderTarget " : "", usage & 16u ? "PixelFormatView" : "",
-              w, h, depth, mips, samples, array, opts, plane, on ? 1 : 0, hex);
+              w, h, depth, mips, samples, array, opts, plane, mode == 2 ? "RAW" : mode == 1 ? "RGB" : "OFF", hex);
 }
 /* g7-mapdesc: what EVERY type-11 description says (type, Metal format, usage, width x height x depth, mips, samples, array, options) next to the SURFACE it is bound to (size, fourcc, plane, row, first offset).
  * The image the host makes is the SURFACE's size whatever the description says (docs/field-audit-display-surface.md section 3); this line is the data to tell, from a device log, whether a real guest
@@ -1055,7 +1055,7 @@ static void ms_desc_note(uint32_t task, uint32_t ref, uint32_t mapping, uint32_t
 }
 static const char *p541_csc_str(char *b, size_t cap) {
     const lagfx_p422_csc_t c = lagfx_p422_csc_from_env();
-    snprintf(b, cap, "matrix=%s range=%s chroma=cosited-left/%s", c.matrix == LAGFX_P422_BT709 ? "bt709" : "bt601", c.range == LAGFX_P422_RANGE_VIDEO ? "video" : "full", lagfx_p422_chroma_from_env() == LAGFX_P422_CHROMA_LINEAR ? "linear" : "nearest");
+    snprintf(b, cap, "mode=%s matrix=%s range=%s chroma=cosited-left/%s", lagfx_p422_rgb541_mode() == 2 ? "RAW(matrix/range unused)" : "RGB", c.matrix == LAGFX_P422_BT709 ? "bt709" : "bt601", c.range == LAGFX_P422_RANGE_VIDEO ? "video" : "full", lagfx_p422_chroma_from_env() == LAGFX_P422_CHROMA_LINEAR ? "linear" : "nearest");
     return b;
 }
 /* A GPU write to an RGB541 surface shows (resource flag 2 / 4 of an exec, a colour attachment): counted once per surface and exec, the first four logged. */
@@ -1558,9 +1558,9 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
     bool p541 = false;
     if (fmt == LAGFX_P422_MTL_RGB8_422_2P) {   /* format 541: see the block above ms_desc_541 */
         uint8_t sd[LAGFX_SURF_DESC_FULL]; size_t sn;
-        const bool on = lagfx_p422_rgb541_enabled();
+        const int mode541 = lagfx_p422_rgb541_mode(); const bool on = mode541 != 0;
         if (ms_get_desc(p, (uint32_t)mapping, sd, &sn) && lagfx_guest_surface_fourcc(sd, sn) == LAGFX_FOURCC_422F) {
-            ms_541_note(p, (uint32_t)mapping, tag, d, n - 20u, on);
+            ms_541_note(p, (uint32_t)mapping, tag, d, n - 20u, mode541);
             if (on) {
                 lagfx_guest_surface_t gy, gc;
                 if (ms_desc_541(p, (uint32_t)mapping, &gs, &gy, &gc) != 1) { MKFAIL(TEXWHY_C_MAPPED_BAD); return false; }

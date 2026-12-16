@@ -45,8 +45,19 @@ int main(void) {
     assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_OK && gc.first_offset == 262144);
     /* fields that put CbCr outside the allocation: refused by the layout check, as any layout */
     head(d, 512, 512, 512, 0, 524288, 2); plane(d, 0, 0, 262144, 512, 512, 512, 1); plane(d, 1, 0x70000, 262144, 256, 512, 512, 2);
-    assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_ERR_INVALID_ARG);
-    puts("PASS: inconsistent / absent fields keep the assumed layout; fields that leave the allocation are refused");
+    assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_OK && gc.first_offset == 262144);   /* offset + size beyond the allocation: fields not used, the assumed layout fits */
+    head(d, 512, 512, 512, 0, 400000, 2); plane(d, 0, 0, 262144, 512, 512, 512, 1); plane(d, 1, 262144, 262144, 256, 512, 512, 2);
+    assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_ERR_INVALID_ARG);   /* neither the fields nor the assumed layout fit the allocation: refused */
+    /* size field: too small for the rows / beyond the allocation / overflowing -> fields not used (assumed layout), never a wild offset */
+    head(d, 512, 512, 512, 0, 524288, 2); plane(d, 0, 0, 262144, 512, 512, 512, 1); plane(d, 1, 262144, 1000, 256, 512, 512, 2);
+    assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_OK && gc.first_offset == 262144 && gc.row_bytes == 512);   /* 262144 is also the assumed value: use a padded pitch to tell them apart */
+    head(d, 512, 512, 512, 0, 0x100000, 2); plane(d, 0, 0, 262144, 512, 512, 512, 1); plane(d, 1, 0x48000, 100, 256, 512, 640, 2);
+    assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_OK && gc.first_offset == 512u * 512u && gc.row_bytes == 512);   /* size 100 < rows: assumed */
+    head(d, 512, 512, 512, 0, 0x100000, 2); plane(d, 0, 0, 262144, 512, 512, 512, 1); plane(d, 1, 0xfffffffffff00000ull, 0x200000, 256, 512, 640, 2);
+    assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_OK && gc.first_offset == 512u * 512u);                      /* huge offset: assumed, no wrap */
+    head(d, 512, 512, 512, 0, 0x100000, 2); plane(d, 0, 0, 262144, 512, 512, 512, 1); plane(d, 1, 0x80000, 640u * 512u, 256, 512, 640, 2);
+    assert(lagfx_guest_surface_decode_422f_plane(d, 0x400, 2, &gc) == LAGFX_OK && gc.first_offset == 0x80000 && gc.row_bytes == 640);   /* consistent size: used */
+    puts("PASS: inconsistent / absent fields keep the assumed layout; fields that leave the allocation are refused; size field too small / out of range / overflowing is not used"); 
 
     /* raw rows: (Cr, Y, Cb) unconverted, the guest kernel's own input; odd width + padded strides + linear chroma */
     { uint8_t Y[3 * 2] = { 10, 20, 30, 40, 50, 60 }, C[4 * 2] = { 100, 200, 110, 210, 120, 220, 7, 7 }, out[3 * 4 * 2];   /* y stride 3, chroma: 2 samples (4 B) per row, stride 4 */

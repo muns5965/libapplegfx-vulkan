@@ -64,12 +64,14 @@ static lagfx_device_t *g_dev;
 #define SURF_BGRA 0x42475241u
 typedef struct { uint32_t id, w, h, row, first, list_pfn, pg_pfn0, npages, fourcc; } surf_t;   /* fourcc 0 = BGRA (tests/arm64-compute-ccap-unit.c uses '422f') */
 static surf_t g_surf[2];
+static surf_t g_surf_x;          /* an optional third surface (arm64-compute-vtmts-541-e2e-unit.c); id 0 / w 0 = none */
+static int g_422f_alloc_x2;      /* 1: a '422f' surface's allocation is Y + CbCr (2 * row * h), as a real one; default 0 keeps the long-standing row * h */
 static bool get_desc(void *o, uint32_t id, uint8_t *out, size_t cap, size_t *len) {
     (void)o;
-    const surf_t *s = id == g_surf[0].id ? &g_surf[0] : id == g_surf[1].id ? &g_surf[1] : NULL;
+    const surf_t *s = id == g_surf[0].id ? &g_surf[0] : id == g_surf[1].id ? &g_surf[1] : (g_surf_x.w && id == g_surf_x.id) ? &g_surf_x : NULL;
     if (!s || !s->w || cap < 0x70) return false;
     uint8_t d[0x70]; memset(d, 0, sizeof d);
-    uint32_t l = ((s->list_pfn << 14) >> 12) | 1u, fcc = s->fourcc ? s->fourcc : SURF_BGRA; uint64_t alloc = (uint64_t)s->row * s->h, w = s->w, h = s->h, row = s->row;
+    uint32_t l = ((s->list_pfn << 14) >> 12) | 1u, fcc = s->fourcc ? s->fourcc : SURF_BGRA; uint64_t alloc = (uint64_t)s->row * s->h * (s->fourcc == 0x34323266u && g_422f_alloc_x2 ? 2u : 1u), w = s->w, h = s->h, row = s->row;
     memcpy(d, &l, 4); memcpy(d + 4, &fcc, 4); memcpy(d + 0x18, &alloc, 8); memcpy(d + 0x20, &w, 8); memcpy(d + 0x28, &h, 8); memcpy(d + 0x30, &row, 8); memcpy(d + 0x60, &s->first, 4);
     memcpy(out, d, sizeof d); *len = sizeof d;
     return true;
