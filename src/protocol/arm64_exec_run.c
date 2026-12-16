@@ -2030,14 +2030,15 @@ static void begin_pass(a64_run_t *r, lagfx_protocol_t *p, const uint8_t *rec, ui
     }
     r->rendering = true, r->rt = first, r->rt_w = fw, r->rt_h = fh;
     {   /* LOG ONLY: the pass descriptor's own render-target size / array length (+0x238 / +0x240 / +0x230) next to the attachment actually used (ledger 537/538: these fields are ignored; no Apple oracle says that is right). One line per distinct combination, at most 24; no decision uses them. */
-        static struct { uint64_t w, h, a; uint32_t fw, fh, lv, sl, ncol; } seen[24]; static unsigned ns; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        static struct { uint64_t w, h, a; uint32_t fw, fh, lv, sl, ncol; } seen[24]; static unsigned ns, dropped; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         const uint32_t lv0 = d.colors[0].level, sl0 = d.colors[0].slice;
         int fresh = 0;
         pthread_mutex_lock(&mu);
         { unsigned i = 0; for (; i < ns; i++) if (seen[i].w == d.render_target_width && seen[i].h == d.render_target_height && seen[i].a == d.render_target_array_length && seen[i].fw == fw && seen[i].fh == fh && seen[i].lv == lv0 && seen[i].sl == sl0 && seen[i].ncol == nslots) break;
-          if (i == ns && ns < 24u) { seen[ns].w = d.render_target_width, seen[ns].h = d.render_target_height, seen[ns].a = d.render_target_array_length, seen[ns].fw = fw, seen[ns].fh = fh, seen[ns].lv = lv0, seen[ns].sl = sl0, seen[ns].ncol = nslots; ns++; fresh = 1; } }
+          if (i == ns && ns < 24u) { seen[ns].w = d.render_target_width, seen[ns].h = d.render_target_height, seen[ns].a = d.render_target_array_length, seen[ns].fw = fw, seen[ns].fh = fh, seen[ns].lv = lv0, seen[ns].sl = sl0, seen[ns].ncol = nslots; ns++; fresh = 1; } else if (i == ns) { dropped++; if (dropped == 1u || (dropped & (dropped - 1u)) == 0u) LAGFX_LOG("g7-pass-rtfields: table full (24 combinations), %u new combination(s) NOT recorded so far", dropped); } }
         pthread_mutex_unlock(&mu);
-        if (fresh) LAGFX_LOG("g7-pass-rtfields: descriptor render_target %llux%llu array %llu | attachment used %ux%u (colour0 level %u slice %u, slots %u) | %s", (unsigned long long)d.render_target_width, (unsigned long long)d.render_target_height, (unsigned long long)d.render_target_array_length, fw, fh, lv0, sl0, nslots,
+        if (fresh) LAGFX_LOG("g7-pass-rtfields: task=%u pass=%llu swap_events=%llu colour0 ref=%u mapping=%u | descriptor render_target %llux%llu array %llu | attachment used %ux%u (colour0 level %u slice %u, slots %u) | %s", (unsigned)r->task->id, (unsigned long long)CNT(p).passes, (unsigned long long)p->diag2.exec.run.swap_events, (unsigned)d.colors[0].texture_ref, (unsigned)(r->rts[0] && r->rts[0]->ms ? r->rts[0]->mapping : 0u),
+                             (unsigned long long)d.render_target_width, (unsigned long long)d.render_target_height, (unsigned long long)d.render_target_array_length, fw, fh, lv0, sl0, nslots,
                              (d.render_target_width == fw && d.render_target_height == fh) ? "same size as the attachment" : (!d.render_target_width && !d.render_target_height) ? "descriptor size is zero (not set)" : "DIFFERENT from the attachment");
     }
     if (first && lagfx_vk_render_backend(r->vk) == LAGFX_RENDER_LEGACY)
