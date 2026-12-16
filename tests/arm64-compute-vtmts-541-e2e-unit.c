@@ -19,6 +19,14 @@
 #define REF_SRC2 21u
 #define REF_DSTV2 22u
 #define g_s3 g_surf_x
+
+/* P1 model (Apple A17 Pro, 5 texels, NOT a Metal guarantee): an R32Uint texel sampled as half returns the LOW 16 bits as an IEEE half. Classification of that half. */
+static const char *half_class(unsigned h, double *v) {
+    const unsigned sg = h >> 15, ex = (h >> 10) & 31u, mn = h & 1023u;
+    if (ex == 31u) { *v = 0; return mn ? "NaN" : (sg ? "-Inf" : "+Inf"); }
+    double m = ex ? 1.0 + mn / 1024.0 : mn / 1024.0; int e = ex ? (int)ex - 15 : -14; double r = m; for (int i = 0; i < (e < 0 ? -e : e); i++) r = e < 0 ? r / 2 : r * 2;
+    *v = sg ? -r : r; return ex == 0 ? (mn ? (sg ? "-subnormal" : "+subnormal") : "zero") : (sg ? "negative" : "positive");
+}
 static unsigned g_s2fmt = 80;   /* Metal format of the stage-2 source description over the stage-1 surface: 80 = BGRA8 (the original control), 53 = R32Uint (what the S26 log shows) */
 static unsigned long long g_s2_dispatches, g_s2_skip, g_s2_mvbinds;
 
@@ -172,6 +180,17 @@ int main(void) {
         printf("fmt53 stage 2 | Y %3u Cb %3u Cr %3u | dispatches %llu skip_tex %llu | written %4u | out (%3d,%3d,%3d) | fmt80 out (%3d,%3d,%3d) | %s\n", P[i][0], P[i][1], P[i][2], d53, k53, s2.written,
                s2.rgb[0], s2.rgb[1], s2.rgb[2], t2.rgb[0], t2.rgb[1], t2.rgb[2], (d53 == 2 && !k53 && s2.rgb[0] == t2.rgb[0] && s2.rgb[1] == t2.rgb[1] && s2.rgb[2] == t2.rgb[2]) ? "IDENTICAL to fmt 80 (R32Uint is read as BGRA8 UNORM floats)" : "DIFFERENT from fmt 80");
     }
+    g_s2fmt = 80;
+    /* T6 (INFO only): what the P1 model would hand stage 2 for each stage-1 output pixel (bytes B,G,R,A in memory, little-endian word, low 16 bits = G<<8|B), and over ALL possible G values */
+    for (unsigned i = 0; i < sizeof P / sizeof P[0]; i++) {
+        px_t s1, s2; memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2); g_s2fmt = 80; rcode |= run_point(lib, ln, P[i][0], P[i][1], P[i][2], 0, &s1, &s2);
+        const unsigned lo = ((unsigned)s1.rgb[1] << 8) | (unsigned)s1.rgb[2]; double hv; const char *hc = half_class(lo, &hv);
+        printf("T6 | stage-1 pixel (R,G,B) (%3d,%3d,%3d) | word low16 0x%04x -> half %s %g\n", s1.rgb[0], s1.rgb[1], s1.rgb[2], lo, hc, hv);
+    }
+    { unsigned c_zero = 0, c_sub = 0, c_pos = 0, c_neg = 0, c_inf = 0, c_nan = 0;
+      for (unsigned g = 0; g < 256; g++) { double v; const char *c = half_class(g << 8, &v);
+          if (!strcmp(c, "zero")) c_zero++; else if (strstr(c, "subnormal")) c_sub++; else if (!strcmp(c, "positive")) c_pos++; else if (!strcmp(c, "negative")) c_neg++; else if (strstr(c, "Inf")) c_inf++; else c_nan++; }
+      printf("T6 | over G = 0..255 (B = 0): zero %u, subnormal %u, positive normal %u, negative normal %u, Inf %u, NaN %u (of 256) -> 'nearly zero' only for G < 4\n", c_zero, c_sub, c_pos, c_neg, c_inf, c_nan); }
     g_s2fmt = 80;
 
     /* the converted opt-in (=1) through the same kernel: black comes out green (double conversion), the reason it is not the path for these checks */

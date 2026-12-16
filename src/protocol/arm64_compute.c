@@ -318,6 +318,13 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
         for (uint32_t i = 0; i < s->k.n_bind && (size_t)o < sizeof kl - 24; i++) o += snprintf(kl + o, sizeof kl - (size_t)o, "%s%u:%s", i ? "," : "", (unsigned)s->k.bind[i].binding, s->k.bind[i].kind == LAGFX_A64_BIND_BUFFER ? "buf" : s->k.bind[i].kind == LAGFX_A64_BIND_IMAGE ? "tex" : s->k.bind[i].kind == LAGFX_A64_BIND_SAMPLER ? "smp" : "simg");
         snprintf(kl + o, sizeof kl - (size_t)o, "]");   /* threadgroup size / specialisation (the local size) are per dispatch and per pipeline cache entry: see g7-gpu-compute-pipe-local */
         LAGFX_LOG("%s", kl);
+        {   /* opt-in (host analysis): LAGFX_DUMP_COMPUTE_SPV=<existing dir> writes the translated SPIR-V once per spv_hash; no guest data, default OFF */
+            const char *dd = getenv("LAGFX_DUMP_COMPUTE_SPV");
+            if (dd && dd[0] && s->k.spv && s->k.spv_len) {
+                char fp[512]; snprintf(fp, sizeof fp, "%s/compute_%016llx.spv", dd, (unsigned long long)s->k.spv_hash);
+                FILE *f = fopen(fp, "wb"); if (f) { fwrite(s->k.spv, 1, s->k.spv_len, f); fclose(f); }
+            }
+        }
     }
     return &s->k;
 }
