@@ -153,6 +153,8 @@ bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_t
 
 lagfx_a64_cmp_t *lagfx_a64_cmp_new(struct lagfx_vk_state *vk);
 void lagfx_a64_cmp_free(lagfx_a64_cmp_t *c);                /* the device must be idle / alive */
+/* test/diagnostic: cache hits whose dependency stamp (pipeline entry, descriptor, function-ref entries) differs from the one the cached kernel was resolved from */
+uint64_t lagfx_a64_cmp_stale_hits(const lagfx_a64_cmp_t *c);
 void lagfx_a64_cmp_flush(lagfx_a64_cmp_t *c);               /* nothing recorded or in flight uses the descriptor sets any more */
 void lagfx_a64_cmp_set_resolver(lagfx_a64_cmp_t *c, lagfx_a64_cmp_resolver_t fn, void *ctx);   /* NULL = the default */
 
