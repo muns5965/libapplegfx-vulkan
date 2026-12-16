@@ -162,7 +162,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 
 #define KCACHE 8u
 #define PCACHE 16u
-typedef struct { bool used; uint32_t task, ref; lagfx_a64_cmp_kernel_t k; } kcache_t;
+typedef struct { bool used; uint32_t task, ref; uint32_t entry[3]; bool entry_ok; lagfx_a64_cmp_kernel_t k; } kcache_t;   /* entry: the object-table words seen when the kernel was resolved (diagnostic only, never used for the lookup) */
 typedef struct { lagfx_a64_cmp_kernel_t *k; uint32_t local[3]; uint32_t tgkey[LAGFX_A64_CMP_MAX_SLOTS]; uint32_t ntg; lagfx_cx_pipe_t *pipe; } pcache_t;
 #define SCACHE 64u
 typedef struct { bool used, unnorm; uint32_t key[3]; VkSampler s; } scache_t;   /* key = the three sampler-state words the decoder reads: state, lod min, lod max */
@@ -290,7 +290,21 @@ static void reject_log(uint32_t task, uint32_t ref, const char *why, int kind) {
 }
 
 static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint32_t ib_w, uint32_t ib_h) {
-    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].task == task->id && c->kc[i].ref == ref) return &c->kc[i].k;
+    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].task == task->id && c->kc[i].ref == ref) {
+        /* OBSERVATION ONLY (no behaviour change): the cache key is (task, ref). If the guest reuses the ref for another pipeline, the table entry changes and this
+         * cache would still return the first kernel; count and log (first 8) every hit whose live entry differs from the entry seen at resolve time. */
+        static _Atomic uint32_t stale_n, hit_n; static _Atomic uint32_t stale_lines;
+        uint32_t cur[3];
+        atomic_fetch_add(&hit_n, 1u);
+        if (c->kc[i].entry_ok && lagfx_a64_objects_read_entry(p, task, ref, cur) && memcmp(cur, c->kc[i].entry, sizeof cur)) {
+            uint32_t n = atomic_fetch_add(&stale_n, 1u) + 1u;
+            if (atomic_fetch_add(&stale_lines, 1u) < 8u)
+                LAGFX_LOG("g7-gpu-compute-kcache-entry-changed: task=%u pipe_ref=%u cached(air_blob=%016llx lib=%016llx spv=%016llx) entry_then=%08x,%08x,%08x entry_now=%08x,%08x,%08x hits_checked=%u changed=%u (kernel NOT re-resolved: observation only)",
+                          task->id, ref, (unsigned long long)c->kc[i].k.blob_hash, (unsigned long long)c->kc[i].k.lib_hash, (unsigned long long)c->kc[i].k.spv_hash,
+                          c->kc[i].entry[0], c->kc[i].entry[1], c->kc[i].entry[2], cur[0], cur[1], cur[2], (unsigned)atomic_load(&hit_n), n);
+        }
+        return &c->kc[i].k;
+    }
     if (c->kn == KCACHE) { CNTC(p, pipe_failed); return NULL; }   /* full: refused, never evicting a kernel a cached VkPipeline points at */
     kcache_t *s = &c->kc[c->kn];
     memset(s, 0, sizeof *s);
@@ -310,7 +324,7 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
         bool ok = kd == LAGFX_A64_BIND_BUFFER || (lagfx_a64_cmp_tex_enabled() && (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_SAMPLER || kd == LAGFX_A64_BIND_STORAGE_IMAGE));
         if (!ok) { free(s->k.spv); CNTC(p, pipe_failed); reject_log(task->id, ref, "kernel has image / sampler / storage-image bindings but LAGFX_ARM64_COMPUTE_TEX is not 1", kd); return NULL; }
     }
-    s->used = true, s->task = task->id, s->ref = ref, c->kn++;
+    s->used = true, s->task = task->id, s->ref = ref, s->entry_ok = lagfx_a64_objects_read_entry(p, task, ref, s->entry), c->kn++;
     CNTC(p, pipes);
     {   /* kernel identity, once per (task, ref): is the same function behind different pipe refs? (logging only; the AIR function blob hash and metallib hash come from the resolver; fn_name is empty when the resolver did not set it) */
         char kl[420]; int o = snprintf(kl, sizeof kl, "g7-gpu-compute-kernel: task=%u pipe_ref=%u fn=%s entry=%s air_blob_hash=%016llx lib_hash=%016llx spv_hash=%016llx spv_bytes=%zu n_bind=%u binds=[",
