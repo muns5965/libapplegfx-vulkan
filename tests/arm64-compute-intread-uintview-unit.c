@@ -124,6 +124,53 @@ static int run_pixels(const uint8_t *lib, size_t ln, const pcase_t *c) {
     return rcode;
 }
 
+/* TILE sweep, scaled analogue of the S26 3840x2160 case (NOT real size: the harness memory is 2 MiB). The destination region is W x H RGBA32Uint texels, covered by several dispatches of tiles Tw x Th (texels x rows) with REMAINDER tiles; each dispatch sets
+ *   B0 offset = (4*tx0, ty0), m = (1,0,0,1, 4*tx0, ty0), B1 extents = (tx0, ty0, tx0+tw-1, ty0+th-1) with tw/th clipped at the region edge (inclusive bounds),
+ * so the union must equal the identity copy of the source words (dst texel (x,y) word k = src word (4x+k, y)), and everything outside W x H must keep the 0x5A fill. A missing remainder tile, an off-by-one extent or a wrong row pairing shows as a texel that is still 0x5A or holds another word. */
+static int run_tiles(const uint8_t *lib, size_t ln, int W, int H, int Tw, int Th, const char *name) {
+    int rcode = 0;
+    setenv("LAGFX_FMT53_UINTVIEW", "1", 1);
+    g_surf[0] = (surf_t){ MAP_DST1, 64, 16, 320, 40, 60, 61, 1, 0 };
+    g_s3 = (surf_t){ MAP_DST2, 64, 16, 320, 40, 64, 65, 1, 0 };
+    lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+    def_task(p, 1);
+    put_function(REF_FN, 0x300, VPN_LIB, lib, ln);
+    put_tile_pipeline(REF_PIPE, 0x400, REF_FN);
+    put_mapped(REF_SRC2, 0x600, MAP_DST1, 53, 1, 64, 16);
+    put_mapped(REF_DSTV2, 0x680, MAP_DST2, 123, 2, 16, 16);
+    put_buffer_object(REF_B0, 0x200, 512, VPN_B0); put_buffer_object(REF_B1, 0x210, 64, VPN_B1);
+    put_buffer_object(REF_B2, 0x220, 16, VPN_B2); put_buffer_object(REF_B3, 0x230, 128, VPN_B3);
+    { uint8_t so[36] = {0}; w32(so, 3); w32(so + 4, 36); w32(so + 8, REF_SAMP); w32(so + 12, 0x84000000u | 1u | 1u << 2); wf(so + 20, 0.0f); wf(so + 24, 3.4028234e38f);
+      va_write(VA_PAY + 0x500, so, sizeof so); entry(REF_SAMP, LAGFX_A64_OBJ_SERIALIZED, sizeof so, VA_PAY + 0x500); }
+    for (uint32_t i = 0; i < g_surf[0].npages; i++) ((uint32_t *)(void *)(g_mem + ((uint64_t)g_surf[0].list_pfn << 14)))[i] = ((g_surf[0].pg_pfn0 + i) << 2) | 1u;
+    { uint8_t *src = g_mem + ((uint64_t)g_surf[0].pg_pfn0 << 14) + g_surf[0].first;
+      for (uint32_t y = 0; y < 16; y++) for (uint32_t x = 0; x < 64; x++) { const uint32_t w = src_word(x, y); memcpy(src + (size_t)y * g_surf[0].row + 4u * x, &w, 4); } }
+    dst_init(&g_s3);
+    uint8_t b3[128] = {0}; va_write((uint64_t)VPN_B3 << 14, b3, sizeof b3);
+    unsigned n = 0;
+    for (int ty0 = 0; ty0 < H; ty0 += Th) for (int tx0 = 0; tx0 < W; tx0 += Tw) {
+        const int tw = (W - tx0 < Tw) ? W - tx0 : Tw, th = (H - ty0 < Th) ? H - ty0 : Th;
+        uint8_t b0[512] = {0}, b1[64] = {0};
+        w32(b0 + 8, 4u * (uint32_t)tx0); w32(b0 + 12, (uint32_t)ty0);
+        wf(b0 + 32, 1); wf(b0 + 36, 0); wf(b0 + 40, 0); wf(b0 + 44, 1); wf(b0 + 48, (float)(4 * tx0)); wf(b0 + 52, (float)ty0);
+        wf(b1 + 16, (float)tx0); wf(b1 + 20, (float)ty0); wf(b1 + 24, (float)(tx0 + tw - 1)); wf(b1 + 28, (float)(ty0 + th - 1));
+        va_write((uint64_t)VPN_B0 << 14, b0, sizeof b0); va_write((uint64_t)VPN_B1 << 14, b1, sizeof b1);
+        stage_exec(p, REF_SRC2, REF_DSTV2, 1); n++;
+    }
+    CHECK(p->diag2.exec.cmp.dispatches == n && p->diag2.exec.cmp.skip_tex == 0, "tile sweep %s: %llu of %u dispatches ran (skip_tex %llu)", name, (unsigned long long)p->diag2.exec.cmp.dispatches, n, (unsigned long long)p->diag2.exec.cmp.skip_tex);
+    const uint8_t *got = g_mem + ((uint64_t)g_s3.pg_pfn0 << 14);
+    unsigned missing = 0, wrong = 0, outside = 0; int fx = -1, fy = -1;
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) for (int q = 0; q < 4; q++) {
+        uint32_t w; memcpy(&w, got + g_s3.first + (size_t)y * g_s3.row + 16u * x + 4u * q, 4);
+        const int in = x < W && y < H; const uint32_t want = in ? src_word((uint32_t)(4 * x + q), (uint32_t)y) : 0x5A5A5A5Au;
+        if (w != want) { if (!in) outside++; else if (w == 0x5A5A5A5Au) missing++; else wrong++; if (fx < 0) fx = x, fy = y; }
+    }
+    CHECK(missing == 0 && wrong == 0 && outside == 0, "tile sweep %s (region %dx%d texels, tile %dx%d, %u dispatches): %u words never written, %u wrong, %u written outside the region (first bad texel x=%d y=%d)", name, W, H, Tw, Th, n, missing, wrong, outside, fx, fy);
+    printf("  tile sweep %s: region %dx%d tiles %dx%d -> %u dispatches, union == identity copy, nothing outside\n", name, W, H, Tw, Th, n);
+    pfree(p);
+    return rcode;
+}
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE); g_422f_alloc_x2 = 1;
     setenv("LAGFX_ARM64_EXEC", "1", 1); setenv("LAGFX_ARM64_COMPUTE", "1", 1); setenv("LAGFX_ARM64_COMPUTE_TEX", "1", 1); setenv("LAGFX_ARM64_MAPPED_WRITEBACK", "1", 1);
@@ -142,8 +189,17 @@ int main(void) {
     { const pcase_t cs[] = {
         { { 1, 0, 0, 1, 3, 1 }, 8, 2, { 2, 2, 13, 13 }, "identity+offset+extent" },
         { { 2, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 15 }, "x-step 2" },
-        { { 0, 1, 1, 0, 0, 0 }, 0, 0, { 0, 0, 3, 15 }, "swapped axes" } };
+        { { 0, 1, 1, 0, 0, 0 }, 0, 0, { 0, 0, 3, 15 }, "swapped axes" },
+        { { 1.5f, 0, 0, 1.5f, 0.7f, 0.9f }, 0, 0, { 0, 0, 5, 7 }, "fractional scale 1.5 + fractional translation (float->int truncation)" },
+        { { 0.5f, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 7 }, "scale 0.5 (tap step truncates to 0)" },
+        { { 1, 0, 0, 1, -5, -3 }, 0, 0, { 0, 0, 7, 7 }, "negative translation (clamped at 0 per tap)" },
+        { { 1, 0, 0, 1, 0, 0 }, 12, 3, { 3, 3, 12, 12 }, "x offset 12 (3 texels), odd y offset 3" } };
       for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) rcode |= run_pixels(lib, ln, &cs[i]); }
+    rcode |= run_tiles(lib, ln, 12, 12, 4, 6, "exact fit (no remainder)");
+    rcode |= run_tiles(lib, ln, 14, 12, 4, 6, "x remainder");
+    rcode |= run_tiles(lib, ln, 12, 14, 4, 6, "y remainder");
+    rcode |= run_tiles(lib, ln, 14, 14, 4, 6, "x+y remainder (the 3840x2160 analogue)");
+    rcode |= run_tiles(lib, ln, 15, 13, 4, 5, "odd region, odd tile height");
     CHECK(va == 0, "phase A made %llu fmt-53 views with the switch off", va);
     CHECK(vb == 1, "phase B made %llu R32_UINT views (want exactly 1)", vb);
     CHECK(mb == 0, "phase B: %llu validation messages with the R32_UINT view", (unsigned long long)mb);
