@@ -40,16 +40,18 @@ static buf_t mkbuf(VkDeviceSize n, VkBufferUsageFlags u) {
     memset(r.p, 0, n); return r;
 }
 typedef struct { VkImage i; VkDeviceMemory m; VkImageView v; } img_t;
-static img_t mkimg(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags u) {
+static img_t mkimg2(VkFormat f, VkFormat vf, VkImageCreateFlags fl, uint32_t w, uint32_t h, VkImageUsageFlags u, VkImageUsageFlags viewusage) {
     img_t r = { 0 };
-    VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, 0, 0, VK_IMAGE_TYPE_2D, f, { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED };
+    VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, 0, fl, VK_IMAGE_TYPE_2D, f, { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED };
     VK(vkCreateImage(dev, &ci, 0, &r.i));
     VkMemoryRequirements rq; vkGetImageMemoryRequirements(dev, r.i, &rq);
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, rq.size, memtype(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
     VK(vkAllocateMemory(dev, &ai, 0, &r.m)); VK(vkBindImageMemory(dev, r.i, r.m, 0));
-    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 0, 0, r.i, VK_IMAGE_VIEW_TYPE_2D, f, { 0, 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    VkImageViewUsageCreateInfo vu = { VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, 0, viewusage };
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, viewusage ? &vu : 0, 0, r.i, VK_IMAGE_VIEW_TYPE_2D, vf, { 0, 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     VK(vkCreateImageView(dev, &vi, 0, &r.v)); return r;
 }
+static img_t mkimg(VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags u) { return mkimg2(f, f, 0, w, h, u, 0); }
 static VkShaderModule load(const char *path) {
     FILE *f = fopen(path, "rb"); if (!f) { perror(path); exit(4); }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); uint32_t *w = malloc((size_t)n); if (fread(w, 1, (size_t)n, f) != (size_t)n) exit(4); fclose(f);
@@ -65,28 +67,33 @@ static VkCommandBuffer begin(void) {
 }
 static void submit(VkCommandBuffer cb) { VK(vkEndCommandBuffer(cb)); VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &cb }; VK(vkQueueSubmit(q, 1, &si, 0)); VK(vkQueueWaitIdle(q)); }
 
-#define SW 64
-#define SH 16
-#define DW 16
-#define DH 16
+#define SW 512
+#define SH 512   /* source: up to 512x512 R32 words (4x8 groups, identity) */
+#define DW 128
+#define DH 512   /* destination: up to 128x512 RGBA32_UINT texels = 512x512 pixels */
+#define SRC_IDX 1
+#define DST_IDX 2
 static uint32_t src_word(uint32_t x, uint32_t y) { return (x < SW && y < SH) ? ((3u * x + 1u) & 255u) | (((5u * y + 2u) & 255u) << 8) | (((x + y) & 255u) << 16) | 0xFF000000u : 0u; }
 
-typedef struct { const char *name; float m[6]; uint32_t ox, oy; float ext[4]; } pcase_t;
+typedef struct { const char *name; float m[6]; uint32_t ox, oy; float ext[4]; uint32_t gx, gy; } pcase_t;   /* gx,gy = dispatched 32x32 workgroups */
 
-/* model of the integer consumer (same arithmetic as tests/arm64-compute-intread-uintview-unit.c run_pixels) */
-static void model(const pcase_t *c, uint32_t out[DH][DW][4]) {
-    for (int y = 0; y < DH; y++) for (int x = 0; x < DW; x++) for (int k = 0; k < 4; k++) out[y][x][k] = 0x5A5A5A5Au;
-    for (int gy = 0; gy < 32; gy++) for (int gx = 0; gx < 32; gx++) {
-        const float fx = (float)gx * 4.0f, fy = (float)gy * 2.0f;
+/* CPU model of the integer consumer (same arithmetic as tests/arm64-compute-intread-uintview-unit.c run_pixels), applied IN PLACE on the destination words;
+ * writes[] counts how often each texel word set is written by this step (duplicate-write detection inside one dispatch). */
+static void model_apply(const pcase_t *c, uint32_t *out, uint8_t *writes) {
+    for (uint32_t ty = 0; ty < 32 * c->gy; ty++) for (uint32_t tx = 0; tx < 32 * c->gx; tx++) {
+        const float fx = (float)tx * 4.0f, fy = (float)ty * 2.0f;
         const int sx = (int)(fx * c->m[0] + fy * c->m[2] + c->m[4]), sy = (int)(fx * c->m[1] + fy * c->m[3] + c->m[5]);
         for (int r = 0; r < 2; r++) {
-            const int dx = (int)(c->ox / 4u) + gx, dy = (int)c->oy + 2 * gy + r;
+            const int dx = (int)(c->ox / 4u) + (int)tx, dy = (int)c->oy + 2 * (int)ty + r;
             if (dx < (int)(uint32_t)c->ext[0] || dx > (int)(uint32_t)c->ext[2] || dy < (int)(uint32_t)c->ext[1] || dy > (int)(uint32_t)c->ext[3]) continue;
+            if (dx >= DW || dy >= DH) { fprintf(stderr, "model: destination (%d,%d) outside the %dx%d image: case is invalid\n", dx, dy, DW, DH); exit(9); }
             int x0 = sx + (r ? (int)c->m[2] : 0), y0 = sy + (r ? (int)c->m[3] : 0);
-            for (int k = 0; k < 4; k++) { int xx = x0 + k * (int)c->m[0], yy = y0 + k * (int)c->m[1]; if (xx < 0) xx = 0; if (yy < 0) yy = 0; out[dy][dx][k] = src_word((uint32_t)xx, (uint32_t)yy); }
+            for (int k = 0; k < 4; k++) { int xx = x0 + k * (int)c->m[0], yy = y0 + k * (int)c->m[1]; if (xx < 0) xx = 0; if (yy < 0) yy = 0; out[((size_t)dy * DW + dx) * 4 + k] = src_word((uint32_t)xx, (uint32_t)yy); }
+            if (writes && writes[(size_t)dy * DW + dx] < 255) writes[(size_t)dy * DW + dx]++;
         }
     }
 }
+typedef struct { const char *name; unsigned nstep; pcase_t st[2]; } scen_t;
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s <lagfx.spv> <m2v.spv>\n", argv[0]); return 1; }
@@ -111,7 +118,11 @@ int main(int argc, char **argv) {
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 0, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf }; VK(vkCreateCommandPool(dev, &pci, 0, &pool));
 
     /* resources */
-    img_t src = mkimg(VK_FORMAT_R32_UINT, SW, SH, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    /* LAGFX_M2V_MIRROR=1: the source is a B8G8R8A8_UNORM image (mutable format) read through an R32_UINT VIEW, as the product's fmt 53 path does; default = a plain R32_UINT image */
+    const int mirror = getenv("LAGFX_M2V_MIRROR") && getenv("LAGFX_M2V_MIRROR")[0] == '1';
+    img_t src = mirror ? mkimg2(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R32_UINT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, SW, SH, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_SAMPLED_BIT)
+                       : mkimg(VK_FORMAT_R32_UINT, SW, SH, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    printf("source image: %s\n", mirror ? "B8G8R8A8_UNORM mirror + R32_UINT view" : "plain R32_UINT");
     img_t dst = mkimg(VK_FORMAT_R32G32B32A32_UINT, DW, DH, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     buf_t stg = mkbuf(SW * SH * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), rb = mkbuf(DW * DH * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     buf_t b0 = mkbuf(512, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b1 = mkbuf(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b2 = mkbuf(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b1c = mkbuf(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), b3 = mkbuf(128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -150,7 +161,7 @@ int main(int argc, char **argv) {
     VkDescriptorPool dp; { VkDescriptorPoolSize ps[4] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 80 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 80 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 2 } };
       VkDescriptorPoolCreateInfo ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 0, 0, 2, 4, ps }; VK(vkCreateDescriptorPool(dev, &ci, 0, &dp)); }
     VkDescriptorSet sa, sb; { VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, dp, 1, &la }; VK(vkAllocateDescriptorSets(dev, &ai, &sa)); ai.pSetLayouts = &lb1; VK(vkAllocateDescriptorSets(dev, &ai, &sb)); }
-    const uint32_t SRC_IDX = 1, DST_IDX = 2;   /* element 0 of an array is the null element in metal2vulkan's convention; real ones start at 1 */
+    /* SRC_IDX / DST_IDX: element 0 of an array is the null element in metal2vulkan's convention; real ones start at 1 */
     { VkDescriptorImageInfo ii_s = { 0, src.v, VK_IMAGE_LAYOUT_GENERAL }, ii_d = { 0, dst.v, VK_IMAGE_LAYOUT_GENERAL }, ii_smp = { smp, 0, 0 };
       VkDescriptorBufferInfo bi[4] = { { b0.b, 0, 512 }, { b1.b, 0, 64 }, { b2.b, 0, 16 }, { b3.b, 0, 128 } };
       VkWriteDescriptorSet w[9] = { 0 };
@@ -162,68 +173,92 @@ int main(int argc, char **argv) {
       w[8] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, sb, 1, DST_IDX, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii_d };
       vkUpdateDescriptorSets(dev, 9, w, 0, 0); }
 
-    const pcase_t cases[] = {
-        { "identity+offset+extent", { 1, 0, 0, 1, 3, 1 }, 8, 2, { 2, 2, 13, 13 } },
-        { "x-step 2", { 2, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 15 } },
-        { "swapped axes", { 0, 1, 1, 0, 0, 0 }, 0, 0, { 0, 0, 3, 15 } },
-        { "fractional scale 1.5 + translation", { 1.5f, 0, 0, 1.5f, 0.7f, 0.9f }, 0, 0, { 0, 0, 5, 7 } },
-        { "scale 0.5 (tap step 0)", { 0.5f, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 7 } },
-        { "negative translation", { 1, 0, 0, 1, -5, -3 }, 0, 0, { 0, 0, 7, 7 } },
-        { "x offset 12, y offset 3", { 1, 0, 0, 1, 0, 0 }, 12, 3, { 3, 3, 12, 12 } },
-        { "full 16x16 identity", { 1, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 15, 15 } },
+    const float I[6] = { 1, 0, 0, 1, 0, 0 };
+#define IDM { 1, 0, 0, 1, 0, 0 }
+    /* scenarios: 1 or 2 dispatches each; dst texel extents are inclusive. Tile geometry follows the 3840x2160 split: 512x512 full tile = 4x8 groups, right 256x512 = 2x8,
+     * bottom 512x112 = 4x2 (112 rows valid, 16 rows of the last groups must stay unwritten), corner 256x112 = 2x2. */
+    const scen_t scen[] = {
+        { "small 1x1: identity+offset+extent", 1, { { "", { 1, 0, 0, 1, 3, 1 }, 8, 2, { 2, 2, 13, 13 }, 1, 1 } } },
+        { "small 1x1: x-step 2", 1, { { "", { 2, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 15 }, 1, 1 } } },
+        { "small 1x1: swapped axes", 1, { { "", { 0, 1, 1, 0, 0, 0 }, 0, 0, { 0, 0, 3, 15 }, 1, 1 } } },
+        { "small 1x1: fractional scale 1.5 + translation", 1, { { "", { 1.5f, 0, 0, 1.5f, 2, 1 }, 0, 0, { 0, 0, 9, 9 }, 1, 1 } } },
+        { "small 1x1: scale 0.5 (tap step 0)", 1, { { "", { 0.5f, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 7 }, 1, 1 } } },
+        { "small 1x1: negative translation", 1, { { "", { 1, 0, 0, 1, -5, -3 }, 0, 0, { 0, 0, 7, 7 }, 1, 1 } } },
+        { "small 1x1: x offset 12, y offset 3", 1, { { "", { 1, 0, 0, 1, 0, 0 }, 12, 3, { 3, 3, 12, 12 }, 1, 1 } } },
+        { "small 1x1: full 32x64 identity", 1, { { "", IDM, 0, 0, { 0, 0, 31, 63 }, 1, 1 } } },
+        { "full tile 4x8 (512x512 px -> 128x512 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 127, 511 }, 4, 8 } } },
+        { "right tile 2x8 (256x512 px -> 64x512 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 63, 511 }, 2, 8 } } },
+        { "bottom tile 4x2, 112 valid rows (16 rows unwritten)", 1, { { "", IDM, 0, 0, { 0, 0, 127, 111 }, 4, 2 } } },
+        { "corner tile 2x2, 256x112 (64x112 texels)", 1, { { "", IDM, 0, 0, { 0, 0, 63, 111 }, 2, 2 } } },
+        { "4x8 with offset + translation + partial extents", 1, { { "", { 1, 0, 0, 1, 5, 7 }, 16, 3, { 16, 3, 100, 400 }, 4, 8 } } },
+        { "4x8 swapped axes + x-step 2 (clamped reads)", 1, { { "", { 0, 2, 1, 0, 1, 0 }, 0, 0, { 0, 0, 127, 300 }, 4, 8 } } },
+        /* consecutive dispatches into the same destination with B0/B1 rewritten between them (left half, then right half shifted by 64 texels / 256 source words) */
+        { "sequence: left 64 cols then right 64 cols (B0/B1 rewritten)", 2, { { "", IDM, 0, 0, { 0, 0, 63, 511 }, 2, 8 }, { "", { 1, 0, 0, 1, 256, 0 }, 256, 0, { 64, 0, 127, 511 }, 2, 8 } } },
+        /* a later dispatch with different extents overwrites part of an earlier one: result must follow the program order */
+        { "sequence: full 4x8 then 2x2 overwrite with other translation", 2, { { "", IDM, 0, 0, { 0, 0, 127, 511 }, 4, 8 }, { "", { 1, 0, 0, 1, 40, 20 }, 0, 0, { 0, 0, 63, 111 }, 2, 2 } } },
     };
-    int bad_total = 0, ctl_fail = 0, ctl_noinfo = 0; unsigned diff_ab_total = 0;
-    for (unsigned ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
-        const pcase_t *c = &cases[ci]; uint32_t md[DH][DW][4]; model(c, md);
-        memset(b0.p, 0, 512); memset(b1.p, 0, 64);
-        memcpy((char *)b0.p + 8, &c->ox, 4); memcpy((char *)b0.p + 12, &c->oy, 4); memcpy((char *)b0.p + 32, c->m, 24); memcpy((char *)b1.p + 16, c->ext, 16);
-        /* negative control (LAGFX_M2V_CONTROL=1): the m2v run reads a SEPARATE valid 64-byte buffer = B1 with extents 2/3 reduced by one (bytes 16..31 inside the buffer), so
-         * the only difference is intended; the CPU model for the changed extents predicts WHICH words differ. */
-        const int ctl = getenv("LAGFX_M2V_CONTROL") && getenv("LAGFX_M2V_CONTROL")[0] == '1';
-        pcase_t cc2 = *c; uint32_t mc[DH][DW][4]; unsigned pred_diff = 0;
+    (void)I;
+    const int ctl = getenv("LAGFX_M2V_CONTROL") && getenv("LAGFX_M2V_CONTROL")[0] == '1';
+    const size_t NW = (size_t)DW * DH * 4;
+    uint32_t *md = malloc(NW * 4), *mc = malloc(NW * 4), *out[2] = { malloc(NW * 4), malloc(NW * 4) }; uint8_t *wr = malloc((size_t)DW * DH);
+    int bad_total = 0, ctl_fail = 0, ctl_noinfo = 0, ctl_valid = 0, dup_total = 0; unsigned diff_ab_total = 0;
+    for (unsigned si = 0; si < sizeof scen / sizeof scen[0]; si++) {
+        const scen_t *sc = &scen[si];
+        for (size_t i = 0; i < NW; i++) md[i] = 0x5A5A5A5Au; memset(wr, 0, (size_t)DW * DH);
+        for (unsigned k = 0; k < sc->nstep; k++) model_apply(&sc->st[k], md, k == 0 ? wr : 0);
+        /* control: the m2v run reads a SEPARATE valid 64-byte copy of B1 with extents 2/3 of the LAST step reduced by one; the model for that predicts which words differ */
+        unsigned pred_diff = 0;
         if (ctl) {
-            cc2.ext[2] = c->ext[2] - 1.0f; cc2.ext[3] = c->ext[3] - 1.0f; model(&cc2, mc);
-            memcpy(b1c.p, b1.p, 64); memcpy((char *)b1c.p + 16, cc2.ext, 16);
-            for (int i = 0; i < DH * DW * 4; i++) pred_diff += ((uint32_t *)md)[i] != ((uint32_t *)mc)[i];
+            for (size_t i = 0; i < NW; i++) mc[i] = 0x5A5A5A5Au;
+            for (unsigned k = 0; k < sc->nstep; k++) { pcase_t c2 = sc->st[k]; c2.ext[2] -= 1.0f; c2.ext[3] -= 1.0f; model_apply(&c2, mc, 0); }
+            for (size_t i = 0; i < NW; i++) pred_diff += md[i] != mc[i];
         }
-        uint32_t out[2][DH * DW * 4];
         for (int which = 0; which < 2; which++) {
             VkCommandBuffer cb = begin();
             VkClearColorValue cc; for (int k = 0; k < 4; k++) cc.uint32[k] = 0x5A5A5A5Au; VkImageSubresourceRange sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             vkCmdClearColorImage(cb, dst.i, VK_IMAGE_LAYOUT_GENERAL, &cc, 1, &sr);
             barrier(cb, dst.i, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            if (which == 0) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pa); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pla, 0, 1, &sa, 0, 0); }
-            else {
-                /* push block (96 bytes), every field written here:
-                 *   0..15  dispatch region element 0: first threadgroup xyz = 0 0 0, w = packed threadgroup size (MultiRegion = 0 so the specialised local size is used)   16..31 element 1: grid in threads (unused by this kernel)
-                 *   32 buffer slot 0 base (u64) = device address of B0 - 2^31     40 buffer slot 1 base = address of B1 - 2^31
-                 *   48 texture slot 0 resource ID (u64) = element index SRC_IDX | word << 32 (word 0)     56 texture slot 1 ID = DST_IDX     64 integer channel widths word (0 = no saturation: 32-bit channels)     92 tail word 0 */
-                uint8_t pc[96] = { 0 }; uint32_t reg[8] = { 0, 0, 0, (31u) | (31u << 10) | (0u << 20), 32, 32, 1, 0 }; memcpy(pc, reg, 32);
-                uint64_t a0 = b0.a - 0x80000000ull, a1 = (ctl ? b1c.a : b1.a) - 0x80000000ull, t0 = SRC_IDX, t1 = DST_IDX; memcpy(pc + 32, &a0, 8); memcpy(pc + 40, &a1, 8); memcpy(pc + 48, &t0, 8); memcpy(pc + 56, &t1, 8);
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pb); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, plb, 1, 1, &sb, 0, 0);
-                vkCmdPushConstants(cb, plb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 96, pc);
+            submit(cb);
+            for (unsigned k = 0; k < sc->nstep; k++) {
+                const pcase_t *c = &sc->st[k];
+                memset(b0.p, 0, 512); memset(b1.p, 0, 64);
+                memcpy((char *)b0.p + 8, &c->ox, 4); memcpy((char *)b0.p + 12, &c->oy, 4); memcpy((char *)b0.p + 32, c->m, 24); memcpy((char *)b1.p + 16, c->ext, 16);
+                if (ctl) { float e2[4]; memcpy(e2, c->ext, 16); e2[2] -= 1.0f; e2[3] -= 1.0f; memcpy(b1c.p, b1.p, 64); memcpy((char *)b1c.p + 16, e2, 16); }
+                cb = begin();
+                if (which == 0) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pa); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pla, 0, 1, &sa, 0, 0); }
+                else {
+                    /* push block (96 bytes): 0..15 dispatch region element 0 (first threadgroup 0 0 0, w = packed size-1, 10 bits each), 16..31 element 1 = grid in threads (unused by this kernel);
+                     * 32/40 buffer slot 0/1 base = device address - 2^31; 48/56 texture IDs (index | word<<32); 64 integer channel word 0; 92 tail 0 */
+                    uint8_t pc[96] = { 0 }; uint32_t reg[8] = { 0, 0, 0, (31u) | (31u << 10) | (0u << 20), 32 * c->gx, 32 * c->gy, 1, 0 }; memcpy(pc, reg, 32);
+                    uint64_t a0 = b0.a - 0x80000000ull, a1 = (ctl ? b1c.a : b1.a) - 0x80000000ull, t0 = SRC_IDX, t1 = DST_IDX; memcpy(pc + 32, &a0, 8); memcpy(pc + 40, &a1, 8); memcpy(pc + 48, &t0, 8); memcpy(pc + 56, &t1, 8);
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pb); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, plb, 1, 1, &sb, 0, 0);
+                    vkCmdPushConstants(cb, plb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 96, pc);
+                }
+                vkCmdDispatch(cb, c->gx, c->gy, 1);
+                submit(cb);
             }
-            vkCmdDispatch(cb, 1, 1, 1);
+            cb = begin();
             barrier(cb, dst.i, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkBufferImageCopy bc = { 0, 0, 0, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { DW, DH, 1 } }; vkCmdCopyImageToBuffer(cb, dst.i, VK_IMAGE_LAYOUT_GENERAL, rb.b, 1, &bc);
-            submit(cb); memcpy(out[which], rb.p, sizeof out[which]);
+            submit(cb); memcpy(out[which], rb.p, NW * 4);
         }
-        if (ctl) {   /* control verdict: m2v must equal the CPU model for the REDUCED extents, lagfx the model for the original ones; the differing word set must be exactly the predicted one */
+        if (ctl) {   /* verdict: m2v == model(reduced), lagfx == model(original), differing word set == predicted set. A case with predicted 0 must STILL match the model exactly (no silent pass) */
             unsigned dm = 0, dl = 0, dset = 0, dpos = 0;
-            for (int i = 0; i < DH * DW * 4; i++) { const uint32_t a = ((uint32_t *)md)[i], b = ((uint32_t *)mc)[i]; dl += out[0][i] != a; dm += out[1][i] != b; dset += out[0][i] != out[1][i]; dpos += (out[0][i] != out[1][i]) != (a != b); }
-            printf("case %-36s CONTROL predicted differing words %3u | actual lagfx!=m2v %3u  position mismatches %u  lagfx!=model(orig) %u  m2v!=model(reduced) %u%s\n", c->name, pred_diff, dset, dpos, dl, dm, pred_diff ? "" : "  (uninformative case: reduction changes nothing)");
-            if (pred_diff && (dset != pred_diff || dpos || dl || dm)) ctl_fail++;
-            if (!pred_diff) ctl_noinfo++;
+            for (size_t i = 0; i < NW; i++) { const uint32_t a = md[i], b = mc[i]; dl += out[0][i] != a; dm += out[1][i] != b; dset += out[0][i] != out[1][i]; dpos += (out[0][i] != out[1][i]) != (a != b); }
+            const int fail = (dset != pred_diff || dpos || dl || dm);
+            printf("%-62s CONTROL predicted %6u | actual lagfx!=m2v %6u  pos-mismatch %u  lagfx!=model(orig) %u  m2v!=model(reduced) %u%s%s\n", sc->name, pred_diff, dset, dpos, dl, dm, pred_diff ? "" : "  [uninformative: reduction changes nothing]", fail ? "  FAIL" : "");
+            if (fail) ctl_fail++; if (!pred_diff) ctl_noinfo++; else ctl_valid++;
             continue;
         }
-        unsigned dab = 0, dam = 0, dbm = 0, wa = 0, wb = 0;
-        for (int i = 0; i < DH * DW * 4; i++) { const uint32_t m = ((uint32_t *)md)[i]; dab += out[0][i] != out[1][i]; dam += out[0][i] != m; dbm += out[1][i] != m; wa += out[0][i] != 0x5A5A5A5Au; wb += out[1][i] != 0x5A5A5A5Au; }
-        printf("case %-36s words written: lagfx %3u m2v %3u | lagfx!=m2v %3u  lagfx!=model %3u  m2v!=model %3u\n", c->name, wa, wb, dab, dam, dbm);
-        if (dab || dam || dbm) { for (int i = 0; i < DH * DW * 4; i++) if (out[0][i] != out[1][i] || out[1][i] != ((uint32_t *)md)[i]) { printf("   first diff word %d (texel x=%d y=%d k=%d): lagfx %08x m2v %08x model %08x\n", i, (i / 4) % DW, (i / 4) / DW, i % 4, out[0][i], out[1][i], ((uint32_t *)md)[i]); break; } }
-        bad_total += dam + dbm; diff_ab_total += dab;
+        unsigned dab = 0, dam = 0, dbm = 0, wa = 0, wb = 0, dup = 0, touched = 0;
+        for (size_t i = 0; i < NW; i++) { dab += out[0][i] != out[1][i]; dam += out[0][i] != md[i]; dbm += out[1][i] != md[i]; wa += out[0][i] != 0x5A5A5A5Au; wb += out[1][i] != 0x5A5A5A5Au; }
+        for (size_t i = 0; i < (size_t)DW * DH; i++) { dup += wr[i] > 1; touched += wr[i] != 0; }
+        printf("%-62s words written: lagfx %6u m2v %6u | lagfx!=m2v %u  lagfx!=model %u  m2v!=model %u | model texels written %u, written twice %u\n", sc->name, wa, wb, dab, dam, dbm, touched, dup);
+        if (dab || dam || dbm) { unsigned shown = 0; for (size_t i = 0; i < NW && shown < 4; i++) if (out[0][i] != out[1][i] || out[1][i] != md[i]) { shown++; printf("   first diff word %zu (texel x=%zu y=%zu k=%zu): lagfx %08x m2v %08x model %08x\n", i, (i / 4) % DW, (i / 4) / DW, i % 4, out[0][i], out[1][i], md[i]); } }
+        bad_total += dam + dbm; diff_ab_total += dab; dup_total += dup;
     }
     printf("validation errors: %u\n", g_valerr);
-    if (getenv("LAGFX_M2V_CONTROL") && getenv("LAGFX_M2V_CONTROL")[0] == '1') { printf("CONTROL: %s (%d cases failed the prediction, %d uninformative)\n", (ctl_fail || g_valerr) ? "FAIL" : "PASS", ctl_fail, ctl_noinfo); return (ctl_fail || g_valerr) ? 1 : 0; }
-    printf("%s: %u words differ between lagfx and metal2vulkan output, %d words differ from the model\n", (diff_ab_total || bad_total || g_valerr) ? "DIFFERENCES" : "MATCH", diff_ab_total, bad_total);
+    if (ctl) { const int ok = !ctl_fail && !g_valerr && ctl_valid > 0; printf("CONTROL: %s (%d informative cases, %d failed the prediction, %d uninformative%s)\n", ok ? "PASS" : "FAIL", ctl_valid, ctl_fail, ctl_noinfo, ctl_valid ? "" : "; NO valid negative control"); return ok ? 0 : 1; }
+    printf("%s: %u words differ between lagfx and metal2vulkan output, %d words differ from the model, %d texels written twice by one dispatch in the model\n", (diff_ab_total || bad_total || g_valerr) ? "DIFFERENCES" : "MATCH", diff_ab_total, bad_total, dup_total);
     return (diff_ab_total || bad_total || g_valerr) ? 1 : 0;
 }
