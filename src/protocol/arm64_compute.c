@@ -306,7 +306,11 @@ static bool kernel_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task
         const char *ve = getenv("LAGFX_KCACHE_VERIFY_LIB");
         for (uint32_t i = 0; i < nr; i++) {
             uint32_t fe[3];
-            if (lagfx_a64_objects_read_entry(p, task, refs[i], fe)) h = h * 1099511628211ull ^ lagfx_a64_hash64(fe, sizeof fe);
+            if (lagfx_a64_objects_read_entry(p, task, refs[i], fe)) {
+                h = h * 1099511628211ull ^ lagfx_a64_hash64(fe, sizeof fe);
+                uint32_t fl = 0, ff = 0; uint8_t *fb = lagfx_a64_read_payload(p, task, fe, &fl, &ff);   /* the function object's payload (library address / size) is what changes when the ref is reused */
+                if (fb) { h = h * 1099511628211ull ^ lagfx_a64_hash64(fb, fl); free(fb); }
+            }
             if (ve && ve[0] == '1') { uint32_t ll = 0; uint8_t *lib = lagfx_a64_read_function_lib(p, task, refs[i], &ll, NULL); if (lib) { h = h * 1099511628211ull ^ lagfx_a64_hash64(lib, ll); free(lib); } }
         }
     }
