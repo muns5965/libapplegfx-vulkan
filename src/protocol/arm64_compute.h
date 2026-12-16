@@ -135,6 +135,7 @@ typedef struct {
     uint8_t *spv; size_t spv_len; char entry[48];
     uint32_t n_bind; lagfx_a64_bind_t bind[LAGFX_A64_MAX_BINDINGS];
     uint64_t blob_hash;   /* identity of what it was resolved from (0 = never replaced) */
+    uint64_t gen;   /* set by the cache: unique per resolution, so a re-resolved kernel in the same slot is never mistaken for the old one (pipeline cache key) */
     char fn_name[64]; uint64_t spv_hash, lib_hash;   /* metallib function name / hash of the translated SPIR-V / hash of the metallib it came from (observation: capture + LAGFX_ARM64_COMPUTE_SKIP_KERNEL; fn_name / lib_hash stay empty for a custom resolver) */
 } lagfx_a64_cmp_kernel_t;
 typedef bool (*lagfx_a64_cmp_resolver_t)(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out);
@@ -153,8 +154,8 @@ bool lagfx_a64_cmp_resolve_default(void *ctx, lagfx_protocol_t *p, const lagfx_t
 
 lagfx_a64_cmp_t *lagfx_a64_cmp_new(struct lagfx_vk_state *vk);
 void lagfx_a64_cmp_free(lagfx_a64_cmp_t *c);                /* the device must be idle / alive */
-/* test/diagnostic: cache hits whose dependency stamp (pipeline entry, descriptor, function-ref entries) differs from the one the cached kernel was resolved from */
-uint64_t lagfx_a64_cmp_stale_hits(const lagfx_a64_cmp_t *c);
+/* The task is torn down (0x20 drop-task-cache): its cached kernels are invalidated and their VkPipelines parked until lagfx_a64_cmp_flush (nothing recorded or in flight). */
+void lagfx_a64_cmp_drop_task(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, uint32_t task_id);
 void lagfx_a64_cmp_flush(lagfx_a64_cmp_t *c);               /* nothing recorded or in flight uses the descriptor sets any more */
 void lagfx_a64_cmp_set_resolver(lagfx_a64_cmp_t *c, lagfx_a64_cmp_resolver_t fn, void *ctx);   /* NULL = the default */
 

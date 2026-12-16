@@ -628,6 +628,7 @@ void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) {
     if (r) {
         r->vk = get_vk(p);
         lagfx_a64_objects_drop_task(r->objs, task_id);
+        lagfx_a64_cmp_drop_task(r->cmp, p, task_id);   /* the compute kernels resolved for this task (their pipelines are destroyed at the next flush) */
     }
     lagfx_a64_res_drop_task(p, task_id);   /* mirror objects: freed after the fence of an exec that may use them */
 }

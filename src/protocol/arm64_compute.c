@@ -163,14 +163,15 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 #define KCACHE 8u
 #define PCACHE 16u
 typedef struct { bool used; uint32_t task, ref; uint64_t dep; bool dep_ok; lagfx_a64_cmp_kernel_t k; } kcache_t;   /* dep: stamp of what the kernel was resolved from (pipeline entry + descriptor + function-ref entries); diagnostic only, never used for the lookup */
-typedef struct { lagfx_a64_cmp_kernel_t *k; uint32_t local[3]; uint32_t tgkey[LAGFX_A64_CMP_MAX_SLOTS]; uint32_t ntg; lagfx_cx_pipe_t *pipe; } pcache_t;
+typedef struct { lagfx_a64_cmp_kernel_t *k; uint64_t kgen; uint32_t local[3]; uint32_t tgkey[LAGFX_A64_CMP_MAX_SLOTS]; uint32_t ntg; lagfx_cx_pipe_t *pipe; } pcache_t;
 #define SCACHE 64u
 typedef struct { bool used, unnorm; uint32_t key[3]; VkSampler s; } scache_t;   /* key = the three sampler-state words the decoder reads: state, lod min, lod max */
 struct lagfx_a64_cmp {
     scache_t sc[SCACHE]; struct lagfx_vk_state *vk;
     lagfx_a64_cmp_resolver_t resolver; void *rctx;
-    kcache_t kc[KCACHE]; uint32_t kn; uint64_t stale_hits;   /* cache hits whose dependency stamp changed (observation) */
+    kcache_t kc[KCACHE]; uint32_t kn; uint64_t kgen_ctr;   /* kn = slots in use or freed (a freed slot has used == false and is reused first) */
     pcache_t pc[PCACHE]; uint32_t pn;
+    lagfx_cx_pipe_t **ret; uint32_t nret, capret;   /* VkPipelines of replaced / dropped kernels: destroyed only at flush (no exec records or is in flight), never while a command buffer may reference them */
 };
 
 lagfx_a64_cmp_t *lagfx_a64_cmp_new(struct lagfx_vk_state *vk) {
@@ -179,22 +180,52 @@ lagfx_a64_cmp_t *lagfx_a64_cmp_new(struct lagfx_vk_state *vk) {
     if (c) c->vk = vk, c->resolver = lagfx_a64_cmp_resolve_default;
     return c;
 }
-static void drop_pipes(lagfx_a64_cmp_t *c, const lagfx_a64_cmp_kernel_t *only) {
+static void drop_pipes(lagfx_a64_cmp_t *c, const lagfx_a64_cmp_kernel_t *only) {   /* only == NULL: the cache is being freed (device idle): destroy now */
     uint32_t w = 0;
     for (uint32_t i = 0; i < c->pn; i++) {
         if (!only || c->pc[i].k == only) lagfx_cx_pipe_destroy(c->pc[i].pipe); else c->pc[w++] = c->pc[i];
     }
     c->pn = w;
 }
+/* A kernel of the cache is replaced or dropped: its cached pipelines leave the lookup at once (matched by kernel pointer AND generation) but are destroyed only later (VUID-vkDestroyPipeline-pipeline-00765). */
+static void retire_pipes(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_a64_cmp_kernel_t *k) {
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < c->pn; i++) {
+        if (c->pc[i].k == k && c->pc[i].kgen == k->gen) {
+            if (c->nret == c->capret) {
+                uint32_t nc = c->capret ? c->capret * 2u : 16u; lagfx_cx_pipe_t **n = realloc(c->ret, nc * sizeof *n);
+                if (!n) { continue; }   /* cannot park it: leaking one pipeline is the safe choice (destroying it under a recording command buffer is not) */
+                c->ret = n, c->capret = nc;
+            }
+            c->ret[c->nret++] = c->pc[i].pipe; CNTC(p, kc_retired_pipes);
+        } else c->pc[w++] = c->pc[i];
+    }
+    c->pn = w;
+}
+static void kslot_clear(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, uint32_t i) {
+    retire_pipes(c, p, &c->kc[i].k);
+    free(c->kc[i].k.spv);
+    memset(&c->kc[i], 0, sizeof c->kc[i]);   /* used = false: the slot is reused before a new one is taken */
+}
 void lagfx_a64_cmp_free(lagfx_a64_cmp_t *c) {
     if (!c) return;
     drop_pipes(c, NULL);
+    for (uint32_t i = 0; i < c->nret; i++) lagfx_cx_pipe_destroy(c->ret[i]);
+    free(c->ret);
     for (uint32_t i = 0; i < SCACHE; i++) if (c->sc[i].used && c->sc[i].s != VK_NULL_HANDLE && c->vk && c->vk->device) vkDestroySampler(c->vk->device, c->sc[i].s, NULL);
     for (uint32_t i = 0; i < c->kn; i++) free(c->kc[i].k.spv);
     free(c);
 }
-uint64_t lagfx_a64_cmp_stale_hits(const lagfx_a64_cmp_t *c) { return c ? c->stale_hits : 0; }
-void lagfx_a64_cmp_flush(lagfx_a64_cmp_t *c) { if (c) for (uint32_t i = 0; i < c->pn; i++) lagfx_cx_recycle(c->pc[i].pipe); }
+void lagfx_a64_cmp_flush(lagfx_a64_cmp_t *c) {
+    if (!c) return;
+    for (uint32_t i = 0; i < c->pn; i++) lagfx_cx_recycle(c->pc[i].pipe);
+    for (uint32_t i = 0; i < c->nret; i++) lagfx_cx_pipe_destroy(c->ret[i]);   /* nothing recorded or in flight any more (the caller's contract) */
+    c->nret = 0;
+}
+void lagfx_a64_cmp_drop_task(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, uint32_t task_id) {
+    if (!c) return;
+    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && c->kc[i].task == task_id) { kslot_clear(c, p, i); CNTC(p, kc_task_dropped); }
+}
 void lagfx_a64_cmp_set_resolver(lagfx_a64_cmp_t *c, lagfx_a64_cmp_resolver_t fn, void *ctx) { if (c) c->resolver = fn ? fn : lagfx_a64_cmp_resolve_default, c->rctx = fn ? ctx : NULL; }
 
 static bool spv_entry(const uint8_t *spv, size_t n, char *out, size_t cap) {
@@ -291,52 +322,53 @@ static void reject_log(uint32_t task, uint32_t ref, const char *why, int kind) {
 }
 
 
-/* OBSERVATION ONLY: a stamp of everything a kernel is resolved from: the pipeline's 12-byte entry, its descriptor bytes, and the 12-byte entry of every function ref it names
- * (a ref reused for another library changes that entry even when the pipeline entry and descriptor are byte-identical). LAGFX_KCACHE_VERIFY_LIB=1 also hashes the library bytes
- * (detects a payload rewritten in place at the same address and size; costs one library read per function ref per dispatch, so it is off by default). */
+/* A stamp of everything a cached kernel is resolved from: the task's address space (root page, object table address), the pipeline's 12-byte entry and descriptor bytes, and for every function ref
+ * the descriptor names its entry, its payload and (default; LAGFX_KCACHE_VERIFY_LIB=0 turns it off) the library bytes. The guest reuses refs (S26 20261217-025725-013: one ref was a pipeline, a texture
+ * and a pipeline again), so (task, ref) alone does not identify a kernel. False = the stamp cannot be computed (pipeline entry / payload / descriptor unreadable): never treated as a match.
+ * A function ref that cannot be read is part of the identity (a fixed marker), so it does not make the stamp unknowable; when it becomes readable the stamp changes. */
 static bool kernel_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out) {
     uint32_t e[3], len = 0, full = 0;
     if (!lagfx_a64_objects_read_entry(p, task, ref, e)) return false;
     uint8_t *blob = lagfx_a64_read_payload(p, task, e, &len, &full);
     if (!blob) return false;
     uint64_t h = lagfx_a64_hash64(e, sizeof e) ^ (lagfx_a64_hash64(blob, len) * 0x9E3779B97F4A7C15ull);
+    h = h * 1099511628211ull ^ task->root_page_pfn; h = h * 1099511628211ull ^ task->objects_addr;
     lagfx_a64_pdesc_t d; lagfx_a64_fnctx_t fc = { p, task };
-    if (lagfx_a64_pdesc_decode(blob, len, lagfx_a64_is_function_ref, &fc, &d)) {
-        const uint32_t *refs = d.nrefs ? d.refs : d.scan; uint32_t nr = d.nrefs ? d.nrefs : d.nscan;
-        const char *ve = getenv("LAGFX_KCACHE_VERIFY_LIB");
-        for (uint32_t i = 0; i < nr; i++) {
-            uint32_t fe[3];
-            if (lagfx_a64_objects_read_entry(p, task, refs[i], fe)) {
-                h = h * 1099511628211ull ^ lagfx_a64_hash64(fe, sizeof fe);
-                uint32_t fl = 0, ff = 0; uint8_t *fb = lagfx_a64_read_payload(p, task, fe, &fl, &ff);   /* the function object's payload (library address / size) is what changes when the ref is reused */
-                if (fb) { h = h * 1099511628211ull ^ lagfx_a64_hash64(fb, fl); free(fb); }
-            }
-            if (ve && ve[0] == '1') { uint32_t ll = 0; uint8_t *lib = lagfx_a64_read_function_lib(p, task, refs[i], &ll, NULL); if (lib) { h = h * 1099511628211ull ^ lagfx_a64_hash64(lib, ll); free(lib); } }
-        }
+    if (!lagfx_a64_pdesc_decode(blob, len, lagfx_a64_is_function_ref, &fc, &d)) { free(blob); return false; }
+    const uint32_t *refs = d.nrefs ? d.refs : d.scan; uint32_t nr = d.nrefs ? d.nrefs : d.nscan;
+    const char *ve = getenv("LAGFX_KCACHE_VERIFY_LIB"); const bool lib = !(ve && ve[0] == '0');
+    for (uint32_t i = 0; i < nr; i++) {
+        uint32_t fe[3];
+        if (!lagfx_a64_objects_read_entry(p, task, refs[i], fe)) { h = h * 1099511628211ull ^ 0xBADF00Dull; continue; }
+        h = h * 1099511628211ull ^ lagfx_a64_hash64(fe, sizeof fe);
+        uint32_t fl = 0, ff = 0; uint8_t *fb = lagfx_a64_read_payload(p, task, fe, &fl, &ff);   /* the function object's payload (library address / size) is what changes when the ref is reused */
+        h = h * 1099511628211ull ^ (fb ? lagfx_a64_hash64(fb, fl) : 0xBADF00Eull); free(fb);
+        if (lib) { uint32_t ll = 0; uint8_t *lb = lagfx_a64_read_function_lib(p, task, refs[i], &ll, NULL); h = h * 1099511628211ull ^ (lb ? lagfx_a64_hash64(lb, ll) : 0xBADF00Full); free(lb); }
     }
     free(blob);
     *out = h; return true;
 }
 
 static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint32_t ib_w, uint32_t ib_h) {
-    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].task == task->id && c->kc[i].ref == ref) {
-        /* OBSERVATION ONLY (no behaviour change): the cache key is (task, ref). If the guest reuses the ref for another pipeline, the table entry changes and this
-         * cache would still return the first kernel; count and log (first 8) every hit whose live entry differs from the entry seen at resolve time. */
-        static _Atomic uint32_t stale_n, hit_n; static _Atomic uint32_t stale_lines;
-        uint64_t now;
-        atomic_fetch_add(&hit_n, 1u);
-        if (c->kc[i].dep_ok && kernel_dep_stamp(p, task, ref, &now) && now != c->kc[i].dep) {
-            uint32_t n = atomic_fetch_add(&stale_n, 1u) + 1u;
-            c->stale_hits++;
-            if (atomic_fetch_add(&stale_lines, 1u) < 8u)
-                LAGFX_LOG("g7-gpu-compute-kcache-stale: task=%u pipe_ref=%u cached(air_blob=%016llx lib=%016llx spv=%016llx) dep_then=%016llx dep_now=%016llx hits_checked=%u changed=%u (kernel NOT re-resolved: observation only)",
-                          task->id, ref, (unsigned long long)c->kc[i].k.blob_hash, (unsigned long long)c->kc[i].k.lib_hash, (unsigned long long)c->kc[i].k.spv_hash,
-                          (unsigned long long)c->kc[i].dep, (unsigned long long)now, (unsigned)atomic_load(&hit_n), n);
-        }
-        return &c->kc[i].k;
+    uint64_t now = 0; const bool known = kernel_dep_stamp(p, task, ref, &now);
+    kcache_t *s = NULL; bool replaced = false;
+    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && c->kc[i].task == task->id && c->kc[i].ref == ref) {
+        if (known && c->kc[i].dep_ok && now == c->kc[i].dep) return &c->kc[i].k;   /* the same pipeline, descriptor and libraries it was resolved from */
+        static _Atomic uint32_t lines;
+        if (atomic_fetch_add(&lines, 1u) < 8u)
+            LAGFX_LOG("g7-gpu-compute-kcache-%s: task=%u pipe_ref=%u cached(air_blob=%016llx lib=%016llx spv=%016llx) dep_then=%016llx dep_now=%016llx: the cached kernel is dropped and the pipeline re-resolved in the same slot",
+                      known ? "stale" : "unverifiable", task->id, ref, (unsigned long long)c->kc[i].k.blob_hash, (unsigned long long)c->kc[i].k.lib_hash, (unsigned long long)c->kc[i].k.spv_hash,
+                      (unsigned long long)c->kc[i].dep, (unsigned long long)now);
+        CNTC(p, kc_stale); if (!known) CNTC(p, kc_unverifiable);
+        kslot_clear(c, p, i);   /* its pipelines are parked until flush; the slot is reused below */
+        CNTC(p, kc_reresolved); replaced = true;
+        break;
     }
-    if (c->kn == KCACHE) { CNTC(p, pipe_failed); return NULL; }   /* full: refused, never evicting a kernel a cached VkPipeline points at */
-    kcache_t *s = &c->kc[c->kn];
+    for (uint32_t i = 0; i < c->kn && !s; i++) if (!c->kc[i].used) s = &c->kc[i];
+    if (!s) {
+        if (c->kn == KCACHE) { CNTC(p, pipe_failed); CNTC(p, kc_full); return NULL; }   /* full: refused, never evicting a kernel that is still valid */
+        s = &c->kc[c->kn++];
+    }
     memset(s, 0, sizeof *s);
     t_resolved_imageblock = false;
     bool resolved = c->resolver(c->rctx, p, task, ref, &s->k) && s->k.spv;
@@ -348,13 +380,13 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
         reject_log(task->id, ref, why, 0);
         return NULL;
     }
-    if (!resolved) { CNTC(p, pipe_failed); reject_log(task->id, ref, "resolver/translate/binding-map failed (no kernel from the metallib, air2spv failure, or a resource with no Metal argument)", 0); return NULL; }
+    if (!resolved) { CNTC(p, pipe_failed); if (replaced) CNTC(p, kc_reresolve_failed); reject_log(task->id, ref, "resolver/translate/binding-map failed (no kernel from the metallib, air2spv failure, or a resource with no Metal argument)", 0); return NULL; }
     for (uint32_t i = 0; i < s->k.n_bind; i++) {   /* buffers always; images / samplers / storage images only with LAGFX_ARM64_COMPUTE_TEX=1 (checked again at every dispatch, the cache outlives the variable) */
         uint8_t kd = s->k.bind[i].kind;
         bool ok = kd == LAGFX_A64_BIND_BUFFER || (lagfx_a64_cmp_tex_enabled() && (kd == LAGFX_A64_BIND_IMAGE || kd == LAGFX_A64_BIND_SAMPLER || kd == LAGFX_A64_BIND_STORAGE_IMAGE));
         if (!ok) { free(s->k.spv); CNTC(p, pipe_failed); reject_log(task->id, ref, "kernel has image / sampler / storage-image bindings but LAGFX_ARM64_COMPUTE_TEX is not 1", kd); return NULL; }
     }
-    s->used = true, s->task = task->id, s->ref = ref, s->dep_ok = kernel_dep_stamp(p, task, ref, &s->dep), c->kn++;
+    s->used = true, s->task = task->id, s->ref = ref, s->dep = now, s->dep_ok = known; s->k.gen = ++c->kgen_ctr;
     CNTC(p, pipes);
     {   /* kernel identity, once per (task, ref): is the same function behind different pipe refs? (logging only; the AIR function blob hash and metallib hash come from the resolver; fn_name is empty when the resolver did not set it) */
         char kl[420]; int o = snprintf(kl, sizeof kl, "g7-gpu-compute-kernel: task=%u pipe_ref=%u fn=%s entry=%s air_blob_hash=%016llx lib_hash=%016llx spv_hash=%016llx spv_bytes=%zu n_bind=%u binds=[",
@@ -551,7 +583,7 @@ static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const 
     }
     /* pipeline (cached per kernel, local size, threadgroup lengths) */
     pcache_t *pc = NULL;
-    for (uint32_t i = 0; i < c->pn; i++) if (c->pc[i].k == kn && !memcmp(c->pc[i].local, tg, sizeof tg) && !memcmp(c->pc[i].tgkey, tgkey, sizeof tgkey)) { pc = &c->pc[i]; break; }
+    for (uint32_t i = 0; i < c->pn; i++) if (c->pc[i].k == kn && c->pc[i].kgen == kn->gen && !memcmp(c->pc[i].local, tg, sizeof tg) && !memcmp(c->pc[i].tgkey, tgkey, sizeof tgkey)) { pc = &c->pc[i]; break; }
     if (!pc) {
         if (c->pn == PCACHE) { CNTC(p, skip_pipe_build); return false; }
         lagfx_cx_bind_t cb[LAGFX_A64_MAX_BINDINGS];
@@ -561,7 +593,7 @@ static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const 
         { static uint32_t told; if (told++ < 64u) { uint64_t sh = 1469598103934665603ull; char sv[160]; int so = 0; for (uint32_t q = 0; q < nspec; q++) { sh = (sh ^ spec[q][0]) * 1099511628211ull; sh = (sh ^ spec[q][1]) * 1099511628211ull; if (so < (int)sizeof sv - 24) so += snprintf(sv + so, sizeof sv - (size_t)so, "%s%u=%u", q ? "," : "", spec[q][0], spec[q][1]); } sv[so < (int)sizeof sv ? so : (int)sizeof sv - 1] = 0;
           LAGFX_LOG("g7-gpu-compute-pipe-local: pipe_ref=%u spv_hash=%016llx local=%u,%u,%u nspec=%u spec_values_hash=%016llx spec[id=value]=%s (specialisation constants: local size + threadgroup-memory element counts)", st->pipe_ref, (unsigned long long)kn->spv_hash, tg[0], tg[1], tg[2], nspec, (unsigned long long)sh, sv); } }
         pc = &c->pc[c->pn++];
-        memset(pc, 0, sizeof *pc); pc->k = kn; memcpy(pc->local, tg, sizeof tg); memcpy(pc->tgkey, tgkey, sizeof tgkey); pc->pipe = np;
+        memset(pc, 0, sizeof *pc); pc->k = kn; pc->kgen = kn->gen; memcpy(pc->local, tg, sizeof tg); memcpy(pc->tgkey, tgkey, sizeof tgkey); pc->pipe = np;
     }
     /* buffers */
     lagfx_cx_res_t res[LAGFX_A64_MAX_BINDINGS]; lagfx_a64_obj_t *wobj[LAGFX_A64_MAX_BINDINGS]; uint32_t nw = 0;
