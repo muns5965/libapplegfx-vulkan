@@ -108,6 +108,7 @@ struct lagfx_a64_obj {
     struct { VkImageView v; uint16_t level, slice; } rview[4];   /* render-target views of a (level, slice) other than (0, 0): made on first use, never replaced (an earlier exec may still be recording / running with one), freed with the object */
     VkImageView stview;                 /* storage view of a BGRA8 image seen as RGBA8 (st_surr); lazily made */
     bool st_surr;                       /* B8G8R8A8 image created MUTABLE_FORMAT | EXTENDED_USAGE so that an R8G8B8A8 view can be a STORAGE image (the device has no STORAGE_IMAGE feature for BGRA8); every other view carries a usage without STORAGE; shaders writing it need lagfx_spv_swizzle_storage_rb */
+    bool want_m16, m16;                 /* LAGFX_FMT53_RAWHALF=1 (default OFF): a mapped BGRA8 surface asks for / got an image created MUTABLE_FORMAT so that a Metal-53 (R32Uint) description can be sampled through an R16G16_SFLOAT view (the low 16 bits of the texel as a half; docs/s26-green-l-tile-geometry.md) */
     VkImageView sview;                  /* sampled view when it differs from view (A8Unorm: components 0,0,0,R); lazily made */
     uint64_t lin_seen; bool lin_pulled; /* linear texture: wgen of the backing buffer when the image last took (pulled) or gave (pushed) the buffer's bytes; image is current iff lin_pulled && lin_seen == buffer wgen */
     uint64_t length;                    /* bytes, rounded up to 16 KiB */
@@ -271,6 +272,7 @@ typedef struct {
 bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj_t *o, lagfx_a64_mapped_info_t *out);
 /* The task entry's mirror object (NULL if never created); no side effects. For tests / diagnostics. */
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref);
+bool lagfx_fmt53_rawhalf(void);   /* LAGFX_FMT53_RAWHALF=1, default OFF */
 const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n);   /* test only: raw bits of a mapped 123 view after a dispatch */
 /* Test / debug: level 0, layer 0 of a mirrored texture as linear rows (width*bpp) via a one-shot copy; false while an exec records / is pending. */
 bool lagfx_a64_res_readback(lagfx_protocol_t *p, uint32_t task, uint32_t ref, void *dst, size_t dst_size, uint32_t *w, uint32_t *h);

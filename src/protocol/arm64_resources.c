@@ -138,6 +138,10 @@ int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = th
 #define MRUN(p) ((p)->diag2.exec.run)
 /* mapped_unsupported with its site (g7-gpu-run mapped_unsup_site[k]: 0 descriptor does not decode, 1 re-made size/format (find), 2 same (bind), 3 payload unreadable, 4 id > 32 bit, 5 too large, 6 table full, 7 alloc, 8 create_image, 9 usage, 10 alloc ms, 11 ms init) */
 #define MAPUNS(p, k) do { MRUN(p).mapped_unsupported++; MRUN(p).mapped_unsup_site[(k)]++; } while (0)
+/* LAGFX_FMT53_RAWHALF=1 (default OFF): a Metal-53 (R32Uint) description of a BGRA8 mapped surface is sampled as the LOW 16 BITS OF THE TEXEL READ AS A HALF (Apple A17 Pro P1 measurement, 5 texels, not a Metal guarantee):
+ * the image is made MUTABLE_FORMAT and the binding gets an R16G16_SFLOAT view (little endian: component 0 = the low 16 bits) with the swizzle (R, 0, 0, 0). Alpha is 0 where Apple measured half 0x0001 = 5.96e-8.
+ * Only descriptions with mtl_format 53 on such a surface; every other binding and every other module is untouched. Read at every call. */
+bool lagfx_fmt53_rawhalf(void) { const char *v = getenv("LAGFX_FMT53_RAWHALF"); return v && v[0] == '1' && !v[1]; }
 static bool hung_busy(mgr2_t *m);
 #define BUSY(m) ((m)->cur || (m)->pending || (m)->sw_fence || hung_busy(m))
 #define MAX_MS 256u
@@ -153,6 +157,7 @@ typedef struct lagfx_a64_msurf {
     VkImage img; VkDeviceMemory img_mem;
     VkBuffer stage; VkDeviceMemory stage_mem; uint8_t *stage_map;
     /* RGBA32Uint (mtl_format 123) ShaderWrite view of a BGRA8 surface (lagfx_a64_res_mapped_view): a w/4 x h R32G32B32A32_UINT image and a tight w*h*4 byte scratch buffer, created on first use, freed with the surface */
+    bool m16; VkImageView v53;   /* image made MUTABLE_FORMAT for the Metal-53 raw-half view (LAGFX_FMT53_RAWHALF=1); the view, lazily */
     VkImage vimg; VkDeviceMemory vimg_mem; VkImageView vview; VkBuffer vbuf; VkDeviceMemory vbuf_mem; uint8_t *vbuf_map; bool vbad;
     bool host_valid, guest_stale, down_pending, owed, id_set;
     uint64_t id_pend;   /* identity of a re-mapped descriptor whose write-back was dropped once (0 none): seen again by the next finish = adopted (ms_finish_down) */
@@ -475,6 +480,7 @@ static void msurf_unref(struct lagfx_vk_state *vk, msurf_t *ms) {
     if (ms->img) vkDestroyImage(vk->device, ms->img, NULL);
     if (ms->img_mem) vkFreeMemory(vk->device, ms->img_mem, NULL);
     free_buf(vk, ms->stage, ms->stage_mem);
+    if (ms->v53) vkDestroyImageView(vk->device, ms->v53, NULL);
     if (ms->vview) vkDestroyImageView(vk->device, ms->vview, NULL);
     if (ms->vimg) vkDestroyImage(vk->device, ms->vimg, NULL);
     if (ms->vimg_mem) vkFreeMemory(vk->device, ms->vimg_mem, NULL);
@@ -839,10 +845,16 @@ static bool create_image(struct lagfx_vk_state *vk, mgr2_t *m, lagfx_a64_obj_t *
             ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT; o->st_surr = true;
         }
     }
+    o->m16 = false;
+    if (o->want_m16 && !ds && o->format == VK_FORMAT_B8G8R8A8_UNORM && ns == VK_SAMPLE_COUNT_1_BIT && !is_tex3d(o) && !o->linear && (lagfx_fmtcap_features(be, VK_FORMAT_R16G16_SFLOAT) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        VkPhysicalDeviceImageFormatInfo2 fi = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .format = o->format, .type = o->img_type, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = ci.usage, .flags = ci.flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
+        VkImageFormatProperties2 fp = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+        if (vkGetPhysicalDeviceImageFormatProperties2(vk->phys_device, &fi, &fp) == VK_SUCCESS) { ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; o->m16 = true; }
+    }
     VkResult cr = img_inject(0);
     if (cr == VK_SUCCESS) cr = vkCreateImage(vk->device, &ci, NULL, &o->img); else o->img = VK_NULL_HANDLE;
-    if (cr != VK_SUCCESS && o->st_surr) {   /* the surrogate was promised but refused: the plain image, as before */
-        o->st_surr = false; ci.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT); ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    if (cr != VK_SUCCESS && (o->st_surr || o->m16)) {   /* the surrogate / mutable format was promised but refused: the plain image, as before */
+        o->m16 = false; o->st_surr = false; ci.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT); ci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
         o->img = VK_NULL_HANDLE; cr = vkCreateImage(vk->device, &ci, NULL, &o->img);
         if (cr != VK_SUCCESS) { o->img = VK_NULL_HANDLE; IMGFAIL(0, cr, false); }
     } else if (cr != VK_SUCCESS) { o->img = VK_NULL_HANDLE; IMGFAIL(0, cr, false); }
@@ -1590,6 +1602,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         /* the image format follows the SURFACE's fourcc (not the description): BGRA -> B8G8R8A8, 'RGhA' -> R16G16B16A16_SFLOAT (raw half floats, no conversion) */
         o->format = p541 ? VK_FORMAT_B8G8R8A8_UNORM : gs.plane ? (gs.plane == 1u ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8_UNORM) : gs.fourcc == LAGFX_FOURCC_RGHA ? VK_FORMAT_R16G16B16A16_SFLOAT : fmt == 81u ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
         o->img_type = VK_IMAGE_TYPE_2D, o->width = gs.width, o->height = gs.height, o->depth = 1, o->mips = 1, o->layers = 1, o->bpp = gs.bpp;
+        o->want_m16 = lagfx_fmt53_rawhalf() && !p541 && !gs.plane && gs.fourcc == LAGFX_FOURCC_BGRA;
         if (!create_image(vk, m, o)) { MAPUNS(p, 8); return false; }
         if (!(o->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(o->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { MAPUNS(p, 9); return false; }   /* o frees its own image */
         ms = calloc(1, sizeof *ms);
@@ -1605,6 +1618,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         }
         ms->m = m, ms->mapping = (uint32_t)mapping, ms->w = gs.width, ms->h = gs.height, ms->fourcc = gs.fourcc, ms->plane = gs.plane, ms->bpp = gs.bpp, ms->format = o->format, ms->usage = o->usage, ms->mtl_fmt = fmt;
         ms->img = o->img, ms->img_mem = o->img_mem;   /* ownership moves to the surface */
+        ms->m16 = o->m16;
         ms->dall = true, ms->dall_why = WBD_BASELINE;   /* no full download / pull yet: the first copy covers every row */
         o->img_mem = VK_NULL_HANDLE;
         m->ms[m->nms++] = ms;
@@ -3011,7 +3025,23 @@ static VkImageView base_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     return o->sview;
 }
 
+/* the Metal-53 raw-half sampled view (see lagfx_fmt53_rawhalf); NULL = not applicable (the caller takes the ordinary view) */
+static VkImageView fmt53_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    if (!o || !o->ms || !o->ms->m16 || o->mtl_format != 53u || !lagfx_fmt53_rawhalf() || o->ms->plane || o->ms->fourcc != LAGFX_FOURCC_BGRA) return VK_NULL_HANDLE;
+    msurf_t *ms = o->ms;
+    if (!ms->v53) {
+        VkImageViewUsageCreateInfo vu = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT };
+        VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &vu, .image = ms->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R16G16_SFLOAT,
+            .components = { VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO }, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        if (vkCreateImageView(x->vk->device, &vi, NULL, &ms->v53) != VK_SUCCESS) { ms->v53 = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        x->p->diag2.exec.cmp.f53_views++;
+        LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R16G16_SFLOAT sampled view (swizzle R,0,0,0) for its Metal-53 description: the low 16 bits of each texel as a half (Apple A17 Pro P1, 5 texels), default OFF, LAGFX_FMT53_RAWHALF=1", (unsigned)ms->mapping, ms->w, ms->h);
+    }
+    return ms->v53;
+}
+
 VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
+    { VkImageView f = fmt53_view(x, o); if (f) { o->life.rd_n++, o->life.rd_exec = x->gen; return f; } }
     RH_EV("sample", o, "rd_n=%llu", (unsigned long long)(o->life.rd_n + 1u));
     o->life.rd_n++, o->life.rd_exec = x->gen; if (!o->life.wr_n && !o->life.up_n && !(o->ms && o->host_valid)) o->life.sampled_before_written = true;
     VkImageView v = base_sample_view(x, o);

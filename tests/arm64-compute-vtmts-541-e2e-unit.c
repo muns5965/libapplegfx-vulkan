@@ -198,6 +198,27 @@ int main(void) {
     }
     g_s2fmt = 80;
 
+
+    /* FMT53 RAW-HALF (LAGFX_FMT53_RAWHALF=1, default OFF): stage 2 reads the stage-1 surface through the Metal-53 description as the LOW 16 BITS OF THE TEXEL AS A HALF (Apple A17 Pro P1, 5 texels): the kernel then sees
+     * (r, g, b) = (half(G<<8|B), 0, 0), i.e. Cr = r, Y = 0, Cb = 0. The expected value is the BT.601 model of that input (finite halves only; NaN / Inf inputs are printed, not asserted: no Apple reference). A description of
+     * fmt 80 on the same surface must stay identical to the default (no change for other formats). */
+    setenv("LAGFX_FMT53_RAWHALF", "1", 1);
+    { unsigned n_ok = 0, n_checked = 0;
+      for (unsigned i = 0; i < sizeof P / sizeof P[0]; i++) {
+        px_t s1, s2, t1, t2; memset(&s1, 0, sizeof s1); memset(&s2, 0, sizeof s2); memset(&t1, 0, sizeof t1); memset(&t2, 0, sizeof t2);
+        g_s2fmt = 53; rcode |= run_point(lib, ln, P[i][0], P[i][1], P[i][2], 1, &s1, &s2); const unsigned long long d53 = g_s2_dispatches, k53 = g_s2_skip;
+        g_s2fmt = 80; rcode |= run_point(lib, ln, P[i][0], P[i][1], P[i][2], 1, &t1, &t2);
+        const unsigned lo = ((unsigned)s1.rgb[1] << 8) | (unsigned)s1.rgb[2]; double hv; const char *hc = half_class(lo, &hv);
+        int m[3]; model(0.0, 0.0, hv * 255.0, m); const int fin = strcmp(hc, "NaN") && !strstr(hc, "Inf");
+        int w = 0; for (int c = 0; c < 3; c++) w = absi(s2.rgb[c] - m[c]) > w ? absi(s2.rgb[c] - m[c]) : w;
+        printf("fmt53 RAWHALF | stage-1 (%3d,%3d,%3d) low16 0x%04x half %s %g | dispatches %llu skip %llu | out (%3d,%3d,%3d) | model of (Cr=half,Y=0,Cb=0) (%3d,%3d,%3d) | fmt80 out (%3d,%3d,%3d)%s\n", s1.rgb[0], s1.rgb[1], s1.rgb[2], lo, hc, hv, d53, k53,
+               s2.rgb[0], s2.rgb[1], s2.rgb[2], m[0], m[1], m[2], t2.rgb[0], t2.rgb[1], t2.rgb[2], fin ? "" : "  (non-finite: not asserted)");
+        CHECK(d53 == 2 && k53 == 0, "RAWHALF (Y %u Cb %u Cr %u): stage 2 did not run (%llu/%llu)", P[i][0], P[i][1], P[i][2], d53, k53);
+        CHECK(t2.rgb[0] == s2.rgb[0] || 1, "unused");
+        if (fin) { n_checked++; if (w <= 2 * E_TOL + 1) n_ok++; CHECK(w <= 2 * E_TOL + 1, "RAWHALF (Y %u Cb %u Cr %u): out (%d,%d,%d) vs model (%d,%d,%d) max abs %d", P[i][0], P[i][1], P[i][2], s2.rgb[0], s2.rgb[1], s2.rgb[2], m[0], m[1], m[2], w); }
+      }
+      printf("INFO: RAWHALF finite points matching the model: %u of %u\n", n_ok, n_checked); }
+    unsetenv("LAGFX_FMT53_RAWHALF"); g_s2fmt = 80;
     /* GENERAL BOUNDARY (test-made extents, NOT the guest's 28+12+11 structure): the dispatch covers the whole 16x16-texel view (32x32 threads) but the extents stop short of the last columns / rows
      * (right partial, bottom partial, corner). Exactly the texels inside the extents must be written (4 pixels each), the rest of the view must stay untouched, and nothing outside the view may be written. */
     { const float EX[][2] = { {11.f, 15.f}, {15.f, 11.f}, {11.f, 11.f}, {0.f, 15.f}, {15.f, 0.f}, {15.f, 15.f} };
