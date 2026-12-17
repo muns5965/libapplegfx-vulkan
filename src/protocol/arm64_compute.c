@@ -162,7 +162,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 
 #define KCACHE 8u
 #define PCACHE 16u
-typedef struct { bool used; uint32_t task, ref; uint64_t dep; bool dep_ok; lagfx_a64_cmp_kernel_t k; } kcache_t;   /* dep: stamp of what the kernel was resolved from (pipeline entry + descriptor + function-ref entries); diagnostic only, never used for the lookup */
+typedef struct { bool used, dead; uint32_t task, ref; uint64_t dep; bool dep_ok; lagfx_a64_cmp_kernel_t k; } kcache_t;   /* dep: stamp of what the kernel was resolved from (pipeline entry + descriptor + function-ref entries); diagnostic only, never used for the lookup */
 typedef struct { lagfx_a64_cmp_kernel_t *k; uint64_t kgen; uint32_t local[3]; uint32_t tgkey[LAGFX_A64_CMP_MAX_SLOTS]; uint32_t ntg; lagfx_cx_pipe_t *pipe; } pcache_t;
 #define SCACHE 64u
 typedef struct { bool used, unnorm; uint32_t key[3]; VkSampler s; } scache_t;   /* key = the three sampler-state words the decoder reads: state, lod min, lod max */
@@ -223,6 +223,9 @@ void lagfx_a64_cmp_free(lagfx_a64_cmp_t *c) {
 }
 void lagfx_a64_cmp_flush(lagfx_a64_cmp_t *c) {
     if (!c) return;
+    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && c->kc[i].dead) {   /* logically dropped earlier but not parkable then: nothing is recorded or in flight now */
+        drop_pipes(c, &c->kc[i].k); free(c->kc[i].k.spv); memset(&c->kc[i], 0, sizeof c->kc[i]);
+    }
     for (uint32_t i = 0; i < c->pn; i++) lagfx_cx_recycle(c->pc[i].pipe);
     c->destroyed += c->nret;
     for (uint32_t i = 0; i < c->nret; i++) lagfx_cx_pipe_destroy(c->ret[i]);   /* nothing recorded or in flight any more (the caller's contract) */
@@ -232,7 +235,10 @@ void lagfx_a64_cmp_test_fail_retire(lagfx_a64_cmp_t *c, uint32_t n) { if (c) c->
 void lagfx_a64_cmp_test_counts(const lagfx_a64_cmp_t *c, uint32_t *pending, uint64_t *destroyed) { if (pending) *pending = c ? c->nret : 0; if (destroyed) *destroyed = c ? c->destroyed : 0; }
 void lagfx_a64_cmp_drop_task(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, uint32_t task_id) {
     if (!c) return;
-    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && c->kc[i].task == task_id && kslot_clear(c, p, i)) CNTC(p, kc_task_dropped);
+    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && !c->kc[i].dead && c->kc[i].task == task_id) {
+        if (!kslot_clear(c, p, i)) c->kc[i].dead = true;   /* cannot park its pipelines now: invalid for every lookup at once, kept (with its pipelines) until the flush */
+        CNTC(p, kc_task_dropped);
+    }
 }
 void lagfx_a64_cmp_set_resolver(lagfx_a64_cmp_t *c, lagfx_a64_cmp_resolver_t fn, void *ctx) { if (c) c->resolver = fn ? fn : lagfx_a64_cmp_resolve_default, c->rctx = fn ? ctx : NULL; }
 
@@ -363,7 +369,7 @@ static bool kernel_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task
 static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint32_t ib_w, uint32_t ib_h) {
     uint64_t now = 0; const bool known = kernel_dep_stamp(p, task, ref, &now);
     kcache_t *s = NULL; bool replaced = false;
-    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && c->kc[i].task == task->id && c->kc[i].ref == ref) {
+    for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && !c->kc[i].dead && c->kc[i].task == task->id && c->kc[i].ref == ref) {
         if (known && c->kc[i].dep_ok && now == c->kc[i].dep) return &c->kc[i].k;   /* the same pipeline, descriptor and libraries it was resolved from */
         static _Atomic uint32_t lines;
         if (atomic_fetch_add(&lines, 1u) < 8u)

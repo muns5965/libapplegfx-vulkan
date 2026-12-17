@@ -169,9 +169,16 @@ int main(void) {
       ASSERT(g_calls == c0 && C->dispatches == d0 + 1, "J: 0x38 with the unchanged root re-resolved (calls +%u) or did not dispatch", g_calls - c0); }
     { const unsigned c0 = g_calls; d0 = C->dispatches; cmd_0x38(p, 1, ROOT_PFN + 40u); stage_exec(p, REF_SRC, REF_DSTV, 1);
       ASSERT(C->dispatches == d0, "J: after 0x38 to another root the dispatch ran (the old kernel / old address space was used)");
-      ASSERT(g_calls >= c0, "J: resolver bookkeeping"); }
+      (void)c0; }   /* NOTE: the other root is unmapped, so this shows "refused", not "a different valid address space selects a different kernel" (two valid address spaces are not built here) */
     cmd_0x38(p, 1, ROOT_PFN); fill_422f(76, 85, 255); dst_init(&g_surf[0]);
     { d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1); ASSERT(C->dispatches == d0 + 1, "J: back on the original root the dispatch did not run again"); }
+    /* M: task drop while the parking list cannot grow: the dropped kernel must not be selectable, and a re-created task with the same id and a DIFFERENT library gets its own kernel */
+    { put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); stage_exec(p, REF_SRC, REF_DSTV, 1);
+      const unsigned c0 = g_calls; lagfx_a64_exec_cmp_test(p, 1000, NULL, NULL, false); cmd_0x20(p, 1u << 1); lagfx_a64_exec_cmp_test(p, 0, NULL, NULL, false);
+      put_function(REF_FN, 0x300, VPN_LIB, intk, lb); params_int(); d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+      unsigned w = 0, bad = int_check(&w);
+      ASSERT(g_calls == c0 + 1 && g_lib[c0] == lib_i && C->dispatches == d0 + 1 && bad == 0 && w > 0, "M: after a task drop with a failing parking list the old kernel was selectable (resolves +%u lib %016llx want %016llx, bad %u)", g_calls - c0, U(g_lib[c0]), U(lib_i), bad);
+      uint32_t pend = 0; uint64_t dest = 0; lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend, &dest, true); ASSERT(pend == 0, "M: parked pipelines left after the flush"); }
     /* K: the parking list cannot grow: the replacement is refused, the old kernel is NOT used, and the cache keeps owning its pipelines; later it works */
     put_function(REF_FN, 0x300, VPN_LIB, ycbcr2, la);
     { const uint64_t a0 = C->kc_retire_failed; d0 = C->dispatches; lagfx_a64_exec_cmp_test(p, 1000, NULL, NULL, false);
@@ -205,6 +212,7 @@ int main(void) {
     printf("resolves %u; stale %llu unverifiable %llu reresolved %llu failed %llu retired %llu dropped %llu full %llu; lib YCbCr %016llx integer %016llx\n", g_calls,
            U(C->kc_stale), U(C->kc_unverifiable), U(C->kc_reresolved), U(C->kc_reresolve_failed), U(C->kc_retired_pipes), U(C->kc_task_dropped), U(C->kc_full), U(lib_y), U(lib_i));
     printf("%s\n", g_fail ? "FAILED" : "kernel cache follows ref reuse");
+    lagfx_a64_exec_free(p); pfree(p); lagfx_device_free(g_dev); g_dev = NULL; free(g_mem);   /* full teardown, so LeakSanitizer sees only what the library itself leaves */
     free(ycbcr); free(ycbcr2); free(intk);
     return g_fail ? 1 : 0;
 }
