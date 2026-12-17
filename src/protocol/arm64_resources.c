@@ -2995,6 +2995,11 @@ static VkImageView tex_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImageUsa
 }
 
 bool lagfx_a64_res_is_3d(const lagfx_a64_obj_t *o) { return o && o->kind == LAGFX_A64_TEXTURE && is_tex3d(o); }
+bool lagfx_a64_res_is_f53_mapped(const lagfx_a64_obj_t *o, uint32_t *mapping, uint32_t *w, uint32_t *h) {
+    if (!o || o->mtl_format != 53u || !o->ms || o->ms->plane || o->ms->fourcc != LAGFX_FOURCC_BGRA) return false;
+    if (mapping) *mapping = (uint32_t)o->ms->mapping; if (w) *w = o->ms->w; if (h) *h = o->ms->h;
+    return true;
+}
 
 /* Sampled views. The image is created with the descriptor's real mip count and array length (create_image) and the guest's bytes of every level / slice are uploaded
  * (tex_record), so a sampled view covers the whole chain: levels [0, mips), and for a 2D_ARRAY view layers [0, layers). The view's level range is what bounds the sampler's LOD

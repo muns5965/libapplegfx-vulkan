@@ -202,6 +202,8 @@ VkImageView lagfx_a64_res_sample_view_for(lagfx_a64_rexec_t *x, lagfx_a64_obj_t 
 /* The sampled view of a 3D mirror texture (VK_IMAGE_VIEW_TYPE_3D, all mip levels): feeds a texture3d (Dim3D) descriptor. VK_NULL_HANDLE for a non-3D object or one without sampled usage. */
 VkImageView lagfx_a64_res_sample_view3d(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 bool lagfx_a64_res_is_3d(const lagfx_a64_obj_t *o);
+/* A Metal-53 texture over a mapped BGRA surface (the one fmt53_view serves); fills the mapping id and size for diagnostics. */
+bool lagfx_a64_res_is_f53_mapped(const lagfx_a64_obj_t *o, uint32_t *mapping, uint32_t *w, uint32_t *h);
 typedef struct { uint32_t base_mip, levels, base_layer, layers; } lagfx_a64_view_range_t;
 /* Caller-owned sampled view of a sub-range [base_mip, base_mip + levels) x [base_layer, base_layer + layers) of a mirrored texture (2D or 2D_ARRAY, same format); VK_NULL_HANDLE + *why when refused.
  * Aliases the parent image; free with lagfx_a64_res_free_sub_view (the parent is unaffected). Not wired to a guest path yet. */

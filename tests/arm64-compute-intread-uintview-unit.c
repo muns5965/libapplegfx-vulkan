@@ -45,14 +45,13 @@ static int run_phase(const uint8_t *lib, size_t ln, int uintview, uint64_t *msgs
     stage_exec(p, REF_SRC2, REF_DSTV2, 1);
     lagfx_a64_test_img_fail_stage = 0; lagfx_a64_test_fmt53_view_fail = 0;
     *msgs = lagfx_vk_validation_msg_count - v0;
-    if (!uintview) {   /* the control MUST report the integer-shader / UNORM-view mismatch whenever the validation layer is on (LAGFX_VK_VALIDATION=1, as meson sets it); any message counts, not only the first */
-        const char *ve = getenv("LAGFX_VK_VALIDATION");
-        if (ve && ve[0] == '1') CHECK(g_saw_07753 >= 1, "phase A: validation is on but VUID-vkCmdDispatch-format-07753 was not reported (messages %llu, first: %.300s) -- layer missing, or the control no longer binds a UNORM view", (unsigned long long)*msgs, g_firstmsg);
-        if (g_saw_07753) printf("  control message (VUID-vkCmdDispatch-format-07753 x%d): %.240s ...\n", g_saw_07753, g_firstmsg);
+    if (!uintview) {   /* GPU-004: an integer consumer over the UNORM (switch-off) view is now REFUSED up front (f53_type_refused), so the validation error the old control reproduced can no longer be reached */
+        CHECK(*msgs == 0 && g_saw_07753 == 0, "phase A: %llu validation messages (VUID-07753 x%d) -- the integer shader reached the UNORM view", (unsigned long long)*msgs, g_saw_07753);
+        CHECK(C->f53_type_refused == 1 && C->dispatches == 0, "phase A: expected 1 type refusal and no dispatch (refused %llu dispatches %llu)", (unsigned long long)C->f53_type_refused, (unsigned long long)C->dispatches);
     } *views = C->f53_views;
     printf("  phase %s: dispatches %llu skip_tex %llu, R32_UINT/half views made %llu, validation messages %llu\n", uintview ? "B (UINTVIEW=1)" : "A (control, UINTVIEW unset)",
            (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, *views, (unsigned long long)*msgs);
-    if (!refuse) CHECK(C->dispatches == 1 && C->skip_tex == 0, "phase %c: the integer consumer did not run (dispatches %llu skip_tex %llu)", uintview ? 'B' : 'A', (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex);
+    if (!refuse) { if (uintview) CHECK(C->dispatches == 1 && C->skip_tex == 0, "phase %c: the integer consumer did not run (dispatches %llu skip_tex %llu)", uintview ? 'B' : 'A', (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex); }
     else {   /* the view could not be made: the binding is REFUSED (no dispatch, skip counted), never bound through the BGRA8 UNORM view (no VUID-vkCmdDispatch-format-07753) */
         CHECK(C->dispatches == 0 && C->skip_tex == 1 && *msgs == 0 && C->f53_refused >= 1, "phase C/D: expected a refused dispatch without validation messages (dispatches %llu skip_tex %llu msgs %llu)", (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, (unsigned long long)*msgs);
         if (refuse == 2) CHECK(C->f53_view_fail == 1, "phase D: vkCreateImageView failure not counted (%llu)", (unsigned long long)C->f53_view_fail);
@@ -204,7 +203,7 @@ int main(void) {
     CHECK(vb == 1, "phase B made %llu R32_UINT views (want exactly 1)", vb);
     CHECK(mb == 0, "phase B: %llu validation messages with the R32_UINT view", (unsigned long long)mb);
     free(lib);
-    if (!rcode) printf("PASS: integer VTMTS consumer runs with an R32_UINT view of a Metal-53 BGRA8 surface, 0 validation messages (control without the view: %llu messages)\n", (unsigned long long)ma);
+    if (!rcode) printf("PASS: integer VTMTS consumer runs with an R32_UINT view of a Metal-53 BGRA8 surface, 0 validation messages (UINTVIEW off: integer consumer refused by the type check, %llu messages)\n", (unsigned long long)ma);
     return rcode;
 }
 #else

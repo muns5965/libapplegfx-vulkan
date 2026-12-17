@@ -116,7 +116,7 @@ uint32_t lagfx_a64_cmp_walk(lagfx_protocol_t *p, const uint8_t *body, uint64_t l
 /* LAGFX_ARM64_COMPUTE=1 (read at every call). */
 /* skip_tex by reason (observation only; every skip_tex is exactly one of these): see SKT() in arm64_compute.c. LAGFX_A64_SKT_LOG = how many skips of a run log the binding that fired. */
 enum { LAGFX_A64_SKT_TEX_DISABLED = 0, LAGFX_A64_SKT_SAMPLER_TABLE, LAGFX_A64_SKT_SAMPLER_DEFAULT, LAGFX_A64_SKT_PREPARE, LAGFX_A64_SKT_OBJ, LAGFX_A64_SKT_MV_REFUSED, LAGFX_A64_SKT_MV_ALIAS_BIND, LAGFX_A64_SKT_MV_DEVICE,
-       LAGFX_A64_SKT_LINEAR_SURR, LAGFX_A64_SKT_VIEW_NULL, LAGFX_A64_SKT_RW_SAME, LAGFX_A64_SKT_MV_ALIAS_SAMPLED, LAGFX_A64_SKT_MV_ALIAS_STORED, LAGFX_A64_SKT_KERNEL_DIAG, LAGFX_A64_SKT_COUNT };   /* KERNEL_DIAG: LAGFX_ARM64_COMPUTE_SKIP_KERNEL=<substring> named this kernel (diagnostic switch, default unset): the dispatch is skipped ON PURPOSE */
+       LAGFX_A64_SKT_LINEAR_SURR, LAGFX_A64_SKT_VIEW_NULL, LAGFX_A64_SKT_RW_SAME, LAGFX_A64_SKT_MV_ALIAS_SAMPLED, LAGFX_A64_SKT_MV_ALIAS_STORED, LAGFX_A64_SKT_KERNEL_DIAG, LAGFX_A64_SKT_F53_TYPE, LAGFX_A64_SKT_COUNT };   /* KERNEL_DIAG: LAGFX_ARM64_COMPUTE_SKIP_KERNEL=<substring> named this kernel (diagnostic switch, default unset): the dispatch is skipped ON PURPOSE */
 #define LAGFX_A64_SKT_LOG 24u
 const char *lagfx_a64_cmp_skip_tex_name(int why);
 bool lagfx_a64_cmp_enabled(void);

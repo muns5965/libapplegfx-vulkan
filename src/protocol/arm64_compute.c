@@ -25,7 +25,7 @@ static void skt_note(lagfx_protocol_t *p, int why, const lagfx_task_entry_t *tas
 }
 _Static_assert(LAGFX_A64_SKT_COUNT <= 16, "skip_tex_why[16] in state.h");
 const char *lagfx_a64_cmp_skip_tex_name(int why) {
-    static const char *const n[LAGFX_A64_SKT_COUNT] = { "tex_disabled", "sampler_table", "sampler_default", "prepare_sampled", "obj_not_2d_colour", "mv_refused", "mv_alias_bind", "mv_device", "linear_or_surr", "view_null", "rw_same_tex", "mv_alias_sampled", "mv_alias_stored", "skip_kernel_diag" };
+    static const char *const n[LAGFX_A64_SKT_COUNT] = { "tex_disabled", "sampler_table", "sampler_default", "prepare_sampled", "obj_not_2d_colour", "mv_refused", "mv_alias_bind", "mv_device", "linear_or_surr", "view_null", "rw_same_tex", "mv_alias_sampled", "mv_alias_stored", "skip_kernel_diag", "fmt53_type" };
     return why >= 0 && why < LAGFX_A64_SKT_COUNT ? n[why] : "?";
 }
 #define SKT(why, bi, tref, o) do { skt_note(p, (why), k->task, st, kn, (bi), (tref), (o), nts); cc_skipbind(k, kn, (why), (bi), (tref), (o)); } while (0)
@@ -666,6 +666,20 @@ static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const 
             lagfx_a64_obj_t *o = lagfx_a64_res_object(k->x, tref);
             if (!o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u) { SKT(LAGFX_A64_SKT_OBJ, (int)i, tref, o); return false; }
             VkImageView v;
+            uint32_t f53m = 0, f53w = 0, f53h = 0;
+            if (kd == LAGFX_A64_BIND_IMAGE && lagfx_a64_res_is_f53_mapped(o, &f53m, &f53w, &f53h)) {
+                /* A Metal-53 mapped BGRA surface is seen through an R32_UINT view (LAGFX_FMT53_UINTVIEW=1) or the float view; the VIEW'S numeric class must be the one the final shader's image
+                 * declares (OpTypeImage Sampled Type: 0 float, 1 uint, 2 sint), else VUID-vkCmdDispatch-format-07753. Nothing is forced: a mismatch or an unknown class refuses the dispatch with a diagnostic. */
+                const uint8_t cls = kn->bind[i].img_class; const bool uv = lagfx_fmt53_uintview();
+                const bool match = (cls == 1u && uv) || (cls == 0u && !uv);
+                if (!match) {
+                    CNTC(p, f53_type_refused);
+                    static _Atomic uint32_t tl; if (atomic_fetch_add(&tl, 1u) < 8u)
+                        LAGFX_WARN("g7-fmt53-type: task=%u binding=%u tex_ref=%u mapping %u %ux%u: the shader reads this image as %s but the Metal-53 view would be %s (LAGFX_FMT53_UINTVIEW=%d): dispatch refused, not forced",
+                                   k->task->id, (unsigned)kn->bind[i].binding, tref, f53m, f53w, f53h, cls == 0u ? "float" : cls == 1u ? "uint" : cls == 2u ? "sint" : "unknown", uv ? "R32_UINT" : "float (BGRA8 / raw-half)", uv ? 1 : 0);
+                    SKT(LAGFX_A64_SKT_F53_TYPE, (int)i, tref, o); return false;
+                }
+            }
             if (kd == LAGFX_A64_BIND_IMAGE) {
                 cc_obs_tex(k, kn, (int)i, tref, o, LAGFX_A64_CCAP_ROLE_SAMPLED);
                 uint32_t svf = 0;
