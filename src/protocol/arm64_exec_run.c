@@ -45,6 +45,7 @@ void lagfx_a64_exec_segment(lagfx_protocol_t *p, lagfx_task_entry_t *task, const
 lagfx_a64_exec_status_t lagfx_a64_exec_end(lagfx_protocol_t *p) { (void)p; return LAGFX_A64_EXEC_NONE; }
 uint32_t lagfx_a64_exec_poll(lagfx_protocol_t *p) { (void)p; return 0; }
 bool lagfx_a64_exec_render_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *payload, size_t len) { (void)p; (void)tag; (void)payload; (void)len; return false; }
+void lagfx_a64_exec_cmp_test(lagfx_protocol_t *p, uint32_t fail_retire_allocs, uint32_t *pending, uint64_t *destroyed, bool flush) { (void)p; (void)fail_retire_allocs; (void)flush; if (pending) *pending = 0; if (destroyed) *destroyed = 0; }
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) { (void)p; (void)task_id; }
 void lagfx_a64_exec_free(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { (void)p; return 0; }
@@ -621,6 +622,15 @@ void lagfx_a64_exec_set_compute_resolver(lagfx_protocol_t *p, lagfx_a64_cmp_reso
     if (!r) return;
     if (!r->cmp) r->cmp = lagfx_a64_cmp_new(r->vk ? r->vk : get_vk(p));
     lagfx_a64_cmp_set_resolver(r->cmp, fn, ctx);
+}
+
+/* test hooks: the kernel cache's parking list (allocation-failure injection), its pending / destroyed pipeline counts, and a flush that honours the same busy rule as the executor. */
+void lagfx_a64_exec_cmp_test(lagfx_protocol_t *p, uint32_t fail_retire_allocs, uint32_t *pending, uint64_t *destroyed, bool flush) {
+    a64_run_t *r = p ? RUN(p) : NULL;
+    if (!r || !r->cmp) { if (pending) *pending = 0; if (destroyed) *destroyed = 0; return; }
+    if (fail_retire_allocs != UINT32_MAX) lagfx_a64_cmp_test_fail_retire(r->cmp, fail_retire_allocs);   /* UINT32_MAX = leave as is */
+    if (flush) flush_deferred(r);
+    lagfx_a64_cmp_test_counts(r->cmp, pending, destroyed);
 }
 
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) {

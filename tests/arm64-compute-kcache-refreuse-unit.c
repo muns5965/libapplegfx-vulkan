@@ -14,6 +14,7 @@
 #undef NDEBUG
 #define E2E_NO_MAIN 1
 #include "arm64-compute-vtmts-541-e2e-unit.c"
+#include "dispatchers/channel_0_dispatcher.h"
 #ifdef LAGFX_HAVE_VULKAN
 static unsigned g_calls; static uint64_t g_lib[256], g_spv[256]; static bool g_ok[256];
 static bool counting_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out) {
@@ -24,6 +25,62 @@ static bool counting_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_e
 static int g_fail;
 #define ASSERT(c, ...) do { if (!(c)) { g_fail++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 #define U(x) ((unsigned long long)(x))
+static uint32_t g_pipe = REF_PIPE;   /* the pipeline ref the next stage dispatches */
+static void stage_pipe(lagfx_protocol_t *p, uint32_t pipe, uint32_t src, uint32_t dst) {
+    seg_begin(); seg_pipe(pipe);
+    { uint32_t d = 0; rec(219, &d, 4); }
+    { uint8_t r[8 + 48]; w32(r, 0); w32(r + 4, 4); const uint32_t refs[4] = { REF_B0, REF_B1, REF_B2, REF_B3 }; for (int i = 0; i < 4; i++) w32(r + 8 + 12 * i, refs[i]), w64(r + 12 + 12 * i, 0); rec(203, r, sizeof r); }
+    { uint8_t r[12]; w32(r, 0); w32(r + 4, 1); w32(r + 8, REF_SAMP); rec(204, r, 12); }
+    seg_tex2(src, dst); seg_dispatch(1, 1, 32, 32);
+    const uint32_t res[6][2] = { { src, 1 }, { dst, 1 | 2 | 4 }, { REF_B0, 1 }, { REF_B1, 1 }, { REF_B2, 1 }, { REF_B3, 1 } };
+    exec_compute(p, 1, res, 6);
+}
+/* parameters of the two kernels (they read the same buffers with different meaning) */
+static void params_ycbcr(void) {
+    uint8_t b0[512] = {0}, b1[64] = {0};
+    w32(b0 + 0, 16); w32(b0 + 4, 16); wf(b0 + 32 + 0, 1.0f / 16.0f); wf(b0 + 32 + 12, 1.0f / 16.0f); wf(b0 + 32 + 16, 0.5f / 16.0f); wf(b0 + 32 + 20, 0.5f / 16.0f); wf(b1 + 24, g_ext_x1); wf(b1 + 28, g_ext_y1);
+    va_write((uint64_t)VPN_B0 << 14, b0, sizeof b0); va_write((uint64_t)VPN_B1 << 14, b1, sizeof b1);
+}
+/* integer kernel: the arithmetic model of tests/arm64-compute-intread-uintview-unit.c (case "identity+offset+extent"; our translated kernel's arithmetic, not an Apple reference) */
+static uint32_t src_word(uint32_t x, uint32_t y) { return (x < 64u && y < 16u) ? ((3u * x + 1u) & 255u) | (((5u * y + 2u) & 255u) << 8) | (((x + y) & 255u) << 16) | 0xFF000000u : 0u; }
+static void params_int(void) {
+    uint8_t b0[512] = {0}, b1[64] = {0}; const float m[6] = { 1, 0, 0, 1, 3, 1 }, ext[4] = { 2, 2, 13, 13 };
+    w32(b0 + 8, 8); w32(b0 + 12, 2); for (int i = 0; i < 6; i++) wf(b0 + 32 + 4 * i, m[i]); for (int i = 0; i < 4; i++) wf(b1 + 16 + 4 * i, ext[i]);
+    va_write((uint64_t)VPN_B0 << 14, b0, sizeof b0); va_write((uint64_t)VPN_B1 << 14, b1, sizeof b1);
+    for (uint32_t i = 0; i < g_surf[0].npages; i++) ((uint32_t *)(void *)(g_mem + ((uint64_t)g_surf[0].list_pfn << 14)))[i] = ((g_surf[0].pg_pfn0 + i) << 2) | 1u;
+    uint8_t *src = g_mem + ((uint64_t)g_surf[0].pg_pfn0 << 14) + g_surf[0].first;
+    for (uint32_t y = 0; y < 16; y++) for (uint32_t x = 0; x < 64; x++) { const uint32_t w = src_word(x, y); memcpy(src + (size_t)y * g_surf[0].row + 4u * x, &w, 4); }
+    dst_init(&g_s3);
+}
+/* every word of the 16x16 RGBA32Uint destination against the model; returns the number of differing words (0 = identical), *written = words that left the 0x5A5A5A5A fill */
+static unsigned int_check(unsigned *written) {
+    const float m[6] = { 1, 0, 0, 1, 3, 1 }, ext[4] = { 2, 2, 13, 13 }; const uint32_t ox = 8, oy = 2;
+    uint32_t exp[16][16][4]; for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) for (int q = 0; q < 4; q++) exp[y][x][q] = 0x5A5A5A5Au;
+    for (int gy = 0; gy < 32; gy++) for (int gx = 0; gx < 32; gx++) {
+        const float fx = (float)gx * 4.0f, fy = (float)gy * 2.0f;
+        int sx = (int)(fx * m[0] + fy * m[2] + m[4]), sy = (int)(fx * m[1] + fy * m[3] + m[5]);
+        for (int r = 0; r < 2; r++) {
+            const int dx = (int)(ox / 4u) + gx, dy = (int)oy + 2 * gy + r, tx = (int)m[0], ty = (int)m[1];
+            int x0 = sx + (r ? (int)m[2] : 0), y0 = sy + (r ? (int)m[3] : 0);
+            if (dx < (int)(uint32_t)ext[0] || dx > (int)(uint32_t)ext[2] || dy < (int)(uint32_t)ext[1] || dy > (int)(uint32_t)ext[3]) continue;
+            for (int q = 0; q < 4; q++) { int xx = x0 + q * tx, yy = y0 + q * ty; if (xx < 0) xx = 0; if (yy < 0) yy = 0; exp[dy][dx][q] = src_word((uint32_t)xx, (uint32_t)yy); }
+        }
+    }
+    const uint8_t *got = g_mem + ((uint64_t)g_s3.pg_pfn0 << 14); unsigned bad = 0, w = 0;
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) for (int q = 0; q < 4; q++) { uint32_t v; memcpy(&v, got + g_s3.first + (size_t)y * g_s3.row + 16u * x + 4u * q, 4); if (v != 0x5A5A5A5Au) w++; if (v != exp[y][x][q]) bad++; }
+    if (written) *written = w;
+    return bad;
+}
+static void cmd_0x38(lagfx_protocol_t *p, uint32_t task, uint32_t root) {   /* the real handler (CmdDefineHostTask) */
+    uint8_t b[16] = {0}; uint32_t slot = task << 1; memcpy(b, &slot, 4); memcpy(b + 12, &root, 4);
+    lagfx_cmd_header_t h; memset(&h, 0, sizeof h); h.opcode = 0x38; h.length = 12 + 16; h.payload = b; h.payload_size = 16;
+    ASSERT(lagfx_define_host_task(p, &h), "0x38 refused");
+}
+static void cmd_0x20(lagfx_protocol_t *p, uint32_t arg) {   /* as channel_compute_dispatcher.c: tasks[arg >> 1] */
+    uint32_t tid = arg >> 1; lagfx_task_entry_t *t = lagfx_protocol_find_task(p, tid);
+    if (t && t->live) t->active_objects.count = 0;
+    lagfx_a64_exec_drop_task(p, tid);
+}
 int main(void) {
     g_mem = calloc(1, MEM_SIZE); g_422f_alloc_x2 = 1;
     setenv("LAGFX_ARM64_EXEC", "1", 1); setenv("LAGFX_ARM64_COMPUTE", "1", 1); setenv("LAGFX_ARM64_COMPUTE_TEX", "1", 1); setenv("LAGFX_ARM64_MAPPED_WRITEBACK", "1", 1);
@@ -58,17 +115,19 @@ int main(void) {
     ASSERT(pa.written > 0, "A: the YCbCr output was not written");
     /* B */
     put_function(REF_FN, 0x300, VPN_LIB, intk, lb);
-    d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+    params_int(); d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+    { unsigned w = 0, bad = int_check(&w); ASSERT(bad == 0 && w > 0, "B: integer output differs from the model in %u of 1024 words (written %u)", bad, w); }
     ASSERT(g_calls == 2 && g_ok[1], "B: kernel not re-resolved (calls %u)", g_calls);
     lib_i = g_lib[1], spv_i = g_spv[1];
     ASSERT(lib_i != 0 && lib_i != lib_y && spv_i != spv_y, "B: library/SPIR-V did not change (lib %016llx->%016llx spv %016llx->%016llx)", U(lib_y), U(lib_i), U(spv_y), U(spv_i));
     ASSERT(C->dispatches == d0 + 1, "B: the integer dispatch did not run (dispatches +%llu skip_tex %llu)", U(C->dispatches - d0), U(C->skip_tex));
     /* C */
     put_tile_pipeline(REF_PIPE, 0x440, REF_FN);
-    d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+    params_int(); d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+    { unsigned w = 0, bad = int_check(&w); ASSERT(bad == 0 && w > 0, "C: integer output differs from the model in %u of 1024 words (written %u)", bad, w); }
     ASSERT(g_calls == 3 && g_lib[2] == lib_i && g_spv[2] == spv_i && C->dispatches == d0 + 1, "C: calls %u lib %016llx (want %016llx) dispatches +%llu", g_calls, U(g_lib[2]), U(lib_i), U(C->dispatches - d0));
     /* D */
-    put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); fill_422f(76, 85, 255); dst_init(&g_surf[0]);
+    put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]);
     d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1);
     ASSERT(g_calls == 4 && g_lib[3] == lib_y && g_spv[3] == spv_y && C->dispatches == d0 + 1, "D: calls %u lib %016llx (want %016llx) spv %016llx (want %016llx) dispatches +%llu", g_calls, U(g_lib[3]), U(lib_y), U(g_spv[3]), U(spv_y), U(C->dispatches - d0));
     pd = read_view(&g_surf[0]);
@@ -91,16 +150,57 @@ int main(void) {
         const bool y = !(i & 1);
         put_function(REF_FN, 0x300, VPN_LIB, y ? ycbcr : intk, y ? la : lb);
         const unsigned c0 = g_calls; d0 = C->dispatches;
-        if (y) { fill_422f(76, 85, 255); stage_exec(p, REF_SRC, REF_DSTV, 1); } else stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+        if (y) { params_ycbcr(); fill_422f(76, 85, 255); stage_exec(p, REF_SRC, REF_DSTV, 1); } else { params_int(); stage_exec(p, REF_SRC2, REF_DSTV2, 1); unsigned w = 0; if (int_check(&w) != 0 || !w) g_fail++; }
         if (g_calls == c0 + 1 && C->dispatches == d0 + 1) ok_h++;
     }
     ASSERT(ok_h == 40, "H: only %u of 40 alternations were re-resolved and dispatched", ok_h);
     ASSERT(C->kc_full == 0, "H: the cache ran full (%llu)", U(C->kc_full));
     ASSERT(C->kc_retired_pipes > ret0, "H: the replaced kernels' pipelines were not parked");
-    /* I */
+    { uint32_t pend = 0; uint64_t dest = 0; lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend, &dest, true);   /* nothing recorded or in flight here: the executor's own flush destroys the parked pipelines */
+      ASSERT(pend == 0 && dest > 0, "H: parked pipelines not destroyed by the flush (pending %u destroyed %llu retired %llu)", pend, U(dest), U(C->kc_retired_pipes)); }
+    /* I: the real 0x20 path */
     const uint64_t td = C->kc_task_dropped;
-    lagfx_a64_exec_drop_task(p, 1);
+    cmd_0x20(p, 1u << 1);
     ASSERT(C->kc_task_dropped > td, "I: the task drop did not invalidate a kernel");
+    /* J: the real 0x38 on an existing task. Same root: the address space is unchanged, an unchanged object stays cached. A different, unmapped root: the old kernel must NOT be reused. */
+    put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); put_tile_pipeline(REF_PIPE, 0x400, REF_FN); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]);
+    stage_exec(p, REF_SRC, REF_DSTV, 1);   /* resolves anew after the drop */
+    { const unsigned c0 = g_calls; d0 = C->dispatches; cmd_0x38(p, 1, ROOT_PFN); stage_exec(p, REF_SRC, REF_DSTV, 1);
+      ASSERT(g_calls == c0 && C->dispatches == d0 + 1, "J: 0x38 with the unchanged root re-resolved (calls +%u) or did not dispatch", g_calls - c0); }
+    { const unsigned c0 = g_calls; d0 = C->dispatches; cmd_0x38(p, 1, ROOT_PFN + 40u); stage_exec(p, REF_SRC, REF_DSTV, 1);
+      ASSERT(C->dispatches == d0, "J: after 0x38 to another root the dispatch ran (the old kernel / old address space was used)");
+      ASSERT(g_calls >= c0, "J: resolver bookkeeping"); }
+    cmd_0x38(p, 1, ROOT_PFN); fill_422f(76, 85, 255); dst_init(&g_surf[0]);
+    { d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1); ASSERT(C->dispatches == d0 + 1, "J: back on the original root the dispatch did not run again"); }
+    /* K: the parking list cannot grow: the replacement is refused, the old kernel is NOT used, and the cache keeps owning its pipelines; later it works */
+    put_function(REF_FN, 0x300, VPN_LIB, ycbcr2, la);
+    { const uint64_t a0 = C->kc_retire_failed; d0 = C->dispatches; lagfx_a64_exec_cmp_test(p, 1000, NULL, NULL, false);
+      stage_exec(p, REF_SRC, REF_DSTV, 1);
+      ASSERT(C->dispatches == d0 && C->kc_retire_failed > a0, "K: with a failing parking list the replacement was not refused (dispatches +%llu, retire_failed %llu)", U(C->dispatches - d0), U(C->kc_retire_failed - a0));
+      lagfx_a64_exec_cmp_test(p, 0, NULL, NULL, false);   /* injection off */
+      d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1);
+      ASSERT(C->dispatches == d0 + 1, "K: after the injection ended the replacement did not work"); }
+
+    /* L: all 8 slots used by 8 different pipeline refs (alternating YCbCr / integer libraries), a 9th refused, every slot flipped in turn, the others untouched, slots recovered by a task drop */
+    cmd_0x20(p, 1u << 1);
+    { unsigned base = g_calls; bool isint[9];   /* the libraries live in two pages (the address space has few): VPN 8 YCbCr, VPN 9 integer */
+      for (int i = 0; i < 9; i++) { isint[i] = (i & 1); put_function(60u + i, 0x1000u + 0x20u * i, isint[i] ? 9u : 8u, isint[i] ? intk : ycbcr, isint[i] ? lb : la); put_tile_pipeline(40u + i, 0x2000u + 0x40u * i, 60u + i); }
+      #define RUN_L(i) do { if (isint[i]) { params_int(); stage_pipe(p, 40u + (i), REF_SRC2, REF_DSTV2); } else { params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); stage_pipe(p, 40u + (i), REF_SRC, REF_DSTV); } } while (0)
+      for (int i = 0; i < 8; i++) { d0 = C->dispatches; RUN_L(i); ASSERT(C->dispatches == d0 + 1, "L: pipe %d did not dispatch", i); if (isint[i]) { unsigned w = 0, bad = int_check(&w); ASSERT(bad == 0 && w > 0, "L: integer pipe %d output differs in %u words", i, bad); } }
+      ASSERT(g_calls == base + 8, "L: 8 pipes resolved %u times", g_calls - base);
+      { const uint64_t f0 = C->kc_full; d0 = C->dispatches; RUN_L(8); ASSERT(C->dispatches == d0 && C->kc_full == f0 + 1, "L: the 9th pipe was not refused (cache full)"); }
+      { const unsigned c0 = g_calls; for (int i = 0; i < 8; i++) RUN_L(i); ASSERT(g_calls == c0, "L: unchanged cached kernels were re-resolved (%u)", g_calls - c0); }
+      for (int k = 0; k < 8; k++) {   /* flip pipe k's function content: exactly that kernel is re-resolved, the other 7 stay */
+          isint[k] = !isint[k]; put_function(60u + k, 0x1000u + 0x20u * k, isint[k] ? 9u : 8u, isint[k] ? intk : ycbcr, isint[k] ? lb : la);
+          const unsigned c0 = g_calls; d0 = C->dispatches;
+          for (int i = 0; i < 8; i++) RUN_L(i);
+          ASSERT(g_calls == c0 + 1 && C->dispatches == d0 + 8, "L: flip %d: resolves +%u dispatches +%llu (want +1, +8)", k, g_calls - c0, U(C->dispatches - d0));
+          if (isint[k]) { RUN_L(k); unsigned w = 0, bad = int_check(&w); ASSERT(bad == 0 && w > 0, "L: flipped integer pipe %d output differs in %u words", k, bad); }
+      }
+      { const uint64_t t0 = C->kc_task_dropped; cmd_0x20(p, 1u << 1); ASSERT(C->kc_task_dropped == t0 + 8, "L: the task drop recovered %llu slots, want 8", U(C->kc_task_dropped - t0)); }
+      { d0 = C->dispatches; RUN_L(8); ASSERT(C->dispatches == d0 + 1, "L: after the drop the 9th pipe did not run (slots not recovered)"); }
+      { uint32_t pend = 0; uint64_t dest = 0; lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend, &dest, true); ASSERT(pend == 0, "L: %u parked pipelines left after the flush", pend); }
+    }
     ASSERT(lagfx_vk_validation_msg_count == v0, "validation messages: %llu", U(lagfx_vk_validation_msg_count - v0));
     printf("resolves %u; stale %llu unverifiable %llu reresolved %llu failed %llu retired %llu dropped %llu full %llu; lib YCbCr %016llx integer %016llx\n", g_calls,
            U(C->kc_stale), U(C->kc_unverifiable), U(C->kc_reresolved), U(C->kc_reresolve_failed), U(C->kc_retired_pipes), U(C->kc_task_dropped), U(C->kc_full), U(lib_y), U(lib_i));

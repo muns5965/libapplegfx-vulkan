@@ -102,6 +102,7 @@ uint32_t lagfx_a64_exec_poll(lagfx_protocol_t *p);
 bool lagfx_a64_exec_render_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *payload, size_t len);
 
 /* Lifetime: task teardown (CmdDeleteTask), protocol reset / free. All safe when nothing was ever created. */
+void lagfx_a64_exec_cmp_test(lagfx_protocol_t *p, uint32_t fail_retire_allocs, uint32_t *pending, uint64_t *destroyed, bool flush);   /* tests only */
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id);
 void lagfx_a64_exec_free(lagfx_protocol_t *p);
 /* Builds of this protocol still running or queued on the pipeline compile workers (0 when async compile is off). */

@@ -156,6 +156,8 @@ lagfx_a64_cmp_t *lagfx_a64_cmp_new(struct lagfx_vk_state *vk);
 void lagfx_a64_cmp_free(lagfx_a64_cmp_t *c);                /* the device must be idle / alive */
 /* The task is torn down (0x20 drop-task-cache): its cached kernels are invalidated and their VkPipelines parked until lagfx_a64_cmp_flush (nothing recorded or in flight). */
 void lagfx_a64_cmp_drop_task(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, uint32_t task_id);
+void lagfx_a64_cmp_test_fail_retire(lagfx_a64_cmp_t *c, uint32_t n);   /* tests: the next n growths of the parking list fail */
+void lagfx_a64_cmp_test_counts(const lagfx_a64_cmp_t *c, uint32_t *pending, uint64_t *destroyed);
 void lagfx_a64_cmp_flush(lagfx_a64_cmp_t *c);               /* nothing recorded or in flight uses the descriptor sets any more */
 void lagfx_a64_cmp_set_resolver(lagfx_a64_cmp_t *c, lagfx_a64_cmp_resolver_t fn, void *ctx);   /* NULL = the default */
 

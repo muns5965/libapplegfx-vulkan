@@ -4319,7 +4319,7 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-kcache-refreuse-unit.c
     c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
     build_by_default : true,
   )
-  test('compute kernel cache vs guest ref reuse: reproduces the stale (task, ref) kernel (lavapipe)', compute_kcache_refreuse_test, timeout : 300)
+  test('compute kernel cache vs guest ref reuse: reproduces the stale (task, ref) kernel (lavapipe)', compute_kcache_refreuse_test, timeout : 300, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
 endif
 
 # Compute dispatch capture + kernel skip diagnostic on the REAL VTMTSComputeFunction (off-invariance, record round trip, budgets, skip counters, COMPUTE=0, 541 marker).
