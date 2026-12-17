@@ -149,7 +149,8 @@ bool lagfx_fmt53_rawhalf(void) { const char *v = getenv("LAGFX_FMT53_RAWHALF"); 
 /* the format of the Metal-53 view the current switches ask for (VK_FORMAT_UNDEFINED: none) */
 static VkFormat fmt53_view_format(void) { return lagfx_fmt53_uintview() ? VK_FORMAT_R32_UINT : lagfx_fmt53_rawhalf() ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_UNDEFINED; }
 static bool hung_busy(mgr2_t *m);
-#define BUSY(m) ((m)->cur || (m)->pending || (m)->sw_fence || hung_busy(m))
+int lagfx_a64_test_force_busy;   /* test only: pretend recorded / in-flight work exists, so every release and flush takes its deferred path */
+#define BUSY(m) ((m)->cur || (m)->pending || (m)->sw_fence || hung_busy(m) || lagfx_a64_test_force_busy)
 #define MAX_MS 256u
 #define OT(m) ((m)->p->diag2.exec.pipe)   /* object table counters */
 #define MKFAIL(w) do { m->mk_why = (w); } while (0)

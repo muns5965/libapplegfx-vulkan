@@ -188,6 +188,22 @@ int main(void) {
       d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1);
       ASSERT(C->dispatches == d0 + 1, "K: after the injection ended the replacement did not work"); }
 
+    /* N (GPU-009): the kernel is REPLACED while earlier work is recorded / in flight (simulated: lagfx_a64_test_force_busy makes every release and flush take its deferred path; a real in-flight submission is not made here).
+     * The old pipeline must be parked, NOT destroyed while busy; the replacement kernel must run; once the work is gone the flush destroys it and the validation layer stays silent. */
+    { extern int lagfx_a64_test_force_busy; uint32_t pend0 = 0, pend1 = 0, pend2 = 0; uint64_t dest0 = 0, dest1 = 0, dest2 = 0;
+      put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); stage_exec(p, REF_SRC, REF_DSTV, 1);
+      lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend0, &dest0, true);
+      lagfx_a64_test_force_busy = 1;
+      put_function(REF_FN, 0x300, VPN_LIB, intk, lb); params_int(); d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+      unsigned w = 0, bad = int_check(&w);
+      lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend1, &dest1, true);   /* flush refuses while busy */
+      ASSERT(C->dispatches == d0 + 1 && bad == 0 && w > 0, "N: the replacement kernel did not run while busy (dispatches +%llu bad %u)", U(C->dispatches - d0), bad);
+      ASSERT(pend1 > pend0 && dest1 == dest0, "N: while busy the old pipeline was not parked (pending %u -> %u) or was destroyed (destroyed %llu -> %llu)", pend0, pend1, U(dest0), U(dest1));
+      lagfx_a64_test_force_busy = 0;
+      lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend2, &dest2, true);
+      ASSERT(pend2 == 0 && dest2 > dest1, "N: after the work ended the flush did not destroy the parked pipeline (pending %u, destroyed %llu -> %llu)", pend2, U(dest1), U(dest2));
+      put_function(REF_FN, 0x300, VPN_LIB, ycbcr2, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); }   /* back to the state K/L expect */
+
     /* L: all 8 slots used by 8 different pipeline refs (alternating YCbCr / integer libraries), a 9th refused, every slot flipped in turn, the others untouched, slots recovered by a task drop */
     cmd_0x20(p, 1u << 1);
     { unsigned base = g_calls; bool isint[9];   /* the libraries live in two pages (the address space has few): VPN 8 YCbCr, VPN 9 integer */
