@@ -2996,6 +2996,12 @@ static VkImageView tex_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImageUsa
 }
 
 bool lagfx_a64_res_is_3d(const lagfx_a64_obj_t *o) { return o && o->kind == LAGFX_A64_TEXTURE && is_tex3d(o); }
+int lagfx_a64_res_view_numclass(const lagfx_a64_obj_t *o, VkImageView v) {
+    if (!o || !o->ms || v == VK_NULL_HANDLE) return -1;
+    if (o->ms->v53 && v == o->ms->v53) return fmt53_view_format() == VK_FORMAT_R32_UINT ? 1 : 0;
+    if (o->format == VK_FORMAT_B8G8R8A8_UNORM && (v == o->view || v == o->sview)) return 0;
+    return -1;
+}
 bool lagfx_a64_res_is_f53_mapped(const lagfx_a64_obj_t *o, uint32_t *mapping, uint32_t *w, uint32_t *h) {
     if (!o || o->mtl_format != 53u || !o->ms || o->ms->plane || o->ms->fourcc != LAGFX_FOURCC_BGRA) return false;
     if (mapping) *mapping = (uint32_t)o->ms->mapping; if (w) *w = o->ms->w; if (h) *h = o->ms->h;

@@ -667,23 +667,22 @@ static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const 
             if (!o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || o->samples_req > 1u) { SKT(LAGFX_A64_SKT_OBJ, (int)i, tref, o); return false; }
             VkImageView v;
             uint32_t f53m = 0, f53w = 0, f53h = 0;
-            if (kd == LAGFX_A64_BIND_IMAGE && lagfx_a64_res_is_f53_mapped(o, &f53m, &f53w, &f53h)) {
-                /* A Metal-53 mapped BGRA surface is seen through an R32_UINT view (LAGFX_FMT53_UINTVIEW=1) or the float view; the VIEW'S numeric class must be the one the final shader's image
-                 * declares (OpTypeImage Sampled Type: 0 float, 1 uint, 2 sint), else VUID-vkCmdDispatch-format-07753. Nothing is forced: a mismatch or an unknown class refuses the dispatch with a diagnostic. */
-                const uint8_t cls = kn->bind[i].img_class; const bool uv = lagfx_fmt53_uintview();
-                const bool match = (cls == 1u && uv) || (cls == 0u && !uv);
-                if (!match) {
-                    CNTC(p, f53_type_refused);
-                    static _Atomic uint32_t tl; if (atomic_fetch_add(&tl, 1u) < 8u)
-                        LAGFX_WARN("g7-fmt53-type: task=%u binding=%u tex_ref=%u mapping %u %ux%u: the shader reads this image as %s but the Metal-53 view would be %s (LAGFX_FMT53_UINTVIEW=%d): dispatch refused, not forced",
-                                   k->task->id, (unsigned)kn->bind[i].binding, tref, f53m, f53w, f53h, cls == 0u ? "float" : cls == 1u ? "uint" : cls == 2u ? "sint" : "unknown", uv ? "R32_UINT" : "float (BGRA8 / raw-half)", uv ? 1 : 0);
-                    SKT(LAGFX_A64_SKT_F53_TYPE, (int)i, tref, o); return false;
-                }
-            }
             if (kd == LAGFX_A64_BIND_IMAGE) {
                 cc_obs_tex(k, kn, (int)i, tref, o, LAGFX_A64_CCAP_ROLE_SAMPLED);
                 uint32_t svf = 0;
                 v = lagfx_a64_res_sample_view_for(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, any_unnorm && !kn->bind[i].dim3 && !kn->bind[i].arr, &svf);
+                if (v && lagfx_a64_res_is_f53_mapped(o, &f53m, &f53w, &f53h)) {
+                    /* The numeric class of the VkImageView that was ACTUALLY selected (not the knob: the unnormalized-coordinate path binds the plain BGRA8 UNORM view even with LAGFX_FMT53_UINTVIEW=1) must be the one
+                     * the final shader's image declares (OpTypeImage Sampled Type: 0 float, 1 uint, 2 sint), else VUID-vkCmdDispatch-format-07753. Nothing is forced: a mismatch refuses the dispatch with a diagnostic. */
+                    const int vc = lagfx_a64_res_view_numclass(o, v); const uint8_t cls = kn->bind[i].img_class;
+                    if (vc < 0 || (int)cls != vc) {
+                        CNTC(p, f53_type_refused);
+                        static _Atomic uint32_t tl; if (atomic_fetch_add(&tl, 1u) < 8u)
+                            LAGFX_WARN("g7-fmt53-type: task=%u binding=%u tex_ref=%u mapping %u %ux%u: the shader reads this image as %s but the selected view is %s (LAGFX_FMT53_UINTVIEW=%d): dispatch refused, not forced",
+                                       k->task->id, (unsigned)kn->bind[i].binding, tref, f53m, f53w, f53h, cls == 0u ? "float" : cls == 1u ? "uint" : cls == 2u ? "sint" : "unknown", vc == 1 ? "R32_UINT" : vc == 0 ? "float" : "unknown", lagfx_fmt53_uintview() ? 1 : 0);
+                        SKT(LAGFX_A64_SKT_F53_TYPE, (int)i, tref, o); return false;
+                    }
+                }
                 sampled[nsm++] = o; nb_tex++;
             } else {
                 /* A mapped (type 11) surface whose DESCRIPTION is not the surface (Y700 log: RGBA32Uint 960x2160 over a 3840x2160 BGRA surface, i.e. 4 pixels per uint4 texel). The image here is the SURFACE's size and

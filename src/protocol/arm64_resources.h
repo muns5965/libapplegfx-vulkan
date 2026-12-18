@@ -203,6 +203,8 @@ VkImageView lagfx_a64_res_sample_view_for(lagfx_a64_rexec_t *x, lagfx_a64_obj_t 
 VkImageView lagfx_a64_res_sample_view3d(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 bool lagfx_a64_res_is_3d(const lagfx_a64_obj_t *o);
 /* A Metal-53 texture over a mapped BGRA surface (the one fmt53_view serves); fills the mapping id and size for diagnostics. */
+/* Numeric class of the VkImageView `v` that sample_view_for returned for a Metal-53 mapped BGRA surface: 1 = R32_UINT, 0 = float (BGRA8 UNORM or raw half), -1 = not one of ours. */
+int lagfx_a64_res_view_numclass(const lagfx_a64_obj_t *o, VkImageView v);
 bool lagfx_a64_res_is_f53_mapped(const lagfx_a64_obj_t *o, uint32_t *mapping, uint32_t *w, uint32_t *h);
 typedef struct { uint32_t base_mip, levels, base_layer, layers; } lagfx_a64_view_range_t;
 /* Caller-owned sampled view of a sub-range [base_mip, base_mip + levels) x [base_layer, base_layer + layers) of a mirrored texture (2D or 2D_ARRAY, same format); VK_NULL_HANDLE + *why when refused.
