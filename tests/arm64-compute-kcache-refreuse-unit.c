@@ -172,6 +172,24 @@ int main(void) {
       (void)c0; }   /* NOTE: the other root is unmapped, so this shows "refused", not "a different valid address space selects a different kernel" (two valid address spaces are not built here) */
     cmd_0x38(p, 1, ROOT_PFN); fill_422f(76, 85, 255); dst_init(&g_surf[0]);
     { d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1); ASSERT(C->dispatches == d0 + 1, "J: back on the original root the dispatch did not run again"); }
+    /* TEST-002: the real 0x38 to a DIFFERENT, VALID address space. Both roots map every page to the same memory except the function payload page (VPN 1) and the library page (VPN_LIB):
+     * root 1 holds the YCbCr library, root 2 the integer one, at the same virtual addresses and with the same (task, ref). Switching roots must select the kernel of the address space that is current,
+     * in both directions, and an unchanged root afterwards must keep the cached kernel. */
+    { enum { ROOT2 = 100, TOP2 = 101, LEAF2 = 102, QPAY = 103, QLIB = 104 };
+      put_function(REF_FN, 0x300, VPN_LIB, intk, lb);   /* write the integer library + its function payload into root 1's pages, copy them aside, then put the YCbCr pair back */
+      memcpy(g_mem + ((uint64_t)QPAY << 14), g_mem + ((uint64_t)(DATA_PFN0 + 1u) << 14), 0x4000); memcpy(g_mem + ((uint64_t)QLIB << 14), g_mem + ((uint64_t)(DATA_PFN0 + VPN_LIB) << 14), 0x4000);
+      put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la);
+      put32((uint64_t)ROOT2 << 14, TOP2); put32(((uint64_t)ROOT2 << 14) + 4, 2); put32((uint64_t)TOP2 << 14, LEAF2);
+      for (uint32_t v = 0; v < NVPN; v++) put32(((uint64_t)LEAF2 << 14) + 4u * v, v == 1u ? QPAY : v == VPN_LIB ? QLIB : DATA_PFN0 + v);
+      fill_422f(76, 85, 255); dst_init(&g_surf[0]); params_ycbcr(); stage_exec(p, REF_SRC, REF_DSTV, 1);   /* root 1: the YCbCr kernel is current */
+      unsigned c0 = g_calls; d0 = C->dispatches;
+      cmd_0x38(p, 1, ROOT2); params_int(); stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+      { unsigned w = 0, bad = int_check(&w);
+        ASSERT(g_calls == c0 + 1 && g_lib[c0] == lib_i && C->dispatches == d0 + 1 && bad == 0 && w > 0, "TEST-002: after 0x38 to the second valid root the integer kernel was not selected (resolves +%u lib %016llx want %016llx, dispatches +%llu, bad %u written %u)", g_calls - c0, U(g_lib[c0]), U(lib_i), U(C->dispatches - d0), bad, w); }
+      d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
+      ASSERT(g_calls == c0 + 1 && C->dispatches == d0 + 1, "TEST-002: an unchanged second root re-resolved (resolves +%u)", g_calls - c0);
+      cmd_0x38(p, 1, ROOT_PFN); fill_422f(76, 85, 255); dst_init(&g_surf[0]); params_ycbcr(); d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1);
+      ASSERT(g_calls == c0 + 2 && g_lib[c0 + 1] == lib_y && C->dispatches == d0 + 1, "TEST-002: after 0x38 back to root 1 the YCbCr kernel was not selected (resolves +%u lib %016llx want %016llx)", g_calls - c0, U(g_lib[c0 + 1]), U(lib_y)); }
     /* M: task drop while the parking list cannot grow: the dropped kernel must not be selectable, and a re-created task with the same id and a DIFFERENT library gets its own kernel */
     { put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); stage_exec(p, REF_SRC, REF_DSTV, 1);
       const unsigned c0 = g_calls; lagfx_a64_exec_cmp_test(p, 1000, NULL, NULL, false); cmd_0x20(p, 1u << 1); lagfx_a64_exec_cmp_test(p, 0, NULL, NULL, false);
