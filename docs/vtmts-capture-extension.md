@@ -84,3 +84,19 @@ g7-ccap: exec=E task=T dispatches=N ran=N skipped=N run_totals[...]
 - `var` fragment variants: id only, no bytes.
 - Raw 541 planes (`raw_y`/`raw_c`) exist only when `LAGFX_422F_RGB541=1`; otherwise the marker + raw descriptor is all there is, because the 541 source has no resource object.
 - Observation paths do not call `lagfx_a64_res_object` (side effects), so a source that was never prepared shows `role=unresolved`.
+
+## Replay of recorded dispatches (host, lavapipe; diagnostic, not device evidence)
+
+`tests/arm64-compute-ccap-replay-unit.c` (needs `LAGFX_REPLAY_CCAP_DIR=<capture dir>`; skipped otherwise; `LAGFX_REPLAY_INTLIB=<metallib>` adds replays with another kernel) rebuilds a recorded
+dispatch (library file, the four constant buffers, the sampler table entry, source and destination surfaces from the `pre` snapshots) in the harness of `arm64-compute-vtmts-margin-unit.c` and compares the
+destination with the capture's `post` snapshot. First use: S26 run 20261217-025725-013 (device ran lagfx fe962cf, `LAGFX_422F_RGB541=raw`, `LAGFX_FMT53_UINTVIEW=1`), dispatches 8 and 9.
+
+Recorded facts: all 204 recorded dispatches name library 001f7eb4 (byte-identical to `tests/fixtures/real_vtmts_compute_s23.metallib`, the float YCbCr kernel) and spv e0ed19dd; `lib_hash` in `cap_cdisp` is the
+hash of the CACHED kernel, so the capture cannot say which library the guest had in its object table at the time of a later dispatch. Dispatch 8: Metal 541 source over a 422f surface (mapping 8, 512x512) -> RGBA32Uint 4:1
+view (128x512) of BGRA8 mapping 9, grid 4,8,1, extents 0..127 x 0..511. Dispatch 9: mapping 9 read as Metal 53 -> 960x2160 view of the 3840x2160 mapping 2, grid 2,8,1, B0 offset 3584,0, identity affine, extents
+x 896..959, y 0..511; the device post shows 16384 words 0xFF00FF00 in x 3584..3839, y 0..63 (the captured rows).
+
+Host replay results (same inputs, lavapipe): dispatch 8 = 94.06% of the 262144 words equal to the device post, max byte difference 1, with fe962cf and with 55de6f1. Dispatch 9 with the capture's float kernel:
+fe962cf runs it (1 validation message VUID-vkCmdDispatch-format-07753: the shader needs a FLOAT component type, the bound view is not) and writes 16384 words, all 0xFF008700 (the model value of an all-zero source); 55de6f1
+refuses it (skip_tex 1, destination untouched, 0 validation messages). Dispatch 9 with the integer kernel fixture (`real_vtmts_intread_s26.metallib`): runs with 0 validation messages under both and writes 16384 picture-like
+words (not constant, not 0xFF00FF00). No replay reproduces the device's constant 0xFF00FF00: the value the float kernel produces from an R32_UINT-typed read is not determined by the shader and was not reproduced on lavapipe.

@@ -35,7 +35,9 @@
 
 extern uint64_t lagfx_vk_validation_msg_count;
 
+#ifndef MEM_SIZE   /* tests/arm64-compute-ccap-replay-unit.c needs a larger fake guest memory */
 #define MEM_SIZE   (2u << 20)
+#endif
 #define SHARED_PFN 1u
 #define TABLE_PFN  2u
 #define RING_PFN0  4u
