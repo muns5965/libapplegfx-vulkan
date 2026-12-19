@@ -17,12 +17,15 @@
 #include "dispatchers/channel_0_dispatcher.h"
 #ifdef LAGFX_HAVE_VULKAN
 static unsigned g_calls; static uint64_t g_lib[256], g_spv[256]; static bool g_ok[256];
+static void (*g_hook)(unsigned call);   /* GPU-009: called from INSIDE a dispatch's kernel lookup (an exec is recording), with the index of the resolve about to run */
 static bool counting_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, lagfx_a64_cmp_kernel_t *out) {
-    (void)ctx; bool ok = lagfx_a64_cmp_resolve_default(NULL, p, task, ref, out);
+    (void)ctx; if (g_hook) g_hook(g_calls); bool ok = lagfx_a64_cmp_resolve_default(NULL, p, task, ref, out);
     if (g_calls < 256) g_lib[g_calls] = ok ? out->lib_hash : 0, g_spv[g_calls] = ok ? out->spv_hash : 0, g_ok[g_calls] = ok;
     g_calls++; return ok;
 }
 static int g_fail;
+typedef struct { lagfx_protocol_t *p; unsigned mut, probe; bool busy_seen; uint32_t pend_a, pend_b; uint64_t dest_a, dest_b; const uint8_t *k2; size_t k2len; } n1_t;   /* GPU-009 stage N1 */
+static n1_t g_n1;
 #define ASSERT(c, ...) do { if (!(c)) { g_fail++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 #define U(x) ((unsigned long long)(x))
 static uint32_t g_pipe = REF_PIPE;   /* the pipeline ref the next stage dispatches */
@@ -80,6 +83,15 @@ static void cmd_0x20(lagfx_protocol_t *p, uint32_t arg) {   /* as channel_comput
     uint32_t tid = arg >> 1; lagfx_task_entry_t *t = lagfx_protocol_find_task(p, tid);
     if (t && t->live) t->active_objects.count = 0;
     lagfx_a64_exec_drop_task(p, tid);
+}
+static void n1_hook(unsigned call) {   /* resolver hook of stage N1 (an exec is recording when it runs) */
+    n1_t *h = &g_n1;
+    if (call == h->mut) put_function(REF_FN, 0x300, VPN_LIB, h->k2, h->k2len);   /* B is being resolved: A's library changes under the recording */
+    if (call == h->probe) {
+        h->busy_seen = lagfx_a64_res_busy(h->p) && !lagfx_a64_res_is_pending(h->p);   /* recording, nothing submitted */
+        lagfx_a64_exec_cmp_test(h->p, UINT32_MAX, &h->pend_a, &h->dest_a, false);
+        lagfx_a64_exec_cmp_test(h->p, UINT32_MAX, &h->pend_b, &h->dest_b, true);   /* the executor's own flush, asked while the exec records */
+    }
 }
 int main(void) {
     g_mem = calloc(1, MEM_SIZE); g_422f_alloc_x2 = 1;
@@ -206,20 +218,76 @@ int main(void) {
       d0 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1);
       ASSERT(C->dispatches == d0 + 1, "K: after the injection ended the replacement did not work"); }
 
-    /* N (GPU-009): the kernel is REPLACED while earlier work is recorded / in flight (simulated: lagfx_a64_test_force_busy makes every release and flush take its deferred path; a real in-flight submission is not made here).
-     * The old pipeline must be parked, NOT destroyed while busy; the replacement kernel must run; once the work is gone the flush destroys it and the validation layer stays silent. */
-    { extern int lagfx_a64_test_force_busy; uint32_t pend0 = 0, pend1 = 0, pend2 = 0; uint64_t dest0 = 0, dest1 = 0, dest2 = 0;
-      put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); stage_exec(p, REF_SRC, REF_DSTV, 1);
+    /* N (GPU-009): the kernel is REPLACED while earlier work is REALLY recorded / in flight. No global busy switch: the busy state below is the manager's own (m->cur while a command buffer records, m->pending while a submitted
+     * exec's fence has not been seen). lagfx_a64_test_force_busy stays 0 for the whole test; every stage asserts that lagfx_a64_res_busy / lagfx_a64_res_is_pending report the state it relies on.
+     *   N1 recording : ONE exec records dispatch A (old kernel, its VkPipeline is bound in the still-open command buffer), dispatch B (a pipe ref resolved for the first time: its resolver rewrites A's library bytes, same address and size),
+     *                  dispatch A again (stale -> the old kernel is retired INSIDE the recording). While recording the old pipeline must be parked (pending +1) and a flush must refuse (destroyed unchanged); once the exec has been
+     *                  submitted and its fence waited, the flush destroys it. The submitted command buffer binds the old pipeline: destroying it early is a validation error (VUID-vkDestroyPipeline-pipeline-00765) at submit.
+     *   N2 submitted : the exec is really submitted (vkQueueSubmit, real fence, real dispatch on lavapipe) but its fence is NOT observed: the existing lagfx_a64_test_hook 7 turns the bounded wait into a timeout (the hook only withholds the
+     *                  observation; the work is real, so on lavapipe it may well have finished). m->pending is set (LAGFX_A64_EXEC_PENDING). Replacing the kernel's library now cannot run a dispatch: the compute drain HOLDS an exec command in the ring while one is in flight (channel_compute_dispatcher.c),
+     *                  so the replacement exec neither resolves nor dispatches (asserted) and runs at the next drain after completion (+1 dispatch, asserted); the task drop (0x20) while pending parks the kernel's pipelines, the flush refuses; only after the fence is observed (hook 0, lagfx_a64_exec_poll) the pipelines are destroyed,
+     *                  the in-flight exec's output is complete and the NEW kernel runs correctly.
+     * What is simulated: only the observation of the fence in N2 (hook 7). Not reachable by design: a kernel replacement THROUGH A DISPATCH while an earlier exec is pending (the drain holds the next exec; lagfx_a64_res_begin would refuse it as well). In flight only the task drop (0x20) can retire a kernel; replacement-by-dispatch is covered by N1 (recording). */
+    { extern int lagfx_a64_test_force_busy, lagfx_a64_test_hook; (void)lagfx_a64_test_hook;
+      ASSERT(!lagfx_a64_test_force_busy, "N: the global busy switch is set");
+      uint32_t pend0 = 0, pend1 = 0, pend2 = 0; uint64_t dest0 = 0, dest1 = 0, dest2 = 0;
+      uint8_t *intk2 = malloc(lb); memcpy(intk2, intk, lb); intk2[136] ^= 0x01;
+      put_function(REF_FN, 0x300, VPN_LIB, intk, lb); put_function(61, 0x1020, 9, intk, lb); put_tile_pipeline(41, 0x2040, 61);
+      params_int(); stage_exec(p, REF_SRC2, REF_DSTV2, 1);   /* warm: REF_PIPE resolved + its VkPipeline created (the integer kernel) */
       lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend0, &dest0, true);
-      lagfx_a64_test_force_busy = 1;
-      put_function(REF_FN, 0x300, VPN_LIB, intk, lb); params_int(); d0 = C->dispatches; stage_exec(p, REF_SRC2, REF_DSTV2, 1);
-      unsigned w = 0, bad = int_check(&w);
-      lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend1, &dest1, true);   /* flush refuses while busy */
-      ASSERT(C->dispatches == d0 + 1 && bad == 0 && w > 0, "N: the replacement kernel did not run while busy (dispatches +%llu bad %u)", U(C->dispatches - d0), bad);
-      ASSERT(pend1 > pend0 && dest1 == dest0, "N: while busy the old pipeline was not parked (pending %u -> %u) or was destroyed (destroyed %llu -> %llu)", pend0, pend1, U(dest0), U(dest1));
-      lagfx_a64_test_force_busy = 0;
-      lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend2, &dest2, true);
-      ASSERT(pend2 == 0 && dest2 > dest1, "N: after the work ended the flush did not destroy the parked pipeline (pending %u, destroyed %llu -> %llu)", pend2, U(dest1), U(dest2));
+      /* N1 */
+      { g_n1 = (n1_t){ p, g_calls, g_calls + 1, false, 0, 0, 0, 0, intk2, lb }; n1_t *const hp = &g_n1;
+        g_hook = n1_hook;
+        d0 = C->dispatches; const uint64_t st0 = C->kc_stale; const unsigned c0 = g_calls;
+        seg_begin(); seg_pipe(REF_PIPE);
+        { uint32_t d = 0; rec(219, &d, 4); }
+        { uint8_t r[8 + 48]; w32(r, 0); w32(r + 4, 4); const uint32_t refs[4] = { REF_B0, REF_B1, REF_B2, REF_B3 }; for (int i = 0; i < 4; i++) w32(r + 8 + 12 * i, refs[i]), w64(r + 12 + 12 * i, 0); rec(203, r, sizeof r); }
+        { uint8_t r[12]; w32(r, 0); w32(r + 4, 1); w32(r + 8, REF_SAMP); rec(204, r, 12); }
+        seg_tex2(REF_SRC2, REF_DSTV2); seg_dispatch(1, 1, 32, 32);   /* A#1: cached kernel, its pipeline is recorded */
+        seg_pipe(41); seg_dispatch(1, 1, 32, 32);                    /* B: first resolve; the resolver rewrites A's library */
+        seg_pipe(REF_PIPE); seg_dispatch(1, 1, 32, 32);              /* A#2: stale, re-resolved in the same slot while A#1's pipeline is in the open command buffer */
+        { const uint32_t res[6][2] = { { REF_SRC2, 1 }, { REF_DSTV2, 1 | 2 | 4 }, { REF_B0, 1 }, { REF_B1, 1 }, { REF_B2, 1 }, { REF_B3, 1 } }; exec_compute(p, 1, res, 6); }
+        g_hook = NULL;
+        lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend1, &dest1, false);
+        unsigned w = 0, bad = int_check(&w);
+        ASSERT(g_calls == c0 + 2 && g_ok[c0] && g_ok[c0 + 1] && g_lib[c0 + 1] != lib_i && C->kc_stale == st0 + 1, "N1: resolves +%u (want +2: B, A re-resolved), stale +%llu, new lib %016llx vs old %016llx", g_calls - c0, U(C->kc_stale - st0), U(g_lib[c0 + 1]), U(lib_i));
+        ASSERT(hp->busy_seen, "N1: the manager did not report recorded (not submitted) work while the kernel was replaced");
+        ASSERT(hp->pend_a > pend0, "N1: the old pipeline was not parked inside the recording (pending %u -> %u)", pend0, hp->pend_a);
+        ASSERT(hp->dest_a == dest0 && hp->dest_b == dest0 && hp->pend_b == hp->pend_a, "N1: a flush asked while the exec records destroyed a pipeline (pending %u -> %u, destroyed %llu -> %llu)", hp->pend_a, hp->pend_b, U(dest0), U(hp->dest_b));
+        ASSERT(C->dispatches == d0 + 3 && bad == 0 && w > 0, "N1: dispatches +%llu (want 3), integer output differs in %u words (written %u)", U(C->dispatches - d0), bad, w);
+        ASSERT(pend1 == 0 && dest1 > dest0, "N1: after the exec was submitted and its fence waited the parked pipeline was not destroyed (pending %u, destroyed %llu -> %llu)", pend1, U(dest0), U(dest1));
+        ASSERT(!lagfx_a64_res_busy(p), "N1: still busy after the exec ended"); }
+      /* N2 */
+      { lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend0, &dest0, true);
+        put_function(REF_FN, 0x300, VPN_LIB, intk, lb); params_int(); stage_exec(p, REF_SRC2, REF_DSTV2, 1);   /* A: the integer kernel again (re-resolved), finished */
+        lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend0, &dest0, true);
+        dst_init(&g_s3); d0 = C->dispatches; lagfx_a64_test_hook = 7;
+        stage_exec(p, REF_SRC2, REF_DSTV2, 1);   /* submitted for real, fence not observed */
+        lagfx_a64_test_hook = 10;
+        ASSERT(lagfx_a64_res_is_pending(p) && lagfx_a64_res_busy(p) && C->dispatches == d0 + 1, "N2: no exec is in flight (pending %d busy %d dispatches +%llu)", lagfx_a64_res_is_pending(p), lagfx_a64_res_busy(p), U(C->dispatches - d0));
+        /* the kernel is replaced while that exec is in flight */
+        put_function(REF_FN, 0x300, VPN_LIB, ycbcr, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]);
+        { const unsigned c0 = g_calls; const uint64_t d1 = C->dispatches; stage_exec(p, REF_SRC, REF_DSTV, 1);
+          ASSERT(g_calls == c0 && C->dispatches == d1, "N2: a dispatch / resolve ran while an earlier exec was in flight (resolves +%u dispatches +%llu)", g_calls - c0, U(C->dispatches - d1)); }
+        lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend1, &dest1, true);   /* nothing parked yet: the kernel is still cached */
+        const uint64_t td = C->kc_task_dropped; cmd_0x20(p, 1u << 1);   /* the guest drops the task's caches (0x20) while the exec is in flight */
+        ASSERT(C->kc_task_dropped > td, "N2: the task drop did not invalidate a kernel");
+        lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend1, &dest1, true);   /* the executor's flush while in flight */
+        ASSERT(pend1 > pend0 && dest1 == dest0, "N2: in flight the old pipeline was not parked (pending %u -> %u) or was destroyed (destroyed %llu -> %llu)", pend0, pend1, U(dest0), U(dest1));
+        ASSERT(lagfx_a64_res_is_pending(p), "N2: the exec is not in flight any more before its fence was observed");
+        lagfx_a64_test_hook = 0; lagfx_a64_exec_poll(p);   /* the fence is observed now; the poll finishes the exec and flushes */
+        lagfx_a64_exec_cmp_test(p, UINT32_MAX, &pend2, &dest2, true);
+        ASSERT(!lagfx_a64_res_is_pending(p) && !lagfx_a64_res_busy(p), "N2: still pending / busy after the fence was observed");
+        ASSERT(pend2 == 0 && dest2 > dest1, "N2: after completion + flush the parked pipeline was not destroyed (pending %u, destroyed %llu -> %llu)", pend2, U(dest1), U(dest2));
+        { unsigned w = 0, bad = int_check(&w); ASSERT(bad == 0 && w > 0, "N2: the in-flight exec's integer output differs in %u words (written %u)", bad, w); }
+        /* the new kernel */
+        { const unsigned c0 = g_calls; d0 = C->dispatches; fill_422f(76, 85, 255); dst_init(&g_surf[0]); params_ycbcr(); stage_exec(p, REF_SRC, REF_DSTV, 1);
+          px_t pn = read_view(&g_surf[0]);
+          ASSERT(g_calls == c0 + 1 && g_lib[c0] == lib_y && C->dispatches == d0 + 2, "N2: the new kernel did not run (resolves +%u lib %016llx want %016llx dispatches +%llu, want +2: the held replacement exec and this one)", g_calls - c0, U(g_lib[c0]), U(lib_y), U(C->dispatches - d0));
+          ASSERT(pn.written == pa.written && pn.rgb[0] == pa.rgb[0] && pn.rgb[1] == pa.rgb[1] && pn.rgb[2] == pa.rgb[2], "N2: new kernel's output differs from A (%d,%d,%d vs %d,%d,%d)", pn.rgb[0], pn.rgb[1], pn.rgb[2], pa.rgb[0], pa.rgb[1], pa.rgb[2]); }
+        ASSERT(!lagfx_a64_test_force_busy, "N: the global busy switch was set");
+      }
+      free(intk2);
       put_function(REF_FN, 0x300, VPN_LIB, ycbcr2, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); }   /* back to the state K/L expect */
 
     /* L: all 8 slots used by 8 different pipeline refs (alternating YCbCr / integer libraries), a 9th refused, every slot flipped in turn, the others untouched, slots recovered by a task drop */
