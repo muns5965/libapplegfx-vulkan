@@ -219,7 +219,7 @@ int main(void) {
       ASSERT(C->dispatches == d0 + 1, "K: after the injection ended the replacement did not work"); }
 
     /* N (GPU-009): the kernel is REPLACED while earlier work is REALLY recorded / in flight. No global busy switch: the busy state below is the manager's own (m->cur while a command buffer records, m->pending while a submitted
-     * exec's fence has not been seen). lagfx_a64_test_force_busy stays 0 for the whole test; every stage asserts that lagfx_a64_res_busy / lagfx_a64_res_is_pending report the state it relies on.
+     * exec's fence has not been seen). there is no global busy switch (removed); every stage asserts that lagfx_a64_res_busy / lagfx_a64_res_is_pending report the state it relies on.
      *   N1 recording : ONE exec records dispatch A (old kernel, its VkPipeline is bound in the still-open command buffer), dispatch B (a pipe ref resolved for the first time: its resolver rewrites A's library bytes, same address and size),
      *                  dispatch A again (stale -> the old kernel is retired INSIDE the recording). While recording the old pipeline must be parked (pending +1) and a flush must refuse (destroyed unchanged); once the exec has been
      *                  submitted and its fence waited, the flush destroys it. The submitted command buffer binds the old pipeline: destroying it early is a validation error (VUID-vkDestroyPipeline-pipeline-00765) at submit.
@@ -228,8 +228,7 @@ int main(void) {
      *                  so the replacement exec neither resolves nor dispatches (asserted) and runs at the next drain after completion (+1 dispatch, asserted); the task drop (0x20) while pending parks the kernel's pipelines, the flush refuses; only after the fence is observed (hook 0, lagfx_a64_exec_poll) the pipelines are destroyed,
      *                  the in-flight exec's output is complete and the NEW kernel runs correctly.
      * What is simulated: only the observation of the fence in N2 (hook 7). Not reachable by design: a kernel replacement THROUGH A DISPATCH while an earlier exec is pending (the drain holds the next exec; lagfx_a64_res_begin would refuse it as well). In flight only the task drop (0x20) can retire a kernel; replacement-by-dispatch is covered by N1 (recording). */
-    { extern int lagfx_a64_test_force_busy, lagfx_a64_test_hook; (void)lagfx_a64_test_hook;
-      ASSERT(!lagfx_a64_test_force_busy, "N: the global busy switch is set");
+    { extern int lagfx_a64_test_hook; (void)lagfx_a64_test_hook;
       uint32_t pend0 = 0, pend1 = 0, pend2 = 0; uint64_t dest0 = 0, dest1 = 0, dest2 = 0;
       uint8_t *intk2 = malloc(lb); memcpy(intk2, intk, lb); intk2[136] ^= 0x01;
       put_function(REF_FN, 0x300, VPN_LIB, intk, lb); put_function(61, 0x1020, 9, intk, lb); put_tile_pipeline(41, 0x2040, 61);
@@ -285,7 +284,6 @@ int main(void) {
           px_t pn = read_view(&g_surf[0]);
           ASSERT(g_calls == c0 + 1 && g_lib[c0] == lib_y && C->dispatches == d0 + 2, "N2: the new kernel did not run (resolves +%u lib %016llx want %016llx dispatches +%llu, want +2: the held replacement exec and this one)", g_calls - c0, U(g_lib[c0]), U(lib_y), U(C->dispatches - d0));
           ASSERT(pn.written == pa.written && pn.rgb[0] == pa.rgb[0] && pn.rgb[1] == pa.rgb[1] && pn.rgb[2] == pa.rgb[2], "N2: new kernel's output differs from A (%d,%d,%d vs %d,%d,%d)", pn.rgb[0], pn.rgb[1], pn.rgb[2], pa.rgb[0], pa.rgb[1], pa.rgb[2]); }
-        ASSERT(!lagfx_a64_test_force_busy, "N: the global busy switch was set");
       }
       free(intk2);
       put_function(REF_FN, 0x300, VPN_LIB, ycbcr2, la); params_ycbcr(); fill_422f(76, 85, 255); dst_init(&g_surf[0]); }   /* back to the state K/L expect */
