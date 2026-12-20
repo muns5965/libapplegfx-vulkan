@@ -19,7 +19,7 @@ extern int lagfx_a64_test_img_fail_stage;
 extern int lagfx_a64_test_fmt53_view_fail;
 static int run_phase(const uint8_t *lib, size_t ln, int uintview, uint64_t *msgs, unsigned long long *views, int refuse) {   /* refuse: 0 normal, 1 first vkCreateImage fails, 2 the fmt 53 vkCreateImageView fails */
     int rcode = 0;
-    if (uintview) setenv("LAGFX_FMT53_UINTVIEW", "1", 1); else unsetenv("LAGFX_FMT53_UINTVIEW");
+    if (uintview) setenv("LAGFX_FMT53_UINTVIEW", uintview == 2 ? "auto" : "1", 1); else unsetenv("LAGFX_FMT53_UINTVIEW");
     g_surf[0] = (surf_t){ MAP_DST1, 64, 16, 320, 40, 60, 61, 1, 0 };   /* source surface (BGRA8 64x16), read as Metal 53 */
     g_s3 = (surf_t){ MAP_DST2, 64, 16, 320, 40, 64, 65, 1, 0 };         /* destination surface */
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
@@ -49,13 +49,14 @@ static int run_phase(const uint8_t *lib, size_t ln, int uintview, uint64_t *msgs
         CHECK(*msgs == 0 && g_saw_07753 == 0, "phase A: %llu validation messages (VUID-07753 x%d) -- the integer shader reached the UNORM view", (unsigned long long)*msgs, g_saw_07753);
         CHECK(C->f53_type_refused == 1 && C->dispatches == 0, "phase A: expected 1 type refusal and no dispatch (refused %llu dispatches %llu)", (unsigned long long)C->f53_type_refused, (unsigned long long)C->dispatches);
     } *views = C->f53_views;
-    printf("  phase %s: dispatches %llu skip_tex %llu, R32_UINT/half views made %llu, validation messages %llu\n", uintview ? "B (UINTVIEW=1)" : "A (control, UINTVIEW unset)",
+    printf("  phase %s: dispatches %llu skip_tex %llu, R32_UINT/half views made %llu, validation messages %llu\n", uintview == 2 ? "E (UINTVIEW=auto)" : uintview ? "B (UINTVIEW=1)" : "A (control, UINTVIEW unset)",
            (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, *views, (unsigned long long)*msgs);
-    if (!refuse) { if (uintview) CHECK(C->dispatches == 1 && C->skip_tex == 0, "phase %c: the integer consumer did not run (dispatches %llu skip_tex %llu)", uintview ? 'B' : 'A', (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex); }
+    if (!refuse) { if (uintview) CHECK(C->dispatches == 1 && C->skip_tex == 0, "phase %c: the integer consumer did not run (dispatches %llu skip_tex %llu)", uintview ? 'B' : 'A', (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex);
+        if (uintview == 2) { uint64_t rs = 0; for (int w = 1; w < LAGFX_F53_WHY_COUNT; w++) rs += C->f53_auto_refuse[w]; CHECK(C->f53_auto_uint == 1 && C->f53_auto_float == 0 && rs == 0 && C->f53_type_refused == 0, "auto: uint=%llu float=%llu refused=%llu type_refused=%llu", (unsigned long long)C->f53_auto_uint, (unsigned long long)C->f53_auto_float, (unsigned long long)rs, (unsigned long long)C->f53_type_refused); } }
     else {   /* the view could not be made: the binding is REFUSED (no dispatch, skip counted), never bound through the BGRA8 UNORM view (no VUID-vkCmdDispatch-format-07753) */
-        CHECK(C->dispatches == 0 && C->skip_tex == 1 && *msgs == 0 && C->f53_refused >= 1, "phase C/D: expected a refused dispatch without validation messages (dispatches %llu skip_tex %llu msgs %llu)", (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, (unsigned long long)*msgs);
+        CHECK(C->dispatches == 0 && C->skip_tex == 1 && *msgs == 0 && (C->f53_refused >= 1 || C->f53_auto_refuse[refuse == 1 ? LAGFX_F53_M16_OFF : LAGFX_F53_VIEW_FAILED] == 1), "phase C/D: expected a refused dispatch without validation messages (dispatches %llu skip_tex %llu msgs %llu)", (unsigned long long)C->dispatches, (unsigned long long)C->skip_tex, (unsigned long long)*msgs);
         if (refuse == 2) CHECK(C->f53_view_fail == 1, "phase D: vkCreateImageView failure not counted (%llu)", (unsigned long long)C->f53_view_fail);
-        printf("  phase %c (UINTVIEW=1, %s): dispatch refused (skip_tex %llu, bindings_refused %llu, view_create_failed %llu), no BGRA8 fallback\n", refuse == 1 ? 'C' : 'D', refuse == 1 ? "vkCreateImage failed: no mutable image" : "vkCreateImageView(R32_UINT) failed", (unsigned long long)C->skip_tex, (unsigned long long)C->f53_refused, (unsigned long long)C->f53_view_fail);
+        printf("  phase %c (UINTVIEW=%s, %s): dispatch refused (skip_tex %llu, bindings_refused %llu, view_create_failed %llu), no BGRA8 fallback\n", refuse == 1 ? 'C' : 'D', uintview == 2 ? "auto" : "1", refuse == 1 ? "vkCreateImage failed: no mutable image" : "vkCreateImageView(R32_UINT) failed", (unsigned long long)C->skip_tex, (unsigned long long)C->f53_refused, (unsigned long long)C->f53_view_fail);
     }
     pfree(p);
     return rcode;
@@ -70,9 +71,10 @@ static int run_phase(const uint8_t *lib, size_t ln, int uintview, uint64_t *msgs
  * This is a model of OUR translated kernel's arithmetic read from its code, NOT an Apple reference; it checks coordinates, word order, row pairing and extent handling on real data. */
 typedef struct { float m[6]; uint32_t ox, oy; float ext[4]; const char *name; } pcase_t;
 static uint32_t src_word(uint32_t x, uint32_t y) { return (x < 64u && y < 16u) ? ((3u * x + 1u) & 255u) | (((5u * y + 2u) & 255u) << 8) | (((x + y) & 255u) << 16) | 0xFF000000u : 0u; }
+static const char *g_pixmode = "1"; static uint32_t g_pixwords[1024];   /* LAGFX_FMT53_UINTVIEW value of the pixel run / the 16x16 RGBA32Uint words it wrote */
 static int run_pixels(const uint8_t *lib, size_t ln, const pcase_t *c) {
     int rcode = 0;
-    if (getenv("PIX_NOVIEW")) unsetenv("LAGFX_FMT53_UINTVIEW"); else setenv("LAGFX_FMT53_UINTVIEW", "1", 1);
+    if (getenv("PIX_NOVIEW")) unsetenv("LAGFX_FMT53_UINTVIEW"); else setenv("LAGFX_FMT53_UINTVIEW", g_pixmode, 1);
     g_surf[0] = (surf_t){ MAP_DST1, 64, 16, 320, 40, 60, 61, 1, 0 };
     g_s3 = (surf_t){ MAP_DST2, 64, 16, 320, 40, 64, 65, 1, 0 };
     lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
@@ -112,6 +114,7 @@ static int run_pixels(const uint8_t *lib, size_t ln, const pcase_t *c) {
     for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) for (int q = 0; q < 4; q++) {
         uint32_t w; memcpy(&w, got + g_s3.first + (size_t)y * g_s3.row + 16u * x + 4u * q, 4);
         if (w != 0x5A5A5A5Au) written++;
+        g_pixwords[(y * 16 + x) * 4 + q] = w;
         if (w != exp[y][x][q]) { if (!bad) fx = x, fy = y; bad++; }
     }
     CHECK(bad == 0, "pixel case %s: %u of 1024 words differ from the model (first texel x=%d y=%d: got %08x want %08x)", c->name, bad, fx, fy,
@@ -185,6 +188,11 @@ int main(void) {
     uint64_t mc = 0; unsigned long long vc = 0;
     rcode |= run_phase(lib, ln, 1, &mc, &vc, 1);
     rcode |= run_phase(lib, ln, 1, &mc, &vc, 2);
+    uint64_t me = 0; unsigned long long ve = 0;
+    rcode |= run_phase(lib, ln, 2, &me, &ve, 0);   /* E: auto, the integer kernel -> R32_UINT view, runs, 0 validation messages, 1 view */
+    rcode |= run_phase(lib, ln, 2, &mc, &vc, 1);   /* auto without a mutable image -> refused (m16_off), no BGRA8 fallback */
+    rcode |= run_phase(lib, ln, 2, &mc, &vc, 2);   /* auto, view creation fails -> refused (view_create_failed) */
+    CHECK(ve == 1 && me == 0, "phase E: auto made %llu R32_UINT views (want 1), %llu validation messages", ve, (unsigned long long)me);
     { const pcase_t cs[] = {
         { { 1, 0, 0, 1, 3, 1 }, 8, 2, { 2, 2, 13, 13 }, "identity+offset+extent" },
         { { 2, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 15 }, "x-step 2" },
@@ -193,7 +201,13 @@ int main(void) {
         { { 0.5f, 0, 0, 1, 0, 0 }, 0, 0, { 0, 0, 7, 7 }, "scale 0.5 (tap step truncates to 0)" },
         { { 1, 0, 0, 1, -5, -3 }, 0, 0, { 0, 0, 7, 7 }, "negative translation (clamped at 0 per tap)" },
         { { 1, 0, 0, 1, 0, 0 }, 12, 3, { 3, 3, 12, 12 }, "x offset 12 (3 texels), odd y offset 3" } };
-      for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) rcode |= run_pixels(lib, ln, &cs[i]); }
+      for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+          static uint32_t forced[1024];
+          g_pixmode = "1"; rcode |= run_pixels(lib, ln, &cs[i]); memcpy(forced, g_pixwords, sizeof forced);
+          g_pixmode = "auto"; rcode |= run_pixels(lib, ln, &cs[i]);   /* auto must write exactly what the forced R32_UINT view writes */
+          CHECK(!memcmp(forced, g_pixwords, sizeof forced), "pixel case %s: auto output differs from UINTVIEW=1 output", cs[i].name);
+      }
+      g_pixmode = "1"; }
     rcode |= run_tiles(lib, ln, 12, 12, 4, 6, "exact fit (no remainder)");
     rcode |= run_tiles(lib, ln, 14, 12, 4, 6, "x remainder");
     rcode |= run_tiles(lib, ln, 12, 14, 4, 6, "y remainder");

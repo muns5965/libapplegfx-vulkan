@@ -146,9 +146,12 @@ bool lagfx_fmt53_uintview(void) { const char *v = getenv("LAGFX_FMT53_UINTVIEW")
 /* LAGFX_FMT53_UINTVIEW=1 (default OFF): the same mutable-format mechanism, but the Metal-53 (R32Uint) description gets an R32_UINT view of the BGRA8 mirror image: the texel's 32 bits
  * (little endian word of the 4 surface bytes B,G,R,A = A<<24|R<<16|G<<8|B) read as an UNSIGNED INTEGER, for a guest kernel that reads the texture as texture2d<uint> (the S26 VTMTS integer kernel,
  * lib c77834ba..., whose translated SPIR-V now has an unsigned-integer sampled image). Wins over LAGFX_FMT53_RAWHALF when both are set. Only mtl_format 53 on a plane-0 BGRA8 mapped surface. */
-bool lagfx_fmt53_rawhalf(void) { const char *v = getenv("LAGFX_FMT53_RAWHALF"); return !lagfx_fmt53_uintview() && v && v[0] == '1' && !v[1]; }
+/* LAGFX_FMT53_UINTVIEW=auto (default OFF; 1 = forced R32_UINT, 0 / unset = off, both unchanged): the numeric class of each BINDING decides (lagfx_a64_res_sample_view_for_class): an unsigned-integer image gets the R32_UINT view, a float image the
+ * ordinary BGRA8 UNORM view; signed-integer, unknown class and integer-with-unnormalized-sampler are REFUSED (that dispatch / draw only; no fallback, no conversion). The surface is MUTABLE_FORMAT as with =1. RAWHALF is ignored in auto. */
+bool lagfx_fmt53_auto(void) { const char *v = getenv("LAGFX_FMT53_UINTVIEW"); return v && !strcmp(v, "auto"); }
+bool lagfx_fmt53_rawhalf(void) { const char *v = getenv("LAGFX_FMT53_RAWHALF"); return !lagfx_fmt53_uintview() && !lagfx_fmt53_auto() && v && v[0] == '1' && !v[1]; }
 /* the format of the Metal-53 view the current switches ask for (VK_FORMAT_UNDEFINED: none) */
-static VkFormat fmt53_view_format(void) { return lagfx_fmt53_uintview() ? VK_FORMAT_R32_UINT : lagfx_fmt53_rawhalf() ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_UNDEFINED; }
+static VkFormat fmt53_view_format(void) { return lagfx_fmt53_uintview() || lagfx_fmt53_auto() ? VK_FORMAT_R32_UINT : lagfx_fmt53_rawhalf() ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_UNDEFINED; }
 static bool hung_busy(mgr2_t *m);
 #define BUSY(m) ((m)->cur || (m)->pending || (m)->sw_fence || hung_busy(m))
 #define MAX_MS 256u
@@ -3050,21 +3053,22 @@ static VkImageView fmt53_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     msurf_t *ms = o->ms;
     if (!ms->v53) {
         VkImageViewUsageCreateInfo vu = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = VK_IMAGE_USAGE_SAMPLED_BIT };
+        const bool r32 = fmt53_view_format() == VK_FORMAT_R32_UINT;   /* LAGFX_FMT53_UINTVIEW=1 or auto */
         VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &vu, .image = ms->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt53_view_format(),
-            .components = { VK_COMPONENT_SWIZZLE_R, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, lagfx_fmt53_uintview() ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO }, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+            .components = { VK_COMPONENT_SWIZZLE_R, r32 ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, r32 ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO, r32 ? VK_COMPONENT_SWIZZLE_IDENTITY : VK_COMPONENT_SWIZZLE_ZERO }, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
         VkResult vr = VK_SUCCESS;
         if (lagfx_a64_test_fmt53_view_fail) { lagfx_a64_test_fmt53_view_fail = 0; vr = VK_ERROR_OUT_OF_HOST_MEMORY; }
         else vr = vkCreateImageView(x->vk->device, &vi, NULL, &ms->v53);
-        if (vr != VK_SUCCESS) { ms->v53 = VK_NULL_HANDLE; x->p->diag2.exec.cmp.f53_view_fail++; LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u: vkCreateImageView(%s) failed (VkResult %d)", (unsigned)ms->mapping, ms->w, ms->h, lagfx_fmt53_uintview() ? "R32_UINT" : "R16G16_SFLOAT", (int)vr); return VK_NULL_HANDLE; }
+        if (vr != VK_SUCCESS) { ms->v53 = VK_NULL_HANDLE; x->p->diag2.exec.cmp.f53_view_fail++; LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u: vkCreateImageView(%s) failed (VkResult %d)", (unsigned)ms->mapping, ms->w, ms->h, r32 ? "R32_UINT" : "R16G16_SFLOAT", (int)vr); return VK_NULL_HANDLE; }
         x->p->diag2.exec.cmp.f53_views++;
-        if (lagfx_fmt53_uintview()) LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R32_UINT sampled view for its Metal-53 description (texel = 32-bit word A<<24|R<<16|G<<8|B as an unsigned integer; for texture2d<uint> kernels); default OFF, LAGFX_FMT53_UINTVIEW=1", (unsigned)ms->mapping, ms->w, ms->h);
+        if (r32) LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R32_UINT sampled view for its Metal-53 description (texel = 32-bit word A<<24|R<<16|G<<8|B as an unsigned integer; for texture2d<uint> kernels); default OFF, LAGFX_FMT53_UINTVIEW=1", (unsigned)ms->mapping, ms->w, ms->h);
         else LAGFX_WARN("g7-fmt53: mapping %u surface %ux%u BGRA8 gets an R16G16_SFLOAT sampled view (swizzle R,0,0,0) for its Metal-53 description: the low 16 bits of each texel as a half (Apple A17 Pro P1, 5 texels), default OFF, LAGFX_FMT53_RAWHALF=1", (unsigned)ms->mapping, ms->w, ms->h);
     }
     return ms->v53;
 }
 
-VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
-    { VkImageView f = fmt53_view(x, o); if (f) { o->life.rd_n++, o->life.rd_exec = x->gen; return f; } }
+static VkImageView sample_view_impl(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool use53) {
+    if (use53) { VkImageView f = fmt53_view(x, o); if (f) { o->life.rd_n++, o->life.rd_exec = x->gen; return f; } }
     if (lagfx_fmt53_uintview() && o && o->ms && o->mtl_format == 53u && !o->ms->plane && o->ms->fourcc == LAGFX_FOURCC_BGRA && !o->ms->v53) {
         /* the integer view was asked for (LAGFX_FMT53_UINTVIEW=1) and this Metal-53 surface cannot get one (image not MUTABLE_FORMAT-capable, view refused, or a p541 / multi-sample / depth surface):
          * NOT bound with the ordinary BGRA8 UNORM view -- an integer shader through a float view is VUID-vkCmdDispatch-format-07753. The caller sees NULL and skips the dispatch (counted as skip_tex). */
@@ -3082,6 +3086,8 @@ VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) 
     }
     return v;
 }
+/* class-less callers: forced / off modes exactly as before; in auto the class is unknown here, so the safe ordinary view (never the integer one) -- the class-aware callers use lagfx_a64_res_sample_view_for_class */
+VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) { return sample_view_impl(x, o, !lagfx_fmt53_auto()); }
 
 VkImageView lagfx_a64_res_sample_view_for(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool dim3, bool arr, bool base_only, uint32_t *flags) {
     uint32_t f = 0;
@@ -3107,6 +3113,46 @@ VkImageView lagfx_a64_res_sample_view_for(lagfx_a64_rexec_t *x, lagfx_a64_obj_t 
     }
     if (flags) *flags = f;
     return v;
+}
+
+/* LAGFX_FMT53_UINTVIEW=auto: the view of a Metal-53 BGRA8 mapped surface chosen by the numeric class of the shader's image (OpTypeImage Sampled Type: 0 float, 1 uint, 2 sint, LAGFX_A64_CLS_UNKNOWN = not known).
+ *   uint -> the R32_UINT view; float -> the ordinary BGRA8 UNORM view; sint, unknown class, uint with an unnormalized-coordinate sampler, no mutable-format image, view creation failed -> NULL = this dispatch / draw is
+ *   REFUSED by the caller (counted per reason, the first 8 logged; no other view, no conversion). Anything that is not such a surface, and every mode but auto (1 forced, 0 / unset off), is lagfx_a64_res_sample_view_for unchanged. */
+static const char *const f53_why_name[LAGFX_F53_WHY_COUNT] = { "ok", "sint", "class_unknown", "unnorm_uint", "m16_off", "view_create_failed" };
+VkImageView lagfx_a64_res_sample_view_for_class(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool dim3, bool arr, bool base_only, uint8_t img_class, uint32_t *flags, lagfx_f53_site_t site) {
+    if (!lagfx_fmt53_auto() || !x || !o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || dim3 || arr || !lagfx_a64_res_is_f53_mapped(o, NULL, NULL, NULL))
+        return lagfx_a64_res_sample_view_for(x, o, dim3, arr, base_only, flags);
+    VkImageView v = VK_NULL_HANDLE;
+    lagfx_f53_why_t why = LAGFX_F53_OK;
+    if (img_class == 0u) {   /* float: the ordinary BGRA8 UNORM view (class-less sample_view does not take the integer one in auto) */
+        v = lagfx_a64_res_sample_view_for(x, o, dim3, arr, base_only, flags);
+        if (v) x->p->diag2.exec.cmp.f53_auto_float++;
+    } else if (img_class == 1u) {
+        if (flags) *flags = 0;
+        if (base_only) why = LAGFX_F53_UNNORM_UINT;   /* an unnormalized-coordinate sampler is only combined with the base (UNORM) view */
+        else if (!o->ms->m16) why = LAGFX_F53_M16_OFF;
+        else { v = fmt53_view(x, o); if (v) o->life.rd_n++, o->life.rd_exec = x->gen, x->p->diag2.exec.cmp.f53_auto_uint++; else why = LAGFX_F53_VIEW_FAILED; }
+    } else {
+        if (flags) *flags = 0;
+        why = img_class == 2u ? LAGFX_F53_SINT : LAGFX_F53_CLASS_UNKNOWN;
+    }
+    if (why != LAGFX_F53_OK) {
+        static const char *const sn[3] = { "compute", "draw", "tile" };
+        x->p->diag2.exec.cmp.f53_auto_refuse[why]++;
+        x->p->diag2.exec.cmp.f53_auto_site[(unsigned)site < 3u ? site : 0]++;
+        static _Atomic uint32_t logged;
+        if (atomic_fetch_add(&logged, 1u) < 8u)
+            LAGFX_WARN("g7-fmt53-auto: %s: mapping %u %ux%u: shader image class %s, reason %s: this %s is refused (no other view, no conversion; LAGFX_FMT53_UINTVIEW=auto)",
+                       sn[(unsigned)site < 3u ? site : 0], (unsigned)o->ms->mapping, o->ms->w, o->ms->h, img_class == 0u ? "float" : img_class == 1u ? "uint" : img_class == 2u ? "sint" : "unknown", f53_why_name[why],
+                       site == LAGFX_F53_SITE_COMPUTE ? "dispatch" : site == LAGFX_F53_SITE_DRAW ? "draw" : "tile dispatch");
+        return VK_NULL_HANDLE;
+    }
+    return v;
+}
+/* the tile path: no dimension / array / unnormalized-sampler distinctions; forced / off modes and every other surface keep the class-less call */
+VkImageView lagfx_a64_res_sample_view_cls(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint8_t img_class, lagfx_f53_site_t site) {
+    if (!lagfx_fmt53_auto() || !x || !o || o->kind != LAGFX_A64_TEXTURE || o->ds_aspects || !lagfx_a64_res_is_f53_mapped(o, NULL, NULL, NULL)) return lagfx_a64_res_sample_view(x, o);
+    return lagfx_a64_res_sample_view_for_class(x, o, false, false, false, img_class, NULL, site);
 }
 
 /* A caller-owned sampled view over a SUB-RANGE of a mirrored texture (a Metal texture view: newTextureView(pixelFormat, textureType, levels, slices)). Aliases the parent's image: later writes to the

@@ -30,7 +30,7 @@
 
 enum { TB_BUFFER = 1, TB_TEXTURE = 2, TB_SAMPLER = 3, TB_RT = 5 };
 
-typedef struct { uint8_t binding, kind; int16_t metal_index; uint8_t written; } tile_bind_t;   /* written: the arg metadata says the kernel may write the buffer (air.write / air.read_write) */
+typedef struct { uint8_t binding, kind; int16_t metal_index; uint8_t written; uint8_t cls; } tile_bind_t;   /* written: the arg metadata says the kernel may write the buffer (air.write / air.read_write) */
 
 struct lagfx_a64_tile_pipe {
     struct lagfx_vk_state *vk;
@@ -73,7 +73,7 @@ uint32_t lagfx_a64_tile_simd_emul_width(const struct lagfx_vk_state *vk) {
 
 /* ---- the translated kernel's descriptor bindings (a small SPIR-V scan: the shared reflector does not tell storage images from sampled ones) ---- */
 
-typedef struct { uint32_t binding; uint8_t kind; uint32_t rt; } scan_bind_t;   /* rt: TB_RT only, the colour attachment of the imageblock image (its OpName) */
+typedef struct { uint32_t binding; uint8_t kind; uint32_t rt; uint8_t cls; } scan_bind_t;   /* rt: TB_RT only, the colour attachment of the imageblock image (its OpName) */
 
 /* Fills out (binding order) with every set-0 variable; false = something the tile path cannot feed (another set, arrays, unknown resource type). */
 static bool scan_bindings(const uint8_t *spv, size_t n, scan_bind_t *out, uint32_t cap, uint32_t *nout, char *entry, size_t entry_cap) {
@@ -86,8 +86,9 @@ static bool scan_bindings(const uint8_t *spv, size_t n, scan_bind_t *out, uint32
     uint8_t *hset = calloc(bound, 1), *hbind = calloc(bound, 1);
     uint32_t *var_t = calloc(bound, 4), *var_sc = calloc(bound, 4);
     uint8_t *isvar = calloc(bound, 1);
+    uint8_t *tcls = calloc(bound, 1), *icls = calloc(bound, 1);   /* OpTypeInt / OpTypeFloat id -> class + 1 (1 float, 2 uint, 3 sint); OpTypeImage id -> class of its Sampled Type + 1 (0 = not known) */
     uint32_t *rtn = calloc(bound, 4);          /* imageblock render target of a variable (OpName lagfx.imageblock.<n>) + 1; 0 = none */
-    bool ok = kind && ptr_t && ptr_sc && dset && dbind && hset && hbind && var_t && var_sc && isvar && rtn, got_entry = false;
+    bool ok = kind && ptr_t && ptr_sc && dset && dbind && hset && hbind && var_t && var_sc && isvar && rtn && tcls && icls, got_entry = false;
     for (size_t w = 5; ok && w * 4u + 4u <= n;) {
         uint32_t ins = lagfx_le32(spv + w * 4u), op = ins & 0xffffu, wc = ins >> 16;
         if (!wc || (w + wc) * 4u > n) { ok = false; break; }
@@ -98,7 +99,9 @@ static bool scan_bindings(const uint8_t *spv, size_t n, scan_bind_t *out, uint32
                 if (l < entry_cap && l < room) memcpy(entry, s, l + 1u), got_entry = true;
             } break;
         case 71: if (wc >= 4u && W(1) < bound) { if (W(2) == 34u) hset[W(1)] = 1, dset[W(1)] = W(3); else if (W(2) == 33u) hbind[W(1)] = 1, dbind[W(1)] = W(3); } break;
-        case 25: if (wc >= 8u && W(1) < bound && W(3) != 6u) kind[W(1)] = W(7) == 2u ? 2 : 1; break;   /* OpTypeImage: Sampled operand (1 sampled, 2 storage); SubpassData is not a tile resource */
+        case 21: if (wc >= 4u && W(1) < bound) tcls[W(1)] = W(3) ? 3 : 2; break;   /* OpTypeInt width signedness */
+        case 22: if (wc >= 3u && W(1) < bound) tcls[W(1)] = 1; break;                 /* OpTypeFloat */
+        case 25: if (wc >= 8u && W(1) < bound && W(3) != 6u) { kind[W(1)] = W(7) == 2u ? 2 : 1; if (W(2) < bound) icls[W(1)] = tcls[W(2)]; } break;   /* OpTypeImage: Sampled operand (1 sampled, 2 storage); SubpassData is not a tile resource */
         case 5: if (wc >= 3u && W(1) < bound) {   /* OpName "lagfx.imageblock.<n>" */
                 const char *nm = (const char *)spv + (w + 2u) * 4u; size_t room = (size_t)(wc - 2u) * 4u, l = strnlen(nm, room), pl = sizeof LAGFX_IMAGEBLOCK_NAME_PREFIX - 1u;
                 if (l > pl && l < room && !memcmp(nm, LAGFX_IMAGEBLOCK_NAME_PREFIX, pl)) { uint32_t v = 0; bool dig = true; for (size_t h = pl; h < l; h++) { if (nm[h] < '0' || nm[h] > '9' || v > 1000u) { dig = false; break; } v = v * 10u + (uint32_t)(nm[h] - '0'); } if (dig) rtn[W(1)] = v + 1u; }
@@ -124,10 +127,10 @@ static bool scan_bindings(const uint8_t *spv, size_t n, scan_bind_t *out, uint32
         else { ok = false; break; }
         if (*nout >= cap) { ok = false; break; }
         if (bk == TB_RT && !rtn[id]) { ok = false; break; }   /* an imageblock image the translator did not name: the attachment is unknown, not guessed */
-        out[*nout].binding = dbind[id], out[*nout].kind = bk, out[*nout].rt = rtn[id] ? rtn[id] - 1u : 0u, (*nout)++;
+        out[*nout].binding = dbind[id], out[*nout].kind = bk, out[*nout].cls = bk == TB_TEXTURE && icls[pt] ? (uint8_t)(icls[pt] - 1u) : LAGFX_A64_CLS_UNKNOWN, out[*nout].rt = rtn[id] ? rtn[id] - 1u : 0u, (*nout)++;
     }
     for (uint32_t a = 1; ok && a < *nout; a++) { scan_bind_t x = out[a]; uint32_t b = a; while (b && out[b - 1].binding > x.binding) out[b] = out[b - 1], b--; out[b] = x; }
-    free(kind); free(ptr_t); free(ptr_sc); free(dset); free(dbind); free(hset); free(hbind); free(var_t); free(var_sc); free(isvar); free(rtn);
+    free(kind); free(ptr_t); free(ptr_sc); free(dset); free(dbind); free(hset); free(hbind); free(var_t); free(var_sc); free(isvar); free(rtn); free(tcls); free(icls);
     return ok;
 }
 
@@ -217,7 +220,7 @@ bool lagfx_a64_tile_resolve(lagfx_protocol_t *p, const lagfx_task_entry_t *task,
         uint32_t nth[4] = { 0, 0, 0, 0 };
         for (uint32_t i = 0; i < nsb; i++) {
             tile_bind_t *b = &tp->bind[tp->n_bind];
-            b->binding = (uint8_t)sb[i].binding, b->kind = sb[i].kind, b->metal_index = -1, b->written = 1;   /* unknown access (no metadata) counts as written: never gathered */
+            b->binding = (uint8_t)sb[i].binding, b->kind = sb[i].kind, b->cls = sb[i].cls, b->metal_index = -1, b->written = 1;   /* unknown access (no metadata) counts as written: never gathered */
             if (sb[i].binding > 255u) { TILE(p).pipe_bindings++; goto fail; }
             if (sb[i].kind == TB_RT) {
                 if (sb[i].rt >= TILE_RT_MAX) { TILE(p).pipe_bindings++; goto fail; }
@@ -543,7 +546,7 @@ bool lagfx_a64_tile_dispatch(lagfx_a64_tile_t *t, lagfx_a64_tile_pipe_t *tp, con
             lagfx_a64_obj_t *o = t->tex[mi];
             if (!o || o->linear) { TILE(p).skip_unbound++; return false; }
             for (uint32_t k = 0; k < 4u; k++) if (o == e->rts[k]) { TILE(p).skip_feedback++; return false; }
-            VkImageView v = lagfx_a64_res_sample_view(e->x, o);
+            VkImageView v = lagfx_a64_res_sample_view_cls(e->x, o, b->cls, LAGFX_F53_SITE_TILE);
             if (!v) { TILE(p).skip_unbound++; return false; }
             ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL }, w[i].pImageInfo = &ii[i];
         } else if (b->kind == TB_SAMPLER) {
@@ -596,3 +599,12 @@ bool lagfx_a64_tile_dispatch(lagfx_a64_tile_t *t, lagfx_a64_tile_pipe_t *tp, con
 }
 
 #endif /* LAGFX_HAVE_VULKAN */
+
+/* test only: the numeric class (0 float, 1 uint, 2 sint, LAGFX_A64_CLS_UNKNOWN) of every sampled-image binding of a SPIR-V module, in binding order; returns how many (the scan the tile pipeline builder uses), or -1 when the scan refuses the module */
+int lagfx_a64_tile_test_scan_classes(const uint8_t *spv, size_t n, uint8_t *cls, uint32_t cap) {
+    scan_bind_t sb[TILE_MAX_BIND]; uint32_t nsb = 0; char entry[64];
+    if (!scan_bindings(spv, n, sb, TILE_MAX_BIND, &nsb, entry, sizeof entry)) return -1;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < nsb; i++) if (sb[i].kind == TB_TEXTURE && k < cap) cls[k++] = sb[i].cls;
+    return (int)k;
+}

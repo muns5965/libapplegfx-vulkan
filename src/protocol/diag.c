@@ -653,7 +653,7 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
         {   /* the fmt 53 (Metal R32Uint) binding mode in force and what happened to it: views made, vkCreateImageView failures, bindings REFUSED (no BGRA8 UNORM fallback) */
             char lf[300];
             snprintf(lf, sizeof lf, "g7-gpu-fmt53: uintview=%s rawhalf=%s views_made=%llu view_create_failed=%llu bindings_refused=%llu (a refused binding skips its dispatch, counted in skip_tex; bound view format with uintview=ON is R32_UINT)",
-                     lagfx_fmt53_uintview() ? "ON" : "OFF", lagfx_fmt53_rawhalf() ? "ON" : "OFF", U(f53_views), U(f53_view_fail), U(f53_refused));
+                     lagfx_fmt53_uintview() ? "ON" : lagfx_fmt53_auto() ? "AUTO" : "OFF", lagfx_fmt53_rawhalf() ? "ON" : "OFF", U(f53_views), U(f53_view_fail), U(f53_refused));
             fprintf(stderr, "%s\n", lf);
             LAGFX_LOG("%s", lf);
         }
@@ -692,6 +692,17 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
             }
             if (any) { fprintf(stderr, "%s\n", hl); LAGFX_LOG("%s", hl); }
         }
+    }
+    if (lagfx_fmt53_auto() || X->cmp.f53_auto_uint || X->cmp.f53_auto_float) {   /* LAGFX_FMT53_UINTVIEW=auto: what each binding got, and every refusal (a refused dispatch / draw leaves its region unwritten: look here before blaming the picture) */
+        const __typeof__(X->cmp) *C = &X->cmp;
+        uint64_t ref = 0; for (unsigned w = 1; w < 8u; w++) ref += C->f53_auto_refuse[w];
+        char la[360];
+#define U(f) (unsigned long long)C->f
+        snprintf(la, sizeof la, "g7-gpu-fmt53-auto: decided_uint=%llu decided_float=%llu refused[sint=%llu class_unknown=%llu unnorm_uint=%llu m16_off=%llu view_create_failed=%llu] by_site[compute=%llu draw=%llu tile=%llu] fmt53 refused=%llu (per binding, per dispatch / draw; refused = no view, nothing forced)",
+                 U(f53_auto_uint), U(f53_auto_float), U(f53_auto_refuse[1]), U(f53_auto_refuse[2]), U(f53_auto_refuse[3]), U(f53_auto_refuse[4]), U(f53_auto_refuse[5]), U(f53_auto_site[0]), U(f53_auto_site[1]), U(f53_auto_site[2]), (unsigned long long)ref);
+#undef U
+        fprintf(stderr, "%s\n", la);
+        LAGFX_LOG("%s", la);
     }
     if (X->tile.pipes || X->tile.pipe_failed || X->tile.dispatches || X->tile.binds_buf || X->tile.binds_tex || X->tile.draws_ignored) {   /* ARM64 tile shaders (arm64_tile.c) */
         const __typeof__(X->tile) *T = &X->tile;
