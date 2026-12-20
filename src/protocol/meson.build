@@ -43,6 +43,7 @@ lagfx_sources += files(
   'cfg_capture.c',    # bounded per-draw diagnostics (G7_DRAW_DIAG)
   'diag.c',         # command diagnostics (logging + counters only)
   'gapwatch.c',     # gap watch (default OFF, LAGFX_GAPWATCH=1): observation-only host-state sampler while the guest is silent + before/after of a task re-definition
+  'redef_obs.c',    # post-REDEFINE observation: bounded full command record + last-64 ring + per-task object census (lines only)
   'gap_diag.c',     # idle-gap diagnostics (default on): gap detector, op 0x0009 line, first swaps / pass / draw after a gap
   'gamma_diag.c',   # gamma descriptor diagnostics (read-only): arm64 16 KiB reads, split counters, address-space probes
   'xlate_guard.c',  # arm64 mode: legacy 4 KiB translator guard + counted rejection of ops without an arm64 executor (g7-gpu-xlate)

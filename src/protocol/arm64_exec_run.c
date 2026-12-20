@@ -47,6 +47,7 @@ uint32_t lagfx_a64_exec_poll(lagfx_protocol_t *p) { (void)p; return 0; }
 bool lagfx_a64_exec_render_op(lagfx_protocol_t *p, uint32_t tag, const uint8_t *payload, size_t len) { (void)p; (void)tag; (void)payload; (void)len; return false; }
 void lagfx_a64_exec_cmp_test(lagfx_protocol_t *p, uint32_t fail_retire_allocs, uint32_t *pending, uint64_t *destroyed, bool flush) { (void)p; (void)fail_retire_allocs; (void)flush; if (pending) *pending = 0; if (destroyed) *destroyed = 0; }
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) { (void)p; (void)task_id; }
+bool lagfx_a64_exec_task_census(lagfx_protocol_t *p, uint32_t task, lagfx_a64_task_census_t *out) { (void)p; (void)task; if (out) memset(out, 0, sizeof *out); return false; }
 void lagfx_a64_exec_free(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { (void)p; return 0; }
 uint64_t lagfx_a64_exec_objects_recreated(const lagfx_protocol_t *p) { (void)p; return 0; }
@@ -720,6 +721,17 @@ void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uin
     if (live) *live = st.live + ml;
     if (created) *created = st.created + mc;
     if (destroyed) *destroyed = st.destroyed + md;
+}
+
+bool lagfx_a64_exec_task_census(lagfx_protocol_t *p, uint32_t task, lagfx_a64_task_census_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    a64_run_t *r = p ? RUN(p) : NULL;
+    out->mirror = lagfx_a64_res_task_live(p, task);
+    if (!r) return p && p->a64_res != NULL;
+    lagfx_a64_objects_task_live(r->objs, task, &out->render, &out->render_empty);
+    lagfx_a64_cmp_task_live(r->cmp, task, &out->compute, &out->compute_dead);
+    return true;
 }
 
 /* Render object table (pipelines / samplers / depth-stencil states) nodes rebuilt because the guest wrote another entry into the slot or the task's root_page_pfn changed (diagnostics only). */

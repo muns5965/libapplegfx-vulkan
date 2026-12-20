@@ -22,6 +22,7 @@
 #include "display_diag.h"
 #include "gap_diag.h"
 #include "gapwatch.h"
+#include "redef_obs.h"
 #include "../dispatchers/ring_common.h"
 #include "gamma_diag.h"
 #include "arm64_exec_decode.h"
@@ -102,6 +103,7 @@ void lagfx_diag_cmd(lagfx_protocol_t *p, int src, uint32_t chan, uint32_t rp, co
     lagfx_dd_note_cmd(p, src, chan, raw, length);   /* display diagnostics: counts / read-only captures, no effect on dispatch */
     lagfx_gapwatch_note_cmd(t, src, chan, op, stamp);   /* LAGFX_GAPWATCH=1 (default off): last command per channel for the gap sampler, nothing else */
     lagfx_gap_note_cmd(t, p->diag2.t0_ns, src, chan, seq, n, raw, length);   /* idle-gap diagnostics (default on; LAGFX_GAPDIAG=0 off): lines only, no effect on dispatch */
+    lagfx_robs_cmd(p, t, p->diag2.t0_ns, src, chan, seq, n, raw, length);   /* full record after the first REDEFINE + last-64 ring (LAGFX_CMD_FULL_AFTER_REDEFINE, default ON, "0" off): lines only, before the sampling cut below */
     /* Bounded: the first 64 of each (source, opcode) and every 64th after that; root commands only the first 16. Counters above never stop. */
     uint64_t cap = src == LAGFX_DIAG_ROOT ? 16u : 64u;
     if (n > cap && (n % 64u) != 0u) return;
@@ -166,6 +168,7 @@ static void gapwatch_fill(void *ctx, lagfx_gapwatch_snap_t *s) {
     }
 }
 static void gapwatch_tick(lagfx_protocol_t *p, uint64_t t) {
+    lagfx_robs_tick(p, t);   /* gap-start ring dump + census while the guest is silent (lines only) */
     if (lagfx_gapwatch_enabled()) lagfx_gapwatch_tick(t, p->diag2.last_cmd_ns, gapwatch_fill, p);
 }
 
@@ -207,6 +210,7 @@ void lagfx_diag_tick(lagfx_protocol_t *p) {
 
 void lagfx_diag_final(lagfx_protocol_t *p) {
     if (!p || !p->diag2.t0_ns) return;
+    lagfx_robs_final(p, now_ns());   /* ring dump + census + totals (lines only) */
     lagfx_diag_stats(p, now_ns(), true);
 }
 

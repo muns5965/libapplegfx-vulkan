@@ -3211,6 +3211,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-tile-unit.c') and fs.is_file(m
   test('arm64 tile dispatch on array slice 1, 0xa3 render-target index (lavapipe)', tile_slice_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_NO_SPV_DCE=1'])
 endif
 
+# Post-REDEFINE observation on the real executor (lavapipe): census live counts, 0x20 drop split by class, 0x25 train summary, REDEFINE arming through the drain, ON vs OFF same objects. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-robs-census-unit.c') and vulkan_dep.found()
+  robs_census_test = executable('arm64-robs-census-unit',
+    'arm64-robs-census-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('post-REDEFINE census on the real executor (unit, lavapipe)', robs_census_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
+
 # Compute 0x20 {task slot} drops the task's object cache (Henge pvg_metal.m removeObjectForKey): a re-created task must not be handed the old task's objects. Harness: arm64-exec-run-unit.c.
 if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-task-drop-unit.c') and vulkan_dep.found()
   task_drop_test = executable('arm64-task-drop-unit',
@@ -3304,6 +3315,28 @@ if fs.is_file(meson.current_source_dir() / 'gap-diag-unit.c')
     build_by_default : true,
   )
   test('idle-gap diagnostics (unit)', gap_diag_unit_test)
+endif
+
+# Post-REDEFINE observation (full command record after the first REDEFINE with line / byte limits, last-64 ring at gap start / end / final, per-task census, OFF = silent): no device.
+if fs.is_file(meson.current_source_dir() / 'redef-obs-unit.c')
+  redef_obs_unit_test = executable('redef-obs-unit',
+    'redef-obs-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('post-REDEFINE command record + census (unit)', redef_obs_unit_test)
+endif
+
+# Post-REDEFINE observation wired into the protocol: OFF-invariance of host state and of every existing log line, new lines only in the lagfx log file (no device).
+if fs.is_file(meson.current_source_dir() / 'redef-obs-integ-unit.c')
+  redef_obs_integ_test = executable('redef-obs-integ-unit',
+    'redef-obs-integ-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('post-REDEFINE observation wired into the protocol, OFF-invariance (unit)', redef_obs_integ_test)
 endif
 
 # Gap watch (default-off host-state sampler while the guest is silent + task re-definition before/after): trigger rules, caps, line contents, OFF = silent (no device).
