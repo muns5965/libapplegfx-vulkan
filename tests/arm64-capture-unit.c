@@ -27,6 +27,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -459,6 +460,77 @@ static void test_capture_on_gap(void) {
         printf("PASS: ON_GAP=%d: captured passes before / in / after the gap window = %llu / %llu / %llu\n", mode, (unsigned long long)before, (unsigned long long)(mid - before), (unsigned long long)(after - mid));
         unsetenv("LAGFX_ARM64_DUMP_DATA_ON_GAP"); unsetenv("LAGFX_GAPDIAG_GAP_MS"); lagfx_gap_reset(); cap_env_off();
     }
+}
+
+/* Gap reserve (default ON, LAGFX_GAPCAP_RESERVE=0 = off): the ordinary budget (here 2 draws) is spent long before the stall; the passes after a qualifying gap (op 0x38, op 0x44, silence) are still captured with
+ * their vertex buffer, bindings, attachment pre / post images (hashes), and the gap lines read ARMED ... CLOSED ... N passes taken with N >= 1. Off: the same run captures nothing after the gap (N = 0).
+ * The reserve is carved out of max_total (64 KiB here -> reserve = half = 32 KiB), never added. Capture is observation only: the pixels a pass renders do not depend on it (checked against a run with capture off). */
+static char g_gl[64][1024]; static int g_gn;
+static void gl_sink(const char *l) { if (g_gn < 64) snprintf(g_gl[g_gn++], sizeof g_gl[0], "%s", l); }
+static const char *gl_find(const char *pre) { for (int i = 0; i < g_gn; i++) if (!strncmp(g_gl[i], pre, strlen(pre))) return g_gl[i]; return NULL; }
+static void test_capture_gap_reserve(void) {
+    uint8_t px_cap[RT_W * RT_H * 4] = { 0 }, px_off[RT_W * RT_H * 4] = { 0 };
+    for (int mode = 0; mode < 4; mode++) {   /* 0 reserve ON (default), 1 LAGFX_GAPCAP_RESERVE=0, 2 capture off (pixels only), 3 reserve ON, tiny total */
+        fresh_dir(); cap_env(NULL, NULL, mode == 3 ? "65536" : NULL);
+        if (mode == 2) { unsetenv("LAGFX_ARM64_DUMP_DATA"); lagfx_a64_capture_reset(); }
+        setenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS", "2", 1); setenv("LAGFX_ARM64_DUMP_FOCUS", "0", 1); setenv("LAGFX_ARM64_DUMP_COMPOSITE", "0", 1);
+        if (mode == 1) setenv("LAGFX_GAPCAP_RESERVE", "0", 1); else unsetenv("LAGFX_GAPCAP_RESERVE");
+        setenv("LAGFX_GAPDIAG_GAP_MS", "100", 1); lagfx_gap_reset(); g_gn = 0; lagfx_gap_set_sink(gl_sink);
+        lagfx_protocol_t *p = mk(LAGFX_PROTO_ARM64_VMAPPLE);
+        def_task(p, 1); build_objects(); lagfx_a64_exec_set_pipeline_resolver(p, resolver, NULL);
+        for (int i = 0; i < 5; i++) run_pass(p);                                   /* the ordinary 2-draw budget is spent here */
+        const uint64_t before = p->diag2.exec.pipe.cap_passes;
+        if (mode != 2) assert(before == 2);
+        gap_cmd(1000, 1, 3, 0x38); gap_cmd(1005, 1, 2, 0x44); gap_cmd(2000, 1, 4, 0x0a);   /* 995 ms of silence after the redefinition */
+        run_pass(p); run_pass(p);                                                 /* the first two passes after the gap */
+        const uint64_t mid = p->diag2.exec.pipe.cap_passes;
+        for (int i = 0; i < 3; i++) gap_cmd(2010 + (uint64_t)i, 1, 4, 0x08);       /* three swaps close the window */
+        run_pass(p); run_pass(p);
+        const uint64_t after = p->diag2.exec.pipe.cap_passes;
+        assert(gl_find("g7-gap-capture: ARMED"));
+        const char *cl = gl_find("g7-gap-capture: CLOSED");
+        assert(cl);
+        if (mode == 0 || mode == 3) {
+            assert(mid - before == 2 && after == mid);                            /* both passes of the window, nothing after it */
+            assert(strstr(cl, "CLOSED after 3 swaps, 2 passes taken"));
+            const char *err = NULL; lagfx_cap_t *c = lagfx_cap_load(g_dir, &err);
+            assert(c && c->npasses == 4 && c->ndraws == 4);
+            for (size_t k = 2; k < 4; k++) {                                      /* the post-gap draws: vertex buffer content, attachment pre / post hashes */
+                const lagfx_cap_draw_t *d = &c->draws[k];
+                const lagfx_cap_buf_t *vb = lagfx_cap_find_buf(c, d->vtx_buf);
+                assert(vb && vb->blob && vb->ref == REF_VB);
+                size_t n; uint8_t *vd = lagfx_cap_read_blob(c, vb->blob, &n);
+                const float v[8] = { -0.9f, -0.9f, 0.9f, -0.9f, 0.0f, 0.9f, 0.0f, 0.0f };
+                assert(vd && n >= sizeof v && !memcmp(vd, v, sizeof v)); free(vd);
+                assert(d->vs_spv && d->fs_spv && d->n_vtx_in == 1 && d->vtx_stride == 8);
+            }
+            for (size_t k = 2; k < 4; k++) {
+                const lagfx_cap_att_t *a = &c->atts[k];
+                const lagfx_cap_img_t *pre = lagfx_cap_find_img(c, a->pre), *post = lagfx_cap_find_img(c, a->post);
+                assert(pre && post && pre->blob && post->blob);
+                const lagfx_cap_blob_t *bp = lagfx_cap_find_blob(c, pre->blob), *bq = lagfx_cap_find_blob(c, post->blob);
+                assert(bp && bq && bp->hash && bq->hash && bq->bytes == RT_W * RT_H * 4u);
+                assert(bp->bytes == bq->bytes);                                   /* (the same scene was drawn before the gap, so pre == post here; the point is that both hashes exist) */
+            }
+            lagfx_cap_free(c);
+            if (mode == 3) {   /* the reserve is carved OUT of the total: written bytes stay inside max_total + the (unchanged) small reserve */
+                uint64_t total = 0; DIR *dd = opendir(g_dir); struct dirent *de;
+                while (dd && (de = readdir(dd))) { if (strncmp(de->d_name, "cap_", 4)) continue; char fp[600]; snprintf(fp, sizeof fp, "%s/%s", g_dir, de->d_name); struct stat st; if (!stat(fp, &st) && strstr(de->d_name, ".bin")) total += (uint64_t)st.st_size; }
+                if (dd) closedir(dd);
+                assert(total <= 65536u + (48u << 20));
+            }
+        } else if (mode == 1) {
+            assert(mid == before && after == before);                             /* off: exactly the old behaviour, nothing after the ordinary budget */
+            assert(strstr(cl, "CLOSED after 3 swaps, 0 passes taken"));
+        }
+        { uint32_t w, h; uint8_t *dst = mode == 2 ? px_off : px_cap;
+          if (mode == 0 || mode == 2) assert(lagfx_a64_exec_readback_texture(p, lagfx_protocol_find_task(p, 1), REF_TEX, dst, RT_W * RT_H * 4u, &w, &h)); }
+        printf("PASS: gap reserve mode %d: captured passes before / in / after the window = %llu / %llu / %llu\n", mode, (unsigned long long)before, (unsigned long long)(mid - before), (unsigned long long)(after - mid));
+        unsetenv("LAGFX_GAPCAP_RESERVE"); unsetenv("LAGFX_ARM64_DUMP_DATA_MAX_DRAWS"); unsetenv("LAGFX_ARM64_DUMP_FOCUS"); unsetenv("LAGFX_ARM64_DUMP_COMPOSITE"); unsetenv("LAGFX_GAPDIAG_GAP_MS");
+        lagfx_gap_set_sink(NULL); lagfx_gap_reset(); cap_env_off();
+    }
+    assert(!memcmp(px_cap, px_off, sizeof px_cap));   /* capture (with the gap reserve) on / off: identical pixels */
+    puts("PASS: gap reserve capture on/off gives identical pixels");
 }
 
 static void test_capture_basic(void) {
@@ -1632,6 +1704,7 @@ int main(void) {
         test_capture_basic();
         test_capture_swap_selector();
         test_capture_on_gap();
+        test_capture_gap_reserve();
         test_capture_filters_and_caps();
         test_capture_exec_key_reserve();
         test_capture_viewport_not_carried();
