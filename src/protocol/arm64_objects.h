@@ -56,5 +56,7 @@ bool lagfx_a64_objects_invalidate(lagfx_a64_objects_t *t, uint32_t task_id, uint
 uint32_t lagfx_a64_objects_drop_task(lagfx_a64_objects_t *t, uint32_t task_id);
 
 void lagfx_a64_objects_stats(const lagfx_a64_objects_t *t, lagfx_a64_obj_stats_t *out);
+/* Nodes of one task: holding an object / without one (remembered failure or empty slot). Read-only, diagnostics only (redef_obs). */
+void lagfx_a64_objects_task_live(const lagfx_a64_objects_t *t, uint32_t task_id, uint32_t *with_obj, uint32_t *empty);
 
 #endif

@@ -29,6 +29,7 @@
 #include "protocol/opcodes.h"
 #include "protocol/state.h"
 #include "protocol/diag.h"
+#include "protocol/redef_obs.h"
 #include "protocol/xlate_guard.h"
 #include "handlers/handlers.h"
 #include "handlers/iosurface/iosurface.h"
@@ -89,6 +90,7 @@ bool lagfx_define_host_task(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr) 
         entry->live = true;
     }
     const bool redefined = entry->live && entry->root_page_pfn != 0u;
+    if (redefined) lagfx_robs_redefine(p, task_id, entry->root_page_pfn, root_page_pfn);   /* census + arms the full command record (observation only; LAGFX_CMD_FULL_AFTER_REDEFINE / LAGFX_TASK_CENSUS) */
     if (redefined) lagfx_diag_gapwatch_redef(p, 0, entry, root_page_pfn);   /* LAGFX_GAPWATCH=1 (default off): observation only */
     if (redefined) {   /* diagnostics only: an existing task gets a new root; nothing else about it is reset here */
         LAGFX_LOG("CmdDefineHostTask: taskID=%u REDEFINED old_root_pfn=0x%llx new_root_pfn=0x%x (kept: lists_set=%d objects=0x%llx placement=0x%llx active_objects=%u)",

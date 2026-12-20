@@ -369,6 +369,8 @@ void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task);
 bool lagfx_a64_res_busy(lagfx_protocol_t *p);
 /* live (in the table), created and destroyed mirror objects (destroyed counts real frees, not parked ones). */
 void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed);
+/* Mirror objects of one task currently in the table (read-only; the caller holds the exec lock). Diagnostics only (redef_obs). */
+uint32_t lagfx_a64_res_task_live(lagfx_protocol_t *p, uint32_t task);
 
 /* ARM64 + LAGFX_ARM64_EXEC=1 only (else returns false and the dispatcher behaves as before): 0x35 / 0x3e SYNCHRONIZE {task,count,refs}: host-valid objects
  * are written to the guest pages and no longer stale; 0x34 INVALIDATE {task,count,{ref, host invalid, host valid, guest invalid, guest valid}}: flips

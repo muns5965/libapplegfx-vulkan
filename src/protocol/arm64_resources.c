@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "arm64_capture_rec.h"
+#include "redef_obs.h"
 /* resource-history hook (LAGFX_RES_HISTORY): free when off (one flag test), see arm64_capture.c lagfx_a64_reshist */
 #define RH_EV(ev, o, ...) do { if (lagfx_a64_reshist_on()) lagfx_a64_reshist((ev), (o)->task, (o)->ref, (o)->gen, (int)(o)->format, (o)->width, (o)->height, __VA_ARGS__); } while (0)
 
@@ -90,6 +91,7 @@ void lagfx_a64_res_forget(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { (v
 void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) { (void)p; (void)task; }
 bool lagfx_a64_res_busy(lagfx_protocol_t *p) { (void)p; return false; }
 void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *l, uint64_t *c, uint64_t *d) { (void)p; if (l) *l = 0; if (c) *c = 0; if (d) *d = 0; }
+uint32_t lagfx_a64_res_task_live(lagfx_protocol_t *p, uint32_t task) { (void)p; (void)task; return 0; }
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { (void)p; (void)task; (void)ref; return NULL; }
 lagfx_a64_obj_t *lagfx_a64_res_lookup_probe(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { (void)p; (void)task; (void)ref; return NULL; }
 const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n) { (void)o; if (n) *n = 0; return NULL; }
@@ -1860,6 +1862,7 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
         if (m->objs[i] && m->objs[i]->task == t->id && m->objs[i]->ref == ref) { slot = i; break; }
     if (slot < m->n && m->objs[slot]->root_pfn != t->root_page_pfn) {   /* the task was re-defined into another address space (0x38 on a live task): never reuse, rebuild from the new root; the old object is retired like a replaced one (deferred while the GPU may use it) and its bytes are never written to the new root (guest_download) */
         m->st.root_changed++; root_note("rebuilt", m->objs[slot], t->root_page_pfn);
+        lagfx_robs_note(t->id, LAGFX_ROBS_MIRROR_REBUILT_ROOT, 1);   /* observation only (redef_obs) */
         OT(m).obj_rel_replaced++;
         obj_release(m, vk, m->objs[slot]);
         m->objs[slot] = NULL;
@@ -1888,6 +1891,7 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
         }
         if (!allow_replace) { m->st.bad_object++; return NULL; }   /* commands may already refer to it in this exec */
         OT(m).obj_rel_replaced++;
+        lagfx_robs_note(t->id, LAGFX_ROBS_MIRROR_REPLACED, 1);
         obj_release(m, vk, o);   /* deferred while an exec records / is in flight */
         m->objs[slot] = NULL;
     } else {
@@ -1910,6 +1914,7 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
     m->objs[slot] = o;
     m->st.obj_slots = m->n;
     OT(m).obj_created++, OT(m).obj_live++, OT(m).obj_reused += reused;
+    lagfx_robs_note(t->id, LAGFX_ROBS_MIRROR_CREATED, 1);
     if (o->kind == LAGFX_A64_TEXTURE) OT(m).obj_made_tex++; else OT(m).obj_made_other++;
     if (OT(m).obj_live > OT(m).obj_peak_live) OT(m).obj_peak_live = OT(m).obj_live;
     if (m->n > OT(m).obj_high_water) OT(m).obj_high_water = m->n;
@@ -3463,7 +3468,7 @@ void lagfx_a64_res_forget(lagfx_protocol_t *p, uint32_t task, uint32_t ref) {
     struct lagfx_vk_state *vk = vk_of(p);
     if (!m || !vk) return;
     for (uint32_t i = 0; i < m->n; i++)
-        if (m->objs[i] && m->objs[i]->task == task && m->objs[i]->ref == ref) { OT(m).obj_rel_forget++; obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; return; }
+        if (m->objs[i] && m->objs[i]->task == task && m->objs[i]->ref == ref) { OT(m).obj_rel_forget++; lagfx_robs_note(task, LAGFX_ROBS_MIRROR_FORGOT_0X25, 1); obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; return; }
 }
 
 void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) {
@@ -3471,10 +3476,17 @@ void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) {
     struct lagfx_vk_state *vk = vk_of(p);
     if (!m || !vk) return;
     for (uint32_t i = 0; i < m->n; i++)
-        if (m->objs[i] && m->objs[i]->task == task) { OT(m).obj_rel_drop_task++; obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; }
+        if (m->objs[i] && m->objs[i]->task == task) { OT(m).obj_rel_drop_task++; lagfx_robs_note(task, LAGFX_ROBS_MIRROR_DROPPED_0X20, 1); obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; }
 }
 
 bool lagfx_a64_res_busy(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; return m && BUSY(m); }
+
+uint32_t lagfx_a64_res_task_live(lagfx_protocol_t *p, uint32_t task) {
+    mgr2_t *m = p ? p->a64_res : NULL;
+    uint32_t n = 0;
+    for (uint32_t i = 0; m && i < m->n; i++) n += m->objs[i] && m->objs[i]->task == task;
+    return n;
+}
 
 void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed) {
     mgr2_t *m = p ? p->a64_res : NULL;

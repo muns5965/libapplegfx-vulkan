@@ -1,6 +1,7 @@
 /* libapplegfx-vulkan — ARM64 exec: Metal compute segments (see arm64_compute.h for the evidence table; most layouts are ASSUMED) */
 #include "arm64_compute.h"
 #include "../common/le.h"
+#include "redef_obs.h"
 #include "../common/log.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -236,9 +237,16 @@ void lagfx_a64_cmp_test_counts(const lagfx_a64_cmp_t *c, uint32_t *pending, uint
 void lagfx_a64_cmp_drop_task(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, uint32_t task_id) {
     if (!c) return;
     for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && !c->kc[i].dead && c->kc[i].task == task_id) {
+        lagfx_robs_note(task_id, LAGFX_ROBS_COMPUTE_DROPPED_0X20, 1);   /* observation only (redef_obs) */
         if (!kslot_clear(c, p, i)) c->kc[i].dead = true;   /* cannot park its pipelines now: invalid for every lookup at once, kept (with its pipelines) until the flush */
         CNTC(p, kc_task_dropped);
     }
+}
+void lagfx_a64_cmp_task_live(const lagfx_a64_cmp_t *c, uint32_t task_id, uint32_t *live, uint32_t *dead) {
+    uint32_t a = 0, b = 0;
+    for (uint32_t i = 0; c && i < c->kn; i++) if (c->kc[i].used && c->kc[i].task == task_id) { if (c->kc[i].dead) b++; else a++; }
+    if (live) *live = a;
+    if (dead) *dead = b;
 }
 void lagfx_a64_cmp_set_resolver(lagfx_a64_cmp_t *c, lagfx_a64_cmp_resolver_t fn, void *ctx) { if (c) c->resolver = fn ? fn : lagfx_a64_cmp_resolve_default, c->rctx = fn ? ctx : NULL; }
 
@@ -377,6 +385,7 @@ static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *
     }
     s->used = true, s->task = task->id, s->ref = ref, s->dep = now, s->dep_ok = known; s->k.gen = ++c->kgen_ctr;
     if (replaced) CNTC(p, kc_reresolved);
+    lagfx_robs_note(task->id, LAGFX_ROBS_COMPUTE_CREATED, 1); if (replaced) lagfx_robs_note(task->id, LAGFX_ROBS_COMPUTE_REPLACED, 1);
     CNTC(p, pipes);
     {   /* kernel identity, once per (task, ref): is the same function behind different pipe refs? (logging only; the AIR function blob hash and metallib hash come from the resolver; fn_name is empty when the resolver did not set it) */
         char kl[420]; int o = snprintf(kl, sizeof kl, "g7-gpu-compute-kernel: task=%u pipe_ref=%u fn=%s entry=%s air_blob_hash=%016llx lib_hash=%016llx spv_hash=%016llx spv_bytes=%zu n_bind=%u binds=[",

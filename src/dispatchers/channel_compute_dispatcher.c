@@ -31,6 +31,7 @@
 #include "protocol/opcodes.h"
 #include "protocol/state.h"
 #include "protocol/diag.h"
+#include "protocol/redef_obs.h"
 #include "protocol/arm64_exec_decode.h"
 #include "protocol/arm64_completion.h"
 #include "protocol/arm64_hold.h"
@@ -123,7 +124,9 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
                     if (t && t->live) t->active_objects.count = 0;
                     /* Henge removes the task's whole object dictionary: every object the host built for it is rebuilt from guest memory on next use. The objects are matched
                      * by {task, ref} and the table entry only, so without this a task re-created with the same layout (0x20 -> 0x38 -> 0x44) was handed the old task's objects. */
+                    lagfx_robs_drop_t robs_d; lagfx_robs_drop_begin(p, &robs_d, slot, tid);   /* observation only: counters + census before / after */
                     lagfx_a64_exec_drop_task(p, tid);
+                    lagfx_robs_drop_end(p, &robs_d, t && t->live);
                     LAGFX_LOG("compute: 0x20 drop-task-cache ch=%u stamp=0x%08x slot=%u task=%u live=%d",
                               (unsigned)p->current_chan_id, hdr->stamp, slot, tid, (t && t->live) ? 1 : 0);
                 } else {
@@ -216,6 +219,7 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
                     uint32_t ref = lagfx_le32(hdr->payload + skip + 4u);
                     lagfx_task_entry_t *t = lagfx_protocol_find_task(p, tid);
                     uint32_t removed = 0;
+                    lagfx_robs_note(tid, LAGFX_ROBS_REQ_REMOVE_0X25, 1);   /* observation only */
                     if (lagfx_a64_res_enabled()) lagfx_a64_res_forget(p, tid, ref);   /* the mirror of a removed ref goes too */
                     if (t && t->live) {
                         for (uint32_t i = 0; i < t->active_objects.count; i++) {
@@ -227,6 +231,7 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
                             }
                         }
                     }
+                    if (removed) lagfx_robs_note(tid, LAGFX_ROBS_REQ_REMOVE_ACTIVE_HIT, 1);
                     LAGFX_LOG("compute: 0x25 remove-object ch=%u stamp=0x%08x task=%u ref=0x%x live=%d removed=%u",
                               (unsigned)p->current_chan_id, hdr->stamp, tid, ref,
                               (t && t->live) ? 1 : 0, removed);

@@ -122,6 +122,10 @@ void lagfx_a64_exec_chan_wait_clear(lagfx_protocol_t *p, uint32_t ch);
 /* Number of objects the table holds / has created / has destroyed (for tests and diagnostics). */
 uint64_t lagfx_a64_exec_objects_recreated(const lagfx_protocol_t *p);   /* render object table rebuilds (entry changed or root changed), diagnostics only */
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed);
+/* Objects the host holds for ONE task, by class (diagnostics, redef_obs): mirror = buffers / textures, render = pipeline / sampler / depth-stencil nodes holding an object (render_empty: nodes without one),
+ * compute = valid cached kernels (compute_dead: invalidated, parked). Read-only; the caller holds the exec lock (lagfx_a64_exec_trylock). false = no executor state at all (counts 0). */
+typedef struct { uint32_t mirror, render, render_empty, compute, compute_dead; } lagfx_a64_task_census_t;
+bool lagfx_a64_exec_task_census(lagfx_protocol_t *p, uint32_t task, lagfx_a64_task_census_t *out);
 
 /* Number of objects / VkPipelines / descriptor sets parked for deferred release (test and diagnostics aid). */
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p);
