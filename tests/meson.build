@@ -3328,6 +3328,17 @@ if fs.is_file(meson.current_source_dir() / 'redef-obs-unit.c')
   test('post-REDEFINE command record + census (unit)', redef_obs_unit_test)
 endif
 
+# Post-REDEFINE observation, part 2: 512-entry ring + chunked dumps, pre-redefine dump + g7-prestop-summary, cleanup-burst detector with census before / after, OFF = silent (no device).
+if fs.is_file(meson.current_source_dir() / 'redef-obs-burst-unit.c')
+  redef_obs_burst_test = executable('redef-obs-burst-unit',
+    'redef-obs-burst-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('post-REDEFINE ring 512, pre-redefine dump, cleanup burst (unit)', redef_obs_burst_test)
+endif
+
 # Post-REDEFINE observation wired into the protocol: OFF-invariance of host state and of every existing log line, new lines only in the lagfx log file (no device).
 if fs.is_file(meson.current_source_dir() / 'redef-obs-integ-unit.c')
   redef_obs_integ_test = executable('redef-obs-integ-unit',
