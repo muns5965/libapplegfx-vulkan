@@ -4824,6 +4824,31 @@ if fs.is_file(meson.current_source_dir() / 'arm64-root-redefine-tex-lavapipe.c')
   test('arm64 task root re-define: stale mirror textures / write-back (lavapipe, EXPECTEDFAIL documents defects)', root_redefine_tex_test, timeout : 120)
 endif
 
+# Render-path caches after a task re-define (0x38): UT-A / UT-C (mirror lookup, same-pfn re-define) and UT-B (render pipeline vs function ref / library change). docs/research/redefine-render-cache-audit.md section 5.
+# Defect rows go through mutation-expect.sh: exit 1 + the named FAIL line = EXPECTEDFAIL; exit 2 (a control failed) or any other status = UNEXPECTEDPASS = FAIL.
+if fs.is_file(meson.current_source_dir() / 'arm64-render-redefine-stale-unit.c') and vulkan_dep.found()
+  render_redefine_stale = executable('arm64-render-redefine-stale-unit',
+    'arm64-render-redefine-stale-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
+    build_by_default : true,
+  )
+  test('render re-define UT-A: lagfx_a64_res_lookup after 0x38 returns the OLD-root mirror object (lavapipe, EXPECTEDFAIL documents the defect)', mut_sh,
+    args : [mut_wrap, '-e', 'FAIL UT-A A1 .*built under the OLD root_pfn', '-e', 'FAIL UT-A A2 .*built under the OLD root_pfn', '--', render_redefine_stale, 'A'], should_fail : true, timeout : 120)
+  test('render re-define UT-C: same-pfn re-define characterization (lavapipe)', render_redefine_stale, args : ['C'], timeout : 120)
+endif
+if fs.is_file(meson.current_source_dir() / 'arm64-render-pipeline-stale-unit.c') and vulkan_dep.found()
+  render_pipeline_stale = executable('arm64-render-pipeline-stale-unit',
+    'arm64-render-pipeline-stale-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('render re-define UT-B: render pipeline_current ignores function ref / library changes (lavapipe, EXPECTEDFAIL documents the defect)', mut_sh,
+    args : [mut_wrap, '-e', 'FAIL UT-B B2: .*kept the OLD render pipeline', '-e', 'FAIL UT-B B3: .*kept the OLD render pipeline', '--', render_pipeline_stale], should_fail : true, timeout : 120)
+endif
+
 # ARM64 exec: Blit 300 (buffer -> texture) followed by a draw that SAMPLES the texture; expected image from a CPU model of the copy (GPU-dirty source, texture reuse, task root change). Harness: arm64-exec-run-unit.c.
 if fs.is_file(meson.current_source_dir() / 'arm64-exec-copy-sample-unit.c') and vulkan_dep.found()
   copy_sample_test = executable('arm64-exec-copy-sample-unit',
