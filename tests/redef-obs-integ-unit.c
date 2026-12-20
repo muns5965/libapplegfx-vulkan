@@ -59,7 +59,7 @@ static int run_child(bool off, const char *log, const char *err, const char *sta
     }
     int st = 0; waitpid(pid, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
-static bool is_new(const char *l) { return strstr(l, "g7-cmdfull") || strstr(l, "g7-cmdring") || strstr(l, "g7-task-census") || strstr(l, "g7-task-drop"); }
+static bool is_new(const char *l) { return strstr(l, "g7-cmdfull") || strstr(l, "g7-cmdring") || strstr(l, "g7-task-census") || strstr(l, "g7-task-drop") || strstr(l, "g7-prestop-summary") || strstr(l, "g7-cleanup-burst"); }
 /* every line except the new ones, with "t=+<digits>ms" blanked and the wall-clock banner pid dropped */
 static void filtered(const char *path, char *out, size_t cap, int *newlines) {
     FILE *f = fopen(path, "r"); assert(f); size_t o = 0; char ln[8192]; *newlines = 0; out[0] = 0;

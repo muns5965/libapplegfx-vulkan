@@ -19,6 +19,7 @@ static void sink(const char *l) {
     assert(g_n < 1200); snprintf(g_l[g_n++], sizeof g_l[0], "%s", l);
 }
 static int count(const char *pfx) { int c = 0; for (int i = 0; i < g_n; i++) if (!strncmp(g_l[i], pfx, strlen(pfx))) c++; return c; }
+static int count2(const char *a, const char *b) { int c = 0; for (int i = 0; i < g_n; i++) if (strstr(g_l[i], a) && strstr(g_l[i], b)) c++; return c; }
 static int find(const char *needle, int from) { for (int i = from; i < g_n; i++) if (strstr(g_l[i], needle)) return i; return -1; }
 #define MS 1000000ull
 
@@ -103,20 +104,22 @@ int main(void) {
     lagfx_robs_tick(P, T + 500 * MS);   /* 0.5 s of silence: no gap yet */
     assert(count("g7-cmdring:") == 0);
     lagfx_robs_tick(P, T + 1500 * MS);  /* 1.5 s: gap-start dump from the timer, the last 64 commands */
-    assert(count("g7-cmdring: reason=gap-start ") == 1 && count("g7-task-census: when=gap-start") == 1);
-    { char *l = g_l[find("g7-cmdring: reason=gap-start", 0)]; assert(strstr(l, "entries=64 of_total_cmds=100") && strstr(l, "#100+") && strstr(l, "#37+") && !strstr(l, "#36+")); }
-    lagfx_robs_tick(P, T + 3000 * MS); assert(count("g7-cmdring: reason=gap-start ") == 1);   /* once per gap */
+    /* ring is 512 now (was 64) and a dump is split into lines of 64 entries: 100 commands = ONE dump of 2 lines (chunk=1/2, 2/2), all 100 entries, none cut */
+    assert(count2("g7-cmdring: reason=gap-start ", "chunk=1/2") == 1 && count("g7-cmdring: reason=gap-start ") == 2 && count("g7-task-census: when=gap-start") == 1);
+    { char *l = g_l[find("g7-cmdring: reason=gap-start", 0)]; assert(strstr(l, "entries=100 of_total_cmds=100") && strstr(l, "#1+") && strstr(l, "#64+") && !strstr(l, "#65+") && strstr(l, "ring=512"));
+      l = g_l[find("g7-cmdring: reason=gap-start", find("g7-cmdring: reason=gap-start", 0) + 1)]; assert(strstr(l, "chunk=2/2") && strstr(l, "#100+") && strstr(l, "#65+") && !strstr(l, "#64+")); }
+    lagfx_robs_tick(P, T + 3000 * MS); assert(count2("g7-cmdring: reason=gap-start ", "chunk=1/") == 1);   /* once per gap */
     T += 3000 * MS; cmd(1, 2, 0x44, 0, def, 1);   /* the gap ends */
     assert(count("g7-cmdring: reason=gap-end") == 1 && count("g7-task-census: when=gap-end") == 1);
     { char *l = g_l[find("g7-cmdring: reason=gap-end", 0)]; assert(strstr(l, "idle_or_gap_ms=3000 entries=1") && strstr(l, "#101+")); }
     /* a gap the timer never saw: gap-start (late) + gap-end at the first command */
-    int before = count("g7-cmdring:"); T += 5000 * MS; cmd(1, 2, 0x40, 0, def, 1);
-    assert(count("g7-cmdring:") == before + 2 && find("reason=gap-start(late", 0) >= 0);
+    int before = count2("g7-cmdring:", "chunk=1/"); T += 5000 * MS; cmd(1, 2, 0x40, 0, def, 1);
+    assert(count2("g7-cmdring:", "chunk=1/") == before + 2 && find("reason=gap-start(late", 0) >= 0);   /* late gap-start + gap-end: two dumps (each counted by its first line) */
     /* a new gap, tick again: one more dump (not stuck) */
-    T += 10 * MS; cmd(1, 2, 0x40, 0, def, 1); lagfx_robs_tick(P, T + 2000 * MS); assert(count("g7-cmdring: reason=gap-start ") == 2);
+    T += 10 * MS; cmd(1, 2, 0x40, 0, def, 1); lagfx_robs_tick(P, T + 2000 * MS); assert(count2("g7-cmdring: reason=gap-start ", "chunk=1/") == 2);
     /* final */
     lagfx_robs_final(P, T + 2500 * MS); lagfx_robs_final(P, T + 2600 * MS);
-    assert(count("g7-cmdring: reason=final") == 1 && count("g7-cmdfull-final:") == 1 && count("g7-task-census: when=final") == 1);   /* once only */
+    assert(count2("g7-cmdring: reason=final", "chunk=1/") == 1 && count("g7-cmdring: reason=final") == 2 && count("g7-cmdfull-final:") == 1 && count("g7-task-census: when=final") == 1);   /* once only */
     assert(strstr(g_l[find("g7-cmdfull-final:", 0)], "armed=0 lines=0"));
     /* the ring dump cap */
     fresh(NULL, NULL, NULL, NULL, "10");
