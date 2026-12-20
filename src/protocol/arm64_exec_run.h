@@ -120,6 +120,7 @@ bool lagfx_a64_exec_chan_wait_held(lagfx_protocol_t *p, uint32_t ch);
 void lagfx_a64_exec_chan_wait_clear(lagfx_protocol_t *p, uint32_t ch);
 
 /* Number of objects the table holds / has created / has destroyed (for tests and diagnostics). */
+uint64_t lagfx_a64_exec_objects_recreated(const lagfx_protocol_t *p);   /* render object table rebuilds (entry changed or root changed), diagnostics only */
 void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uint64_t *created, uint64_t *destroyed);
 
 /* Number of objects / VkPipelines / descriptor sets parked for deferred release (test and diagnostics aid). */

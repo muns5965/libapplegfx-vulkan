@@ -49,6 +49,7 @@ void lagfx_a64_exec_cmp_test(lagfx_protocol_t *p, uint32_t fail_retire_allocs, u
 void lagfx_a64_exec_drop_task(lagfx_protocol_t *p, uint32_t task_id) { (void)p; (void)task_id; }
 void lagfx_a64_exec_free(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_exec_deferred_count(const lagfx_protocol_t *p) { (void)p; return 0; }
+uint64_t lagfx_a64_exec_objects_recreated(const lagfx_protocol_t *p) { (void)p; return 0; }
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_exec_force_sync(lagfx_protocol_t *p, bool on) { (void)p; (void)on; }
 void lagfx_a64_exec_hold_swap_stamp(lagfx_protocol_t *p) { (void)p; }
@@ -719,6 +720,13 @@ void lagfx_a64_exec_object_counts(const lagfx_protocol_t *p, uint32_t *live, uin
     if (live) *live = st.live + ml;
     if (created) *created = st.created + mc;
     if (destroyed) *destroyed = st.destroyed + md;
+}
+
+/* Render object table (pipelines / samplers / depth-stencil states) nodes rebuilt because the guest wrote another entry into the slot or the task's root_page_pfn changed (diagnostics only). */
+uint64_t lagfx_a64_exec_objects_recreated(const lagfx_protocol_t *p) {
+    lagfx_a64_obj_stats_t st; a64_run_t *r = p ? RUN(p) : NULL;
+    lagfx_a64_objects_stats(r ? r->objs : NULL, &st);
+    return st.recreated;
 }
 
 uint32_t lagfx_a64_exec_pipe_inflight(lagfx_protocol_t *p) { a64_run_t *r = p ? RUN(p) : NULL; return r && r->pa ? lagfx_pipe_async_inflight(r->pa) : 0; }

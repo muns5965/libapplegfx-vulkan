@@ -608,6 +608,15 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                 if (Q->desc_buf_why[c]) po += (size_t)snprintf(pl + po, sizeof pl - po, "%s%s=%llu", first ? " bufwhy[" : " ", bn[c], U(desc_buf_why[c])), first = false;
             if (!first && po + 2 < sizeof pl) pl[po++] = ']', pl[po] = 0;
         }
+        {   /* REDEFINE / stale-object observation, appended at the end (behaviour is not changed by reading these): render objects rebuilt, mirror objects rebuilt on a root change, guest write-backs of a
+             * stale-root object refused, read-only lookups refused for a root mismatch (arm64_resources.c lagfx_a64_res_lookup), render pipeline objects replaced because what their payload points at changed
+             * (dep stamp) / not verifiable / never stamped. */
+            const lagfx_a64_stats_t *L = lagfx_a64_res_stats(p); size_t po = strlen(pl);
+            if (po + 260 < sizeof pl)
+                snprintf(pl + po, sizeof pl - po, " stale[a64_objects_recreated=%llu mirror_root_changed=%llu root_wb_refused=%llu lookup_root_refused=%llu pipe_dep_replaced=%llu pipe_dep_unverifiable=%llu pipe_dep_unstamped=%llu]",
+                         (unsigned long long)lagfx_a64_exec_objects_recreated(p), (unsigned long long)L->root_changed, (unsigned long long)L->root_wb_refused, (unsigned long long)L->lookup_root_refused,
+                         U(pipe_dep_replaced), U(pipe_dep_unverifiable), U(pipe_dep_unstamped));
+        }
 #undef U
         fprintf(stderr, "%s\n", pl);
         LAGFX_LOG("%s", pl);
