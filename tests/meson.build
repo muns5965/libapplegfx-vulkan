@@ -2373,6 +2373,16 @@ if fs.is_file(meson.current_source_dir() / 'arm64-capture-unit.c') and vulkan_de
   test('arm64 render replay capture (unit, lavapipe)', cap_test, env : ['LAGFX_VK_VALIDATION=1'])
 endif
 
+if fs.is_file(meson.current_source_dir() / 'gap-capture-priority-unit.c') and vulkan_dep.found()
+  gcp_test = executable('gap-capture-priority-unit',
+    'gap-capture-priority-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('gap capture priority: essential data + own pass/draw allowance (unit, lavapipe)', gcp_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'arm64-replay-unit.c') and vulkan_dep.found()
   rp_test = executable('arm64-replay-unit',
     'arm64-replay-unit.c',
