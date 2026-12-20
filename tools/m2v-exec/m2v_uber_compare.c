@@ -354,7 +354,13 @@ int main(int argc, char **argv) {
         int ok;
         if (!strcmp(s->kind, "control") && s->m2v_decoy) { unsigned pred = 0; for (size_t i = 0; i < npx; i++) pred += memcmp(res[2] + i * 4, res_m2v_model + i * 4, 8) != 0; ok = am.diff == 0 && bm.diff == 0 && ab.diff == pred && pred > 0; printf("      CONTROL m2v decoy texture: predicted lagfx!=m2v %u px, actual %u -> %s\n", pred, ab.diff, ok ? "PASS" : "FAIL"); }
         else ok = ab.diff == 0 && am.diff == 0 && bm.diff == 0;
-        if (!strcmp(s->kind, "sens")) { printf("      (sensitivity: input changed, not a reproduction; %s)\n", ok ? "all three equal" : "NOT all equal"); ok = 1; }
+        if (!strcmp(s->kind, "sens")) {
+            /* sensitivity input is not a reproduction, but the verdict must still be able to fail:
+               lagfx vs metal2vulkan must be bit-identical; CPU model must match exactly for NEAREST,
+               and within LINEAR_TOL (2/255, lavapipe bilinear precision; observed max 1.74/255) for LINEAR. */
+            const double LINEAR_TOL = 2.0 / 255.0;
+            ok = ab.diff == 0 && (s->linear ? (am.maxd <= LINEAR_TOL && bm.maxd <= LINEAR_TOL) : (am.diff == 0 && bm.diff == 0));
+            printf("      (sensitivity: input changed, not a reproduction; lagfx==m2v required, model %s -> %s)\n", s->linear ? "within 2/255 (LINEAR)" : "exact (NEAREST)", ok ? "PASS" : "FAIL"); }
         if (!strcmp(s->kind, "control") && s->base_of >= 0 && keep[s->base_of][0]) {
             unsigned ch[3]; for (int k = 0; k < 3; k++) { ch[k] = 0; for (size_t i = 0; i < npx; i++) ch[k] += memcmp(res[k] + i * 4, keep[s->base_of][k] + i * 4, 8) != 0; }
             printf("      CONTROL vs %s: px changed lagfx %u | m2v %u | model %u (informative if model > 0)\n", scns[s->base_of].name, ch[0], ch[1], s->m2v_decoy ? 0 : ch[2]); if (!s->m2v_decoy && ch[2] == 0) ok = 0; }
