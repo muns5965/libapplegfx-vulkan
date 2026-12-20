@@ -336,38 +336,8 @@ static void reject_log(uint32_t task, uint32_t ref, const char *why, int kind) {
 }
 
 
-/* A stamp of everything a cached kernel is resolved from: the task's address space (root page, object table address), the pipeline's 12-byte entry and descriptor bytes, and for every function ref
- * the descriptor names its entry, its payload and (default; LAGFX_KCACHE_VERIFY_LIB=0 turns it off) the library bytes. The guest reuses refs (S26 20261217-025725-013: one ref was a pipeline, a texture
- * and a pipeline again), so (task, ref) alone does not identify a kernel. False = the stamp cannot be computed (pipeline entry / payload / descriptor unreadable): never treated as a match.
- * A function ref that cannot be read is part of the identity (a fixed marker), so it does not make the stamp unknowable; when it becomes readable the stamp changes. */
-static bool kernel_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out) {
-    uint32_t e[3], len = 0, full = 0;
-    if (!lagfx_a64_objects_read_entry(p, task, ref, e)) return false;
-    uint8_t *blob = lagfx_a64_read_payload(p, task, e, &len, &full);
-    if (!blob) return false;
-    uint64_t h = lagfx_a64_hash64(e, sizeof e) ^ (lagfx_a64_hash64(blob, len) * 0x9E3779B97F4A7C15ull);
-    h = h * 1099511628211ull ^ task->root_page_pfn; h = h * 1099511628211ull ^ task->objects_addr;
-    lagfx_a64_pdesc_t d; lagfx_a64_fnctx_t fc = { p, task };
-    if (!lagfx_a64_pdesc_decode(blob, len, lagfx_a64_is_function_ref, &fc, &d)) { free(blob); return false; }
-    const uint32_t *refs = d.nrefs ? d.refs : d.scan; uint32_t nr = d.nrefs ? d.nrefs : d.nscan;
-    const char *ve = getenv("LAGFX_KCACHE_VERIFY_LIB"); const bool lib = !(ve && ve[0] == '0');
-    for (uint32_t i = 0; i < nr; i++) {
-        uint32_t fe[3];
-        const bool must = d.nrefs != 0;   /* refs the descriptor names itself decide the kernel; scanned candidates may be unrelated numbers */
-        if (!lagfx_a64_objects_read_entry(p, task, refs[i], fe)) { if (must) { free(blob); return false; } h = h * 1099511628211ull ^ 0xBADF00Dull; continue; }
-        h = h * 1099511628211ull ^ lagfx_a64_hash64(fe, sizeof fe);
-        uint32_t fl = 0, ff = 0; uint8_t *fb = lagfx_a64_read_payload(p, task, fe, &fl, &ff);   /* the function object's payload (library address / size) is what changes when the ref is reused */
-        if (!fb && must) { free(blob); return false; }
-        h = h * 1099511628211ull ^ (fb ? lagfx_a64_hash64(fb, fl) : 0xBADF00Eull); free(fb);
-        if (lib) { uint32_t ll = 0; uint8_t *lb = lagfx_a64_read_function_lib(p, task, refs[i], &ll, NULL); if (!lb && must) { free(blob); return false; }
-            h = h * 1099511628211ull ^ (lb ? lagfx_a64_hash64(lb, ll) : 0xBADF00Full); free(lb); }
-    }
-    free(blob);
-    *out = h; return true;
-}
-
 static lagfx_a64_cmp_kernel_t *kernel_get(lagfx_a64_cmp_t *c, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint32_t ib_w, uint32_t ib_h) {
-    uint64_t now = 0; const bool known = kernel_dep_stamp(p, task, ref, &now);
+    uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp(p, task, ref, &now);
     kcache_t *s = NULL; bool replaced = false;
     for (uint32_t i = 0; i < c->kn; i++) if (c->kc[i].used && !c->kc[i].dead && c->kc[i].task == task->id && c->kc[i].ref == ref) {
         if (known && c->kc[i].dep_ok && now == c->kc[i].dep) return &c->kc[i].k;   /* the same pipeline, descriptor and libraries it was resolved from */

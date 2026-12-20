@@ -144,6 +144,7 @@ typedef struct {
      * a PushConstant block (lagfx_spv_variant_instbase) and the pipeline layout that carries it (the SAME descriptor set layout, one VERTEX push range). Made on the first such draw; rc 0 = not tried, 1 = ready, -1 = cannot be made
      * (the draw stays refused). Cache key bit A64_KEY_IBR; the unaffected variants are never touched. Owned by this object. */
     struct { int rc; uint32_t *spv; size_t words; VkShaderModule vm; VkPipelineLayout pl; uint64_t hash; } ibr;
+    uint64_t dep, dep_exec; bool dep_ok;   /* lagfx_a64_pipeline_dep_stamp of what this object was resolved from (function ref entries / payloads / library bytes / root page); dep_exec = the exec that last verified it (verified at most once per exec). dep_ok false = no stamp (switch off at creation or not computable then): only the payload hash is checked */
     lagfx_pipeline_desc_t *built_desc;   /* the descriptor the MOST RECENTLY built VkPipeline of this object was made from (colour formats, n_color, raster-order flag, blend, samples as applied at build time); src.desc is only the base. Heap copy, owned; used by the exec-failure bundle so a replay builds the pipeline the exec really ran */
 } a64_pipe_t;
 
@@ -554,6 +555,10 @@ static void *make_dss(a64_run_t *r, lagfx_protocol_t *p, const lagfx_task_entry_
     return o;
 }
 
+/* Render pipeline object dependency check, DEFAULT ON; LAGFX_RENDER_PIPE_VERIFY_DEP=0 turns it off (pipeline_current then looks at the payload hash only, as before). Independent of the mirror
+ * lookup check (LAGFX_RES_LOOKUP_VERIFY_ROOT); the library bytes inside the stamp follow LAGFX_KCACHE_VERIFY_LIB like the compute kernel cache. Read at every call (tests switch it). */
+static bool render_dep_verify_enabled(void) { const char *e = getenv("LAGFX_RENDER_PIPE_VERIFY_DEP"); return !(e && e[0] == '0'); }
+
 static void *make_pipeline(a64_run_t *r, lagfx_protocol_t *p, const lagfx_task_entry_t *t, uint32_t ref, const uint32_t e[3]) {
     LAGFX_SUB_GUARD(LAGFX_SUB_DESC);
     if (!r->resolver) { CNT(p).pipeline_unresolved++; return NULL; }
@@ -564,6 +569,10 @@ static void *make_pipeline(a64_run_t *r, lagfx_protocol_t *p, const lagfx_task_e
     const bool resolved = r->resolver(r->resolver_ctx, p, t, ref, e, &pp->src);
     lagfx_hold_note(LAGFX_HOLD_RESOLVE, hold_t0, 0);
     if (!resolved) { CNT(p).pipeline_unresolved++; free(pp); return NULL; }
+    if (render_dep_verify_enabled()) {   /* the same bytes the resolver just read: a later change of any of them is noticed by pipeline_current */
+        pp->dep_ok = lagfx_a64_pipeline_dep_stamp(p, t, ref, &pp->dep), pp->dep_exec = CNT(p).execs;
+        if (!pp->dep_ok) p->diag2.exec.pipe.pipe_dep_unstamped++;
+    }
     return pp;
 }
 
@@ -836,8 +845,10 @@ static void reset_frag_tables(a64_run_t *r) {
     lagfx_a64_tile_reset(r->tile);
 }
 
-/* The guest rewrote the serialized payload under an unchanged object entry: the pipeline built from the old bytes is stale. The (task, ref) object is replaced
- * (a new generation); the old one and its VkPipelines are released through the deferred list (never under a recording or still-running command buffer). */
+/* The guest rewrote the serialized payload under an unchanged object entry, or what the payload POINTS AT changed (function ref entry, function payload, library bytes, address space): the
+ * pipeline built from the old bytes is stale. The (task, ref) object is replaced (a new generation); the old one and its VkPipelines are released through the existing retire path
+ * (obj_destroy_cb: deferred while an exec records / is in flight, parked while a compile runs; never under a recording or still-running command buffer). If the guest's current objects
+ * no longer resolve, get_pipe returns NULL and the draw is refused: the old pipeline is NOT used. The dependency stamp is verified at most once per exec per object. */
 static a64_pipe_t *pipeline_current(a64_run_t *r, lagfx_protocol_t *p, uint32_t ref) {
     a64_pipe_t *pp = get_pipe(r, p, r->task, ref);
     uint32_t e[3];
@@ -845,7 +856,19 @@ static a64_pipe_t *pipeline_current(a64_run_t *r, lagfx_protocol_t *p, uint32_t 
     if (pp && pp->src.blob_hash && lagfx_a64_objects_read_entry(p, r->task, ref, e) && lagfx_a64_payload_hash(p, r->task, e, &h) && h != pp->src.blob_hash) {
         lagfx_a64_objects_invalidate(r->objs, r->task->id, ref);
         p->diag2.exec.pipe.pipe_replaced++;
-        pp = get_pipe(r, p, r->task, ref);
+        return get_pipe(r, p, r->task, ref);
+    }
+    if (pp && pp->dep_ok && pp->dep_exec != CNT(p).execs && render_dep_verify_enabled()) {
+        uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp(p, r->task, ref, &now);
+        pp->dep_exec = CNT(p).execs;
+        if (known && now == pp->dep) return pp;
+        static _Atomic uint32_t lines;
+        if (atomic_fetch_add(&lines, 1u) < 8u)
+            LAGFX_LOG("g7-gpu-render-pipe-%s: task=%u pipe_ref=%u built(vs=%016llx fs=%016llx blob=%016llx) dep_then=%016llx dep_now=%016llx: the pipeline object is dropped and re-resolved (first 8 logged)",
+                      known ? "stale" : "unverifiable", r->task->id, ref, (unsigned long long)pp->src.vs_hash, (unsigned long long)pp->src.fs_hash, (unsigned long long)pp->src.blob_hash, (unsigned long long)pp->dep, (unsigned long long)now);
+        if (known) p->diag2.exec.pipe.pipe_dep_replaced++; else p->diag2.exec.pipe.pipe_dep_unverifiable++;
+        lagfx_a64_objects_invalidate(r->objs, r->task->id, ref);
+        return get_pipe(r, p, r->task, ref);
     }
     return pp;
 }
