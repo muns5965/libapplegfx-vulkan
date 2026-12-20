@@ -20,11 +20,13 @@
 #ifdef LAGFX_HAVE_VULKAN
 typedef struct { unsigned calls, ok; uint64_t vs[8], fs[8], blob[8]; uint64_t last_vs, last_fs; bool last_ok; } rcount_t;
 static rcount_t g_rc;
+static void (*g_post_resolve)(lagfx_protocol_t *, lagfx_task_entry_t *);   /* one-shot: runs right after the product resolver of the NEXT call succeeded (the guest's memory changes between the resolver's reads and the stamp) */
 static bool counting_resolver(void *ctx, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, const uint32_t entry[3], lagfx_a64_pipeline_src_t *out) {
     bool ok = lagfx_a64_pipeline_resolve(ctx, p, task, ref, entry, out);
     if (g_rc.calls < 8) { g_rc.vs[g_rc.calls] = ok ? out->vs_hash : 0; g_rc.fs[g_rc.calls] = ok ? out->fs_hash : 0; g_rc.blob[g_rc.calls] = ok ? out->blob_hash : 0; }
     g_rc.last_ok = ok; if (ok) g_rc.last_vs = out->vs_hash, g_rc.last_fs = out->fs_hash;
     g_rc.calls++; g_rc.ok += ok;
+    if (ok && g_post_resolve) { void (*f)(lagfx_protocol_t *, lagfx_task_entry_t *) = g_post_resolve; g_post_resolve = NULL; f(p, (lagfx_task_entry_t *)task); }
     return ok;
 }
 static int g_ctl, g_def;
@@ -125,6 +127,109 @@ static void make_space_b(void) {
     memset(g_mem + ((uint64_t)ZERO_PFN << 14), 0, 0x4000);
 }
 
+
+/* review point (a): the vertex function's library address (first 8 bytes of its function payload {u64 va, u32 len, ...}) is moved to an unmapped address: its library cannot be read, so the stamp
+ * cannot be computed. The object table entry, the pipeline payload and every other byte stay as they are (the render object table is keyed by the task's root, so the root is not touched). */
+static uint8_t *fn_payload(uint32_t ref) {
+    uint32_t e[3]; memcpy(e, g_mem + ((uint64_t)DATA_PFN0 << 14) + 0x100u + ref * 12u, 12);
+    uint64_t va = (uint64_t)e[2] << 32 | e[1];
+    return g_mem + ((uint64_t)(DATA_PFN0 + (va >> 14)) << 14) + (va & 0x3fffu);
+}
+static uint64_t g_saved_va;
+static void hook_lib_unreadable(lagfx_protocol_t *p, lagfx_task_entry_t *t) { (void)p; (void)t; uint8_t *f = fn_payload(REF_FN_TRI_A); memcpy(&g_saved_va, f, 8); uint64_t bad = 0x4000000ull; memcpy(f, &bad, 8); }
+static void restore_lib(void) { memcpy(fn_payload(REF_FN_TRI_A), &g_saved_va, 8); }
+
+/* ---- review point (b): valid texture bindings after a REDEFINE through the REAL exec path (lagfx_a64_res_lookup refuses an object built under another root) ----
+ * A linear texture (ref 40) that no resource list names is sampled by pass draws. Pass-start prescan (arm64_exec_run.c prescan_pass_textures) re-resolves the textures a pass binds, but only the ones in the
+ * SAME segment as the pass start; a pass that continues into a following segment (info.cont) binds its textures there, after the pass opened. Space C = space A's mapping under another root pfn. */
+#define ROOT_C 100u
+#define TOP_C  101u
+#define LEAF_C 102u
+static void make_space_c(void) {
+    put32((uint64_t)ROOT_C << 14, TOP_C); put32(((uint64_t)ROOT_C << 14) + 4, 2); put32((uint64_t)TOP_C << 14, LEAF_C);
+    for (uint32_t v = 0; v < NVPN; v++) put32(((uint64_t)LEAF_C << 14) + 4u * v, DATA_PFN0 + v);
+}
+static uint32_t g_segoff, g_nseg, g_seg_off[2], g_seg_len[2];   /* each exec buffer is one segment: (offset, length) pairs of the 0x20 command */
+static void seg_put(uint32_t info) { memcpy(g_cb, &g_cbn, 4); memcpy(g_cb + 4, &info, 4); va_write(VA_CMD + g_segoff, g_cb, g_cbn); g_seg_off[g_nseg] = VA_CMD + g_segoff, g_seg_len[g_nseg] = g_cbn; g_nseg++; g_segoff += (g_cbn + 15u) & ~15u; }
+/* exec(): the harness's resource list (g_res_tex / g_res_lin / g_extra_refs), but with g_nseg buffers */
+static void exec_segs(lagfx_protocol_t *p) {
+    static const uint32_t refs[] = { REF_TEX, REF_TEX2, REF_PIPE_TRI, REF_BUF_POS, REF_BUF_UV, REF_BUF_MAT, REF_FN_TRI_A, REF_PIPE_TRI2, REF_PIPE_TEX };
+    const uint32_t nr = g_res_tex ? 9u : 8u;
+    uint32_t w[3 + 2 * 28 + 8], n = 0;
+    w[n++] = 1; w[n++] = nr; w[n++] = g_nseg;
+    for (uint32_t i = 0; i < nr; i++) { w[n++] = refs[i]; w[n++] = 0; }
+    for (uint32_t i = 0; i < g_nseg; i++) { uint64_t off = g_seg_off[i], l = g_seg_len[i]; memcpy(w + n, &off, 8); n += 2; memcpy(w + n, &l, 8); n += 2; }
+    submit(p, 0x43, 0, w, n);
+}
+#define SEG_MORE (1u << 16)
+#define SEG_CONT (1u << 8)
+static const uint32_t g_vb[3] = { REF_BUF_POS, REF_BUF_UV, REF_BUF_MAT };
+/* one segment: pass + draw sampling `ref` (the prescan of the pass sees the binding) */
+static void x_single(lagfx_protocol_t *p, uint32_t ref) {
+    cb_reset(); cb_pass(REF_TEX2, 2, B4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE_TEX); cb_bufs(125, 0, g_vb, 3); cb_refs(114, 0, &ref, 1); cb_draw(4, 0, 4);
+    g_segoff = g_nseg = 0; seg_put(0); exec_segs(p);
+}
+/* two segments of ONE pass: the first opens the pass (no binding of `ref1` unless ref1 != 0), the continuing second one binds `ref2` and draws */
+static void x_multi(lagfx_protocol_t *p, uint32_t ref1, uint32_t ref2) {
+    g_segoff = g_nseg = 0;
+    cb_reset(); cb_pass(REF_TEX2, 2, B4); cb_viewport(RT_W, RT_H); cb_pipeline(REF_PIPE_TEX); cb_bufs(125, 0, g_vb, 3);
+    if (ref1) { cb_refs(114, 0, &ref1, 1); cb_draw(4, 0, 4); }
+    seg_put(SEG_MORE);
+    cb_reset(); cb_refs(114, 0, &ref2, 1); cb_draw(4, 0, 4);
+    seg_put(SEG_CONT);
+    exec_segs(p);
+}
+typedef struct { uint64_t draws, unbound, refused, root_changed; } xsnap_t;
+static xsnap_t xsnap(lagfx_protocol_t *p) { xsnap_t s = { RUNC(p).draws, PIPE(p).desc_unbound, lagfx_a64_res_stats(p)->lookup_root_refused, lagfx_a64_res_stats(p)->root_changed }; return s; }
+static xsnap_t g_xa, g_xb;
+static void xjudge(const char *tag, const char *what, bool ok) {
+    if (!ok) printf("  [debug] draws %llu->%llu unbound %llu->%llu refused %llu->%llu root_changed %llu->%llu\n", U(g_xa.draws), U(g_xb.draws), U(g_xa.unbound), U(g_xb.unbound), U(g_xa.refused), U(g_xb.refused), U(g_xa.root_changed), U(g_xb.root_changed));
+    printf("%s UT-A-exec %s: %s\n", ok ? "PASS" : "FAIL", tag, what);
+    if (!ok) g_def++;
+}
+static void run_redefine_exec_cases(void) {
+    static const uint32_t REF = 40u, REF_NEVER = 41u;
+    g_res_tex = g_res_lin = true; g_lin_n = 0;
+    lagfx_task_entry_t *t; lagfx_protocol_t *p = new_task(&t);
+    make_space_c();
+    put_buffer_object(REF_LBUF, 0x260, 0x4000, VPN_LBUF);
+    put_linear_fmt(REF, 0xf00, REF_LBUF, 80, 256, 100);
+    put_linear_fmt(REF_NEVER, 0xf40, REF_LBUF, 80, 256, 100);
+    lin_fill(4, 256, 100, 0);
+    xsnap_t a, b;
+    x_single(p, REF);
+    CONTROL(RUNC(p).draws == 1 && PIPE(p).desc_unbound == 0, "X0: first draw (draws %llu unbound %llu)", U(RUNC(p).draws), U(PIPE(p).desc_unbound));
+    lin_check(p, t, 80, 0);
+    /* X1 control: no re-define, the continuing segment binds the (mirrored) texture */
+    a = xsnap(p); x_multi(p, 0, REF); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X1 no re-define, texture bound only in the continuing segment", "drawn, not refused", b.draws == a.draws + 1 && b.unbound == a.unbound && b.refused == a.refused);
+    /* the task is re-defined into space C (same objects, other root) */
+    t->root_page_pfn = ROOT_C; lin_fill(4, 256, 100, 1);
+    a = xsnap(p); x_single(p, REF); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X2 after re-define, pass-start prescan sees the binding", "drawn with the texture re-interpreted under the new root, nothing refused",
+           b.draws == a.draws + 1 && b.unbound == a.unbound && b.refused == a.refused && b.root_changed > a.root_changed);
+    lin_check(p, t, 80, 1);
+    a = xsnap(p); x_multi(p, REF, REF); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X3 same ref bound in both segments of the pass (first segment prescanned)", "both draws done, nothing refused", b.draws == a.draws + 2 && b.unbound == a.unbound && b.refused == a.refused);
+    /* back to space A: the texture object now belongs to space C */
+    t->root_page_pfn = ROOT_PFN; lin_fill(4, 256, 100, 2);
+    a = xsnap(p); x_multi(p, 0, REF); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X4 after re-define, texture bound ONLY in the continuing segment and not listed", "INTENDED refusal: lookup refused (counted), draw not made, binding reported unbound; the old-root object is not used",
+           b.draws == a.draws && b.unbound > a.unbound && b.refused > a.refused);
+    a = xsnap(p); x_multi(p, 0, REF); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X4b the refusal repeats while nothing re-interprets the ref (no silent self-heal inside a continuing segment)", "refused again", b.draws == a.draws && b.refused > a.refused);
+    a = xsnap(p); x_single(p, REF); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X5 next exec whose pass start sees the ref (self-heal)", "drawn, re-interpreted under the current root", b.draws == a.draws + 1 && b.unbound == a.unbound && b.refused == a.refused);
+    lin_check(p, t, 80, 2);
+    a = xsnap(p); x_multi(p, 0, REF); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X6 continuing-segment binding after the heal", "drawn, not refused", b.draws == a.draws + 1 && b.unbound == a.unbound && b.refused == a.refused);
+    /* X7: a ref the mirror never held is NOT a root refusal (the old behaviour for an unprepared ref): reported unbound, lookup_root_refused unchanged */
+    a = xsnap(p); x_multi(p, 0, REF_NEVER); b = xsnap(p); g_xa = a, g_xb = b;
+    xjudge("X7 continuing-segment binding of a ref the mirror never created", "unbound as before, not counted as a root refusal", b.draws == a.draws && b.unbound > a.unbound && b.refused == a.refused);
+    lagfx_a64_exec_drop_task(p, 1); lagfx_a64_exec_free(p); pfree(p);
+    g_res_tex = g_res_lin = false; g_lin_n = 3;
+}
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     g_dev = make_device();
@@ -193,6 +298,48 @@ int main(void) {
         if (early || !late) g_def++;
         lagfx_a64_exec_free(p6); pfree(p6);
     }
+
+    /* B7 (review point a): the stamp cannot be computed when the pipeline is first built (the guest's memory changed between the resolver's reads and the stamp: here the library address of the vertex function
+     * is unreadable right after the resolver succeeded). pipeline_current must not give up the dependency check for good: while the stamp stays unknowable nothing is
+     * replaced (no churn per exec); as soon as it can be computed the object is replaced ONCE by one built and stamped from what the guest has now; a later change of the library is then noticed. */
+    if (g_flip_off) {
+        lagfx_task_entry_t *t7; lagfx_protocol_t *p7 = new_task(&t7);
+        memset(&g_rc, 0, sizeof g_rc);
+        lagfx_a64_exec_set_pipeline_resolver(p7, counting_resolver, NULL);
+        g_post_resolve = hook_lib_unreadable;
+        tri_exec(p7, REF_PIPE_TRI, 3, 3, false);                         /* built (resolver ok), then the stamp is attempted in space U */
+        const bool built = g_rc.calls == 1 && g_rc.ok == 1 && PIPE(p7).pipes_built == 1 && PIPE(p7).pipe_dep_unstamped == 1;
+        tri_exec(p7, REF_PIPE_TRI, 3, 3, false); tri_exec(p7, REF_PIPE_TRI, 3, 3, false);   /* the stamp is still unknowable */
+        const bool quiet = g_rc.calls == 1 && PIPE(p7).pipe_dep_late_replaced == 0 && PIPE(p7).pipe_replaced == 0 && PIPE(p7).pipe_dep_replaced == 0 && PIPE(p7).pipe_dep_unverifiable == 0;
+        restore_lib();
+        tri_exec(p7, REF_PIPE_TRI, 3, 3, false);                         /* the stamp is computable now: replaced once */
+        const bool late = g_rc.calls == 2 && g_rc.last_ok && PIPE(p7).pipe_dep_late_replaced == 1 && PIPE(p7).pipes_built == 2 && PIPE(p7).pipe_dep_unstamped == 1;
+        tri_exec(p7, REF_PIPE_TRI, 3, 3, false); tri_exec(p7, REF_PIPE_TRI, 3, 3, false);
+        const bool once = g_rc.calls == 2 && PIPE(p7).pipe_dep_late_replaced == 1;
+        mod_flip();                                                      /* the library bytes change in place: the checks have resumed */
+        tri_exec(p7, REF_PIPE_TRI, 3, 3, false);
+        const bool resumed = g_rc.calls == 3 && PIPE(p7).pipe_dep_replaced == 1;
+        const bool ok7 = built && quiet && late && once && resumed;
+        printf("%s UT-B B7 stamp unknowable at creation: built-unstamped %d, no churn while unknowable %d, replaced once when computable %d (late replaced %llu), no repeat %d, library change noticed afterwards %d (dep replaced %llu); resolver calls in total %u (want 3)\n",
+               ok7 ? "PASS" : "FAIL", built, quiet, late, U(PIPE(p7).pipe_dep_late_replaced), once, resumed, U(PIPE(p7).pipe_dep_replaced), g_rc.calls);
+        if (!ok7) g_def++;
+        lagfx_a64_exec_free(p7); pfree(p7);
+    }
+    /* B8: LAGFX_RENDER_PIPE_VERIFY_DEP=0 at creation is the intended "no stamp" case: nothing is retried, nothing is counted as unstamped */
+    {
+        lagfx_task_entry_t *t8; lagfx_protocol_t *p8 = new_task(&t8);
+        memset(&g_rc, 0, sizeof g_rc);
+        lagfx_a64_exec_set_pipeline_resolver(p8, counting_resolver, NULL);
+        setenv("LAGFX_RENDER_PIPE_VERIFY_DEP", "0", 1);
+        tri_exec(p8, REF_PIPE_TRI, 3, 3, false);
+        unsetenv("LAGFX_RENDER_PIPE_VERIFY_DEP");
+        tri_exec(p8, REF_PIPE_TRI, 3, 3, false); tri_exec(p8, REF_PIPE_TRI, 3, 3, false);
+        const bool ok8 = g_rc.calls == 1 && PIPE(p8).pipe_dep_unstamped == 0 && PIPE(p8).pipe_dep_late_replaced == 0 && PIPE(p8).pipe_dep_replaced == 0;
+        printf("%s UT-B B8 switch off at creation: no stamp, no retry, no counters (resolver calls %u, unstamped %llu, late %llu)\n", ok8 ? "PASS" : "FAIL", g_rc.calls, U(PIPE(p8).pipe_dep_unstamped), U(PIPE(p8).pipe_dep_late_replaced));
+        if (!ok8) g_def++;
+        lagfx_a64_exec_free(p8); pfree(p8);
+    }
+    run_redefine_exec_cases();
     if (g_ctl) return 2;
     printf("UT-B: %s\n", g_def ? "stale render pipeline REPRODUCED" : "not reproduced");
     lagfx_device_free(g_dev); free(g_mem);
