@@ -276,6 +276,7 @@ typedef struct {
 bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj_t *o, lagfx_a64_mapped_info_t *out);
 /* The task entry's mirror object (NULL if never created); no side effects. For tests / diagnostics. */
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref);
+lagfx_a64_obj_t *lagfx_a64_res_lookup_probe(lagfx_protocol_t *p, uint32_t task, uint32_t ref);   /* same answer, a root refusal is neither counted nor logged (prescan only) */
 bool lagfx_fmt53_rawhalf(void);   /* LAGFX_FMT53_RAWHALF=1, default OFF */
 bool lagfx_fmt53_uintview(void);  /* LAGFX_FMT53_UINTVIEW=1, default OFF: R32_UINT view of the Metal-53 description (wins over rawhalf) */
 const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n);   /* test only: raw bits of a mapped 123 view after a dispatch */

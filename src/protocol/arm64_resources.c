@@ -91,6 +91,7 @@ void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) { (void)p; (voi
 bool lagfx_a64_res_busy(lagfx_protocol_t *p) { (void)p; return false; }
 void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *l, uint64_t *c, uint64_t *d) { (void)p; if (l) *l = 0; if (c) *c = 0; if (d) *d = 0; }
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { (void)p; (void)task; (void)ref; return NULL; }
+lagfx_a64_obj_t *lagfx_a64_res_lookup_probe(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { (void)p; (void)task; (void)ref; return NULL; }
 const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n) { (void)o; if (n) *n = 0; return NULL; }
 bool lagfx_a64_res_diagnose(lagfx_protocol_t *p, uint32_t task, uint32_t ref, lagfx_a64_texdiag_t *o) { (void)p; (void)task; (void)ref; if (o) memset(o, 0, sizeof *o); return false; }
 bool lagfx_a64_res_prepare_sampled(lagfx_a64_rexec_t *x, uint32_t ref) { (void)x; (void)ref; return false; }
@@ -3446,20 +3447,23 @@ void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *live, uint64_t *created
  * DEFAULT ON; LAGFX_RES_LOOKUP_VERIFY_ROOT=0 turns the check off (the old object is returned, as before). Independent of LAGFX_RENDER_PIPE_VERIFY_DEP. Read at every call (tests switch it). */
 static bool lookup_verify_root_enabled(void) { const char *e = getenv("LAGFX_RES_LOOKUP_VERIFY_ROOT"); return !(e && e[0] == '0'); }
 
-lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref) {
+static lagfx_a64_obj_t *res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref, bool note) {
     mgr2_t *m = p ? p->a64_res : NULL;
     lagfx_a64_obj_t *o = m ? obj_find(m, task, ref) : NULL;
     if (m && !o) OT(m).obj_lookup_miss++;
     if (o && lookup_verify_root_enabled()) {
         const lagfx_task_entry_t *t = lagfx_protocol_find_task(p, task);
         if (t && o->root_pfn != t->root_page_pfn) {   /* proven mismatch only: an unknown task is not judged here */
-            m->st.lookup_root_refused++;
-            root_note("lookup refused", o, t->root_page_pfn);
+            if (note) m->st.lookup_root_refused++, root_note("lookup refused", o, t->root_page_pfn);
             return NULL;
         }
     }
     return o;
 }
+lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { return res_lookup(p, task, ref, true); }
+/* The same answer without the refusal being counted or logged: for the pass-start prescan, which asks "does the mirror hold a current object for this ref?" only to decide whether it has to be (re)prepared
+ * right now. That question is not a binding that was refused (lookup_root_refused counts the bindings of a pass that went unbound). */
+lagfx_a64_obj_t *lagfx_a64_res_lookup_probe(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { return res_lookup(p, task, ref, false); }
 
 /* Names the reason texture handle (task, ref) has no usable mirror object. Read-only: the guest's object table entry is re-read and its payload peeked (format /
  * extent for the log; the offsets repeat obj_make's, which is the only place that decides what is creatable: the creation failure itself comes from the memo

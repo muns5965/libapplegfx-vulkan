@@ -145,7 +145,7 @@ typedef struct {
      * a PushConstant block (lagfx_spv_variant_instbase) and the pipeline layout that carries it (the SAME descriptor set layout, one VERTEX push range). Made on the first such draw; rc 0 = not tried, 1 = ready, -1 = cannot be made
      * (the draw stays refused). Cache key bit A64_KEY_IBR; the unaffected variants are never touched. Owned by this object. */
     struct { int rc; uint32_t *spv; size_t words; VkShaderModule vm; VkPipelineLayout pl; uint64_t hash; } ibr;
-    uint64_t dep, dep_exec; bool dep_ok;   /* lagfx_a64_pipeline_dep_stamp of what this object was resolved from (function ref entries / payloads / library bytes / root page); dep_exec = the exec that last verified it (verified at most once per exec). dep_ok false = no stamp (switch off at creation or not computable then): only the payload hash is checked */
+    uint64_t dep, dep_exec; bool dep_ok, dep_pending;   /* lagfx_a64_pipeline_dep_stamp of what this object was resolved from (function ref entries / payloads / library bytes / root page); dep_exec = the exec that last verified it (verified at most once per exec). dep_ok false = no stamp (switch off at creation or not computable then): only the payload hash is checked */
     lagfx_pipeline_desc_t *built_desc;   /* the descriptor the MOST RECENTLY built VkPipeline of this object was made from (colour formats, n_color, raster-order flag, blend, samples as applied at build time); src.desc is only the base. Heap copy, owned; used by the exec-failure bundle so a replay builds the pipeline the exec really ran */
 } a64_pipe_t;
 
@@ -572,7 +572,7 @@ static void *make_pipeline(a64_run_t *r, lagfx_protocol_t *p, const lagfx_task_e
     if (!resolved) { CNT(p).pipeline_unresolved++; free(pp); return NULL; }
     if (render_dep_verify_enabled()) {   /* the same bytes the resolver just read: a later change of any of them is noticed by pipeline_current */
         pp->dep_ok = lagfx_a64_pipeline_dep_stamp(p, t, ref, &pp->dep), pp->dep_exec = CNT(p).execs;
-        if (!pp->dep_ok) p->diag2.exec.pipe.pipe_dep_unstamped++;
+        if (!pp->dep_ok) pp->dep_pending = true, p->diag2.exec.pipe.pipe_dep_unstamped++;   /* dep_pending: verification was on but there is no stamp: pipeline_current tries again (late stamp); with the switch off at creation it stays false = intentionally unstamped */
     }
     return pp;
 }
@@ -865,6 +865,23 @@ static a64_pipe_t *pipeline_current(a64_run_t *r, lagfx_protocol_t *p, uint32_t 
         lagfx_a64_objects_invalidate(r->objs, r->task->id, ref);
         p->diag2.exec.pipe.pipe_replaced++;
         return get_pipe(r, p, r->task, ref);
+    }
+    if (pp && !pp->dep_ok && pp->dep_pending && pp->dep_exec != CNT(p).execs && render_dep_verify_enabled()) {
+        /* Built while the stamp could not be computed (the guest's memory changed between the resolver's reads and the stamp, or something the stamp reads was not readable yet). Nothing proves what
+         * the object was built from, so the check cannot simply start from the current bytes. Once per exec the stamp is tried again: while it stays unknowable nothing is replaced (no churn, the payload hash
+         * check above still applies); as soon as it can be computed the object is replaced ONCE by one that the resolver builds from the guest's current objects and that is stamped from the same bytes. */
+        uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp(p, r->task, ref, &now);
+        pp->dep_exec = CNT(p).execs;
+        if (known) {
+            static _Atomic uint32_t lines;
+            if (atomic_fetch_add(&lines, 1u) < 8u)
+                LAGFX_LOG("g7-gpu-render-pipe-late-stamp: task=%u pipe_ref=%u built(vs=%016llx fs=%016llx blob=%016llx) without a dependency stamp, computable now (dep_now=%016llx): the pipeline object is dropped and re-resolved once (first 8 logged)",
+                          r->task->id, ref, (unsigned long long)pp->src.vs_hash, (unsigned long long)pp->src.fs_hash, (unsigned long long)pp->src.blob_hash, (unsigned long long)now);
+            p->diag2.exec.pipe.pipe_dep_late_replaced++;
+            lagfx_a64_objects_invalidate(r->objs, r->task->id, ref);
+            return get_pipe(r, p, r->task, ref);
+        }
+        return pp;
     }
     if (pp && pp->dep_ok && pp->dep_exec != CNT(p).execs && render_dep_verify_enabled()) {
         uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp(p, r->task, ref, &now);
@@ -3130,7 +3147,7 @@ static void prescan_pass_textures(a64_run_t *r, lagfx_protocol_t *p, const uint8
             if (count > A64_MAX_FB || (uint64_t)n < 8ull + 4ull * count) { q += sz; continue; }
             for (uint32_t i = 0; i < count; i++) {
                 uint32_t ref = lagfx_le32(rec + 8 + 4 * i);
-                if (ref && !lagfx_a64_res_lookup(p, r->task->id, ref)) CNT(p).ext_tex_prepared++;
+                if (ref && !lagfx_a64_res_lookup_probe(p, r->task->id, ref)) CNT(p).ext_tex_prepared++;
                 if (ref) (void)lagfx_a64_res_prepare_sampled(r->x, ref);
             }
         }

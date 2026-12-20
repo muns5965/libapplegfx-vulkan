@@ -31,6 +31,21 @@ static void run_exec(lagfx_protocol_t *p, uint32_t task, const uint32_t (*res)[2
     lagfx_a64_status_t st = lagfx_a64_res_end(x);
     while (st == LAGFX_A64_PENDING) st = lagfx_a64_res_poll(p, 100);
 }
+typedef struct { const lagfx_a64_obj_t *probe_before, *l1, *l2; bool prepare, twice; } prep_t;
+static void run_exec_x(lagfx_protocol_t *p, uint32_t task, const uint32_t (*res)[2], uint32_t n, void (*mid)(lagfx_protocol_t *, lagfx_a64_rexec_t *, void *), void *mctx) {
+    lagfx_a64_rexec_t *x = lagfx_a64_res_begin(p, task, (const uint8_t *)res, n);
+    if (!x) { puts("CONTROL-FAIL: res_begin refused"); exit(2); }
+    if (mid) mid(p, x, mctx);
+    lagfx_a64_status_t st = lagfx_a64_res_end(x);
+    while (st == LAGFX_A64_PENDING) st = lagfx_a64_res_poll(p, 100);
+}
+static void mid_prepare(lagfx_protocol_t *p, lagfx_a64_rexec_t *x, void *c) {   /* prescan_pass_textures: probe, prepare; then the pass binds the ref (lookup), once or twice */
+    prep_t *m = c;
+    m->probe_before = lagfx_a64_res_lookup_probe(p, 2, REF_T);
+    if (m->prepare) (void)lagfx_a64_res_prepare_sampled(x, REF_T);
+    m->l1 = lagfx_a64_res_lookup(p, 2, REF_T);
+    if (m->twice) m->l2 = lagfx_a64_res_lookup(p, 2, REF_T);
+}
 static int g_ctl_fail, g_defect;
 #define CONTROL(c, ...) do { if (!(c)) { g_ctl_fail++; printf("CONTROL-FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 
@@ -96,6 +111,33 @@ static int run_A(void) {
         run_exec(p, 2, both, 1, o, g3, m3, NULL, NULL);
         const lagfx_a64_obj_t *la2 = lagfx_a64_res_lookup(p, 2, REF_T);
         CONTROL(la2 && la2->root_pfn == PFN_ROOT(0) && g3[0] != g2[0] && g3[0] != g1[0] && m3[0] == BYTE_A, "A5: space A again: lookup %p root 0x%llx gen %llu (B %llu, first A %llu) bytes 0x%02x (want a NEW object with A's 0xAA)", (const void *)la2, la2 ? (unsigned long long)la2->root_pfn : 0ull, la2 ? (unsigned long long)la2->gen : 0ull, (unsigned long long)g2[0], (unsigned long long)g1[0], m3[0]);
+    }
+    /* A6 (review point b): the pass-start prescan prepares the ref (lagfx_a64_res_prepare_sampled, what prescan_pass_textures calls) after the re-define although the exec's list does not name it: every later lookup of the pass
+     * (the same ref bound again, a following draw) returns that object, nothing is refused. The prescan's own probe (lagfx_a64_res_lookup_probe) refuses the old-root object but does not count it. */
+    {
+        lagfx_protocol_t *p = new_proto(); lagfx_a64_obj_t *o[1]; uint64_t g[1]; run_exec(p, 2, both, 1, o, g, NULL, NULL, NULL);
+        cmd_0x38(p, 2, PFN_ROOT(1)); cmd_0x44(p, 2);
+        const uint64_t r0 = lagfx_a64_res_stats(p)->lookup_root_refused;
+        prep_t m = { NULL, NULL, NULL, true, true };
+        run_exec_x(p, 2, other, 1, mid_prepare, &m);
+        CONTROL((m.probe_before == NULL || !lagfx_a64_res_lookup_verify_on()) && m.l1 && m.l1 == m.l2 && m.l1->root_pfn == PFN_ROOT(1) && m.l1->gen != g[0], "A6: prepared ref: probe before %p, lookups %p / %p (root 0x%llx gen %llu, old gen %llu)", (const void *)m.probe_before, (const void *)m.l1, (const void *)m.l2, m.l1 ? (unsigned long long)m.l1->root_pfn : 0ull, m.l1 ? (unsigned long long)m.l1->gen : 0ull, (unsigned long long)g[0]);
+        CONTROL(lagfx_a64_res_stats(p)->lookup_root_refused == r0 || !lagfx_a64_res_lookup_verify_on(), "A6: lookup_root_refused %llu -> %llu: the prescan probe or a valid binding was counted as a refusal", (unsigned long long)r0, (unsigned long long)lagfx_a64_res_stats(p)->lookup_root_refused);
+    }
+    /* A7: a ref no exec of the new space lists or prepares stays refused (counted per refused binding, not per probe); the next exec that prepares it heals it, and the heal stays for later execs that do not mention it */
+    if (lagfx_a64_res_lookup_verify_on()) {
+        lagfx_protocol_t *p = new_proto(); lagfx_a64_obj_t *o[1]; uint64_t g[1]; run_exec(p, 2, both, 1, o, g, NULL, NULL, NULL);
+        cmd_0x38(p, 2, PFN_ROOT(1)); cmd_0x44(p, 2);
+        const uint64_t r0 = lagfx_a64_res_stats(p)->lookup_root_refused;
+        (void)lagfx_a64_res_lookup_probe(p, 2, REF_T);
+        CONTROL(lagfx_a64_res_stats(p)->lookup_root_refused == r0, "A7: the probe was counted as a refusal");
+        const lagfx_a64_obj_t *l1 = lagfx_a64_res_lookup(p, 2, REF_T), *l2 = lagfx_a64_res_lookup(p, 2, REF_T);
+        CONTROL(!l1 && !l2 && lagfx_a64_res_stats(p)->lookup_root_refused == r0 + 2u, "A7: two bindings of an unprepared ref: %p / %p refused %llu (want NULL NULL +2)", (const void *)l1, (const void *)l2, (unsigned long long)(lagfx_a64_res_stats(p)->lookup_root_refused - r0));
+        prep_t m = { NULL, NULL, NULL, true, false };
+        run_exec_x(p, 2, other, 1, mid_prepare, &m);   /* the heal: a later exec's pass start prepares the ref */
+        const lagfx_a64_obj_t *h = lagfx_a64_res_lookup(p, 2, REF_T);
+        run_exec(p, 2, other, 1, NULL, NULL, NULL, NULL, NULL);   /* an exec that does not mention the ref */
+        const lagfx_a64_obj_t *h2 = lagfx_a64_res_lookup(p, 2, REF_T);
+        CONTROL(h && h == m.l1 && h == h2 && h->root_pfn == PFN_ROOT(1) && lagfx_a64_res_stats(p)->lookup_root_refused == r0 + 2u, "A7: after the heal lookup %p / %p (prepared %p), refused %llu (want +2 only)", (const void *)h, (const void *)h2, (const void *)m.l1, (unsigned long long)(lagfx_a64_res_stats(p)->lookup_root_refused - r0));
     }
     if (g_ctl_fail) return 2;
     printf("UT-A: %s\n", g_defect ? "stale object returned by lagfx_a64_res_lookup REPRODUCED" : "not reproduced");
