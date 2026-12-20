@@ -3438,10 +3438,26 @@ void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *live, uint64_t *created
     if (destroyed) *destroyed = m ? m->st.destroyed : 0;
 }
 
+/* Read-only lookup of the render pass (texture bindings, tile bindings). An object built under another root_page_pfn than its task has now belongs to the OLD address space (the task was re-defined
+ * by 0x38 and the ref was not resolved again yet): it is NOT returned. It is neither destroyed here (a submitted GPU job may still sample it: it is retired by obj_resolve's root-change path
+ * through obj_release, deferred while the GPU may use it) nor replaced by a new mirror (creating + uploading inside a pass would record copies into it). Re-interpretation in the new address space
+ * is obj_resolve's job and happens before the pass opens for the textures the pass names (prescan_pass_textures -> lagfx_a64_res_prepare_sampled) and for the resource list; a binding that was
+ * not prepared that way is REFUSED here (NULL: the caller reports it unbound, counted lookup_root_refused, first lines logged), never answered with the old object and never with another one.
+ * DEFAULT ON; LAGFX_RES_LOOKUP_VERIFY_ROOT=0 turns the check off (the old object is returned, as before). Independent of LAGFX_RENDER_PIPE_VERIFY_DEP. Read at every call (tests switch it). */
+static bool lookup_verify_root_enabled(void) { const char *e = getenv("LAGFX_RES_LOOKUP_VERIFY_ROOT"); return !(e && e[0] == '0'); }
+
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref) {
     mgr2_t *m = p ? p->a64_res : NULL;
     lagfx_a64_obj_t *o = m ? obj_find(m, task, ref) : NULL;
     if (m && !o) OT(m).obj_lookup_miss++;
+    if (o && lookup_verify_root_enabled()) {
+        const lagfx_task_entry_t *t = lagfx_protocol_find_task(p, task);
+        if (t && o->root_pfn != t->root_page_pfn) {   /* proven mismatch only: an unknown task is not judged here */
+            m->st.lookup_root_refused++;
+            root_note("lookup refused", o, t->root_page_pfn);
+            return NULL;
+        }
+    }
     return o;
 }
 

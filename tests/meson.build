@@ -4825,7 +4825,8 @@ if fs.is_file(meson.current_source_dir() / 'arm64-root-redefine-tex-lavapipe.c')
 endif
 
 # Render-path caches after a task re-define (0x38): UT-A / UT-C (mirror lookup, same-pfn re-define) and UT-B (render pipeline vs function ref / library change). docs/research/redefine-render-cache-audit.md section 5.
-# Defect rows go through mutation-expect.sh: exit 1 + the named FAIL line = EXPECTEDFAIL; exit 2 (a control failed) or any other status = UNEXPECTEDPASS = FAIL.
+# UT-A / UT-B are ordinary tests now (the fixes are in: LAGFX_RES_LOOKUP_VERIFY_ROOT / LAGFX_RENDER_PIPE_VERIFY_DEP, both default on). The MUTATION rows switch ONE fix off and must reproduce the defect:
+# they go through mutation-expect.sh (exit 1 + the named FAIL line = expected; exit 2 (a control failed), a crash or a pass = FAIL).
 if fs.is_file(meson.current_source_dir() / 'arm64-render-redefine-stale-unit.c') and vulkan_dep.found()
   render_redefine_stale = executable('arm64-render-redefine-stale-unit',
     'arm64-render-redefine-stale-unit.c',
@@ -4833,8 +4834,10 @@ if fs.is_file(meson.current_source_dir() / 'arm64-render-redefine-stale-unit.c')
     dependencies : [libapplegfx_vulkan_dep, vulkan_dep, dependency('threads')],
     build_by_default : true,
   )
-  test('render re-define UT-A: lagfx_a64_res_lookup after 0x38 returns the OLD-root mirror object (lavapipe, EXPECTEDFAIL documents the defect)', mut_sh,
-    args : [mut_wrap, '-e', 'FAIL UT-A A1 .*built under the OLD root_pfn', '-e', 'FAIL UT-A A2 .*built under the OLD root_pfn', '--', render_redefine_stale, 'A'], should_fail : true, timeout : 120)
+  test('render re-define UT-A: lagfx_a64_res_lookup refuses an object built under the old root after 0x38, A->B->A (lavapipe)', render_redefine_stale, args : ['A'], timeout : 120)
+  test('render re-define UT-A MUTATION LAGFX_RES_LOOKUP_VERIFY_ROOT=0 must reproduce the stale lookup (lavapipe)', mut_sh,
+    args : [mut_wrap, '-e', 'FAIL UT-A A1 .*built under the OLD root_pfn', '-e', 'FAIL UT-A A2 .*built under the OLD root_pfn', '--', render_redefine_stale, 'A'],
+    env : ['LAGFX_RES_LOOKUP_VERIFY_ROOT=0'], should_fail : true, timeout : 120)
   test('render re-define UT-C: same-pfn re-define characterization (lavapipe)', render_redefine_stale, args : ['C'], timeout : 120)
 endif
 if fs.is_file(meson.current_source_dir() / 'arm64-render-pipeline-stale-unit.c') and vulkan_dep.found()
@@ -4845,8 +4848,10 @@ if fs.is_file(meson.current_source_dir() / 'arm64-render-pipeline-stale-unit.c')
     c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
     build_by_default : true,
   )
-  test('render re-define UT-B: render pipeline_current ignores function ref / library changes (lavapipe, EXPECTEDFAIL documents the defect)', mut_sh,
-    args : [mut_wrap, '-e', 'FAIL UT-B B2: .*kept the OLD render pipeline', '-e', 'FAIL UT-B B3: .*kept the OLD render pipeline', '--', render_pipeline_stale], should_fail : true, timeout : 120)
+  test('render re-define UT-B: render pipeline follows function ref / library / unresolvable changes, shader hash + pixel vs independent reference (lavapipe)', render_pipeline_stale, timeout : 180)
+  test('render re-define UT-B MUTATION LAGFX_RENDER_PIPE_VERIFY_DEP=0 must reproduce the stale pipeline (lavapipe)', mut_sh,
+    args : [mut_wrap, '-e', 'FAIL UT-B B2: .*kept the OLD render pipeline', '-e', 'FAIL UT-B B3: .*kept the OLD render pipeline', '-e', 'FAIL UT-B B4: .*kept the OLD render pipeline', '--', render_pipeline_stale],
+    env : ['LAGFX_RENDER_PIPE_VERIFY_DEP=0'], should_fail : true, timeout : 180)
 endif
 
 # ARM64 exec: Blit 300 (buffer -> texture) followed by a draw that SAMPLES the texture; expected image from a CPU model of the copy (GPU-dirty source, texture reuse, task root change). Harness: arm64-exec-run-unit.c.
