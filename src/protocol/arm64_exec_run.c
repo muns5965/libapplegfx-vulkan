@@ -1513,7 +1513,7 @@ static bool bind_descriptors(a64_run_t *r, lagfx_protocol_t *p, a64_pipe_t *pp) 
             if (t->linear && !lagfx_a64_res_linear_fresh(r->x, t)) { p->diag2.exec.pipe.desc_unbound++, p->diag2.exec.pipe.desc_unbound_why[4]++, p->diag2.exec.pipe.desc_linear_stale++; DDM(1); return false; }
             /* The shader's image dimensionality must be the texture's: a Dim3D descriptor needs a 3D view of a 3D image, a Dim2D one a 2D view (anything else is invalid Vulkan). */
             uint32_t svf = 0;
-            VkImageView v = lagfx_a64_res_sample_view_for(r->x, t, s->bind[i].dim3 != 0, s->bind[i].arr != 0, !s->bind[i].dim3 && !s->bind[i].arr && unn[st], &svf);
+            VkImageView v = lagfx_a64_res_sample_view_for_class(r->x, t, s->bind[i].dim3 != 0, s->bind[i].arr != 0, !s->bind[i].dim3 && !s->bind[i].arr && unn[st], s->bind[i].img_class, &svf, LAGFX_F53_SITE_DRAW);
             if (!v && lagfx_a64_res_is_3d(t) != (s->bind[i].dim3 != 0)) { CNT(p).ext_tex_dim_mismatch++; p->diag2.exec.pipe.desc_unbound++, p->diag2.exec.pipe.desc_unbound_why[4]++; DDM(1); return false; }
             if (v && s->bind[i].dim3) CNT(p).ext_tex3d_binds++;
             /* The view covers the texture's whole mip chain (and, for a texture2d_array shader, every layer). What it still leaves out is counted per bound descriptor per draw: levels

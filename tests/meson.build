@@ -4333,6 +4333,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-compute-intread-uintview-unit.
 endif
 
 
+if fs.is_file(meson.current_source_dir() / 'arm64-fmt53-auto-unit.c') and vulkan_dep.found()
+  fmt53_auto_test = executable('arm64-fmt53-auto-unit',
+    'arm64-fmt53-auto-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('LAGFX_FMT53_UINTVIEW=auto: view chosen by the shader image class, per-reason refusals, forced / off unchanged, real float kernel (lavapipe, validation)', fmt53_auto_test, env : ['LAGFX_VK_VALIDATION=1'], timeout : 300)
+endif
+
 if fs.is_file(meson.current_source_dir() / 'arm64-compute-kcache-refreuse-unit.c') and vulkan_dep.found()
   compute_kcache_refreuse_test = executable('arm64-compute-kcache-refreuse-unit',
     'arm64-compute-kcache-refreuse-unit.c',

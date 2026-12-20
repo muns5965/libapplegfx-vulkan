@@ -640,7 +640,7 @@ static bool do_dispatch_core(void *vctx, const lagfx_a64_cmp_state_t *st, const 
             if (kd == LAGFX_A64_BIND_IMAGE) {
                 cc_obs_tex(k, kn, (int)i, tref, o, LAGFX_A64_CCAP_ROLE_SAMPLED);
                 uint32_t svf = 0;
-                v = lagfx_a64_res_sample_view_for(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, any_unnorm && !kn->bind[i].dim3 && !kn->bind[i].arr, &svf);
+                v = lagfx_a64_res_sample_view_for_class(k->x, o, kn->bind[i].dim3 != 0, kn->bind[i].arr != 0, any_unnorm && !kn->bind[i].dim3 && !kn->bind[i].arr, kn->bind[i].img_class, &svf, LAGFX_F53_SITE_COMPUTE);
                 if (v && lagfx_a64_res_is_f53_mapped(o, &f53m, &f53w, &f53h)) {
                     /* The numeric class of the VkImageView that was ACTUALLY selected (not the knob: the unnormalized-coordinate path binds the plain BGRA8 UNORM view even with LAGFX_FMT53_UINTVIEW=1) must be the one
                      * the final shader's image declares (OpTypeImage Sampled Type: 0 float, 1 uint, 2 sint), else VUID-vkCmdDispatch-format-07753. Nothing is forced: a mismatch refuses the dispatch with a diagnostic. */

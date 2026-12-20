@@ -199,6 +199,12 @@ VkImageView lagfx_a64_res_sample_view(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
  * and layerCount 1), whatever the texture has (counted via the DROPPED flags). VK_NULL_HANDLE when no legal view exists (3D vs 2D mismatch, no sampled usage, view creation failed). */
 enum { LAGFX_A64_SV_MIPS_DROPPED = 1, LAGFX_A64_SV_LAYERS_DROPPED = 2, LAGFX_A64_SV_MIP_VIEW = 4, LAGFX_A64_SV_ARRAY_VIEW = 8 };
 VkImageView lagfx_a64_res_sample_view_for(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool dim3, bool arr, bool base_only, uint32_t *flags);
+/* LAGFX_FMT53_UINTVIEW=auto: the view by the numeric class of the shader's image (0 float, 1 uint, 2 sint, LAGFX_A64_CLS_UNKNOWN); NULL = refuse this dispatch / draw. Other modes: = sample_view_for. */
+#define LAGFX_A64_CLS_UNKNOWN 255u
+typedef enum { LAGFX_F53_OK = 0, LAGFX_F53_SINT, LAGFX_F53_CLASS_UNKNOWN, LAGFX_F53_UNNORM_UINT, LAGFX_F53_M16_OFF, LAGFX_F53_VIEW_FAILED, LAGFX_F53_WHY_COUNT } lagfx_f53_why_t;
+typedef enum { LAGFX_F53_SITE_COMPUTE = 0, LAGFX_F53_SITE_DRAW, LAGFX_F53_SITE_TILE } lagfx_f53_site_t;
+VkImageView lagfx_a64_res_sample_view_for_class(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, bool dim3, bool arr, bool base_only, uint8_t img_class, uint32_t *flags, lagfx_f53_site_t site);
+VkImageView lagfx_a64_res_sample_view_cls(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, uint8_t img_class, lagfx_f53_site_t site);   /* tile path (2D, no unnormalized sampler) */
 /* The sampled view of a 3D mirror texture (VK_IMAGE_VIEW_TYPE_3D, all mip levels): feeds a texture3d (Dim3D) descriptor. VK_NULL_HANDLE for a non-3D object or one without sampled usage. */
 VkImageView lagfx_a64_res_sample_view3d(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o);
 bool lagfx_a64_res_is_3d(const lagfx_a64_obj_t *o);
@@ -278,6 +284,7 @@ bool lagfx_a64_res_mapped_info(lagfx_a64_rexec_t *x, uint32_t ref, lagfx_a64_obj
 lagfx_a64_obj_t *lagfx_a64_res_lookup(lagfx_protocol_t *p, uint32_t task, uint32_t ref);
 lagfx_a64_obj_t *lagfx_a64_res_lookup_probe(lagfx_protocol_t *p, uint32_t task, uint32_t ref);   /* same answer, a root refusal is neither counted nor logged (prescan only) */
 bool lagfx_fmt53_rawhalf(void);   /* LAGFX_FMT53_RAWHALF=1, default OFF */
+bool lagfx_fmt53_auto(void);      /* LAGFX_FMT53_UINTVIEW=auto, default OFF: the numeric class of each binding picks the view (see lagfx_a64_res_sample_view_for_class) */
 bool lagfx_fmt53_uintview(void);  /* LAGFX_FMT53_UINTVIEW=1, default OFF: R32_UINT view of the Metal-53 description (wins over rawhalf) */
 const uint8_t *lagfx_a64_res_mapped_scratch_for_test(const lagfx_a64_obj_t *o, size_t *n);   /* test only: raw bits of a mapped 123 view after a dispatch */
 /* Test / debug: level 0, layer 0 of a mirrored texture as linear rows (width*bpp) via a one-shot copy; false while an exec records / is pending. */
