@@ -174,14 +174,15 @@ int main(void) {
     if (g_flip_off) {
         lagfx_task_entry_t *t6; lagfx_protocol_t *p6 = fresh(&t6);
         uint32_t live; uint64_t cr, de0, de1;
+        /* the injected timeout stays in force until the "while pending" observation is done: the fake GPU work must not be allowed to finish for real in between (lavapipe is fast, a real completion made this check race) */
         lagfx_vk_test_inject_fence_result(VK_TIMEOUT);
         tri_exec(p6, REF_PIPE_TRI, 3, 3, false);
-        lagfx_vk_test_inject_fence_result(0x7fffffff);
         CONTROL(RUNC(p6).submit_pending == 1, "B6: the first exec is not pending (submit_pending %llu)", U(RUNC(p6).submit_pending));
         lagfx_a64_exec_object_counts(p6, &live, &cr, &de0);
         mod_flip();
         tri_exec(p6, REF_PIPE_TRI, 3, 3, false);   /* begin is refused while the previous exec is pending: pipeline_current is not reached */
         lagfx_a64_exec_object_counts(p6, &live, &cr, &de1);
+        lagfx_vk_test_inject_fence_result(0x7fffffff);
         const bool early = de1 != de0 || PIPE(p6).pipe_dep_replaced != 0;
         struct timespec ts = { 0, 2 * 1000000 };
         for (int i = 0; i < 2000 && lagfx_a64_exec_poll(p6); i++) nanosleep(&ts, NULL);
