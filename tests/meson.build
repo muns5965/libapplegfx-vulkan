@@ -3244,6 +3244,17 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_fi
   test('arm64 compute 0x20 operand switch LAGFX_DROP_TASK_OPERAND (unit, lavapipe)', drop_operand_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
 endif
 
+# LAGFX_DROP_TASK_OPERAND x root change (REDEFINE of task 2 onto another root page table): census / rebuilt counters / pixels in both modes, checks ON and OFF. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-drop-operand-root-unit.c') and vulkan_dep.found()
+  drop_operand_root_test = executable('arm64-drop-operand-root-unit',
+    'arm64-drop-operand-root-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 compute 0x20 operand switch x root change (unit, lavapipe)', drop_operand_root_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
+
 if fs.is_file(meson.current_source_dir() / 'arm64-drop-operand-compute-unit.c') and vulkan_dep.found()
   drop_operand_compute_test = executable('arm64-drop-operand-compute-unit',
     'arm64-drop-operand-compute-unit.c',
