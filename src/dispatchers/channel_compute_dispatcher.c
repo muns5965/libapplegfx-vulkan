@@ -32,6 +32,7 @@
 #include "protocol/state.h"
 #include "protocol/diag.h"
 #include "protocol/redef_obs.h"
+#include "protocol/drop_task_operand.h"
 #include "protocol/arm64_exec_decode.h"
 #include "protocol/arm64_completion.h"
 #include "protocol/arm64_hold.h"
@@ -119,7 +120,7 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
                 uint32_t skip = (uint32_t)hdr->arg_count_8b * 8u;
                 if (hdr->payload && hdr->payload_size >= skip + 4u) {
                     uint32_t slot = lagfx_le32(hdr->payload + skip);
-                    uint32_t tid = slot >> 1;
+                    uint32_t tid = lagfx_drop_task_from_operand(p, slot);   /* LAGFX_DROP_TASK_OPERAND: default slot >> 1, "task": the operand itself; exactly one task either way */
                     lagfx_task_entry_t *t = lagfx_protocol_find_task(p, tid);
                     if (t && t->live) t->active_objects.count = 0;
                     /* Henge removes the task's whole object dictionary: every object the host built for it is rebuilt from guest memory on next use. The objects are matched
@@ -127,8 +128,9 @@ static void dispatch_command(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr)
                     lagfx_robs_drop_t robs_d; lagfx_robs_drop_begin(p, &robs_d, slot, tid);   /* observation only: counters + census before / after */
                     lagfx_a64_exec_drop_task(p, tid);
                     lagfx_robs_drop_end(p, &robs_d, t && t->live);
-                    LAGFX_LOG("compute: 0x20 drop-task-cache ch=%u stamp=0x%08x slot=%u task=%u live=%d",
-                              (unsigned)p->current_chan_id, hdr->stamp, slot, tid, (t && t->live) ? 1 : 0);
+                    LAGFX_LOG("compute: 0x20 drop-task-cache ch=%u stamp=0x%08x slot=%u task=%u live=%d operand=%s range=%s",
+                              (unsigned)p->current_chan_id, hdr->stamp, slot, tid, (t && t->live) ? 1 : 0,
+                              lagfx_drop_operand_mode_name(lagfx_drop_operand_mode(p)), lagfx_drop_task_in_range(tid) ? "ok" : "out_of_range");
                 } else {
                     LAGFX_WARN("compute: 0x20 (arm64) payload too short (%u, skip %u): ignored, not an exec",
                                (unsigned)hdr->payload_size, skip);

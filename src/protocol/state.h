@@ -441,6 +441,7 @@ typedef struct lagfx_protocol {
     uint64_t ring_shared_page_pfn;  // Shared page PFN for descriptors
     uint32_t page_size;         // Page size (observed: 0x1000)
     uint8_t  pfn_diag_done;     // the one-time ring address comparison has been logged
+    uint8_t drop_operand_mode;        // lagfx_drop_operand_mode_t of compute 0x20 (LAGFX_DROP_TASK_OPERAND), 0 = env not read yet (drop_task_operand.c)
     uint32_t protocol_mode;           // LAGFX_PROTO_X86 (0) or LAGFX_PROTO_ARM64_VMAPPLE (1), from the device descriptor.
     uint32_t ring_page_shift;         // PFN to address shift. 0 = default 12 (4 KiB). 14 = 16 KiB pages (from the device descriptor).
 

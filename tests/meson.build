@@ -3233,6 +3233,28 @@ if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_fi
   test('arm64 compute 0x20 drops the task object cache (unit, lavapipe)', task_drop_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
 endif
 
+# LAGFX_DROP_TASK_OPERAND: compute 0x20 operand interpretation A/B switch (default slot>>1 unchanged; "task" = the operand is the task id), real executor on lavapipe, REDEFINE scenario. Harness: arm64-exec-run-unit.c.
+if fs.is_file(meson.current_source_dir() / 'arm64-exec-run-unit.c') and fs.is_file(meson.current_source_dir() / 'arm64-drop-operand-unit.c') and vulkan_dep.found()
+  drop_operand_test = executable('arm64-drop-operand-unit',
+    'arm64-drop-operand-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    build_by_default : true,
+  )
+  test('arm64 compute 0x20 operand switch LAGFX_DROP_TASK_OPERAND (unit, lavapipe)', drop_operand_test, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
+
+if fs.is_file(meson.current_source_dir() / 'arm64-drop-operand-compute-unit.c') and vulkan_dep.found()
+  drop_operand_compute_test = executable('arm64-drop-operand-compute-unit',
+    'arm64-drop-operand-compute-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep, vulkan_dep],
+    c_args : ['-DLAGFX_TEST_FIXTURE_DIR="' + (meson.current_source_dir() / 'fixtures') + '"'],
+    build_by_default : true,
+  )
+  test('compute 0x20 operand switch, kernel cache of exactly one task (lavapipe)', drop_operand_compute_test, timeout : 300, env : ['LAGFX_VK_VALIDATION=1', 'LAGFX_REQUIRE_VALIDATION=1'])
+endif
+
 # ARM64 render compatibility: framebuffer-fetch ordering fallback (split draws), format/usage/blend injected-limit cases, MSAA texture refusal counter. Includes arm64-exec-run-unit.c as its harness.
 if fs.is_file(meson.current_source_dir() / 'arm64-render-compat-unit.c') and vulkan_dep.found()
   rc_test = executable('arm64-render-compat-unit',
@@ -3337,6 +3359,17 @@ if fs.is_file(meson.current_source_dir() / 'redef-obs-burst-unit.c')
     build_by_default : true,
   )
   test('post-REDEFINE ring 512, pre-redefine dump, cleanup burst (unit)', redef_obs_burst_test)
+endif
+
+# LAGFX_DROP_TASK_OPERAND helper + diagnostics consistency (no device).
+if fs.is_file(meson.current_source_dir() / 'drop-operand-unit.c')
+  drop_operand_pure_test = executable('drop-operand-unit',
+    'drop-operand-unit.c',
+    include_directories : [include_dir, internal_include_dir],
+    dependencies : [libapplegfx_vulkan_dep],
+    build_by_default : true,
+  )
+  test('compute 0x20 operand switch, helper + diagnostics consistency (unit)', drop_operand_pure_test)
 endif
 
 # Post-REDEFINE observation wired into the protocol: OFF-invariance of host state and of every existing log line, new lines only in the lagfx log file (no device).

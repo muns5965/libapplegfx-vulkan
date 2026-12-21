@@ -7,6 +7,7 @@
 #include "arm64_completion.h"
 #include "arm64_exec_run.h"
 #include "arm64_resources.h"
+#include "drop_task_operand.h"
 #include "../common/log.h"
 
 #include <inttypes.h>
@@ -45,6 +46,7 @@ static struct {
     uint32_t bursts_logged, bursts_total, snaps;
     burst_t burst;
     lagfx_robs_sink_t sink;
+    _Atomic int drop_mode;                         /* lagfx_drop_operand_mode_t of the protocol that fed the last command (0 = none yet: the default); only used to NAME the 0x20 task in lines */
 } G = { .cmd_on = -1, .census_on = -1, .ring_cap = LAGFX_ROBS_RING, .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static _Atomic uint32_t CNT[LAGFX_ROBS_MAX_TASK_ID][LAGFX_ROBS_EV_COUNT];
@@ -78,7 +80,7 @@ void lagfx_robs_reset(void) {
     G.ring_cap = LAGFX_ROBS_RING; G.swap_seen = false; G.swap_seq = G.swap_ns = G.swap_ms = G.cmds_since_swap = 0; G.redefines = G.redef_short = 0; G.last_burst_end_ms = G.last_burst_cmds = G.last_burst_seq = 0;
     G.bursts_logged = G.bursts_total = G.snaps = 0; memset(&G.burst, 0, sizeof G.burst);
     G.ring_dumps = G.census_lines = G.census_extra = 0; G.train = false; G.train_req = G.train_hit0 = G.train_forgot0 = G.trains = 0; G.final_done = false;
-    G.sink = s;
+    G.sink = s; atomic_store(&G.drop_mode, 0);
     atomic_store(&G.cmd_on, -1); atomic_store(&G.census_on, -1);
     memset((void *)CNT, 0, sizeof CNT);
     pthread_mutex_unlock(&G.mu);
@@ -103,13 +105,14 @@ static char src_ch(int s) { return s == 0 ? 'R' : s == 1 ? 'C' : 'D'; }
 #define LLU(x) ((unsigned long long)(x))
 
 /* ---- command line / ring entry ---- */
+static lagfx_drop_operand_mode_t drop_mode(void) { return (lagfx_drop_operand_mode_t)atomic_load_explicit(&G.drop_mode, memory_order_relaxed); }
 static size_t fmt_full(char *b, size_t cap, const ent_t *e) {
     size_t o = (size_t)snprintf(b, cap, "g7-cmdfull: #%llu +%llums %c ch=%u op=0x%04x n=%llu st=0x%08x len=%u b=%u a=", LLU(e->seq), LLU(e->ms), src_ch(e->src), e->ch, e->op, LLU(e->n), e->stamp, e->len, e->arg8);
     if (!e->nw && o < cap) o += (size_t)snprintf(b + o, cap - o, "-");
     for (uint32_t i = 0; i < e->nw && o < cap; i++) o += (size_t)snprintf(b + o, cap - o, "%s%x", i ? "," : "", e->w[i]);
     if (o < cap) {   /* named arguments of the ops whose layout the host code already decodes (same positions as the handlers) */
         if (e->op == 0x38 && e->nw >= 4) o += (size_t)snprintf(b + o, cap - o, " define[slot=%u task=%u root_pfn=0x%x]", e->w[0], e->w[0] >> 1, e->w[3]);
-        else if (e->op == 0x20 && e->src == 1 && e->nw >= 1) o += (size_t)snprintf(b + o, cap - o, " drop_task_cache[slot=%u task=%u]", e->w[0], e->w[0] >> 1);
+        else if (e->op == 0x20 && e->src == 1 && e->nw >= 1) o += (size_t)snprintf(b + o, cap - o, " drop_task_cache[slot=%u task=%u]%s", e->w[0], lagfx_drop_task_from_operand_mode(drop_mode(), e->w[0]), drop_mode() == LAGFX_DROP_OPERAND_TASK ? " operand=task (LAGFX_DROP_TASK_OPERAND: slot= is the raw operand = the task id)" : "");
         else if (e->op == 0x25 && e->src == 1 && e->nw >= 2) o += (size_t)snprintf(b + o, cap - o, " remove_object[task=%u ref=0x%x]", e->w[0], e->w[1]);
         else if (e->op == 0x44 && e->nw >= 1) o += (size_t)snprintf(b + o, cap - o, " set_lists[task=%u]", e->w[0]);
     }
@@ -256,7 +259,7 @@ static void tab_add(tab_t *t, uint32_t key) {
 static size_t tab_fmt(char *b, size_t cap, const tab_t *t, bool slot_key) {
     size_t o = 0;
     for (uint32_t i = 0; i < 8u && t->n[i] && o + 64 < cap; i++) {
-        if (slot_key) o += (size_t)snprintf(b + o, cap - o, "%stask%u(slot=%u)=%u", i ? " " : "", t->k[i] >> 1, t->k[i], t->n[i]);
+        if (slot_key) o += (size_t)snprintf(b + o, cap - o, "%stask%u(%s=%u)=%u", i ? " " : "", lagfx_drop_task_from_operand_mode(drop_mode(), t->k[i]), drop_mode() == LAGFX_DROP_OPERAND_TASK ? "operand" : "slot", t->k[i], t->n[i]);
         else o += (size_t)snprintf(b + o, cap - o, "%stask%u=%u", i ? " " : "", t->k[i], t->n[i]);
     }
     if (t->other && o + 32 < cap) o += (size_t)snprintf(b + o, cap - o, "%sother_tasks=%u", o ? " " : "", t->other);
@@ -266,7 +269,7 @@ static size_t tab_fmt(char *b, size_t cap, const tab_t *t, bool slot_key) {
 /* the task a command is about, for the ops whose first payload word the handlers decode as a task / slot */
 static bool ent_task(const ent_t *e, uint32_t *t) {
     if (e->src != 1 || e->nw < 1) return false;
-    switch (e->op) { case 0x25: case 0x44: *t = e->w[0]; return true; case 0x20: case 0x38: *t = e->w[0] >> 1; return true; default: return false; }
+    switch (e->op) { case 0x25: case 0x44: *t = e->w[0]; return true; case 0x20: *t = lagfx_drop_task_from_operand_mode(drop_mode(), e->w[0]); return true; case 0x38: *t = e->w[0] >> 1; return true; default: return false; }
 }
 /* under G.mu */
 static void burst_add(burst_t *B, const ent_t *e) {
@@ -331,15 +334,17 @@ static void prestop_summary(uint32_t task, bool first) {
         if (other_ops) o += (size_t)snprintf(b + o, sizeof b - o, " other=%u", other_ops);
         o += (size_t)snprintf(b + o, sizeof b - o, "] by_task[");
         char tb[256]; tab_fmt(tb, sizeof tb, &tk, false);
-        o += (size_t)snprintf(b + o, sizeof b - o, "%s no_task_cmds=%u (task = first payload word of 0x25 / 0x44, >>1 of the slot for 0x20 / 0x38)]", tb, no_task);
+        o += (size_t)snprintf(b + o, sizeof b - o, "%s no_task_cmds=%u (task = first payload word of 0x25 / 0x44, >>1 of the slot for 0x38; for 0x20 per LAGFX_DROP_TASK_OPERAND, default >>1)]", tb, no_task);
     }
     emit(b);
 }
 
 /* ---- public hooks ---- */
+static bool e_is_drop(const uint8_t *raw) { return raw[0] == 0x20 && raw[1] == 0; }
 void lagfx_robs_cmd(lagfx_protocol_t *p, uint64_t now_ns, uint64_t t0_ns, int src, uint32_t chan, uint64_t seq, uint64_t op_n, const uint8_t *raw, uint32_t length) {
     if (!raw || length < 12u || !lagfx_robs_cmd_enabled() || !out_open()) return;
     ent_t e; memset(&e, 0, sizeof e);
+    if (p && e_is_drop(raw)) atomic_store_explicit(&G.drop_mode, (int)lagfx_drop_operand_mode_peek(p), memory_order_relaxed);   /* the handler resolves (and logs once) the same value; this only mirrors it for the lines, without logging or storing */
     e.seq = seq; e.ms = now_ns > t0_ns ? (now_ns - t0_ns) / 1000000ull : 0; e.n = op_n; e.src = (uint8_t)src; e.ch = (uint8_t)chan;
     e.op = (uint16_t)(raw[0] | raw[1] << 8); e.arg8 = (uint16_t)(raw[2] | raw[3] << 8); e.len = rd32(raw + 4); e.stamp = rd32(raw + 8);
     const uint64_t off = 12u + (uint64_t)e.arg8 * 8u;   /* header, barrier slots, payload */
