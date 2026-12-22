@@ -13,6 +13,7 @@
 #include "../device.h"
 #include "../common/le.h"
 #include "../common/log.h"
+#include "../common/write_tag.h"
 #include "../vulkan/command.h"
 #include "../vulkan/devinfo.h"
 #include "../vulkan/format_caps.h"
@@ -718,11 +719,15 @@ static void root_note(const char *what, const lagfx_a64_obj_t *o, uint64_t now) 
     static uint32_t lines;
     if (lines++ < 8u) LAGFX_WARN("arm64 res: task=%u ref=%u %s: object built under root_pfn=0x%llx, task root is now 0x%llx (first 8 events logged)", o->task, o->ref, what, (unsigned long long)o->root_pfn, (unsigned long long)now);
 }
-static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
+static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o, uint32_t writer) {   /* writer: LAGFX_WR_TASK_WRITE (exec_finish) / LAGFX_WR_SYNC_TO_GUEST (synchronize command); a diagnostics label only */
     if (!o->has_pages) return;
     if (o->root_pfn != t->root_page_pfn) { m->st.root_wb_refused++; root_note("write-back refused", o, t->root_page_pfn); return; }
-    for (uint64_t off = 0; off < o->length; off += 0x4000u)
+    LAGFX_WTAG_BEGIN(wt, writer, o->task, o->ref, o->kind == LAGFX_A64_TEXTURE ? LAGFX_WK_TEXTURE : LAGFX_WK_BUFFER, o->vpage, o->length);
+    for (uint64_t off = 0; off < o->length; off += 0x4000u) {
+        if (wt_on) lagfx_wtag_set_off(off);
         if (!lagfx_arm64_task_write(p, t, (o->vpage << 14) + off, o->map + off, 0x4000u)) m->st.unmapped_pages++;
+    }
+    LAGFX_WTAG_END(wt);
     m->st.downloads++;
     atomic_fetch_add_explicit(&g_dl_bytes, o->length, memory_order_relaxed);
     {   /* write-back audit: a buffer / linear / task texture download (compute buffer, texture round trip); rows = 16 KiB pages of the mirror */
@@ -1611,6 +1616,7 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     const bool diff = wbd_diff_on() && !g1_on() && ms->plane == 0;
     const size_t rbytes = (size_t)ms->w * ms->bpp;
     lagfx_status_t xs;
+    LAGFX_WTAG_BEGIN(wt, LAGFX_WR_MAPPED_WB, g_fin_task, g_fin_ref, LAGFX_WK_MAPPED, ms->mapping, (uint64_t)ms->w * ms->h * ms->bpp);
     g_wbctx.on = true, g_wbctx.mapping = ms->mapping, g_wbctx.mgen = ms->mgen, g_wbctx.task = g_fin_task, g_wbctx.ref = g_fin_ref, g_wbctx.wgen = ms->wgen, g_wbctx.gen = gen, g_wbctx.execs = MRUN(p).execs, g_wbctx.ev = ms->ev;
     if (diff && ms->down_all && ms->wsh_ok && ms->wsh) {   /* only the row runs that differ from what the guest pages already hold (rows closer than 8 are merged: one call per run) */
         uint64_t changed = 0; uint32_t y = 0; xs = LAGFX_OK;
@@ -1628,6 +1634,7 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     } else xs = ms->down_all ? lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st)
                                            : lagfx_guest_surface_xfer_rows(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, ms->down_y0, ms->down_y1, true, &st);
     g_wbctx.on = false;
+    LAGFX_WTAG_END(wt);
     if (xs != LAGFX_OK) { MRUN(p).mapped_no_desc++; ms_owe(p, ms); return 0; }
     MRUN(p).mapped_written_back++, MRUN(p).mapped_bytes_down += st.bytes, MRUN(p).mapped_pages_skipped += st.pages_skipped;
     if (diff) {   /* what the guest pages hold now: the whole staging after a full copy, the band's rows after a band copy; unknown (dropped) after a copy that skipped an unmapped page */
@@ -2705,8 +2712,8 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x, int origin) {
         if (!(x->res[i].flags & 4u)) continue;
         if (o->ms) { g_fin_task = o->task, g_fin_ref = o->ref; ms_finish_down(x->p, o->ms, x->gen); g_fin_task = g_fin_ref = 0; continue; }   /* a surface's pixels go through the shell, not through the task */
         if (t && t->root_page_pfn && t == x->t) {
-            if (o->linear) { lagfx_a64_obj_t *b = obj_find(x->m, o->task, o->lin_buf); if (b) guest_download(x->p, x->m, t, b), b->guest_stale = false; }   /* a linear texture's bytes are its buffer's pages */
-            else if (!wb_refused(x->m, o)) guest_download(x->p, x->m, t, o);
+            if (o->linear) { lagfx_a64_obj_t *b = obj_find(x->m, o->task, o->lin_buf); if (b) guest_download(x->p, x->m, t, b, LAGFX_WR_TASK_WRITE), b->guest_stale = false; }   /* a linear texture's bytes are its buffer's pages */
+            else if (!wb_refused(x->m, o)) guest_download(x->p, x->m, t, o, LAGFX_WR_TASK_WRITE);
         }
         o->guest_stale = false;
     }
@@ -2893,7 +2900,7 @@ uint32_t lagfx_a64_res_sync_to_guest(lagfx_protocol_t *p, uint32_t task, const u
         for (uint32_t i = 0; i < ns; i++) if (sel[i]->ms && sel[i]->ms->down_pending && sel[i]->ms->down_gen == gen) { sel[i]->ms->down_pending = false; MRUN(p).wb_down_pending_cleared_on_fail++; ms_owe(p, sel[i]->ms); }
         return 0;
     }
-    for (uint32_t i = 0; i < ns; i++) { if (sel[i]->ms) ms_finish_down(p, sel[i]->ms, gen); else guest_download(p, m, t, sel[i]), sel[i]->guest_stale = false; }
+    for (uint32_t i = 0; i < ns; i++) { if (sel[i]->ms) ms_finish_down(p, sel[i]->ms, gen); else guest_download(p, m, t, sel[i], LAGFX_WR_SYNC_TO_GUEST), sel[i]->guest_stale = false; }
     return ns;
 }
 

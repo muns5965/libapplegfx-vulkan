@@ -7,6 +7,7 @@
  */
 
 #include "../handlers.h"
+#include "common/write_tag.h"
 #include "../../display.h"  /* LAGFX_DISPLAY_DEFAULT_W / _H / _BPP */
 #include "common/le.h"
 #include "common/log.h"
@@ -434,8 +435,11 @@ lagfx_handler_status_t lagfx_display_vchan_setup_shared_state(
     blob[0x21a] = 'R';
     blob[0x21b] = 'A';
 
-    if (!dev->desc.shell.write_memory(dev->desc.shell.opaque, ss_gpa,
-                                       SS_BLOB_BYTES, blob)) {
+    LAGFX_WTAG_BEGIN(wts, LAGFX_WR_DISPLAY, 0, 0, 0, ss_gpa >> 14, SS_BLOB_BYTES);
+    const bool wr_oks = dev->desc.shell.write_memory(dev->desc.shell.opaque, ss_gpa,
+                                       SS_BLOB_BYTES, blob);
+    LAGFX_WTAG_END(wts);
+    if (!wr_oks) {
         LAGFX_WARN("vchan_setup_shared_state: shared-state batch DMA failed "
                    "for display[%u] at gpa=0x%llx",
                    display_index, (unsigned long long)ss_gpa);

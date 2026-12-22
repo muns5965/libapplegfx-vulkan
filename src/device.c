@@ -13,6 +13,7 @@
  */
 
 #include <stddef.h>
+#include "common/write_tag.h"
 #include <stdatomic.h>
 #include "device.h"
 #include "libapplegfx-vulkan.h"
@@ -617,6 +618,13 @@ int lagfx_arm64_write_context(lagfx_arm64_write_ctx_t *out) {
     out->mapping = c.mapping, out->mgen = c.mgen, out->task = c.task, out->ref = c.ref, out->ev = c.ev, out->wgen = c.wgen, out->gen = c.gen, out->execs = c.execs;
     return 1;
 }
+int lagfx_arm64_write_tag(lagfx_arm64_write_tag_t *out) {
+    lagfx_wtag_t t;
+    if (!out || !lagfx_wtag_get(&t)) return 0;
+    out->writer = t.writer, out->task = t.task, out->ref = t.ref, out->kind = t.kind, out->obj = t.obj, out->length = t.length, out->off = t.off;
+    return 1;
+}
+void lagfx_arm64_write_tag_enable(int on) { lagfx_wtag_on = on ? 1 : 0; }
 uint64_t lagfx_arm64_down_gen(lagfx_device_t *device) {
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
     return lagfx_a64_res_down_gen((lagfx_protocol_t *)device->protocol_state);

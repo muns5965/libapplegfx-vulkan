@@ -7,6 +7,7 @@
  */
 
 #include "timer.h"
+#include "common/write_tag.h"
 #include "libapplegfx-vulkan.h"
 #include "../common/log.h"
 #include "../protocol/display_diag.h"
@@ -109,7 +110,10 @@ bool lagfx_timer_tick_vblank(
 
             /* Set online pending bit (ss[+0x100]=0x4). */
             uint32_t pending = 0x4u;
-            if (write_memory(shell_opaque, ss_gpa + 0x100u, sizeof(pending), &pending)) {
+            LAGFX_WTAG_BEGIN(wtt, LAGFX_WR_DISPLAY, 0, 0, 0, ss_gpa >> 14, sizeof(pending));
+            const bool wr_okt = write_memory(shell_opaque, ss_gpa + 0x100u, sizeof(pending), &pending);
+            LAGFX_WTAG_END(wtt);
+            if (wr_okt) {
                 irq_raised = true;
 
                 LAGFX_LOG("timer_tick_vblank: display[%u] enabled (ss[+0x104]=0xC), "

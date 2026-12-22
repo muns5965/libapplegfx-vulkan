@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "../protocol/arm64_hold.h"
+#include "common/write_tag.h"
 #include "surface_writeback.h"
 #include "planar422.h"
 #include "../common/le.h"
@@ -194,7 +195,9 @@ lagfx_status_t lagfx_vk_render_target_to_guest_surface(struct lagfx_vk_state *vk
             for (size_t i = 0; i + 3 < bytes; i += 4) { uint8_t t = px[i]; px[i] = px[i + 2]; px[i + 2] = t; }
         if (rt->width != gs.width || rt->height != gs.height)
             LAGFX_WARN("guest surface: target %ux%u vs surface %ux%u: top-left overlap written, no scaling", rt->width, rt->height, gs.width, gs.height);
+        LAGFX_WTAG_BEGIN(wtg, LAGFX_WR_DISPLAY, 0, 0, LAGFX_WK_MAPPED, gs.page_list_gpa >> 14, (uint64_t)rt->width * rt->height * 4u);
         st = lagfx_guest_surface_write_bgra(shell, &gs, px, rt->width, rt->height, stride);
+        LAGFX_WTAG_END(wtg);
     }
     free(px);
     return st;

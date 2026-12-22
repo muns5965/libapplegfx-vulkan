@@ -64,6 +64,7 @@
 #include "info_replies.h"
 #include "common/le.h"
 #include "common/log.h"
+#include "common/write_tag.h"
 #include "protocol/xlate_guard.h"
 #include "protocol/heap_tex_size.h"
 #include "protocol/state_ids.h"
@@ -415,10 +416,13 @@ void lagfx_info_dispatch(lagfx_protocol_t *p,
                     opname, (unsigned long long)target_gpa);
     }
 
-    if (dev->desc.shell.write_memory(dev->desc.shell.opaque,
+    LAGFX_WTAG_BEGIN(wt, LAGFX_WR_INFO_REPLY, task ? task->id : 0, ref, LAGFX_WK_BUFFER, buffer_dev_addr >> 14, reply_size);
+    const bool wr_ok = dev->desc.shell.write_memory(dev->desc.shell.opaque,
                                       target_gpa,
                                       (uint64_t)reply_size,
-                                      reply)) {
+                                      reply);
+    LAGFX_WTAG_END(wt);
+    if (wr_ok) {
         LAGFX_LOG("info_reply: %s ref=0x%x buffer_id=%u "
                   "buffer_dev=0x%llx len=%u reply_offset=0x%llx "
                   "-> gpa=0x%llx %zuB",
@@ -464,7 +468,10 @@ int lagfx_info_dispatch_a64(lagfx_protocol_t *p, const lagfx_task_entry_t *task,
                    (unsigned long long)ir.reply_offset, ir.reply_size, (unsigned long long)page);
         return -1;
     }
-    if (!lagfx_arm64_task_write(p, task, (page << 14) + ir.reply_offset, ir.reply, ir.reply_size)) {
+    LAGFX_WTAG_BEGIN(wt, LAGFX_WR_INFO_REPLY, task->id, ir.ref, LAGFX_WK_BUFFER, page, len);
+    const bool tw_ok = lagfx_arm64_task_write(p, task, (page << 14) + ir.reply_offset, ir.reply, ir.reply_size);
+    LAGFX_WTAG_END(wt);
+    if (!tw_ok) {
         LAGFX_WARN("info_reply(arm64): %s write to task address 0x%llx failed", ir.opname, (unsigned long long)((page << 14) + ir.reply_offset));
         return -1;
     }

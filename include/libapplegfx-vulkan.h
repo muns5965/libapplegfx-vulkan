@@ -384,6 +384,15 @@ typedef struct lagfx_arm64_write_ctx { uint32_t mapping, mgen, task, ref, ev; ui
 LAGFX_EXPORT int lagfx_arm64_write_context(lagfx_arm64_write_ctx_t *out);
 /* Diagnostics, read-only, no lock (may be a moment old): the last write-back generation handed out. A copy whose context `gen` is <= the value read at a release was recorded before it. 0 = none / no ARM64 protocol. */
 LAGFX_EXPORT uint64_t lagfx_arm64_down_gen(lagfx_device_t *device);
+/* Diagnostics, read-only: WHICH library code path is inside the shell's write_memory callback on the CALLING thread (the write-shadow ledger names the writer of a store with it). Off until the host calls
+ * lagfx_arm64_write_tag_enable(1) (default: off, the tagged sites then cost one load of an int). While a tag is set on this thread fill *out and return 1; else 0. Thread-local, lock-free. No library decision depends on it.
+ *   writer: 1 task_write (a GPU-written task buffer / texture copied back, exec finish), 2 sync_to_guest (synchronize command 0x35 / 0x3e), 3 info_reply, 4 stamp, 5 display, 6 mapped_wb (surface write-back; the context of
+ *   lagfx_arm64_write_context is set too), 7 ring (read pointer), 8 other (device info). kind: 1 buffer, 2 texture, 3 mapped surface / scanout. obj: 16 KiB page number of the object's first page (task address >> 14), mapping id
+ *   for a mapped surface, gpa >> 14 for display / other writes. length: bytes of the object (or of the write for sites without an object). off: byte offset of the current write inside the object (task_write / sync_to_guest). */
+#define LAGFX_HAVE_WRITE_TAG 1
+typedef struct lagfx_arm64_write_tag { uint32_t writer, task, ref, kind; uint64_t obj, length, off; } lagfx_arm64_write_tag_t;
+LAGFX_EXPORT int lagfx_arm64_write_tag(lagfx_arm64_write_tag_t *out);
+LAGFX_EXPORT void lagfx_arm64_write_tag_enable(int on);
 /* Cheap, timer-callable: prints the periodic (10 s) GPU statistics line even while the guest is idle and makes no MMIO accesses. */
 LAGFX_EXPORT void lagfx_device_diag_tick(lagfx_device_t *device);
 /* Prints the cumulative g7-gpu-final statistics now (idempotent apart from the extra print; no teardown). For a host whose exit path never frees the device. */

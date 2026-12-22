@@ -7,6 +7,7 @@
  */
 
 #include "display_blit.h"
+#include "common/write_tag.h"
 #include "instance.h"
 #include "command.h"
 #include "common/log.h"
@@ -325,8 +326,11 @@ lagfx_status_t lagfx_vk_display_present_surface(
         }
         /* the accepted op 0x08 gamma table (LAGFX_GAMMA_APPLY=1 only; a no-op otherwise): applied to this present's own staging copy of the scanout bytes, never to the Vulkan image or any buffer a later frame reuses */
         (void)lagfx_gamma_apply_present_fmt((uint8_t *)mapped, (size_t)display_width * (size_t)display_height, (int)display_rt->format);
-        if (!write_memory(shell_opaque, scanout_gpa, (uint64_t)rt_bytes,
-                          mapped)) {
+        LAGFX_WTAG_BEGIN(wtb, LAGFX_WR_DISPLAY, 0, 0, 0, scanout_gpa >> 14, rt_bytes);
+        const bool wr_okb = write_memory(shell_opaque, scanout_gpa, (uint64_t)rt_bytes,
+                          mapped);
+        LAGFX_WTAG_END(wtb);
+        if (!wr_okb) {
             LAGFX_WARN("display_blit: DMA writeback to gpa=0x%llx "
                        "(%zu bytes) failed",
                        (unsigned long long)scanout_gpa, rt_bytes);

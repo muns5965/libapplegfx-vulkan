@@ -9,6 +9,7 @@
 #include "state.h"
 #include "../device.h"  /* Full lagfx_device definition for shell callback access */
 #include "../common/log.h"
+#include "../common/write_tag.h"
 
 /* Monotonic stamp-cell advance — never regresses.
  *
@@ -56,7 +57,10 @@ void lagfx_advance_stamp_cell(lagfx_protocol_t *p, uint32_t slot, uint32_t targe
     if (next < 1) next = 1;
 
     if (dev && dev->desc.shell.write_memory) {
-        if (!dev->desc.shell.write_memory(dev->desc.shell.opaque, cell_addr, 4, &next)) {
+        LAGFX_WTAG_BEGIN(wt, LAGFX_WR_STAMP, 0, slot, 0, 0, 4);
+        const bool wr_ok = dev->desc.shell.write_memory(dev->desc.shell.opaque, cell_addr, 4, &next);
+        LAGFX_WTAG_END(wt);
+        if (!wr_ok) {
             LAGFX_LOG("stamp_cell[%u]: write failed at 0x%llx", slot, (long long)cell_addr);
         } else {
             LAGFX_LOG("stamp_cell[%u]: %u -> %u", slot, cur, next);

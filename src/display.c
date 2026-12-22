@@ -21,6 +21,7 @@
  */
 
 #include "vulkan/gamma_apply.h"
+#include "common/write_tag.h"
 #include "device.h"
 #include "libapplegfx-vulkan.h"
 #include "display.h"
@@ -827,9 +828,12 @@ lagfx_status_t lagfx_display_submit_clear_color(lagfx_display_t *display,
                               "writeback failed (%d)", (int)rb_st);
                 } else {
                     (void)lagfx_gamma_apply_present_fmt(pixels, (size_t)rt_w * (size_t)rt_h, (int)display->rt.format);   /* the same opt-in gamma as the blit path (this clear write-back is the other scanout writer) */
-                    if (!display->device->desc.shell.write_memory(
+                    LAGFX_WTAG_BEGIN(wtc, LAGFX_WR_DISPLAY, 0, 0, 0, scanout_gpa >> 14, rt_bytes);
+                    const bool wr_okc = display->device->desc.shell.write_memory(
                             display->device->desc.shell.opaque,
-                            scanout_gpa, (uint64_t)rt_bytes, pixels)) {
+                            scanout_gpa, (uint64_t)rt_bytes, pixels);
+                    LAGFX_WTAG_END(wtc);
+                    if (!wr_okc) {
                         LAGFX_WARN("display_submit_clear: DMA writeback to "
                                    "gpa=0x%llx (%zu bytes) failed",
                                    (unsigned long long)scanout_gpa,
@@ -1498,9 +1502,12 @@ lagfx_status_t lagfx_display_submit_rendered_frame(
 
     /* Persistent map — HOST_COHERENT guarantees the bytes the GPU
      * wrote are visible without an explicit vkInvalidateMappedMemoryRanges. */
-    if (!display->device->desc.shell.write_memory(
+    LAGFX_WTAG_BEGIN(wtf, LAGFX_WR_DISPLAY, 0, 0, 0, scanout_gpa >> 14, frame_bytes);
+    const bool wr_okf = display->device->desc.shell.write_memory(
             display->device->desc.shell.opaque,
-            scanout_gpa, (uint64_t)frame_bytes, slot->mapped)) {
+            scanout_gpa, (uint64_t)frame_bytes, slot->mapped);
+    LAGFX_WTAG_END(wtf);
+    if (!wr_okf) {
         LAGFX_WARN("display_submit_rendered_frame: DMA writeback to "
                    "gpa=0x%llx (%zu bytes) failed",
                    (unsigned long long)scanout_gpa, frame_bytes);

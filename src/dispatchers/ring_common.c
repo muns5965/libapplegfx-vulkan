@@ -18,6 +18,7 @@
 
 #include "../common/le.h"
 #include "../common/log.h"
+#include "../common/write_tag.h"
 #include "../device.h"
 #include "../protocol/state.h"
 
@@ -125,10 +126,13 @@ void lagfx_ring_publish_read_ptr(lagfx_protocol_t *p,
 
     /* Write to +0x04. NOT +0x00 — that's the kext's write_ptr field
      * (FIFORingDescriptor.md "Bug pattern: clobbering write_ptr"). */
-    if (!dev->desc.shell.write_memory(dev->desc.shell.opaque,
+    LAGFX_WTAG_BEGIN(wt, LAGFX_WR_RING, 0, 0, 0, 0, sizeof(read_ptr));
+    const bool wr_ok = dev->desc.shell.write_memory(dev->desc.shell.opaque,
                                        desc_gpa + 0x04u,
                                        sizeof(read_ptr),
-                                       &read_ptr)) {
+                                       &read_ptr);
+    LAGFX_WTAG_END(wt);
+    if (!wr_ok) {
         LAGFX_WARN("ring_publish_read_ptr: write failed at 0x%llx",
                    (unsigned long long)(desc_gpa + 0x04u));
     }

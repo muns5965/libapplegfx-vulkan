@@ -32,6 +32,7 @@
  */
 
 #include "handlers/handlers.h"
+#include "common/write_tag.h"
 #include "opcodes.h"
 #include "protocol.h"
 #include "state.h"
@@ -147,9 +148,12 @@ lagfx_handler_status_t lagfx_op_get_device_info(lagfx_protocol_t *p,
 
     lagfx_device_t *dev = (lagfx_device_t *)p->dev;
     if (dev && dev->desc.shell.write_memory && out_offset != 0u) {
-        if (!dev->desc.shell.write_memory(dev->desc.shell.opaque,
+        LAGFX_WTAG_BEGIN(wti, LAGFX_WR_OTHER, 0, 0, 0, out_offset >> 14, sizeof(value));
+        const bool wr_oki = dev->desc.shell.write_memory(dev->desc.shell.opaque,
                                            out_offset,
-                                           sizeof(value), &value)) {
+                                           sizeof(value), &value);
+        LAGFX_WTAG_END(wti);
+        if (!wr_oki) {
             LAGFX_WARN("CmdGetDeviceInfo: DMA writeback failed (gpa=0x%llx)",
                        (unsigned long long)out_offset);
         }
@@ -377,10 +381,13 @@ lagfx_handler_status_t lagfx_op_get_device_info_2(lagfx_protocol_t *p,
     size_t emit_pairs =
         (n_pairs <= resp_qwords) ? n_pairs : (size_t)resp_qwords;
 
-    if (!dev->desc.shell.write_memory(dev->desc.shell.opaque,
+    LAGFX_WTAG_BEGIN(wt2, LAGFX_WR_OTHER, 0, 0, 0, resp_gpa >> 14, emit_pairs * sizeof(pairs[0]));
+    const bool wr_ok2 = dev->desc.shell.write_memory(dev->desc.shell.opaque,
                                        resp_gpa,
                                        emit_pairs * sizeof(pairs[0]),
-                                       arm64 ? (const void *)arm64_pairs : (const void *)pairs)) {
+                                       arm64 ? (const void *)arm64_pairs : (const void *)pairs);
+    LAGFX_WTAG_END(wt2);
+    if (!wr_ok2) {
         LAGFX_WARN("CmdGetDeviceInfo2: DMA writeback failed to gpa=0x%llx",
                    (unsigned long long)resp_gpa);
         return LAGFX_HANDLER_ERR_INTERNAL;
