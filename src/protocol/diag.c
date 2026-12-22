@@ -397,6 +397,12 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
                  (unsigned long long)R->mapped_pages_skipped, (unsigned long long)R->swap_events, (unsigned long long)R->swap_flushed, (unsigned long long)R->swap_deferred, (unsigned long long)R->swap_failed, (unsigned long long)R->swap_dropped, (unsigned long long)R->mapped_remapped, (unsigned long long)R->swap_partial, (unsigned long long)R->swap_idle_flushes, tg);
         fprintf(stderr, "%s\n", rl);
         LAGFX_LOG("%s", rl);
+        if (p->rel_in || R->rel_applied || R->rel_no_surface) {   /* only when LAGFX_ARM64_MAPPED_RELEASE=1 delivered an event: a default run prints nothing new */
+            char rr[600]; snprintf(rr, sizeof rr, "g7-mapped-release: events=%llu applied=%llu no_surface=%llu overflow=%llu owed_discarded=%llu in_flight=%llu wb_dropped=%llu recorded_skipped=%llu reregistered=%llu desc_unreadable=%llu",
+                                   (unsigned long long)p->rel_in, (unsigned long long)R->rel_applied, (unsigned long long)R->rel_no_surface, (unsigned long long)p->rel_overflow, (unsigned long long)R->rel_owed_discarded, (unsigned long long)R->rel_inflight,
+                                   (unsigned long long)R->rel_wb_dropped, (unsigned long long)R->rel_recorded_skipped, (unsigned long long)R->rel_rereg, (unsigned long long)R->rel_desc_unreadable);
+            fprintf(stderr, "%s\n", rr); LAGFX_LOG("%s", rr);
+        }
         { char cl[1500]; if (lagfx_a64_exec_census_line(p, cl, sizeof cl) > 0) { fprintf(stderr, "%s\n", cl); LAGFX_LOG("%s", cl); } }   /* g7-exec-census: totals vs captured, independent of the dump budget */
         {   /* WHY the unsupported counters above counted: exec segments by type (1 compute, 4 information; 0 render and 2 blit are handled) and mapped_unsupported by the site that refused */
             char ul[700]; size_t uo = (size_t)snprintf(ul, sizeof ul, "g7-gpu-unsup: seg_unsupported=%llu by_type[1(compute)=%llu 4(info)=%llu other=%llu] mapped_unsupported=%llu by_site[",

@@ -88,6 +88,9 @@ bool lagfx_a64_resource_cmd(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr) 
 void lagfx_a64_res_note_pass_refused(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) { (void)x; (void)o; }
 void lagfx_a64_res_test_flush(lagfx_protocol_t *p) { (void)p; }
 void lagfx_a64_res_forget(lagfx_protocol_t *p, uint32_t task, uint32_t ref) { (void)p; (void)task; (void)ref; }
+int lagfx_a64_res_mapping_released(lagfx_protocol_t *p, uint32_t mapping) { (void)p; (void)mapping; return 0; }
+bool lagfx_a64_res_write_context(lagfx_a64_write_ctx_t *out) { (void)out; return false; }
+uint64_t lagfx_a64_res_down_gen(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) { (void)p; (void)task; }
 bool lagfx_a64_res_busy(lagfx_protocol_t *p) { (void)p; return false; }
 void lagfx_a64_res_counts(lagfx_protocol_t *p, uint32_t *l, uint64_t *c, uint64_t *d) { (void)p; if (l) *l = 0; if (c) *c = 0; if (d) *d = 0; }
@@ -128,6 +131,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     uint64_t sw_t0;    /* CLOCK_MONOTONIC ns when the parked swap copy was submitted (hard-timeout start) */
     bool sw_dead;      /* the parked swap copy exceeded the GPU hard timeout: FAULT entered, nothing it touches is freed/reused, never reported as written back */
     uint64_t ms_gen_seq;   /* creation generations of mapped surfaces (write-back audit) */
+    struct { bool used, idset; uint32_t mapping, plane, w, h, fourcc, mgen, np, first; uint64_t pl, alloc, row, hash; } tomb[64]; uint32_t tomb_next;   /* LAGFX_ARM64_MAPPED_RELEASE=1: released mappings (ring of 64), so a surface re-created over the SAME descriptor after the last object was freed (0x25) is born released */
     uint64_t idle_last_ns;   /* CLOCK_MONOTONIC ns of the last idle flush attempt (lagfx_a64_res_present_idle rate limit) */
     VkCommandBuffer sw_cb; VkFence sw_fence; struct lagfx_a64_msurf *sw_sel[256]; uint32_t sw_n;   /* a display-swap write-back whose GPU copy has not been seen finished: its images / staging buffers are in use */
     uint64_t down_gen_seq;       /* last write-back generation handed out: one per exec / sync / swap copy (a mapped surface's down_gen names the recording its staging bytes belong to) */
@@ -137,7 +141,7 @@ typedef struct { lagfx_protocol_t *p; lagfx_a64_stats_t st; lagfx_a64_obj_t **ob
     struct { uint32_t task, ref, entry[3]; uint32_t why; } fail[128]; uint32_t nfail;   /* memo of the newest failed creations (ring), keyed by (task, ref, entry): lagfx_a64_res_diagnose */
 } mgr2_t;
 int lagfx_a64_test_wbd_mutation;   /* tests only (never from env / protocol input): 0 off, 1 the dirty-row band loses its last row, 2 its first row (mutation check of tests/wb-dirty-unit.c) */
-int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = the next swap fence check reports a timeout without looking, 3 = the next exec submit fails, 4 = the next mapped write-back finish finds the descriptor unreadable, 5 = the next exec fence wait (res_end) fails (device lost), 6 = the next res_poll fence check fails, 7 = the next exec fence wait (res_end) times out and stays timed out (hook becomes 10) until the test sets it back to 0 or to 6, 8 = the next sync_to_guest submit fails, 9 = the next sync_to_guest wait is not DONE, 13 = the swap copy fence never signals (stays until the test resets it). Plain global, default 0, set by tests only (never from env or protocol input) */
+int lagfx_a64_test_hook;   /* tests only: 1 = the next swap submit fails, 2 = the next swap fence check reports a timeout without looking, 3 = the next exec submit fails, 4 = the next mapped write-back finish finds the descriptor unreadable, 20 = the next exec completion first receives the unmap of every mapped surface it lists, 5 = the next exec fence wait (res_end) fails (device lost), 6 = the next res_poll fence check fails, 7 = the next exec fence wait (res_end) times out and stays timed out (hook becomes 10) until the test sets it back to 0 or to 6, 8 = the next sync_to_guest submit fails, 9 = the next sync_to_guest wait is not DONE, 13 = the swap copy fence never signals (stays until the test resets it). Plain global, default 0, set by tests only (never from env or protocol input) */
 #define MRUN(p) ((p)->diag2.exec.run)
 /* mapped_unsupported with its site (g7-gpu-run mapped_unsup_site[k]: 0 descriptor does not decode, 1 re-made size/format (find), 2 same (bind), 3 payload unreadable, 4 id > 32 bit, 5 too large, 6 table full, 7 alloc, 8 create_image, 9 usage, 10 alloc ms, 11 ms init) */
 #define MAPUNS(p, k) do { MRUN(p).mapped_unsupported++; MRUN(p).mapped_unsup_site[(k)]++; } while (0)
@@ -193,7 +197,17 @@ typedef struct lagfx_a64_msurf {
     bool g1_valid, down_skip; uint64_t g1_hash, g1_wgen, g1_ident; VkImage g1_img;
     uint8_t *wsh; bool wsh_ok;   /* LAGFX_WB_DIRTY_DIFF=1 (with LAGFX_WB_DIRTY=1): the bytes the last successful write-back left in the guest pages; valid only while no pull / remap / failed copy happened since (ms_wsh_drop) */
     uint8_t *shadow; bool vchk, vfull; uint32_t vy0, vy1;   /* LAGFX_WB_DIRTY=2 only: copy of the staging bytes before this copy and the band it is checked against */
+    /* LAGFX_ARM64_MAPPED_RELEASE=1 (default off): the guest unmapped the IOSurface (mapper op 2, lagfx_arm64_mapping_released). mgen = per-mapping generation (1 at creation, +1 each time a released surface is
+     * seen re-registered with another descriptor / page list). rel = released: no write-back goes to the guest pages until the descriptor read at record / finish / pull differs from rel_id (the identity
+     * the mirror held at the release: the pages the host would have written). Never set with the switch off: rel stays false and every guard below is one load of it. */
+    uint8_t ev;   /* diagnostics only, never read by the library's decisions (lagfx_arm64_write_context): 1 an object over this surface was removed by 0x25, 2 by a task drop (0x20), 4 rebuilt after a REDEFINE (root changed) */
+    bool rel, rel_id_set; uint32_t mgen, rel_gen, rel_id_first, rel_id_np; uint64_t rel_id_pl, rel_id_alloc, rel_id_row, rel_id_hash;
 } msurf_t;
+static bool ms_rel_blocked(lagfx_protocol_t *p, msurf_t *ms);
+static void ms_rel_drain(mgr2_t *m);
+/* context of the mapped write-back in progress on this thread (lagfx_arm64_write_context): set around the guest-memory stores of ms_finish_down, read by the shell's write_memory */
+static __thread struct { bool on; uint32_t mapping, mgen, task, ref, ev; uint64_t wgen, gen, execs; } g_wbctx;
+static __thread uint32_t g_fin_task, g_fin_ref;   /* the object of the exec_finish loop iteration that calls ms_finish_down (0 / 0 elsewhere) */
 #define MS_PLANE_RGB541 3u   /* msurf_t.plane / lagfx_guest_surface_t.plane: BOTH planes of a '422f' surface as one RGB image (Metal pixel format 541, opt-in; see the block above ms_desc_541) */
 
 /* ---- dirty-row write-back (LAGFX_WB_DIRTY=1: band copies; =2: verify only, copies stay full; default off). See docs/writeback-dirty-region.md. ---- */
@@ -1175,6 +1189,8 @@ static bool ms_pull_541(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msur
 static bool ms_pull(lagfx_protocol_t *p, mgr2_t *m, VkCommandBuffer cb, msurf_t *ms) {
     if (ms->up_epoch == m->epoch) return true;   /* already taken in this exec */
     if (ms->plane == MS_PLANE_RGB541) return ms_pull_541(p, m, cb, ms);
+    ms_rel_drain(m);
+    if (ms->rel) (void)ms_rel_blocked(p, ms);   /* a released surface whose descriptor changed is re-registered here (the pull below then reads the new pages); the pull itself only READS guest memory */
     lagfx_guest_surface_t gs;
     if (!ms_desc(p, ms->mapping, ms->plane, &gs)) return false;
     if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 1); return false; }   /* the guest re-made the surface with another size */
@@ -1219,6 +1235,79 @@ static void ms_owe(lagfx_protocol_t *p, msurf_t *ms) {
 /* The guest re-created the surface with another geometry / format under the same mapping id: this mirror surface is no longer a copy of anything (same as swap_done's drop). */
 static void ms_drop_mapping(msurf_t *ms) { ms->g1_valid = false, ms->owed = false, ms->host_valid = false, ms->guest_stale = false, ms->id_set = false; }
 
+/* ---- LAGFX_ARM64_MAPPED_RELEASE=1 (default off): the guest's mapper op 2 (IOSurface unmap) reaches the library (lagfx_arm64_mapping_released) ----
+ * Before this, nothing told the library that a mapping was gone (docs/research/immediate-writeback-audit.md D5): an exec that still listed the object wrote the GPU image to whatever the descriptor and page
+ * list still said, and the identity check passes when the guest left them untouched. The event is QUEUED by the caller's thread (no lock) and APPLIED here, under the exec lock, at the start of every record /
+ * finish / pull of a mapped surface: every surface of that mapping id (planes included) is marked released, its owed write-back is discarded, and a copy that was recorded but not finished is dropped at its finish.
+ * A released surface stays in the registry (objects over it keep working; reads are unchanged) but is never written to the guest until the descriptor read at record / finish / pull differs from the identity
+ * the mirror held at the release (a new surface under the same id): then it is re-registered (mgen + 1, mirror invalid = pulled again from the NEW pages) and that first write is dropped. Same descriptor and
+ * page list = still released: if the guest re-used the SAME pages for a new surface with the same list this cannot be told apart (ABA, documented). Without the switch nothing here is ever reached. */
+static void ms_rel_apply(mgr2_t *m, uint32_t mapping) {
+    lagfx_protocol_t *p = m->p;
+    unsigned hit = 0;
+    for (uint32_t i = 0; i < m->nms; i++) {
+        msurf_t *ms = m->ms[i];
+        if (ms->mapping != mapping || ms->rel) continue;
+        hit++;
+        { uint32_t k = m->tomb_next++ % 64u; m->tomb[k].used = true, m->tomb[k].idset = ms->id_set, m->tomb[k].mapping = mapping, m->tomb[k].plane = ms->plane, m->tomb[k].w = ms->w, m->tomb[k].h = ms->h, m->tomb[k].fourcc = ms->fourcc, m->tomb[k].mgen = ms->mgen,
+            m->tomb[k].np = ms->id_np, m->tomb[k].first = ms->id_first, m->tomb[k].pl = ms->id_pl, m->tomb[k].alloc = ms->id_alloc, m->tomb[k].row = ms->id_row, m->tomb[k].hash = ms->id_hash; }
+        const int was_owed = ms->owed;
+        ms->rel = true, ms->rel_gen = ms->mgen;
+        ms->rel_id_set = ms->id_set, ms->rel_id_pl = ms->id_pl, ms->rel_id_alloc = ms->id_alloc, ms->rel_id_row = ms->id_row, ms->rel_id_hash = ms->id_hash, ms->rel_id_first = ms->id_first, ms->rel_id_np = ms->id_np;
+        if (ms->owed) MRUN(p).rel_owed_discarded++;
+        if (ms->down_pending) MRUN(p).rel_inflight++;
+        ms->owed = false, ms->wb_retries = 0, ms->g1_valid = false, ms->down_skip = false;
+        MRUN(p).rel_applied++;
+        { static unsigned nlog; if (nlog++ < 32u) LAGFX_LOG("g7-mapped-release: mapping %u %ux%u plane %u generation %u released (owed_discarded=%d in_flight=%d)", mapping, ms->w, ms->h, ms->plane, ms->mgen, was_owed, ms->down_pending ? 1 : 0); }   /* bounded: the first 32 */
+    }
+    if (!hit) MRUN(p).rel_no_surface++;
+}
+/* a NEW mirror surface for a mapping that was released while another surface of the same key was registered: born released while its descriptor is the one the released surface held (the guest did not re-map it);
+ * a different descriptor / page list = a new surface under the id: the tombstone goes, generation = the old one + 1. */
+static void ms_tomb_check(lagfx_protocol_t *p, mgr2_t *m, msurf_t *ms, const lagfx_guest_surface_t *gs) {
+    for (uint32_t k = 0; k < 64u; k++) {
+        if (!m->tomb[k].used || m->tomb[k].mapping != ms->mapping || m->tomb[k].plane != ms->plane || m->tomb[k].w != ms->w || m->tomb[k].h != ms->h || m->tomb[k].fourcc != ms->fourcc) continue;
+        const bool same = m->tomb[k].idset && gs->page_list_gpa == m->tomb[k].pl && gs->alloc == m->tomb[k].alloc && gs->first_offset == m->tomb[k].first && gs->npages == m->tomb[k].np && gs->row_bytes == m->tomb[k].row &&
+                          (!m->tomb[k].hash || ms_list_hash(p, gs) == m->tomb[k].hash);
+        ms->mgen = m->tomb[k].mgen + 1u;
+        m->tomb[k].used = false;
+        if (same) {
+            ms->rel = true, ms->rel_id_set = true, ms->rel_gen = m->tomb[k].mgen, ms->rel_id_pl = m->tomb[k].pl, ms->rel_id_alloc = m->tomb[k].alloc, ms->rel_id_row = m->tomb[k].row, ms->rel_id_hash = m->tomb[k].hash, ms->rel_id_first = m->tomb[k].first, ms->rel_id_np = m->tomb[k].np;
+            ms->mgen = m->tomb[k].mgen; MRUN(p).rel_applied++;
+        } else MRUN(p).rel_rereg++;
+        return;
+    }
+}
+static void ms_rel_drain(mgr2_t *m) {
+    lagfx_protocol_t *p = m->p;
+    if (!atomic_load_explicit(&p->rel_pending, memory_order_acquire)) return;
+    uint32_t ids[64], n;
+    while (atomic_flag_test_and_set_explicit(&p->rel_lock, memory_order_acquire)) {}
+    n = p->rel_n; memcpy(ids, p->rel_q, n * sizeof ids[0]); p->rel_n = 0;
+    atomic_store_explicit(&p->rel_pending, 0, memory_order_release);
+    atomic_flag_clear_explicit(&p->rel_lock, memory_order_release);
+    for (uint32_t i = 0; i < n; i++) ms_rel_apply(m, ids[i]);
+}
+/* true = still released (no write). false = not released, or just re-registered (descriptor / page list differs from what the mirror held at the release). The descriptor read does not count as a failed
+ * descriptor in the g7-gpu-run counters (a released mapping's slot is normally unreadable). */
+static bool ms_rel_blocked(lagfx_protocol_t *p, msurf_t *ms) {
+    if (!ms->rel) return false;
+    lagfx_guest_surface_t gs;
+    const uint64_t nd = MRUN(p).mapped_no_desc, nu = MRUN(p).mapped_unsupported;
+    const bool ok = ms_desc(p, ms->mapping, ms->plane, &gs);
+    MRUN(p).mapped_no_desc = nd, MRUN(p).mapped_unsupported = nu;
+    if (!ok) { MRUN(p).rel_desc_unreadable++; return true; }
+    if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) return true;   /* another geometry under the id is another surface (the registry key differs): this one stays released */
+    const bool same = ms->rel_id_set && gs.page_list_gpa == ms->rel_id_pl && gs.alloc == ms->rel_id_alloc && gs.first_offset == ms->rel_id_first && gs.npages == ms->rel_id_np && gs.row_bytes == ms->rel_id_row &&
+                      (!ms->rel_id_hash || ms_list_hash(p, &gs) == ms->rel_id_hash);
+    if (same) return true;
+    ms->rel = false, ms->rel_id_set = false, ms->mgen++;
+    ms_mark_all(ms, WBD_REMAP); ms_drop_mapping(ms);
+    MRUN(p).rel_rereg++;
+    { static unsigned nlog; if (nlog++ < 32u) LAGFX_LOG("g7-mapped-release: mapping %u %ux%u plane %u re-registered with another descriptor / page list: generation %u", ms->mapping, ms->w, ms->h, ms->plane, ms->mgen); }
+    return false;
+}
+
 /* image -> staging buffer (recorded); only a surface that holds meaningful pixels (host_valid). Once per epoch.
  * LAGFX_WB_DIRTY=1: only the rows recorded GPU work may have written since the last successful write-back (msurf_t.dy0..dy1) are copied, a full copy when nothing is known (dall) or the list
  * says the GPU wrote the surface but no tracked writer ran. LAGFX_WB_DIRTY=2 computes the same band, copies everything and checks that the rows outside the band did not change. */
@@ -1247,6 +1336,8 @@ static unsigned g1_check(mgr2_t *m, const msurf_t *ms) {
 }
 static bool ms_record_down(mgr2_t *m, VkCommandBuffer cb, msurf_t *ms, uint64_t gen) {
     if (ms->plane == MS_PLANE_RGB541) { p541_skip_wb(m->p, ms, gen); return false; }   /* an RGB image has no way back into the guest's YCbCr planes: never copied down, never written (counted) */
+    ms_rel_drain(m);
+    if (ms->rel && ms_rel_blocked(m->p, ms)) { MRUN(m->p).rel_recorded_skipped++; ms->owed = false; return false; }   /* released and not re-registered: nothing is copied for a write-back that cannot happen */
     if (!ms->host_valid) return false;
     if (ms->refused_gen == gen && ms->down_gen != gen) MRUN(m->p).wb_after_refused_pass++;   /* once per surface and exec */
     if (ms->down_gen == gen && ms->down_pending) return true;
@@ -1462,8 +1553,15 @@ static void wb_readbench(const msurf_t *ms) {
  * Returns 1 written, 0 not written (descriptor unreadable: counted, owed again in every mode (ms_owe, bounded by WB_RETRY_MAX); transfer failed: owed again likewise; or this generation recorded nothing for the surface), -1 the guest re-mapped the surface since the pixels were taken (dropped). */
 static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     if (ms->plane == MS_PLANE_RGB541) { p541_skip_wb(p, ms, gen); return 0; }   /* nothing was recorded for it (ms_record_down) and nothing is owed: the guest planes stay the guest's */
+    ms_rel_drain(ms->m);   /* an unmap that arrived while the copy was in flight is applied BEFORE the copy is judged: it is counted in_flight and dropped below */
     if (!ms->down_pending || ms->down_gen != gen) { if (ms->down_gen != gen) MRUN(p).wb_down_skipped_not_recorded++; return 0; }   /* (same generation, already finished: a second ref of the same surface in one exec, not counted) */   /* this exec / sync / swap copy did not record the copy for this surface: its staging bytes are not ours to write (a pending recording of another generation is left alone) */
     ms->down_pending = false;
+    if (ms->rel) {   /* released (mapper op 2) since the copy was recorded, or still released: NO write to the old page list. Re-registered (descriptor changed): this write is dropped too, like the first sighting of a remap; the next pull takes the new pages */
+        ms->owed = false, ms->down_skip = false, ms->vchk = false, ms->g1_valid = false;
+        (void)ms_rel_blocked(p, ms);
+        MRUN(p).rel_wb_dropped++;
+        return 0;
+    }
     lagfx_guest_surface_t gs;
     if (lagfx_a64_test_hook == 4 ? (lagfx_a64_test_hook = 0, true) : !ms_desc(p, ms->mapping, ms->plane, &gs)) { ms_owe(p, ms); MRUN(p).wb_finish_desc_unreadable_owed++; return 0; }   /* descriptor unreadable: counted and owed again in every mode (ms_owe); the next display command retries, up to WB_RETRY_MAX consecutive failures */
     if (gs.width != ms->w || gs.height != ms->h || gs.fourcc != ms->fourcc || gs.plane != ms->plane) { MAPUNS(p, 2); ms_mark_all(ms, WBD_REMAP); ms_drop_mapping(ms); return -1; }
@@ -1513,6 +1611,7 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
     const bool diff = wbd_diff_on() && !g1_on() && ms->plane == 0;
     const size_t rbytes = (size_t)ms->w * ms->bpp;
     lagfx_status_t xs;
+    g_wbctx.on = true, g_wbctx.mapping = ms->mapping, g_wbctx.mgen = ms->mgen, g_wbctx.task = g_fin_task, g_wbctx.ref = g_fin_ref, g_wbctx.wgen = ms->wgen, g_wbctx.gen = gen, g_wbctx.execs = MRUN(p).execs, g_wbctx.ev = ms->ev;
     if (diff && ms->down_all && ms->wsh_ok && ms->wsh) {   /* only the row runs that differ from what the guest pages already hold (rows closer than 8 are merged: one call per run) */
         uint64_t changed = 0; uint32_t y = 0; xs = LAGFX_OK;
         while (y < ms->h && xs == LAGFX_OK) {
@@ -1528,6 +1627,7 @@ static int ms_finish_down(lagfx_protocol_t *p, msurf_t *ms, uint64_t gen) {
         if (xs == LAGFX_OK) { MRUN(p).wbd_diff_copies++, MRUN(p).wbd_diff_rows_total += ms->h, MRUN(p).wbd_diff_rows_written += changed, MRUN(p).wbd_diff_bytes_saved += (uint64_t)(ms->h - changed) * rbytes; }
     } else xs = ms->down_all ? lagfx_guest_surface_xfer(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, true, &st)
                                            : lagfx_guest_surface_xfer_rows(ms_shell(p), &gs, ms->stage_map, ms->w, ms->h, (size_t)ms->w * ms->bpp, ms->down_y0, ms->down_y1, true, &st);
+    g_wbctx.on = false;
     if (xs != LAGFX_OK) { MRUN(p).mapped_no_desc++; ms_owe(p, ms); return 0; }
     MRUN(p).mapped_written_back++, MRUN(p).mapped_bytes_down += st.bytes, MRUN(p).mapped_pages_skipped += st.pages_skipped;
     if (diff) {   /* what the guest pages hold now: the whole staging after a full copy, the band's rows after a band copy; unknown (dropped) after a copy that skipped an unmapped page */
@@ -1620,6 +1720,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         ms = calloc(1, sizeof *ms);
         if (!ms) { MAPUNS(p, 10); return false; }
         ms->wgen = ++m->ms_gen_seq;
+        ms->mgen = 1;
         if (!make_buf(vk, (VkDeviceSize)gs.width * gs.height * gs.bpp, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, &ms->stage, &ms->stage_mem, &ms->stage_map)) {
             free(ms); MAPUNS(p, 11); return false;
         }
@@ -1632,6 +1733,7 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         ms->img = o->img, ms->img_mem = o->img_mem;   /* ownership moves to the surface */
         ms->m16 = o->m16;
         ms->dall = true, ms->dall_why = WBD_BASELINE;   /* no full download / pull yet: the first copy covers every row */
+        ms_rel_drain(m); if (m->tomb_next) ms_tomb_check(p, m, ms, &gs);
         o->img_mem = VK_NULL_HANDLE;
         m->ms[m->nms++] = ms;
         MRUN(p).mapped_created++;
@@ -1644,6 +1746,8 @@ static bool mapped_make(lagfx_protocol_t *p, mgr2_t *m, struct lagfx_vk_state *v
         if (gs.plane) LAGFX_WARN("g7-422f: mapped texture of mapping %u is plane %u (%s) of a 422f surface: %ux%u bpp %u first_offset %u row %llu; the plane layout is ASSUMED (Y at first_offset, CbCr right after it, same pitch)", (unsigned)mapping, gs.plane, gs.plane == 1u ? "Y" : "CbCr", gs.width, gs.height, gs.bpp, gs.first_offset, (unsigned long long)gs.row_bytes);
         LAGFX_LOG("arm64 mapped texture: mapping %u surface %ux%u row %llu first %u, description tag 0x%x format %u", (unsigned)mapping, gs.width, gs.height, (unsigned long long)gs.row_bytes, gs.first_offset, tag, fmt);
     } else {
+        ms_rel_drain(m);
+        if (ms->rel) (void)ms_rel_blocked(p, ms);   /* a new object over a released mapping id: a changed descriptor / page list = a new surface under the same id (new generation) */
         o->format = ms->format, o->usage = ms->usage, o->img = ms->img;
         o->img_type = VK_IMAGE_TYPE_2D, o->width = ms->w, o->height = ms->h, o->depth = 1, o->mips = 1, o->layers = 1, o->bpp = ms->bpp;
         MRUN(p).mapped_shared++;
@@ -1861,6 +1965,7 @@ static lagfx_a64_obj_t *obj_resolve(lagfx_protocol_t *p, mgr2_t *m, struct lagfx
     for (uint32_t i = 0; i < m->n; i++)
         if (m->objs[i] && m->objs[i]->task == t->id && m->objs[i]->ref == ref) { slot = i; break; }
     if (slot < m->n && m->objs[slot]->root_pfn != t->root_page_pfn) {   /* the task was re-defined into another address space (0x38 on a live task): never reuse, rebuild from the new root; the old object is retired like a replaced one (deferred while the GPU may use it) and its bytes are never written to the new root (guest_download) */
+        if (m->objs[slot]->ms) m->objs[slot]->ms->ev |= 4u;
         m->st.root_changed++; root_note("rebuilt", m->objs[slot], t->root_page_pfn);
         lagfx_robs_note(t->id, LAGFX_ROBS_MIRROR_REBUILT_ROOT, 1);   /* observation only (redef_obs) */
         OT(m).obj_rel_replaced++;
@@ -2591,13 +2696,14 @@ static lagfx_a64_status_t exec_finish(lagfx_a64_rexec_t *x, int origin) {
     const uint64_t hf_t0 = lagfx_hold_now_ns(), hf_b0 = MRUN(x->p).mapped_bytes_down + atomic_load_explicit(&g_dl_bytes, memory_order_relaxed);
     ((x->p)->diag2.exec.wba).in_exec_finish = 1;   /* write-back audit: copies made until the loop ends belong to this exec */
     const lagfx_task_entry_t *t = lagfx_protocol_find_task(x->p, x->t->id);   /* the task may have been torn down while the GPU worked: then there is nowhere to write */
+    if (lagfx_a64_test_hook == 20) { lagfx_a64_test_hook = 0; for (uint32_t i = 0; i < x->nres; i++) if (x->res[i].o->ms) (void)lagfx_a64_res_mapping_released(x->p, x->res[i].o->ms->mapping); }   /* tests only: the guest's unmap arrives while this exec is in flight (recorded and submitted, not yet finished) */
     for (uint32_t i = 0; i < x->nres; i++) {
         lagfx_a64_obj_t *o = x->res[i].o;
         if (o->ms && o->ms->plane == MS_PLANE_RGB541) { if (x->res[i].flags & 6u) p541_skip_wb(x->p, o->ms, x->gen); continue; }   /* format 541: never owed, never written back (counted) */
-        if (o->ms && (x->res[i].flags & 2u) && mapped_wb_on_swap() && !(x->res[i].flags & 4u)) { if (o->ms->host_valid) o->ms->owed = true; continue; }   /* the GPU is done: the surface is now owed to the guest, paid at the next display command */
-        if (o->ms && (x->res[i].flags & 2u) && mapped_wb_on_render()) { ms_finish_down(x->p, o->ms, x->gen); continue; }
+        if (o->ms && (x->res[i].flags & 2u) && mapped_wb_on_swap() && !(x->res[i].flags & 4u)) { if (o->ms->host_valid && !o->ms->rel) o->ms->owed = true; continue; }   /* the GPU is done: the surface is now owed to the guest, paid at the next display command */
+        if (o->ms && (x->res[i].flags & 2u) && mapped_wb_on_render()) { g_fin_task = o->task, g_fin_ref = o->ref; ms_finish_down(x->p, o->ms, x->gen); g_fin_task = g_fin_ref = 0; continue; }
         if (!(x->res[i].flags & 4u)) continue;
-        if (o->ms) { ms_finish_down(x->p, o->ms, x->gen); continue; }   /* a surface's pixels go through the shell, not through the task */
+        if (o->ms) { g_fin_task = o->task, g_fin_ref = o->ref; ms_finish_down(x->p, o->ms, x->gen); g_fin_task = g_fin_ref = 0; continue; }   /* a surface's pixels go through the shell, not through the task */
         if (t && t->root_page_pfn && t == x->t) {
             if (o->linear) { lagfx_a64_obj_t *b = obj_find(x->m, o->task, o->lin_buf); if (b) guest_download(x->p, x->m, t, b), b->guest_stale = false; }   /* a linear texture's bytes are its buffer's pages */
             else if (!wb_refused(x->m, o)) guest_download(x->p, x->m, t, o);
@@ -3463,12 +3569,38 @@ bool lagfx_a64_res_readback_ds(lagfx_protocol_t *p, uint32_t task, uint32_t ref,
 /* 0x25 (arm64: remove ref from the task's object set): forget the mirror so a reused ref is rebuilt from its new table entry. */
 /* test hook: run the flush a finished exec would (retries parked objects) */
 void lagfx_a64_res_test_flush(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; if (m) dead_flush(m, vk_of(p)); }
+/* LAGFX_ARM64_MAPPED_RELEASE=1 only (read here, at the call): queue the mapper op-2 event of `mapping`. Callable from any thread, takes neither the exec lock nor the shell's lock (a spin flag around a 64-entry queue).
+ * Returns 1 queued, 0 ignored (switch off: nothing at all changes), -1 queue full (counted in rel_overflow; that event is lost) or bad argument. */
+int lagfx_a64_res_mapping_released(lagfx_protocol_t *p, uint32_t mapping) {
+    if (!p) return -1;
+    const char *e = getenv("LAGFX_ARM64_MAPPED_RELEASE");
+    if (!(e && e[0] == '1' && e[1] == 0)) return 0;
+    int r = 1;
+    while (atomic_flag_test_and_set_explicit(&p->rel_lock, memory_order_acquire)) {}
+    p->rel_in++;
+    if (p->rel_n < sizeof p->rel_q / sizeof p->rel_q[0]) p->rel_q[p->rel_n++] = mapping, atomic_store_explicit(&p->rel_pending, 1, memory_order_release);
+    else p->rel_overflow++, r = -1;
+    atomic_flag_clear_explicit(&p->rel_lock, memory_order_release);
+    return r;
+}
+/* Diagnostics: the mapped write-back running on THIS thread (the shell's write_memory is called from inside it). Lock-free (thread-local). */
+bool lagfx_a64_res_write_context(lagfx_a64_write_ctx_t *out) {
+    if (!out || !g_wbctx.on) return false;
+    out->mapping = g_wbctx.mapping, out->mgen = g_wbctx.mgen, out->task = g_wbctx.task, out->ref = g_wbctx.ref, out->wgen = g_wbctx.wgen, out->gen = g_wbctx.gen, out->execs = g_wbctx.execs, out->ev = g_wbctx.ev;
+    return true;
+}
+/* Diagnostics, no lock (a value that may be a moment old): the last write-back generation handed out; a copy recorded under a generation <= the value read at a release is "in flight at the release". */
+uint64_t lagfx_a64_res_down_gen(lagfx_protocol_t *p) {
+    mgr2_t *m = p ? (mgr2_t *)p->a64_res : NULL;
+    return m ? __atomic_load_n(&m->down_gen_seq, __ATOMIC_RELAXED) : 0;
+}
+
 void lagfx_a64_res_forget(lagfx_protocol_t *p, uint32_t task, uint32_t ref) {
     mgr2_t *m = p ? p->a64_res : NULL;
     struct lagfx_vk_state *vk = vk_of(p);
     if (!m || !vk) return;
     for (uint32_t i = 0; i < m->n; i++)
-        if (m->objs[i] && m->objs[i]->task == task && m->objs[i]->ref == ref) { OT(m).obj_rel_forget++; lagfx_robs_note(task, LAGFX_ROBS_MIRROR_FORGOT_0X25, 1); obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; return; }
+        if (m->objs[i] && m->objs[i]->task == task && m->objs[i]->ref == ref) { if (m->objs[i]->ms) m->objs[i]->ms->ev |= 1u; OT(m).obj_rel_forget++; lagfx_robs_note(task, LAGFX_ROBS_MIRROR_FORGOT_0X25, 1); obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; return; }
 }
 
 void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) {
@@ -3476,7 +3608,7 @@ void lagfx_a64_res_drop_task(lagfx_protocol_t *p, uint32_t task) {
     struct lagfx_vk_state *vk = vk_of(p);
     if (!m || !vk) return;
     for (uint32_t i = 0; i < m->n; i++)
-        if (m->objs[i] && m->objs[i]->task == task) { OT(m).obj_rel_drop_task++; lagfx_robs_note(task, LAGFX_ROBS_MIRROR_DROPPED_0X20, 1); obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; }
+        if (m->objs[i] && m->objs[i]->task == task) { if (m->objs[i]->ms) m->objs[i]->ms->ev |= 2u; OT(m).obj_rel_drop_task++; lagfx_robs_note(task, LAGFX_ROBS_MIRROR_DROPPED_0X20, 1); obj_release(m, vk, m->objs[i]); m->objs[i] = NULL; }
 }
 
 bool lagfx_a64_res_busy(lagfx_protocol_t *p) { mgr2_t *m = p ? p->a64_res : NULL; return m && BUSY(m); }

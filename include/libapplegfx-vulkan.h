@@ -370,6 +370,20 @@ LAGFX_EXPORT void lagfx_device_signal_display(lagfx_device_t *device, uint32_t b
  * lagfx_mmio_read(device, 0x1014), but it does not run the periodic statistics (which read state a drain changes), so a shell may call it while another thread is inside the library. */
 #define LAGFX_HAVE_TAKE_DISPLAY_BITS 1
 LAGFX_EXPORT uint32_t lagfx_device_take_display_bits(lagfx_device_t *device);
+/* ---- Mapped-surface release (experiment, default OFF: nothing changes unless the environment variable LAGFX_ARM64_MAPPED_RELEASE is exactly "1" in the library's process) ----
+ * lagfx_arm64_mapping_released(): the shell tells the library that the guest unmapped the IOSurface `mapping_id` (mapper ring op 2; `mapping_id` is the id the shell's get_surface_desc is asked for).
+ * Thread-safe and LOCK-FREE (no library lock, no shell lock: the event is queued and applied by the library's exec thread before its next mapped write-back). The library then stops writing that surface to the guest
+ * (owed write-backs discarded, a copy still in flight is dropped at its finish) until the descriptor / page list for that id reads differently (a new surface under the same id: generation + 1).
+ * Returns 1 queued, 0 ignored (switch off, no ARM64 protocol: the library behaves exactly as without this call), -1 queue full / bad argument. */
+#define LAGFX_HAVE_MAPPING_RELEASED 1
+LAGFX_EXPORT int lagfx_arm64_mapping_released(lagfx_device_t *device, uint32_t mapping_id);
+/* Diagnostics, read-only: while a mapped-surface write-back is running on the CALLING thread (i.e. from inside the shell's write_memory callback) fill *out and return 1; else 0. Thread-local, lock-free.
+ * mapping / mgen: mapping id and its per-mapping generation; wgen: the mirror surface's creation generation; task / ref: the object of the exec that listed it (0 for a sync / swap copy); gen: the write-back
+ * generation of the copy (see lagfx_arm64_down_gen); execs: the library's exec counter. */
+typedef struct lagfx_arm64_write_ctx { uint32_t mapping, mgen, task, ref, ev; uint64_t wgen, gen, execs; } lagfx_arm64_write_ctx_t;   /* ev: diagnostic bits, 1 an object over the surface was removed (0x25), 2 task dropped, 4 rebuilt after a REDEFINE */
+LAGFX_EXPORT int lagfx_arm64_write_context(lagfx_arm64_write_ctx_t *out);
+/* Diagnostics, read-only, no lock (may be a moment old): the last write-back generation handed out. A copy whose context `gen` is <= the value read at a release was recorded before it. 0 = none / no ARM64 protocol. */
+LAGFX_EXPORT uint64_t lagfx_arm64_down_gen(lagfx_device_t *device);
 /* Cheap, timer-callable: prints the periodic (10 s) GPU statistics line even while the guest is idle and makes no MMIO accesses. */
 LAGFX_EXPORT void lagfx_device_diag_tick(lagfx_device_t *device);
 /* Prints the cumulative g7-gpu-final statistics now (idempotent apart from the extra print; no teardown). For a host whose exit path never frees the device. */

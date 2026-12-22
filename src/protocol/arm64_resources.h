@@ -379,6 +379,12 @@ uint32_t lagfx_a64_res_task_live(lagfx_protocol_t *p, uint32_t task);
 bool lagfx_a64_resource_cmd(lagfx_protocol_t *p, const lagfx_cmd_header_t *hdr);
 /* 0x25 in arm64 mode removed a ref from the task's object set: drop its mirror too. */
 void lagfx_a64_res_forget(lagfx_protocol_t *p, uint32_t task, uint32_t ref);
+/* LAGFX_ARM64_MAPPED_RELEASE=1 (default off): mapper op 2 (IOSurface unmap) of `mapping`. Thread-safe, takes no lock: 1 queued, 0 ignored (switch off), -1 queue full. See arm64_resources.c ms_rel_apply. */
+int lagfx_a64_res_mapping_released(lagfx_protocol_t *p, uint32_t mapping);
+/* Diagnostics: the mapped write-back in progress on this thread (thread-local, lock-free), and the last write-back generation handed out (racy read). */
+typedef struct { uint32_t mapping, mgen, task, ref, ev; uint64_t wgen, gen, execs; } lagfx_a64_write_ctx_t;
+bool lagfx_a64_res_write_context(lagfx_a64_write_ctx_t *out);
+uint64_t lagfx_a64_res_down_gen(lagfx_protocol_t *p);
 
 /* Download the listed (already host_valid) objects to the guest pages and clear their stale mark. Returns how many were written. */
 /* Called by the existing blit dispatch (src/handlers/compute/blit_inner_ops.c) in arm64 mode for opcodes 0x12c-0x12f, 0x132 (== tags 300-303, 306). */

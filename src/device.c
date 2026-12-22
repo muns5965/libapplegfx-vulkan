@@ -607,6 +607,21 @@ void lagfx_device_signal_display(lagfx_device_t *device, uint32_t bits) {
         if (bits & (1u << b)) atomic_fetch_add_explicit(&p->sig_bit[b], 1u, memory_order_relaxed);
 }
 
+int lagfx_arm64_mapping_released(lagfx_device_t *device, uint32_t mapping_id) {
+    if (!lagfx_device_is_valid(device) || !device->protocol_state) return -1;
+    return lagfx_a64_res_mapping_released((lagfx_protocol_t *)device->protocol_state, mapping_id);
+}
+int lagfx_arm64_write_context(lagfx_arm64_write_ctx_t *out) {
+    lagfx_a64_write_ctx_t c;
+    if (!out || !lagfx_a64_res_write_context(&c)) return 0;
+    out->mapping = c.mapping, out->mgen = c.mgen, out->task = c.task, out->ref = c.ref, out->ev = c.ev, out->wgen = c.wgen, out->gen = c.gen, out->execs = c.execs;
+    return 1;
+}
+uint64_t lagfx_arm64_down_gen(lagfx_device_t *device) {
+    if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
+    return lagfx_a64_res_down_gen((lagfx_protocol_t *)device->protocol_state);
+}
+
 uint32_t lagfx_device_take_display_bits(lagfx_device_t *device) {
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
     return lagfx_proto_take_display_bits((lagfx_protocol_t *)device->protocol_state);
