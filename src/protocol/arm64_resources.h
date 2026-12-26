@@ -123,7 +123,7 @@ struct lagfx_a64_obj {
     uint32_t mdesc_w, mdesc_h;                              /* type 11 only: the DESCRIPTION's own width / height (0 = not read); the image is the SURFACE's size, so a smaller description is a view this library does not make (compute storage binding refuses it) */
     uint64_t tex_base, tex_stride; uint32_t tex_block_h, tex_mip_count;
     struct { uint64_t off, row; uint32_t w, h, d; } mip[LAGFX_A64_MAX_MIPS];
-    struct lagfx_a64_porg *porg; uint64_t org_ns, org_gw, gw_n; uint32_t org_n;   /* write origin diagnostics (lagfx_worig_on, default off): per 16 KiB page the physical page and hash of the last upload; its time; gw_n = GPU writes recorded for the object, org_gw = gw_n at that upload */
+    struct lagfx_a64_porg *porg; uint64_t org_gw, gw_n; uint32_t org_n;   /* write origin diagnostics (lagfx_worig_on, default off): per 16 KiB page the physical page, hash and read time of the last upload; gw_n = GPU writes recorded for the object, org_gw = gw_n at that upload */
     struct { uint64_t wr_n, rd_n, wr_exec, rd_exec, up_n, up_hash, dn_n, dn_hash; uint32_t recreated; bool sampled_before_written; } life;   /* LAGFX_RES_LIFE diagnostics (g7-res-life): writer / reader / upload / download history of this object */
 };
 

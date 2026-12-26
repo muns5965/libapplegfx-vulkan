@@ -684,18 +684,19 @@ static uint64_t up_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTO
 /* LAGFX_BUF_DIFF=1 switches the page-diff re-read of buffers ON (default OFF until a device run shows it pays: on the lavapipe host it saves mirror writes and wgen moves but not time, see the host harness numbers). */
 static bool buf_diff_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("LAGFX_BUF_DIFF"); v = (e && e[0] == '1' && !e[1]) ? 1 : 0; } return v == 1; }
 /* ---- write origin (diagnostics, default off; see common/write_tag.h). Read-only for every decision of this file. ---- */
-typedef struct lagfx_a64_porg { uint64_t gpa, hash; } porg_t;   /* gpa 0: the page was not mapped / readable at the upload */
+typedef struct lagfx_a64_porg { uint64_t gpa, hash, ns; } porg_t;   /* ns: CLOCK_MONOTONIC right after THIS page was read (pages of one upload are read one after another); gpa 0: the page was not mapped / readable at the upload */
 static struct { _Atomic uint64_t up_pages, up_ns, no_mem, wb_pages, wb_ns, cls[LAGFX_WO_COUNT], moved, revert_no_gpu, cur_unreadable, lines, lines_dropped; } g_wo;   /* process-wide totals */
 static const char *const WO_NAME[LAGFX_WO_COUNT] = { "no_upload", "same", "host_new", "guest_same", "revert", "both", "unmapped_at_upload" };
 static bool org_begin(lagfx_a64_obj_t *o) {
     if (!lagfx_worig_on) return false;
     if (!o->porg) o->porg = calloc((size_t)((o->length + 0x3fffu) >> 14), sizeof *o->porg);
     if (!o->porg) { g_wo.no_mem++; return false; }
-    o->org_ns = up_now_ns(), o->org_n++;
+    o->org_n++;
     return true;
 }
 static void org_page(lagfx_protocol_t *p, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o, uint64_t off, const uint8_t *bytes, bool readable) {
     porg_t *r = &o->porg[off >> 14]; uint64_t g = 0;
+    r->ns = up_now_ns();
     if (!readable || !lagfx_arm64_task_translate(p, t, (o->vpage << 14) + off, &g)) g = 0;
     r->gpa = g, r->hash = lagfx_worig_hash(bytes, 0x4000u);
     g_wo.up_pages++;
@@ -713,7 +714,7 @@ static void org_store(lagfx_protocol_t *p, const lagfx_task_entry_t *t, const la
     else {
         const porg_t *r = &o->porg[off >> 14];
         const bool bc = memcmp(cur, src, sizeof cur) == 0, ab = r->hash == w.cur_hash, ac = r->hash == w.src_hash;
-        w.up_gpa = r->gpa, w.up_hash = r->hash, w.up_ns = o->org_ns, w.page_moved = r->gpa && r->gpa != g;
+        w.up_gpa = r->gpa, w.up_hash = r->hash, w.up_ns = r->ns, w.page_moved = r->gpa && r->gpa != g;
         w.cls = !r->gpa ? LAGFX_WO_UNMAPPED : bc ? (ab ? LAGFX_WO_SAME : LAGFX_WO_GUEST_SAME) : ab ? LAGFX_WO_HOST_NEW : ac ? LAGFX_WO_REVERT : LAGFX_WO_BOTH;
     }
     g_wo.wb_pages++, g_wo.cls[w.cls]++;
