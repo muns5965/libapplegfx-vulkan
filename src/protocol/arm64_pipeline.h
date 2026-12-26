@@ -118,7 +118,11 @@ bool lagfx_a64_is_function_ref(void *ctx, uint32_t ref);
 /* Dependency stamp of the pipeline object (task, ref): address space (root page, object table address), the 12-byte entry, the payload, and for every function ref the descriptor
  * names its entry, payload and (unless LAGFX_KCACHE_VERIFY_LIB=0) library bytes, all byte-serial FNV-1a (lagfx_a64_hash64). Shared by the compute kernel cache and the render pipeline
  * object check. False = not computable (entry / payload / descriptor / a named function unreadable): never a match. */
-bool lagfx_a64_pipeline_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out);
+bool lagfx_a64_pipeline_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out);   /* = _for(0, ...) */
+bool lagfx_a64_pipeline_dep_stamp_for(int who, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out);   /* who: whose cost it is (0 compute, 1 render), counters only */
+uint64_t lagfx_a64_dep_cost_begin(uint64_t *h0);
+void lagfx_a64_dep_cost_end(int who, uint64_t t0, uint64_t h0);   /* who 2: the render payload hash */
+size_t lagfx_a64_dep_cost_line(char *buf, size_t cap);   /* "g7-dep-cost: ..." process totals; 0 = nothing counted yet */
 
 /* Hash of the payload currently at the object entry's address (what the pipeline was resolved from); false if unreadable. */
 bool lagfx_a64_payload_hash(lagfx_protocol_t *p, const lagfx_task_entry_t *task, const uint32_t entry[3], uint64_t *hash);

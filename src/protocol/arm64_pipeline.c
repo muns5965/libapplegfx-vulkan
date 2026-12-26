@@ -19,10 +19,13 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 /* ---- pure decode ---- */
 
+static __thread uint64_t t_hashed;   /* bytes this thread hashed (g7-dep-cost, GPU-005) */
 uint64_t lagfx_a64_hash64(const void *data, size_t n) {
+    t_hashed += n;
     const uint8_t *b = data;
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
@@ -462,7 +465,32 @@ uint8_t *lagfx_a64_read_function_lib(lagfx_protocol_t *p, const lagfx_task_entry
  * the descriptor names its entry, its payload and (default; LAGFX_KCACHE_VERIFY_LIB=0 turns it off, for the compute and the render use alike) the library bytes. The guest reuses refs (S26 20261217-025725-013: one ref was a pipeline, a texture
  * and a pipeline again), so (task, ref) alone does not identify a kernel. False = the stamp cannot be computed (pipeline entry / payload / descriptor unreadable): never treated as a match.
  * A function ref that cannot be read is part of the identity (a fixed marker), so it does not make the stamp unknowable; when it becomes readable the stamp changes. */
-bool lagfx_a64_pipeline_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out) {
+/* Cost of the identity checks, counters only (GPU-005): who 0 = compute kernel cache, 1 = render pipeline object (once per pipeline and exec, plus once at creation), 2 = render payload hash (every setRenderPipelineState). bytes = bytes hashed by this
+ * thread meanwhile; ns = the whole check (guest reads + page walks + hash). One "g7-dep-cost:" line with the periodic diagnostics and at shutdown. No decision reads them. */
+static struct { _Atomic uint64_t calls, bytes, ns, max_ns; } g_dc[3];
+uint64_t lagfx_a64_dep_cost_begin(uint64_t *h0) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); *h0 = t_hashed; return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+void lagfx_a64_dep_cost_end(int who, uint64_t t0, uint64_t h0) {
+    if (who < 0 || who > 2) return;
+    uint64_t dummy; const uint64_t dt = lagfx_a64_dep_cost_begin(&dummy) - t0;
+    g_dc[who].calls++, g_dc[who].bytes += t_hashed - h0, g_dc[who].ns += dt;
+    if (dt > g_dc[who].max_ns) g_dc[who].max_ns = dt;   /* a lost race only loses a maximum */
+}
+size_t lagfx_a64_dep_cost_line(char *buf, size_t cap) {
+    if (!buf || !cap || !(g_dc[0].calls + g_dc[1].calls + g_dc[2].calls)) return 0;
+    static const char *const nm[3] = { "compute_stamp", "render_stamp", "render_payload" };
+    size_t o = (size_t)snprintf(buf, cap, "g7-dep-cost:");
+    for (int i = 0; i < 3 && o < cap; i++) o += (size_t)snprintf(buf + o, cap - o, " %s[calls=%llu kib=%llu ms=%.2f max_us=%.1f]", nm[i], (unsigned long long)g_dc[i].calls, (unsigned long long)(g_dc[i].bytes >> 10), (double)g_dc[i].ns / 1e6, (double)g_dc[i].max_ns / 1e3);
+    return o < cap ? o : cap - 1;
+}
+static bool dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out);
+bool lagfx_a64_pipeline_dep_stamp_for(int who, lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out) {
+    uint64_t h0; const uint64_t t0 = lagfx_a64_dep_cost_begin(&h0);
+    const bool ok = dep_stamp(p, task, ref, out);
+    lagfx_a64_dep_cost_end(who, t0, h0);
+    return ok;
+}
+bool lagfx_a64_pipeline_dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out) { return lagfx_a64_pipeline_dep_stamp_for(0, p, task, ref, out); }
+static bool dep_stamp(lagfx_protocol_t *p, const lagfx_task_entry_t *task, uint32_t ref, uint64_t *out) {
     uint32_t e[3], len = 0, full = 0;
     if (!lagfx_a64_objects_read_entry(p, task, ref, e)) return false;
     uint8_t *blob = lagfx_a64_read_payload(p, task, e, &len, &full);

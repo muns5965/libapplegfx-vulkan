@@ -30,6 +30,7 @@
 #include "object_resolver.h"
 #include "../air2spv/msaa_air_scan.h"
 #include "../common/log.h"
+#include "arm64_pipeline.h"   /* lagfx_a64_dep_cost_line */
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -369,7 +370,7 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
         }
     }
     lagfx_a64_res_life_log(p);
-    { char ol[640]; if (lagfx_a64_res_worig_line(ol, sizeof ol) > 0) LAGFX_LOG("%s", ol); }
+    { char ol[640]; if (lagfx_a64_res_worig_line(ol, sizeof ol) > 0) LAGFX_LOG("%s", ol); if (lagfx_a64_dep_cost_line(ol, sizeof ol) > 0) LAGFX_LOG("%s", ol); }
     if (X->run.execs) {   /* ARM64 render execution (LAGFX_ARM64_EXEC=1): totals, then the per-tag outcome of every tag seen */
         const __typeof__(X->run) *R = &X->run;
         char rl[2400], tg[900];

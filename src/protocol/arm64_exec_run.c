@@ -572,7 +572,7 @@ static void *make_pipeline(a64_run_t *r, lagfx_protocol_t *p, const lagfx_task_e
     lagfx_hold_note(LAGFX_HOLD_RESOLVE, hold_t0, 0);
     if (!resolved) { CNT(p).pipeline_unresolved++; free(pp); return NULL; }
     if (render_dep_verify_enabled()) {   /* the same bytes the resolver just read: a later change of any of them is noticed by pipeline_current */
-        pp->dep_ok = lagfx_a64_pipeline_dep_stamp(p, t, ref, &pp->dep), pp->dep_exec = CNT(p).execs;
+        pp->dep_ok = lagfx_a64_pipeline_dep_stamp_for(1, p, t, ref, &pp->dep), pp->dep_exec = CNT(p).execs;
         if (!pp->dep_ok) pp->dep_pending = true, p->diag2.exec.pipe.pipe_dep_unstamped++;   /* dep_pending: verification was on but there is no stamp: pipeline_current tries again (late stamp); with the switch off at creation it stays false = intentionally unstamped */
     }
     return pp;
@@ -873,7 +873,13 @@ static a64_pipe_t *pipeline_current(a64_run_t *r, lagfx_protocol_t *p, uint32_t 
     a64_pipe_t *pp = get_pipe(r, p, r->task, ref);
     uint32_t e[3];
     uint64_t h;
-    if (pp && pp->src.blob_hash && lagfx_a64_objects_read_entry(p, r->task, ref, e) && lagfx_a64_payload_hash(p, r->task, e, &h) && h != pp->src.blob_hash) {
+    bool replaced = false;
+    if (pp && pp->src.blob_hash) {
+        uint64_t h0; const uint64_t t0 = lagfx_a64_dep_cost_begin(&h0);
+        replaced = lagfx_a64_objects_read_entry(p, r->task, ref, e) && lagfx_a64_payload_hash(p, r->task, e, &h) && h != pp->src.blob_hash;
+        lagfx_a64_dep_cost_end(2, t0, h0);
+    }
+    if (replaced) {
         lagfx_a64_objects_invalidate(r->objs, r->task->id, ref);
         p->diag2.exec.pipe.pipe_replaced++;
         return get_pipe(r, p, r->task, ref);
@@ -882,7 +888,7 @@ static a64_pipe_t *pipeline_current(a64_run_t *r, lagfx_protocol_t *p, uint32_t 
         /* Built while the stamp could not be computed (the guest's memory changed between the resolver's reads and the stamp, or something the stamp reads was not readable yet). Nothing proves what
          * the object was built from, so the check cannot simply start from the current bytes. Once per exec the stamp is tried again: while it stays unknowable nothing is replaced (no churn, the payload hash
          * check above still applies); as soon as it can be computed the object is replaced ONCE by one that the resolver builds from the guest's current objects and that is stamped from the same bytes. */
-        uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp(p, r->task, ref, &now);
+        uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp_for(1, p, r->task, ref, &now);
         pp->dep_exec = CNT(p).execs;
         if (known) {
             static _Atomic uint32_t lines;
@@ -896,7 +902,7 @@ static a64_pipe_t *pipeline_current(a64_run_t *r, lagfx_protocol_t *p, uint32_t 
         return pp;
     }
     if (pp && pp->dep_ok && pp->dep_exec != CNT(p).execs && render_dep_verify_enabled()) {
-        uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp(p, r->task, ref, &now);
+        uint64_t now = 0; const bool known = lagfx_a64_pipeline_dep_stamp_for(1, p, r->task, ref, &now);
         pp->dep_exec = CNT(p).execs;
         if (known && now == pp->dep) return pp;
         static _Atomic uint32_t lines;
