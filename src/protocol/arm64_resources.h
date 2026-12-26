@@ -123,6 +123,7 @@ struct lagfx_a64_obj {
     uint32_t mdesc_w, mdesc_h;                              /* type 11 only: the DESCRIPTION's own width / height (0 = not read); the image is the SURFACE's size, so a smaller description is a view this library does not make (compute storage binding refuses it) */
     uint64_t tex_base, tex_stride; uint32_t tex_block_h, tex_mip_count;
     struct { uint64_t off, row; uint32_t w, h, d; } mip[LAGFX_A64_MAX_MIPS];
+    struct lagfx_a64_porg *porg; uint64_t org_ns, org_gw, gw_n; uint32_t org_n;   /* write origin diagnostics (lagfx_worig_on, default off): per 16 KiB page the physical page and hash of the last upload; its time; gw_n = GPU writes recorded for the object, org_gw = gw_n at that upload */
     struct { uint64_t wr_n, rd_n, wr_exec, rd_exec, up_n, up_hash, dn_n, dn_hash; uint32_t recreated; bool sampled_before_written; } life;   /* LAGFX_RES_LIFE diagnostics (g7-res-life): writer / reader / upload / download history of this object */
 };
 
@@ -395,6 +396,7 @@ uint32_t lagfx_a64_res_sync_to_guest(lagfx_protocol_t *p, uint32_t task, const u
 void lagfx_a64_res_test_flush(lagfx_protocol_t *p);   /* test hook: the flush a finished exec performs (frees parked dead objects, retries limbo) */
 const lagfx_a64_stats_t *lagfx_a64_res_stats(lagfx_protocol_t *p);   /* never NULL */
 void lagfx_a64_res_destroy(lagfx_protocol_t *p);                     /* safe on NULL / nothing allocated */
+size_t lagfx_a64_res_worig_line(char *buf, size_t cap);   /* write-origin totals "g7-wb-origin: ..." (0: switch off); periodic and at shutdown */
 size_t lagfx_a64_res_mirror_line(lagfx_protocol_t *p, char *buf, size_t cap);   /* the shutdown stats line "g7-res-mirror: ..." incl. the process-wide remap_guard_* counters; 0 = no mirror */
 void lagfx_a64_remap_guard_stats(uint64_t out[4]);   /* process-wide remap catch-up guard counters: hashes, bytes hashed, blocked (guest wrote the new pages: old image not written), hash failures */
 

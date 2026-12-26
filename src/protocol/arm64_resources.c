@@ -77,6 +77,7 @@ uint32_t lagfx_a64_test_hung_count(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_test_hung_release(lagfx_protocol_t *p) { (void)p; }
 uint32_t lagfx_a64_res_display_swap(lagfx_protocol_t *p) { (void)p; return 0; }
 void lagfx_a64_res_life_log(lagfx_protocol_t *p) { (void)p; }
+size_t lagfx_a64_res_worig_line(char *buf, size_t cap) { (void)buf; (void)cap; return 0; }
 uint32_t lagfx_a64_res_present_idle(lagfx_protocol_t *p) { (void)p; return 0; }
 bool lagfx_a64_res_owed_or_parked(lagfx_protocol_t *p) { (void)p; return false; }
 uint32_t lagfx_a64_res_display_note(lagfx_protocol_t *p, uint64_t mapping) { (void)p; (void)mapping; return 0; }
@@ -535,7 +536,7 @@ static bool obj_free(struct lagfx_vk_state *vk, lagfx_a64_obj_t *o) {
     if (o->ms) {   /* the image belongs to the shared surface */
         if (o->view) vkDestroyImageView(vk->device, o->view, NULL);
         msurf_unref(vk, o->ms);
-        free(o);
+        free(o->porg); free(o);
         return true;
     }
     if (o->view) vkDestroyImageView(vk->device, o->view, NULL);
@@ -548,7 +549,7 @@ static bool obj_free(struct lagfx_vk_state *vk, lagfx_a64_obj_t *o) {
     if (o->img) vkDestroyImage(vk->device, o->img, NULL);
     if (o->img_mem) vkFreeMemory(vk->device, o->img_mem, NULL);
     free_buf(vk, o->buf, o->buf_mem);
-    free(o);
+    free(o->porg); free(o);
     return true;
 }
 
@@ -558,7 +559,7 @@ static void obj_free_m(mgr2_t *m, struct lagfx_vk_state *vk, lagfx_a64_obj_t *o)
     if (m->nlimbo == m->caplimbo) {
         uint32_t nc = m->caplimbo ? m->caplimbo * 2u : 8u;
         lagfx_a64_obj_t **n = realloc(m->limbo, nc * sizeof *n);
-        if (!n) { m->limbo_leaked++; LAGFX_ERR("arm64 res: object task=%u ref=%u leaked (limbo list cannot grow: out of memory)", o->task, o->ref); free(o); return; }
+        if (!n) { m->limbo_leaked++; LAGFX_ERR("arm64 res: object task=%u ref=%u leaked (limbo list cannot grow: out of memory)", o->task, o->ref); free(o->porg); free(o); return; }
         m->limbo = n, m->caplimbo = nc;
     }
     m->limbo[m->nlimbo++] = o; m->limbo_parked++; m->st.limbo_parked = m->limbo_parked; m->st.limbo_live = m->nlimbo;
@@ -598,6 +599,7 @@ void lagfx_a64_res_destroy(lagfx_protocol_t *p) {
     if (!p || !p->a64_res) return;
     mgr2_t *m = p->a64_res;
     { char ml[512]; if (lagfx_a64_res_mirror_line(p, ml, sizeof ml) > 0) LAGFX_LOG("%s", ml); }
+    { char ol[640]; if (lagfx_a64_res_worig_line(ol, sizeof ol) > 0) LAGFX_LOG("%s", ol); }
     struct lagfx_vk_state *vk = vk_of(p);
     bool busy = m->pending != NULL || m->sw_fence != VK_NULL_HANDLE;
     const bool hung = hung_busy(m);   /* a timed-out one-shot: its objects may still be in use */
@@ -681,6 +683,62 @@ static bool life_hash_on(void) {
 static uint64_t up_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 /* LAGFX_BUF_DIFF=1 switches the page-diff re-read of buffers ON (default OFF until a device run shows it pays: on the lavapipe host it saves mirror writes and wgen moves but not time, see the host harness numbers). */
 static bool buf_diff_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("LAGFX_BUF_DIFF"); v = (e && e[0] == '1' && !e[1]) ? 1 : 0; } return v == 1; }
+/* ---- write origin (diagnostics, default off; see common/write_tag.h). Read-only for every decision of this file. ---- */
+typedef struct lagfx_a64_porg { uint64_t gpa, hash; } porg_t;   /* gpa 0: the page was not mapped / readable at the upload */
+static struct { _Atomic uint64_t up_pages, up_ns, no_mem, wb_pages, wb_ns, cls[LAGFX_WO_COUNT], moved, revert_no_gpu, cur_unreadable, lines, lines_dropped; } g_wo;   /* process-wide totals */
+static const char *const WO_NAME[LAGFX_WO_COUNT] = { "no_upload", "same", "host_new", "guest_same", "revert", "both", "unmapped_at_upload" };
+static bool org_begin(lagfx_a64_obj_t *o) {
+    if (!lagfx_worig_on) return false;
+    if (!o->porg) o->porg = calloc((size_t)((o->length + 0x3fffu) >> 14), sizeof *o->porg);
+    if (!o->porg) { g_wo.no_mem++; return false; }
+    o->org_ns = up_now_ns(), o->org_n++;
+    return true;
+}
+static void org_page(lagfx_protocol_t *p, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o, uint64_t off, const uint8_t *bytes, bool readable) {
+    porg_t *r = &o->porg[off >> 14]; uint64_t g = 0;
+    if (!readable || !lagfx_arm64_task_translate(p, t, (o->vpage << 14) + off, &g)) g = 0;
+    r->gpa = g, r->hash = lagfx_worig_hash(bytes, 0x4000u);
+    g_wo.up_pages++;
+}
+/* just before guest_download stores one page: classify it and leave the result on this thread for the host's write_memory */
+static void org_store(lagfx_protocol_t *p, const lagfx_task_entry_t *t, const lagfx_a64_obj_t *o, uint64_t off, uint32_t writer) {
+    const uint64_t t0 = up_now_ns(), va = (o->vpage << 14) + off;
+    uint8_t cur[0x4000]; uint64_t g;
+    if (!lagfx_arm64_task_translate(p, t, va, &g)) { lagfx_worig_set(NULL); return; }   /* nothing will be stored */
+    if (!lagfx_arm64_task_read(p, t, va, cur, sizeof cur)) { g_wo.cur_unreadable++; lagfx_worig_set(NULL); return; }
+    const uint8_t *src = o->map + off;
+    lagfx_worig_t w = { .up_n = o->org_n, .recreated = o->life.recreated, .obj_gen = o->gen, .root_pfn = o->root_pfn, .va = va, .wb_gpa = g, .now_ns = t0, .gpu_wr = o->gw_n - o->org_gw };
+    w.cur_hash = lagfx_worig_hash(cur, sizeof cur), w.src_hash = lagfx_worig_hash(src, sizeof cur);
+    if (!o->porg || !o->org_n) w.cls = LAGFX_WO_NONE, w.gpu_wr = o->gw_n;
+    else {
+        const porg_t *r = &o->porg[off >> 14];
+        const bool bc = memcmp(cur, src, sizeof cur) == 0, ab = r->hash == w.cur_hash, ac = r->hash == w.src_hash;
+        w.up_gpa = r->gpa, w.up_hash = r->hash, w.up_ns = o->org_ns, w.page_moved = r->gpa && r->gpa != g;
+        w.cls = !r->gpa ? LAGFX_WO_UNMAPPED : bc ? (ab ? LAGFX_WO_SAME : LAGFX_WO_GUEST_SAME) : ab ? LAGFX_WO_HOST_NEW : ac ? LAGFX_WO_REVERT : LAGFX_WO_BOTH;
+    }
+    g_wo.wb_pages++, g_wo.cls[w.cls]++;
+    if (w.page_moved) g_wo.moved++;
+    if (w.cls == LAGFX_WO_REVERT && !w.gpu_wr) g_wo.revert_no_gpu++;
+    if (w.cls == LAGFX_WO_REVERT || w.cls == LAGFX_WO_UNMAPPED || w.page_moved) {   /* the pages worth reading: at most 128 lines per process, the rest is counted */
+        if (g_wo.lines < 128u) {
+            g_wo.lines++;
+            LAGFX_LOG("g7-wb-origin-page: cls=%s writer=%u task=%u ref=%u kind=%d obj_gen=%llu recreated=%u root_pfn=0x%llx va=0x%llx off=%llu len=%llu up_n=%u up_gpa=0x%llx wb_gpa=0x%llx page_moved=%u up_age_ms=%.3f gpu_wr=%llu up_mono_ms=%.3f mono_ms=%.3f up_hash=%016llx cur_hash=%016llx src_hash=%016llx",
+                      WO_NAME[w.cls], writer, o->task, o->ref, o->kind, (unsigned long long)o->gen, w.recreated, (unsigned long long)o->root_pfn, (unsigned long long)va, (unsigned long long)off, (unsigned long long)o->length, w.up_n,
+                      (unsigned long long)w.up_gpa, (unsigned long long)g, w.page_moved, (double)(t0 - w.up_ns) / 1e6, (unsigned long long)w.gpu_wr, (double)w.up_ns / 1e6, (double)t0 / 1e6, (unsigned long long)w.up_hash, (unsigned long long)w.cur_hash, (unsigned long long)w.src_hash);
+        } else g_wo.lines_dropped++;
+    }
+    lagfx_worig_set(&w);
+    g_wo.wb_ns += up_now_ns() - t0;
+}
+/* the totals ("g7-wb-origin: ..."): periodic diagnostics and shutdown; 0 = the switch is off. cost: up_ms / wb_ms = time spent in this diagnostic (hash, extra translation and reads) */
+size_t lagfx_a64_res_worig_line(char *buf, size_t cap) {
+    if (!lagfx_worig_on || !buf || !cap) return 0;
+    int n = snprintf(buf, cap, "g7-wb-origin: up_pages=%llu up_ms=%.1f wb_pages=%llu wb_ms=%.1f no_upload=%llu same=%llu host_new=%llu guest_same=%llu revert=%llu revert_without_gpu_write=%llu both=%llu unmapped_at_upload=%llu page_moved=%llu cur_unreadable=%llu no_mem=%llu lines=%llu lines_dropped=%llu",
+                     (unsigned long long)g_wo.up_pages, (double)g_wo.up_ns / 1e6, (unsigned long long)g_wo.wb_pages, (double)g_wo.wb_ns / 1e6, (unsigned long long)g_wo.cls[0], (unsigned long long)g_wo.cls[1], (unsigned long long)g_wo.cls[2], (unsigned long long)g_wo.cls[3],
+                     (unsigned long long)g_wo.cls[4], (unsigned long long)g_wo.revert_no_gpu, (unsigned long long)g_wo.cls[5], (unsigned long long)g_wo.cls[6], (unsigned long long)g_wo.moved, (unsigned long long)g_wo.cur_unreadable, (unsigned long long)g_wo.no_mem,
+                     (unsigned long long)g_wo.lines, (unsigned long long)g_wo.lines_dropped);
+    return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+}
 static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_t *t, lagfx_a64_obj_t *o) {
     if (!o->has_pages) return;
     const uint64_t t0 = up_now_ns();
@@ -689,17 +747,25 @@ static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_
      * the write generation (wgen: linear-texture freshness, the gather cache) does not move. First read, textures (the image copy is recorded anyway) and LAGFX_BUF_DIFF unset take the full copy. */
     const bool diff = o->kind == LAGFX_A64_BUFFER && o->life.up_n > 0 && buf_diff_on();
     uint64_t changed = 0;
+    const bool org = org_begin(o);
     if (diff) {
         uint8_t tmp[0x4000];
         for (uint64_t off = 0; off < o->length; off += 0x4000u) {
             uint8_t *d = o->map + off;
-            if (!lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, tmp, 0x4000u)) memset(tmp, 0, 0x4000u), m->st.unmapped_pages++;
+            const bool rd = lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, tmp, 0x4000u);
+            if (!rd) memset(tmp, 0, 0x4000u), m->st.unmapped_pages++;
+            if (org) { const uint64_t o0 = up_now_ns(); org_page(p, t, o, off, tmp, rd); g_wo.up_ns += up_now_ns() - o0; }
             if (memcmp(tmp, d, 0x4000u) != 0) { memcpy(d, tmp, 0x4000u); changed++; m->st.upload_pages_copied++; } else m->st.upload_pages_skipped++;
         }
     } else {
         for (uint64_t off = 0; off < o->length; off += 0x4000u) {
             uint8_t *d = o->map + off;
-            if (!lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, d, 0x4000u)) memset(d, 0, 0x4000u), m->st.unmapped_pages++;
+            if (org) {   /* the same read through a bounce: the hash is of exactly the bytes the mirror gets, and the mirror (possibly uncached) is not read back */
+                uint8_t tmp[0x4000]; const bool rd = lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, tmp, 0x4000u);
+                if (!rd) memset(tmp, 0, 0x4000u), m->st.unmapped_pages++;
+                memcpy(d, tmp, 0x4000u);
+                const uint64_t o0 = up_now_ns(); org_page(p, t, o, off, tmp, rd); g_wo.up_ns += up_now_ns() - o0;
+            } else if (!lagfx_arm64_task_read(p, t, (o->vpage << 14) + off, d, 0x4000u)) memset(d, 0, 0x4000u), m->st.unmapped_pages++;
             m->st.upload_pages_copied++;
         }
         changed = 1;
@@ -707,6 +773,7 @@ static void guest_upload(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entry_
     { const uint64_t dt = up_now_ns() - t0; m->st.upload_ns += dt, m->st.upload_bytes += o->length; if (dt > m->st.upload_max_ns) m->st.upload_max_ns = dt; }   /* cost of every guest->mirror copy (all callers) */
     if (changed) o->wgen++;
     o->rd_epoch = m->epoch, o->gpu_dirty = false;
+    if (org) o->org_gw = o->gw_n;
     m->st.uploads++;
     o->life.up_n++;
     if (life_hash_on()) { o->life.up_hash = life_hash4k(o->map); m->st.life_hash_calls++; }
@@ -725,8 +792,10 @@ static void guest_download(lagfx_protocol_t *p, mgr2_t *m, const lagfx_task_entr
     LAGFX_WTAG_BEGIN(wt, writer, o->task, o->ref, o->kind == LAGFX_A64_TEXTURE ? LAGFX_WK_TEXTURE : LAGFX_WK_BUFFER, o->vpage, o->length);
     for (uint64_t off = 0; off < o->length; off += 0x4000u) {
         if (wt_on) lagfx_wtag_set_off(off);
+        if (lagfx_worig_on) org_store(p, t, o, off, writer);
         if (!lagfx_arm64_task_write(p, t, (o->vpage << 14) + off, o->map + off, 0x4000u)) m->st.unmapped_pages++;
     }
+    if (lagfx_worig_on) lagfx_worig_set(NULL);
     LAGFX_WTAG_END(wt);
     m->st.downloads++;
     atomic_fetch_add_explicit(&g_dl_bytes, o->length, memory_order_relaxed);
@@ -1936,7 +2005,7 @@ struct lagfx_a64_rexec {
 /* A GPU write to buffer b was recorded (or may happen) in this exec: new write generation, the guest pages are stale, and the host mapping is behind until the exec has run. */
 static void gpu_wrote(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) {
     if (!b) return;
-    b->wgen++, b->gpu_dirty = true;
+    b->wgen++, b->gpu_dirty = true, b->gw_n++;
     if (x && x->m) b->gw_epoch = x->m->epoch;
 }
 
@@ -2284,6 +2353,7 @@ static bool buf_tex_copy(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b, lagfx_a64_obj
     if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!to_tex && !lin_pull_x(x, t)) return bw(BW_LIN);   /* a linear texture is read: take the buffer's current bytes first */
     lagfx_a64g_bufimg_record(x->cb, b, t, &gp, to_tex);
+    if (to_tex) t->gw_n++;
     if (to_tex && t->ms) ms_mark_blit_dst(t->ms, bx);
     if (!to_tex) host_barrier(x->m, x->cb), gpu_wrote(x, b);   /* image -> buffer: the host may read the buffer (flag 4 / gathers) after the fence */
     if (to_tex) lin_push_x(x, t);                       /* ... written: back into the buffer (and so the guest pages of the buffer) */
@@ -2336,6 +2406,7 @@ static bool blit_303(lagfx_a64_rexec_t *x, const uint8_t *r) {
     if (gw) { if (gw == LAGFX_A64G_MS) x->p->diag2.exec.msaa.blit_ms_refused++; return bw(glue_bw(gw)); }
     if (!lin_pull_x(x, a)) return bw(BW_LIN);
     lagfx_a64g_imgimg_record(x->cb, a, b, &gp);
+    b->gw_n++;
     if (b->ms) ms_mark_blit_dst(b->ms, &d);
     lin_push_x(x, b);
     return true;
@@ -3439,7 +3510,7 @@ bool lagfx_a64_res_target_begin(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o, VkImag
     if (o->linear && !lin_pull_x(x, o)) return false;   /* Load / blend reads the buffer's bytes: counted linear_unsupported when the backing buffer is unusable */
     if (o->ms && o->ms->plane == MS_PLANE_RGB541) p541_note_write(x->p, o->ms, x->gen, "colour attachment");
     RH_EV("att", o, "via=target_begin wr_n=%llu", (unsigned long long)(o->life.wr_n + 1u));
-    o->life.wr_n++, o->life.wr_exec = x->gen;
+    o->life.wr_n++, o->life.wr_exec = x->gen, o->gw_n++;
     if (!o->view) {
         VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = o->img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = o->format,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -3778,6 +3849,7 @@ void lagfx_a64_res_buf_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *b) { if (b
 void lagfx_a64_res_tex_written(lagfx_a64_rexec_t *x, lagfx_a64_obj_t *o) {
     if (!x || !o || o->kind != LAGFX_A64_TEXTURE) return;
     RH_EV("compute_w", o, "tex");
+    o->gw_n++;
     if (o->ms) ms_mark_all(o->ms, WBD_W_LISTED);
     for (uint32_t i = 0; i < x->nres; i++) if (x->res[i].o == o) { x->res[i].flags |= 2u; return; }
     if (x->nres >= x->nres_cap) { x->m->st.cw_dropped++; return; }   /* counted: the write cannot be reported to the guest */

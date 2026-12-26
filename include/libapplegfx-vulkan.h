@@ -393,6 +393,15 @@ LAGFX_EXPORT uint64_t lagfx_arm64_down_gen(lagfx_device_t *device);
 typedef struct lagfx_arm64_write_tag { uint32_t writer, task, ref, kind; uint64_t obj, length, off; } lagfx_arm64_write_tag_t;
 LAGFX_EXPORT int lagfx_arm64_write_tag(lagfx_arm64_write_tag_t *out);
 LAGFX_EXPORT void lagfx_arm64_write_tag_enable(int on);
+/* Diagnostics, read-only, default OFF (lagfx_arm64_write_origin_enable(1); enable before the guest creates objects, an earlier upload is not known): while write_memory runs for a task object's page
+ * (writer task_write / sync_to_guest) fill *out and return 1; else 0. Thread-local. It answers whether the bytes stored are the ones the library last READ from the guest (A), and whether the guest's
+ * page (B) changed since: cls 0 no upload known, 1 A=B=C, 2 A=B only the host side changed, 3 B=C the store changes nothing, 4 A=C and B differs (old uploaded bytes over newer guest bytes), 5 all differ,
+ * 6 the page was unmapped at the upload. page_moved: the task address led to another physical page at the upload. gpu_wr: GPU writes recorded since the upload (a shader-writable bind counts even if nothing was
+ * written). Times are CLOCK_MONOTONIC ns. The guest may write at the same time: a snapshot, no claim of consistency; cls 4 is a pattern to look at, not a proof of damage. */
+#define LAGFX_HAVE_WRITE_ORIGIN 1
+typedef struct lagfx_arm64_write_origin { uint32_t cls, up_n, recreated, page_moved; uint64_t obj_gen, root_pfn, va, up_gpa, wb_gpa, up_ns, now_ns, gpu_wr, up_hash, cur_hash, src_hash; } lagfx_arm64_write_origin_t;
+LAGFX_EXPORT int lagfx_arm64_write_origin(lagfx_arm64_write_origin_t *out);
+LAGFX_EXPORT void lagfx_arm64_write_origin_enable(int on);
 /* Cheap, timer-callable: prints the periodic (10 s) GPU statistics line even while the guest is idle and makes no MMIO accesses. */
 LAGFX_EXPORT void lagfx_device_diag_tick(lagfx_device_t *device);
 /* Prints the cumulative g7-gpu-final statistics now (idempotent apart from the extra print; no teardown). For a host whose exit path never frees the device. */

@@ -625,6 +625,14 @@ int lagfx_arm64_write_tag(lagfx_arm64_write_tag_t *out) {
     return 1;
 }
 void lagfx_arm64_write_tag_enable(int on) { lagfx_wtag_on = on ? 1 : 0; }
+int lagfx_arm64_write_origin(lagfx_arm64_write_origin_t *out) {
+    lagfx_worig_t w;
+    if (!out || !lagfx_worig_get(&w)) return 0;
+    out->cls = w.cls, out->up_n = w.up_n, out->recreated = w.recreated, out->page_moved = w.page_moved, out->obj_gen = w.obj_gen, out->root_pfn = w.root_pfn, out->va = w.va, out->up_gpa = w.up_gpa, out->wb_gpa = w.wb_gpa;
+    out->up_ns = w.up_ns, out->now_ns = w.now_ns, out->gpu_wr = w.gpu_wr, out->up_hash = w.up_hash, out->cur_hash = w.cur_hash, out->src_hash = w.src_hash;
+    return 1;
+}
+void lagfx_arm64_write_origin_enable(int on) { lagfx_worig_on = on ? 1 : 0; }
 uint64_t lagfx_arm64_down_gen(lagfx_device_t *device) {
     if (!lagfx_device_is_valid(device) || !device->protocol_state) return 0;
     return lagfx_a64_res_down_gen((lagfx_protocol_t *)device->protocol_state);

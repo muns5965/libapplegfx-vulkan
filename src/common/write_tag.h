@@ -35,6 +35,31 @@ void lagfx_wtag_pop(const lagfx_wtag_t *old);
 void lagfx_wtag_set_off(uint64_t off);
 int lagfx_wtag_get(lagfx_wtag_t *out);   /* 1 and *out filled while a tag is set on the calling thread */
 
+/* ---- write origin (diagnostics, default off; lagfx_arm64_write_origin in the public header) ----
+ * For one 16 KiB page of a task object that guest_download is about to store: where and when the mirror last READ that page from the guest, and how the bytes compare. A = the page as last uploaded,
+ * B = the guest's page now (just before the store), C = the bytes about to be stored; compared through lagfx_worig_hash (A) and byte by byte (B against C). */
+enum {
+    LAGFX_WO_NONE = 0,       /* no upload of this page recorded (object never read from the guest, or the switch came on later): A unknown */
+    LAGFX_WO_SAME = 1,       /* A = B = C */
+    LAGFX_WO_HOST_NEW = 2,   /* A = B, C differs: only the host side changed (what a normal GPU result looks like) */
+    LAGFX_WO_GUEST_SAME = 3, /* B = C, A differs: the store changes nothing */
+    LAGFX_WO_REVERT = 4,     /* A = C, B differs: the store puts the OLD uploaded bytes over what the guest wrote since */
+    LAGFX_WO_BOTH = 5,       /* all three differ */
+    LAGFX_WO_UNMAPPED = 6,   /* the page was not mapped / readable at the upload: the mirror holds zeros that never were the guest's */
+    LAGFX_WO_COUNT = 7
+};
+typedef struct lagfx_worig {
+    uint32_t cls, up_n, recreated, page_moved;              /* page_moved: the task address translated to another physical page at the upload than now */
+    uint64_t obj_gen, root_pfn, va, up_gpa, wb_gpa;         /* wb_gpa: translated just before the store */
+    uint64_t up_ns, now_ns;                                 /* CLOCK_MONOTONIC */
+    uint64_t gpu_wr;                                        /* GPU writes to the object RECORDED since that upload (a shader-writable bind counts; it need not have written) */
+    uint64_t up_hash, cur_hash, src_hash;                   /* lagfx_worig_hash of A, B, C */
+} lagfx_worig_t;
+extern int lagfx_worig_on;
+uint64_t lagfx_worig_hash(const void *p, uint64_t n);       /* n a multiple of 32; NOT the FNV-1a of the host's own probe */
+void lagfx_worig_set(const lagfx_worig_t *w);               /* NULL clears; thread-local */
+int lagfx_worig_get(lagfx_worig_t *out);
+
 /* usage:  LAGFX_WTAG_BEGIN(tg, LAGFX_WR_STAMP, 0, 0, 0, 0, 0);  write...;  LAGFX_WTAG_END(tg);   (no return / goto out between the two) */
 #define LAGFX_WTAG_BEGIN(v, w, task, ref, kind, obj, len) lagfx_wtag_t v; const int v##_on = lagfx_wtag_on; if (v##_on) lagfx_wtag_push(&v, (w), (task), (ref), (kind), (obj), (len))
 #define LAGFX_WTAG_END(v) do { if (v##_on) lagfx_wtag_pop(&v); } while (0)

@@ -369,6 +369,7 @@ void lagfx_diag_stats(lagfx_protocol_t *p, uint64_t t, bool final) {
         }
     }
     lagfx_a64_res_life_log(p);
+    { char ol[640]; if (lagfx_a64_res_worig_line(ol, sizeof ol) > 0) LAGFX_LOG("%s", ol); }
     if (X->run.execs) {   /* ARM64 render execution (LAGFX_ARM64_EXEC=1): totals, then the per-tag outcome of every tag seen */
         const __typeof__(X->run) *R = &X->run;
         char rl[2400], tg[900];
