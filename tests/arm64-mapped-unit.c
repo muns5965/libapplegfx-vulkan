@@ -332,6 +332,20 @@ static float ref_srgb_decode(float v) { return v <= 0.04045f ? v / 12.92f : powf
 
 #define CNT(p) ((p)->diag2.exec.run)
 
+/* hung_busy() clears hung_untracked only when an EMPTY submit signals within 1 ms, and stays busy otherwise (the safe side). On a loaded host that 1 ms is easily missed although the queue is idle, so ONE flush proves
+ * nothing about the end state. Repeat the same flush against a monotonic deadline; the caller's assert afterwards is unchanged and fails when the flag is still set at the deadline. Used only where the queue is known to
+ * be idle / drained: the checks that nothing is released while the queue is BLOCKED keep their single flush. */
+#define IDLE_SEEN_MS 5000
+static void flush_until_idle_seen(lagfx_protocol_t *p, const char *what) {
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    unsigned n = 0; double ms = 0;
+    do {
+        lagfx_a64_res_test_flush(p); n++;
+        clock_gettime(CLOCK_MONOTONIC, &b); ms = (double)(b.tv_sec - a.tv_sec) * 1e3 + (double)(b.tv_nsec - a.tv_nsec) / 1e6;
+    } while (lagfx_a64_test_hung_untracked(p) && ms < IDLE_SEEN_MS);
+    printf("INFO: %s: untracked flag %s after %u flush(es), %.2f ms (limit %d ms)\n", what, lagfx_a64_test_hung_untracked(p) ? "STILL SET" : "cleared", n, ms, IDLE_SEEN_MS);
+}
+
 int main(void) {
     g_mem = calloc(1, MEM_SIZE);
     setenv("VK_LAYER_ENABLES", "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT", 0);   /* the validation layer reads it at instance creation */
@@ -1061,7 +1075,7 @@ int main(void) {
       synchronize(p, 93, REF_M1);
       /* the timeout was taken and nothing could be tracked; any later BUSY() probe sees the (really idle) queue and clears the untracked flag, so only the end state is observable here */
       assert(lagfx_a64_test_hook == 0 && S2->gpu_timeout == to0 + 1 && lagfx_a64_test_hung_count(p) == 0);
-      lagfx_a64_res_test_flush(p);
+      flush_until_idle_seen(p, "idle queue");
       assert(!lagfx_a64_test_hung_untracked(p) && !lagfx_a64_res_is_pending(p));
       printf("PASS: a timed-out one-shot whose fence could not be tracked (out of memory) is flagged untracked and cleared only by a queue-idle observation\n"); }
 
@@ -1091,7 +1105,7 @@ int main(void) {
         assert(lagfx_a64_test_hung_untracked(p) && S3->deferred_frees == def0 + 1);   /* still blocked: a flush frees nothing */
         vkSetEvent(vk->device, ev);
         assert(lagfx_vk_wait_idle_bounded(vk, 5000));
-        lagfx_a64_res_test_flush(p);
+        flush_until_idle_seen(p, "drained queue");
         assert(!lagfx_a64_test_hung_untracked(p) && !lagfx_a64_res_is_pending(p));
         printf("PASS: untracked timed-out one-shot on a really blocked queue: flag held, forgotten object parked and not freed, released only after the queue drained\n");
       } else printf("SKIP: event / cmdbuf unavailable for the blocked-queue untracked test\n"); }
